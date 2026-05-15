@@ -26,17 +26,23 @@ pub struct ClientConfig<'a> {
 
 /// Render an `ss://` URL in SIP002 userinfo form.
 ///
-/// For AEAD-2022 with EIH the userinfo password is `iPSK_b64:uPSK_b64`,
-/// percent-encoded per RFC 3986 (no base64 of the whole userinfo because
-/// AEAD-2022 keeps method + password plain). Upstream's `ServerConfig::to_url`
-/// stores only the uPSK after parsing and therefore cannot emit the iPSK; we
-/// build the URL directly instead.
+/// For AEAD-2022 with EIH the userinfo password is `uPSK_b64:iPSK_b64`,
+/// percent-encoded per RFC 3986. shadowsocks-rust's `password_to_keys`
+/// treats the *last* `:`-separated segment as the session key (used for
+/// data cipher after the per-user handoff) and the leading segments as
+/// the identity-PSK chain consumed by EIH. For single-tier multi-user
+/// deployments (which is what nsp runs) the chain has one element —
+/// the server's root PSK — and the trailing segment is the user's
+/// iPSK that becomes the session key after EIH selects the user.
+/// Upstream's `ServerConfig::to_url` stores only the trailing key
+/// after parsing and therefore cannot round-trip the leading iPSK
+/// chain; we build the URL directly instead.
 pub fn build_ss_url(cfg: &ClientConfig<'_>) -> Result<String, SsError> {
     let method = cfg.method.to_string();
     let password_plain = format!(
         "{}:{}",
-        B64.encode(cfg.user_psk),
-        B64.encode(cfg.server_psk)
+        B64.encode(cfg.server_psk),
+        B64.encode(cfg.user_psk)
     );
     let password_enc = utf8_percent_encode(&password_plain, NON_ALPHANUMERIC).to_string();
     let host = render_host(cfg.host)?;
@@ -173,9 +179,12 @@ mod tests {
         let parsed = ServerConfig::from_url(&url).expect("parse ss:// back");
         assert_eq!(parsed.method(), aead2022_128());
         assert_eq!(parsed.addr().to_string(), "proxy.example.com:4433");
-        // SIP022 URL password is `iPSK:uPSK`; shadowsocks-rust returns the
-        // trailing uPSK (our server_psk) as the ServerConfig main key.
-        assert_eq!(parsed.key(), &upsk[..]);
+        // URL password is `uPSK:iPSK`; shadowsocks-rust treats the
+        // trailing segment as the session/data key — for multi-user
+        // EIH that's the user's iPSK, which is what the server hands
+        // back after EIH matches the user. The leading uPSK ends up
+        // in `identity_keys` and drives the EIH KDF on both sides.
+        assert_eq!(parsed.key(), &ipsk[..]);
     }
 
     #[test]
