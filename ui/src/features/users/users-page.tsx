@@ -430,8 +430,10 @@ export function UsersPage() {
         onOpenChange={setCreateOpen}
         ssAvailable={!ssDriverDown}
         wgAvailable={!wgDriverDown}
+        proxyAvailable={!proxyDriverDown}
         onSsCreated={showSsCreated}
         onWgCreated={showWgCreated}
+        onProxyCreated={showProxyCreated}
       />
 
       {reveal
@@ -507,8 +509,10 @@ interface NewUserDialogProps {
   onOpenChange: (v: boolean) => void;
   ssAvailable: boolean;
   wgAvailable: boolean;
+  proxyAvailable: boolean;
   onSsCreated: (material: UserSsEnabled) => void;
   onWgCreated: (material: UserWgEnabled) => void;
+  onProxyCreated: (material: UserProxyEnabled) => void;
 }
 
 function NewUserDialog({
@@ -516,18 +520,22 @@ function NewUserDialog({
   onOpenChange,
   ssAvailable,
   wgAvailable,
+  proxyAvailable,
   onSsCreated,
   onWgCreated,
+  onProxyCreated,
 }: NewUserDialogProps) {
   const toaster = useToaster();
   const { t } = useTranslation();
   const createUser = useCreateUserMutation();
   const enableSs = useEnableUserSsMutation();
   const enableWg = useEnableUserWgMutation();
+  const enableProxy = useEnableUserProxyMutation();
   const [name, setName] = useState('');
   const [note, setNote] = useState('');
   const [enableSsOnCreate, setEnableSsOnCreate] = useState(ssAvailable);
   const [enableWgOnCreate, setEnableWgOnCreate] = useState(wgAvailable);
+  const [enableProxyOnCreate, setEnableProxyOnCreate] = useState(proxyAvailable);
 
   useEffect(() => {
     if (!open)
@@ -535,14 +543,16 @@ function NewUserDialog({
     /* eslint-disable react/set-state-in-effect */
     setEnableSsOnCreate(ssAvailable);
     setEnableWgOnCreate(wgAvailable);
+    setEnableProxyOnCreate(proxyAvailable);
     /* eslint-enable react/set-state-in-effect */
-  }, [open, ssAvailable, wgAvailable]);
+  }, [open, ssAvailable, wgAvailable, proxyAvailable]);
 
   const reset = () => {
     setName('');
     setNote('');
     setEnableSsOnCreate(ssAvailable);
     setEnableWgOnCreate(wgAvailable);
+    setEnableProxyOnCreate(proxyAvailable);
   };
 
   const onSubmit = async (e: FormEvent<HTMLFormElement>) => {
@@ -572,6 +582,14 @@ function NewUserDialog({
           failures.push(`${t('common.protocolStrip.wireguard')}: ${formatApiError(err)}`);
         }
       }
+      if (enableProxyOnCreate) {
+        try {
+          onProxyCreated(await enableProxy.mutateAsync(user.id));
+        }
+        catch (err) {
+          failures.push(`${t('common.protocolStrip.proxy')}: ${formatApiError(err)}`);
+        }
+      }
       if (failures.length > 0) {
         toaster.error(t('users.toasts.protocolEnableFailed'), failures.join('\n'));
       }
@@ -586,7 +604,8 @@ function NewUserDialog({
     }
   };
 
-  const pending = createUser.isPending || enableSs.isPending || enableWg.isPending;
+  const pending
+    = createUser.isPending || enableSs.isPending || enableWg.isPending || enableProxy.isPending;
 
   return (
     <Dialog
@@ -643,6 +662,16 @@ function NewUserDialog({
                 disabled={!wgAvailable}
                 onCheckedChange={setEnableWgOnCreate}
                 aria-label={t('users.dialog.enableWgAria')}
+              />
+            </div>
+            <div className="flex items-center justify-between">
+              <Label htmlFor="enable-proxy">{t('users.dialog.proxy')}</Label>
+              <Switch
+                id="enable-proxy"
+                checked={enableProxyOnCreate}
+                disabled={!proxyAvailable}
+                onCheckedChange={setEnableProxyOnCreate}
+                aria-label={t('users.dialog.enableProxyAria')}
               />
             </div>
           </div>

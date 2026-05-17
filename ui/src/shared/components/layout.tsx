@@ -130,11 +130,13 @@ function ProtocolStatus() {
 
   const ss = status.data?.ss_enabled ?? false;
   const wg = status.data?.wg_enabled ?? false;
+  const proxy = status.data?.proxy_enabled ?? false;
 
   return (
     <div className="flex items-center gap-3">
       <ProtocolDot label={t('common.protocolStrip.shadowsocks')} on={ss} />
       <ProtocolDot label={t('common.protocolStrip.wireguard')} on={wg} />
+      <ProtocolDot label={t('common.protocolStrip.proxy')} on={proxy} />
       {status.data
         ? (
             <span className="font-mono">
