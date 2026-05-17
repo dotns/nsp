@@ -158,15 +158,17 @@ describe("phase 5 — Shadowsocks", () => {
       // own admin /api/healthz — the response payload traverses the SS
       // data plane and is counted by the in-process flusher.
       //
-      // The SS driver rebuilds its server on every user mutation, so
-      // immediately after `rotate` returns the listener may still be
-      // unbinding. We retry the round trip a few times to ride out the
-      // brief swap window — once a swap finishes, EIH multi-user works.
+      // The SS driver rebuilds its server on every user mutation. With
+      // NSP-003's bind-retry in place the rebind reliably completes
+      // within a few hundred milliseconds, so we keep a ≤ 3 s window
+      // here purely for kernel-level rebind jitter under heavy CI load
+      // — a regression that resurrects the old TIME_WAIT-style race
+      // will exhaust this window and fail loudly.
       expect(rotated.url).toBeTruthy();
       const ssUrl = rewriteSsUrlHost(rotated.url, env.serverHost);
       const localPort = 1190;
       let lastErr = "";
-      const deadline = Date.now() + 20_000;
+      const deadline = Date.now() + 3_000;
       let ok = false;
       while (Date.now() < deadline && !ok) {
         const proc = Bun.spawn(
@@ -199,10 +201,70 @@ describe("phase 5 — Shadowsocks", () => {
           await proc.exited;
         }
         if (!ok) {
-          await Bun.sleep(1_000);
+          await Bun.sleep(250);
         }
       }
       expect(ok, `sslocal round trip never succeeded; last error: ${lastErr}`).toBe(true);
+    },
+    15_000,
+  );
+
+  // Forced-swap stress test — regression guard for NSP-003 (Gitea #6).
+  // The SS driver previously hit `EADDRINUSE` ~30-50% of the time on
+  // rapid rebinds because the upstream `Server::run` accept task was
+  // only `abort()`ed (fire-and-forget) when the parent task ended. We
+  // now retry the rebind for ~1.2 s in the driver, so a tight sequence
+  // of `rotate`s should leave the data plane reachable on the very
+  // first attempt every time.
+  test(
+    "forced swaps — 3× rotate then 10× round trips all succeed",
+    async () => {
+      for (let i = 0; i < 3; i += 1) {
+        await client.ok<SsEnableResponse>(
+          "POST",
+          `/api/users/${userId}/ss/rotate`,
+        );
+      }
+      const fresh = await client.ok<SsEnableResponse>(
+        "POST",
+        `/api/users/${userId}/ss/rotate`,
+      );
+      const ssUrl = rewriteSsUrlHost(fresh.url, env.serverHost);
+      const localPort = 1191;
+      const failures: string[] = [];
+      for (let i = 0; i < 10; i += 1) {
+        const proc = Bun.spawn(
+          ["sslocal", "-b", `127.0.0.1:${localPort}`, "--server-url", ssUrl],
+          { stdout: "pipe", stderr: "pipe" },
+        );
+        try {
+          await Bun.sleep(500);
+          const r = await sh(
+            [
+              "curl",
+              "-s",
+              "--max-time",
+              "5",
+              "--socks5-hostname",
+              `127.0.0.1:${localPort}`,
+              `http://${env.serverHost}:8443/api/healthz`,
+            ],
+            { failOk: true },
+          );
+          if (r.code !== 0 || !r.stdout.includes('"ok":true')) {
+            failures.push(
+              `iter=${i} code=${r.code} stdout=${r.stdout.slice(0, 80)} stderr=${r.stderr.slice(0, 80)}`,
+            );
+          }
+        } finally {
+          proc.kill();
+          await proc.exited;
+        }
+      }
+      expect(
+        failures.length,
+        `forced-swap round trips failed: ${failures.join(" | ")}`,
+      ).toBe(0);
     },
     30_000,
   );

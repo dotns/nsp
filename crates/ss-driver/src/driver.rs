@@ -47,7 +47,7 @@ use shadowsocks_service::{
     },
 };
 use tokio::{
-    sync::{mpsc, Notify, RwLock},
+    sync::{mpsc, oneshot, Notify, RwLock},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -80,6 +80,25 @@ const TRAFFIC_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 /// behaviour byte-for-byte identical to the working `run_server`
 /// code path.
 const SERVER_DEFAULT_KEEPALIVE: Duration = Duration::from_secs(15);
+
+/// Bounded retry budget for the post-cancel rebind in `do_swap`. The
+/// upstream `Server::run()` spawns the TCP accept task via
+/// `tokio::spawn`, then wraps the handle in a `ServerHandle` whose
+/// `Drop` calls `abort()` — fire-and-forget. The parent
+/// `JoinHandle::await` resolves as soon as the parent future returns
+/// (via our `CancellationToken` arm), but the spawned child task only
+/// drops its listener fd at its next poll. The new bind races that
+/// drop and intermittently fails with `EADDRINUSE`. `SO_REUSEADDR` is
+/// already set by shadowsocks-rust 1.24 (`net/tcp.rs:146`) but does
+/// not cover this case because the old socket is still in `LISTEN`,
+/// not `TIME_WAIT`. `SO_REUSEPORT` would, but upstream sets neither
+/// flag and `ServerBuilder` does not accept a pre-bound listener, so
+/// patching the bind path would require forking shadowsocks-rust.
+/// A tight retry loop is the surgical alternative: 12 × 100 ms covers
+/// the worst case we see in practice (~50 ms typical, ≤ 600 ms in CI
+/// under load) without prolonging a genuine port conflict.
+const REBIND_RETRY_ATTEMPTS: u32 = 12;
+const REBIND_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Static parameters the driver needs at construction time.
 #[derive(Clone, Debug)]
@@ -181,9 +200,21 @@ struct Inner {
     reconcile_notify: RwLock<Option<Arc<Notify>>>,
 }
 
+/// One apply tick. Carries an optional `done` oneshot so callers that
+/// need the swap to actually land before returning can wait for it
+/// ([`SsDriver::apply_all_blocking`]). Fire-and-forget callers (the
+/// reconciler periodic tick) leave it `None`.
+///
+/// Multiple ticks within a debounce window are coalesced into a single
+/// `do_swap` call; all their `done` senders are notified together once
+/// that swap completes.
+struct ApplyTick {
+    done: Option<oneshot::Sender<()>>,
+}
+
 struct ApplyChannel {
-    tx: mpsc::UnboundedSender<()>,
-    rx: Option<mpsc::UnboundedReceiver<()>>,
+    tx: mpsc::UnboundedSender<ApplyTick>,
+    rx: Option<mpsc::UnboundedReceiver<ApplyTick>>,
 }
 
 impl ApplyChannel {
@@ -200,6 +231,24 @@ impl ApplyChannel {
 pub(crate) struct ActiveUser {
     pub(crate) user_id: String,
     pub(crate) user_name: Arc<str>,
+}
+
+/// Materialised fingerprint of the SS state we last successfully
+/// applied. Used by `do_swap` to short-circuit "nothing changed"
+/// rebuilds (typical reconciler-tick path), eliminating the brief
+/// listener-rebind window when no user mutation actually happened.
+///
+/// PSK bytes are sensitive: same exposure as the running `Server`
+/// instance, which already holds them. Cleared on `stop()`.
+#[derive(Clone, PartialEq, Eq)]
+struct AppliedState {
+    bind: IpAddr,
+    port: u16,
+    server_psk: [u8; PSK_LEN],
+    /// Sorted by `(name, psk)` so equality compares two stable
+    /// representations of the same set without depending on DB row
+    /// order.
+    users: Vec<(String, [u8; PSK_LEN])>,
 }
 
 #[derive(Default)]
@@ -222,6 +271,10 @@ struct RunState {
     /// to zero on every swap (a new server has fresh counters).
     last_rx: u64,
     last_tx: u64,
+    /// Fingerprint of the state the running server currently
+    /// embodies. `do_swap` compares freshly-loaded DB state against
+    /// this and short-circuits when they match.
+    applied: Option<AppliedState>,
 }
 
 /// Embedded Shadowsocks 2022 driver.
@@ -308,16 +361,48 @@ impl SsDriver {
         // only affects client URLs. An apply tick is cheap either way
         // and keeps the code path uniform.
         if changed && self.is_running().await {
-            self.apply_all().await?;
+            self.apply_all_blocking().await?;
         }
         Ok(())
     }
 
-    /// Emit an apply tick; the debounced loop consumes it.
+    /// Emit an apply tick; the debounced loop consumes it. Returns
+    /// immediately — see [`Self::apply_all_blocking`] when the caller
+    /// needs the swap to have actually landed (e.g. a user mutation
+    /// API whose client is about to use the new state).
     pub async fn apply_all(&self) -> Result<(), SsError> {
         let tx = { self.inner.apply_ch.read().await.tx.clone() };
-        tx.send(())
+        tx.send(ApplyTick { done: None })
             .map_err(|e| SsError::Task(format!("apply channel closed: {e}")))
+    }
+
+    /// Emit an apply tick and await its completion. Multiple
+    /// concurrent callers debounce-coalesce into a single swap; each
+    /// gets notified together once that swap finishes. The receiver
+    /// being dropped (driver stopped, apply loop exited) is treated
+    /// as success so a synchronous mutation API can still return —
+    /// the caller's effect has been persisted to the DB and the
+    /// reconciler will pick it up on its next tick.
+    pub async fn apply_all_blocking(&self) -> Result<(), SsError> {
+        let (done_tx, done_rx) = oneshot::channel();
+        {
+            let tx = self.inner.apply_ch.read().await.tx.clone();
+            tx.send(ApplyTick {
+                done: Some(done_tx),
+            })
+            .map_err(|e| SsError::Task(format!("apply channel closed: {e}")))?;
+        }
+        // `Err(_)` here means the apply loop dropped the sender
+        // without notifying us; treat as completion. Logging it as
+        // debug rather than warn because driver shutdown legitimately
+        // takes this path.
+        if done_rx.await.is_err() {
+            tracing::debug!(
+                target: "nsp::ss",
+                "apply_all_blocking: swap completion channel dropped (driver stopping?)",
+            );
+        }
+        Ok(())
     }
 
     /// Register the reconciler wake handle. Called once at wiring time
@@ -377,7 +462,7 @@ impl SsDriver {
         repo.enable_user(user_id, &enc).await?;
 
         if self.is_running().await {
-            self.apply_all().await?;
+            self.apply_all_blocking().await?;
         }
         self.notify_reconciler().await;
 
@@ -408,7 +493,7 @@ impl SsDriver {
         let repo = SsRepo::new(&self.inner.db);
         let removed = repo.disable_user(user_id).await?;
         if self.is_running().await {
-            self.apply_all().await?;
+            self.apply_all_blocking().await?;
         }
         self.notify_reconciler().await;
         if removed {
@@ -441,7 +526,10 @@ impl SsDriver {
         self.spawn_apply_loop().await?;
         self.spawn_traffic_flusher().await?;
         // Prime the loop so the server comes up even with zero users.
-        self.apply_all().await?;
+        // Block so `start()` returns only after the listener is bound;
+        // this matches the prior contract that `is_running() == true`
+        // implies the SS port is accepting connections.
+        self.apply_all_blocking().await?;
         // Wake the reconciler so any enablements queued while we were
         // down get applied through the normal sync path.
         self.notify_reconciler().await;
@@ -489,7 +577,9 @@ impl SsDriver {
         let id = Uuid::now_v7().to_string();
         let repo = SsRepo::new(&self.inner.db);
         repo.create_user(&id, name, &enc, note).await?;
-        self.apply_all().await?;
+        if self.is_running().await {
+            self.apply_all_blocking().await?;
+        }
         let server_psk = self.server_psk().await?;
         let listen = self.inner.listen.read().await.clone();
         let url = build_ss_url(&ClientConfig {
@@ -517,7 +607,9 @@ impl SsDriver {
             return Err(SsError::NotFound);
         }
         tracing::info!(target: "nsp::ss", user_id = %id, "ss remove_user");
-        self.apply_all().await?;
+        if self.is_running().await {
+            self.apply_all_blocking().await?;
+        }
         Ok(())
     }
 
@@ -532,7 +624,9 @@ impl SsDriver {
             return Err(SsError::NotFound);
         }
         let row = repo.get_user(id).await?.ok_or(SsError::NotFound)?;
-        self.apply_all().await?;
+        if self.is_running().await {
+            self.apply_all_blocking().await?;
+        }
         let server_psk = self.server_psk().await?;
         let listen = self.inner.listen.read().await.clone();
         let url = build_ss_url(&ClientConfig {
@@ -661,6 +755,11 @@ impl SsDriver {
             s.flow_stat = None;
             s.last_rx = 0;
             s.last_tx = 0;
+            // Drop the applied fingerprint so a subsequent `start()`
+            // does a real swap (the server task is gone — no
+            // short-circuit possible) regardless of whether the
+            // desired state happens to match.
+            s.applied = None;
             (
                 s.cancel.take(),
                 s.task.take(),
@@ -720,8 +819,12 @@ impl SsDriver {
         };
         let inner = self.inner.clone();
         let handle = tokio::spawn(async move {
-            while let Some(()) = rx.recv().await {
-                // Debounce: absorb additional ticks until `deadline`.
+            while let Some(first) = rx.recv().await {
+                let mut waiters: Vec<oneshot::Sender<()>> = first.done.into_iter().collect();
+                // Debounce: absorb additional ticks until `deadline`,
+                // collecting their `done` senders so the single swap
+                // we run notifies every caller that contributed a
+                // tick.
                 let deadline = tokio::time::Instant::now() + inner.debounce;
                 loop {
                     let now = tokio::time::Instant::now();
@@ -731,8 +834,13 @@ impl SsDriver {
                     tokio::select! {
                         _ = tokio::time::sleep_until(deadline) => break,
                         r = rx.recv() => {
-                            if r.is_none() {
-                                return;
+                            match r {
+                                Some(tick) => {
+                                    if let Some(tx) = tick.done {
+                                        waiters.push(tx);
+                                    }
+                                }
+                                None => return,
                             }
                         }
                     }
@@ -742,6 +850,15 @@ impl SsDriver {
                     Err(err) => {
                         tracing::warn!(target: "nsp::ss", error = %err, "ss swap failed")
                     }
+                }
+                // Notify every caller that contributed to this swap.
+                // We notify even on swap failure: the underlying DB
+                // change has already been persisted; the next
+                // reconciler tick will retry the swap, and blocking
+                // the caller indefinitely would be worse than
+                // returning early with stale runtime state.
+                for tx in waiters.drain(..) {
+                    let _ = tx.send(());
                 }
             }
         });
@@ -799,6 +916,35 @@ async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
         .collect();
     let active_users = users.len() as u64;
     let listen = inner.listen.read().await.clone();
+
+    // Diff-skip: if the desired state is byte-for-byte identical to
+    // what the running server already embodies, do nothing. This
+    // turns the periodic reconciler tick (every 30 s) and the
+    // post-mutation reconciler nudge (from API handlers calling
+    // `notify_reconciler` after a synchronous `apply_all_blocking`)
+    // into no-ops, eliminating the brief listener-rebind window that
+    // would otherwise break clients connecting at that moment.
+    let mut desired_users: Vec<(String, [u8; PSK_LEN])> =
+        users.iter().map(|(_, n, p)| (n.clone(), *p)).collect();
+    desired_users.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let desired = AppliedState {
+        bind: listen.bind,
+        port: listen.port,
+        server_psk,
+        users: desired_users,
+    };
+    {
+        let s = inner.state.read().await;
+        if s.applied.as_ref() == Some(&desired) && s.task.is_some() {
+            tracing::debug!(
+                target: "nsp::ss",
+                active_users,
+                "ss swap skipped: state unchanged"
+            );
+            return Ok(());
+        }
+    }
+
     let config = build_service_config(
         listen.bind,
         listen.port,
@@ -817,13 +963,21 @@ async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
     if let Some(t) = prev_task {
         let _ = t.await;
     }
+    // Awaiting the parent JoinHandle resolves the `tokio::select!` arm
+    // but does *not* await the TCP accept task that `Server::run`
+    // spawned and only `abort()`s in `ServerHandle::drop`. Yield once
+    // so that aborted child is scheduled and gets to drop its listener
+    // before we try to rebind on the same port. The retry loop below
+    // covers the residual race when the child needs more than a single
+    // poll to fully release the fd.
+    tokio::task::yield_now().await;
 
     // Path B: build the single server through `ServerBuilder` so we
     // can capture `FlowStat`. `inst.config` carries the
     // `ServerUserManager` we set in `build_service_config` (we never
     // touch it again), so EIH continues to work the same as under
     // `run_server`.
-    let (flow_stat, server) = build_single_server(config).await?;
+    let (flow_stat, server) = build_single_server_with_retry(config).await?;
 
     let cancel = CancellationToken::new();
     let child = cancel.clone();
@@ -846,6 +1000,7 @@ async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
         // observes deltas from zero, not against the prior server.
         s.last_rx = 0;
         s.last_tx = 0;
+        s.applied = Some(desired);
     }
     inner.metrics.reload_count.fetch_add(1, Ordering::Relaxed);
     inner
@@ -878,15 +1033,20 @@ async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
 /// does not configure any other accept/connect option, ACL, DNS
 /// resolver, manager address, plugin, or security override, so the
 /// remaining fields match upstream's defaults trivially.
+///
+/// Returns the raw `io::Error` on failure so the caller can pattern
+/// match on `ErrorKind::AddrInUse` (see
+/// [`build_single_server_with_retry`]).
 async fn build_single_server(
     config: SsServiceConfig,
-) -> Result<(Arc<FlowStat>, shadowsocks_service::server::Server), SsError> {
+) -> std::io::Result<(Arc<FlowStat>, shadowsocks_service::server::Server)> {
     debug_assert_eq!(config.config_type, ConfigType::Server);
-    let inst = config
-        .server
-        .into_iter()
-        .next()
-        .ok_or_else(|| SsError::Config("ss service config has zero server instances".to_owned()))?;
+    let inst = config.server.into_iter().next().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ss service config has zero server instances",
+        )
+    })?;
     let svr_cfg = inst.config; // carries `ServerUserManager` when EIH is configured
 
     let mut builder = ServerBuilder::new(svr_cfg);
@@ -895,11 +1055,70 @@ async fn build_single_server(
     builder.set_accept_opts(accept_opts);
 
     let flow_stat = builder.flow_stat();
-    let server = builder
-        .build()
-        .await
-        .map_err(|e| SsError::Config(format!("build ss server: {e}")))?;
+    let server = builder.build().await?;
     Ok((flow_stat, server))
+}
+
+/// Bind retry shell over [`build_single_server`]. Only retries on
+/// `EADDRINUSE`; any other build error is surfaced immediately. The
+/// retry budget ([`REBIND_RETRY_ATTEMPTS`] × [`REBIND_RETRY_BACKOFF`])
+/// is sized to ride out the post-cancel listener drop race documented
+/// at the top of this file.
+///
+/// `ServerConfig` is `Clone` (the `ServerUserManager` lives behind an
+/// `Arc` internally) so a fresh `SsServiceConfig` can be assembled
+/// per attempt without rebuilding the user manager.
+async fn build_single_server_with_retry(
+    config: SsServiceConfig,
+) -> Result<(Arc<FlowStat>, shadowsocks_service::server::Server), SsError> {
+    let svr_cfg = config
+        .server
+        .into_iter()
+        .next()
+        .ok_or_else(|| SsError::Config("ss service config has zero server instances".to_owned()))?
+        .config;
+    let bind_addr = svr_cfg.addr().to_string();
+
+    let mut last_err: Option<std::io::Error> = None;
+    for attempt in 0..REBIND_RETRY_ATTEMPTS {
+        let mut attempt_cfg = SsServiceConfig::new(ConfigType::Server);
+        attempt_cfg
+            .server
+            .push(ServerInstanceConfig::with_server_config(svr_cfg.clone()));
+        match build_single_server(attempt_cfg).await {
+            Ok(pair) => {
+                if attempt > 0 {
+                    tracing::info!(
+                        target: "nsp::ss",
+                        attempts = attempt + 1,
+                        bind_addr,
+                        "ss rebind succeeded after retry"
+                    );
+                }
+                return Ok(pair);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                tracing::debug!(
+                    target: "nsp::ss",
+                    attempt,
+                    bind_addr,
+                    error = %err,
+                    "ss rebind hit EADDRINUSE; the previous listener has not released the port yet"
+                );
+                last_err = Some(err);
+                tokio::time::sleep(REBIND_RETRY_BACKOFF).await;
+            }
+            Err(err) => {
+                return Err(SsError::Config(format!("build ss server: {err}")));
+            }
+        }
+    }
+    let err = last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AddrInUse, "rebind retries exhausted")
+    });
+    Err(SsError::Config(format!(
+        "build ss server: {err} (after {REBIND_RETRY_ATTEMPTS} EADDRINUSE retries at {bind_addr})"
+    )))
 }
 
 /// Read the live FlowStat, advance the watermark, and — when exactly
@@ -1132,6 +1351,63 @@ mod tests {
         tx.send(()).unwrap();
         tokio::time::sleep(Duration::from_millis(700)).await;
         assert_eq!(counter.load(Ordering::Relaxed), 2, "separate batch");
+
+        drop(tx);
+        let _ = handle.await;
+    }
+
+    /// Companion to `debounce_coalesces_bursts_into_single_swap`:
+    /// proves the new `ApplyTick` plumbing notifies every waiter
+    /// that contributed a tick to a coalesced swap, and that
+    /// fire-and-forget ticks (done=None) coexist without panicking.
+    #[tokio::test(start_paused = true)]
+    async fn blocking_ticks_are_notified_after_coalesced_swap() {
+        let (tx, mut rx) = mpsc::unbounded_channel::<ApplyTick>();
+        let debounce = Duration::from_millis(500);
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_t = counter.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(first) = rx.recv().await {
+                let mut waiters: Vec<oneshot::Sender<()>> = first.done.into_iter().collect();
+                let deadline = tokio::time::Instant::now() + debounce;
+                loop {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        r = rx.recv() => {
+                            match r {
+                                Some(t) => if let Some(d) = t.done { waiters.push(d); },
+                                None => return,
+                            }
+                        }
+                    }
+                }
+                counter_t.fetch_add(1, Ordering::Relaxed);
+                for w in waiters.drain(..) {
+                    let _ = w.send(());
+                }
+            }
+        });
+
+        // Mix of blocking and fire-and-forget ticks within one
+        // debounce window. All blocking ones should observe the
+        // single coalesced swap.
+        let (d1_tx, d1_rx) = oneshot::channel();
+        let (d2_tx, d2_rx) = oneshot::channel();
+        tx.send(ApplyTick { done: Some(d1_tx) }).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        tx.send(ApplyTick { done: None }).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        tx.send(ApplyTick { done: Some(d2_tx) }).unwrap();
+
+        // Advance past the debounce window so the swap stub runs.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(counter.load(Ordering::Relaxed), 1, "coalesced swap");
+        assert!(d1_rx.await.is_ok(), "first blocking waiter notified");
+        assert!(d2_rx.await.is_ok(), "second blocking waiter notified");
 
         drop(tx);
         let _ = handle.await;
