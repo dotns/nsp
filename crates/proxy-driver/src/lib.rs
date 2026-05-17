@@ -14,13 +14,28 @@
 
 #![forbid(unsafe_code)]
 
+pub mod counting;
 pub mod driver;
 pub mod error;
 mod http;
 mod socks5;
 
+pub use counting::{ByteObserver, CountingStream, ProxyKind, TrafficCounters};
 pub use driver::{
     ProxyClientMaterial, ProxyDriver, ProxyDriverConfig, ProxySnapshot, ProxyUserListing,
     DEFAULT_APPLY_DEBOUNCE_MS, PASSWORD_LEN, USERNAME_LEN,
 };
 pub use error::ProxyError;
+
+// Re-exported so the api crate can render proxy traffic responses
+// without importing nsp-db directly.
+pub use nsp_db::{ProxyTrafficSample, ProxyTrafficSummary};
+
+/// Prometheus counter — total bytes the proxy returned to clients,
+/// labelled by `user` (the user's display name, matching WG's `name`
+/// label) and `kind` (`socks5` / `connect`).
+pub const METRIC_PROXY_RX_BYTES: &str = "nsp_proxy_rx_bytes_total";
+
+/// Prometheus counter — total bytes the proxy received from clients,
+/// labelled by `user` and `kind`.
+pub const METRIC_PROXY_TX_BYTES: &str = "nsp_proxy_tx_bytes_total";

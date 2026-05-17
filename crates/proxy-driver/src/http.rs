@@ -7,7 +7,10 @@
 //! with a `Proxy-Authenticate: Basic realm="nsp"` header. Password
 //! comparison is constant-time.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use subtle::ConstantTimeEq;
@@ -20,7 +23,8 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{
-    driver::{AuthMap, DestinationPolicy},
+    counting::{ByteObserver, CountingStream, ProxyKind, TrafficCounters},
+    driver::{AuthEntry, AuthMap, DestinationPolicy, TrafficSample, TrafficSender},
     socks5::resolve_and_connect,
 };
 
@@ -32,6 +36,7 @@ pub(crate) async fn run_http_listener(
     auth: AuthMap,
     inflight: Arc<Semaphore>,
     policy: DestinationPolicy,
+    traffic_tx: TrafficSender,
     cancel: CancellationToken,
 ) {
     let local = listener.local_addr().ok();
@@ -56,9 +61,12 @@ pub(crate) async fn run_http_listener(
                         };
                         let auth = auth.clone();
                         let cancel = cancel.clone();
+                        let traffic_tx = traffic_tx.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            if let Err(err) = handle_http(stream, auth, policy, cancel).await {
+                            if let Err(err) =
+                                handle_http(stream, auth, policy, traffic_tx, cancel).await
+                            {
                                 tracing::debug!(
                                     target: "nsp::proxy",
                                     %peer,
@@ -82,6 +90,7 @@ async fn handle_http(
     mut stream: TcpStream,
     auth: AuthMap,
     policy: DestinationPolicy,
+    traffic_tx: TrafficSender,
     cancel: CancellationToken,
 ) -> io::Result<()> {
     let (method, target, creds) = match timeout(HANDSHAKE_TIMEOUT, read_request(&mut stream)).await
@@ -105,10 +114,13 @@ async fn handle_http(
         return Err(io_other("missing Proxy-Authorization"));
     };
 
-    if !check_creds(&auth, &user, &pass).await {
-        write_status(&mut stream, AUTH_REQUIRED).await?;
-        return Err(io_other("bad proxy credentials"));
-    }
+    let entry = match check_creds(&auth, &user, &pass).await {
+        Some(entry) => entry,
+        None => {
+            write_status(&mut stream, AUTH_REQUIRED).await?;
+            return Err(io_other("bad proxy credentials"));
+        }
+    };
 
     let (host, port) = parse_target(&target).ok_or_else(|| io_other("malformed CONNECT target"))?;
 
@@ -131,12 +143,27 @@ async fn handle_http(
 
     write_status(&mut stream, "HTTP/1.1 200 Connection established\r\n\r\n").await?;
 
-    tokio::select! {
+    let counters = Arc::new(TrafficCounters::new());
+    let observer =
+        ByteObserver::new(counters.clone(), entry.user_name.clone(), ProxyKind::Connect);
+    let mut wrapped = CountingStream::new(stream, observer);
+
+    let result = tokio::select! {
         _ = cancel.cancelled() => Ok(()),
-        result = io::copy_bidirectional(&mut stream, &mut upstream) => {
+        result = io::copy_bidirectional(&mut wrapped, &mut upstream) => {
             result.map(|_| ())
         }
+    };
+    let rx = counters.rx.load(Ordering::Acquire);
+    let tx = counters.tx.load(Ordering::Acquire);
+    if rx != 0 || tx != 0 {
+        let _ = traffic_tx.send(TrafficSample {
+            user_id: entry.user_id.clone(),
+            rx_bytes: rx,
+            tx_bytes: tx,
+        });
     }
+    result
 }
 
 const AUTH_REQUIRED: &str =
@@ -219,15 +246,19 @@ fn parse_target(target: &str) -> Option<(String, u16)> {
     Some((host.to_owned(), port))
 }
 
-async fn check_creds(auth: &AuthMap, user: &str, pass: &[u8]) -> bool {
+/// Returns the matched [`AuthEntry`] on success, mirroring the SOCKS5
+/// listener. Password comparison stays constant-time.
+async fn check_creds(auth: &AuthMap, user: &str, pass: &[u8]) -> Option<AuthEntry> {
     let map = auth.read().await;
-    let Some(expected) = map.get(user) else {
-        return false;
-    };
-    if expected.len() != pass.len() {
-        return false;
+    let expected = map.get(user)?;
+    if expected.password.len() != pass.len() {
+        return None;
     }
-    expected.as_slice().ct_eq(pass).into()
+    if expected.password.as_slice().ct_eq(pass).into() {
+        Some(expected.clone())
+    } else {
+        None
+    }
 }
 
 async fn write_status(stream: &mut TcpStream, response: &str) -> io::Result<()> {

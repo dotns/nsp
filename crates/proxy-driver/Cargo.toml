@@ -25,6 +25,8 @@ nsp-db = { path = "../db" }
 async-trait = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
+metrics = { workspace = true }
+pin-project = "1"
 rand = { workspace = true }
 serde = { workspace = true }
 sqlx = { workspace = true }

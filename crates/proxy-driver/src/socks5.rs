@@ -6,7 +6,10 @@
 //! sub-negotiation compares the password in constant time against the
 //! shared in-memory auth map.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
 
 use subtle::ConstantTimeEq;
 use tokio::{
@@ -17,7 +20,10 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::driver::{AuthMap, DestinationPolicy};
+use crate::{
+    counting::{ByteObserver, CountingStream, ProxyKind, TrafficCounters},
+    driver::{AuthEntry, AuthMap, DestinationPolicy, TrafficSample, TrafficSender},
+};
 
 const VER_SOCKS5: u8 = 0x05;
 const VER_USERPASS: u8 = 0x01;
@@ -45,6 +51,7 @@ pub(crate) async fn run_socks5_listener(
     auth: AuthMap,
     inflight: Arc<Semaphore>,
     policy: DestinationPolicy,
+    traffic_tx: TrafficSender,
     cancel: CancellationToken,
 ) {
     let local = listener.local_addr().ok();
@@ -72,9 +79,12 @@ pub(crate) async fn run_socks5_listener(
                         };
                         let auth = auth.clone();
                         let cancel = cancel.clone();
+                        let traffic_tx = traffic_tx.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
-                            if let Err(err) = handle_socks5(stream, auth, policy, cancel).await {
+                            if let Err(err) =
+                                handle_socks5(stream, auth, policy, traffic_tx, cancel).await
+                            {
                                 tracing::debug!(
                                     target: "nsp::proxy",
                                     %peer,
@@ -98,12 +108,14 @@ async fn handle_socks5(
     mut stream: TcpStream,
     auth: AuthMap,
     policy: DestinationPolicy,
+    traffic_tx: TrafficSender,
     cancel: CancellationToken,
 ) -> io::Result<()> {
-    let (host, port) = match timeout(HANDSHAKE_TIMEOUT, handshake(&mut stream, &auth)).await {
-        Ok(res) => res?,
-        Err(_) => return Err(io_other("socks5 handshake timeout")),
-    };
+    let (host, port, entry) =
+        match timeout(HANDSHAKE_TIMEOUT, handshake(&mut stream, &auth)).await {
+            Ok(res) => res?,
+            Err(_) => return Err(io_other("socks5 handshake timeout")),
+        };
 
     // Resolve + filter + connect outside the handshake timeout: target
     // latency depends on the upstream, not the client. Resolution-first
@@ -124,18 +136,30 @@ async fn handle_socks5(
 
     reply(&mut stream, REP_SUCCESS).await?;
 
+    let counters = Arc::new(TrafficCounters::new());
+    let observer = ByteObserver::new(counters.clone(), entry.user_name.clone(), ProxyKind::Socks5);
+    let mut wrapped = CountingStream::new(stream, observer);
+
     // Forward bytes until either side closes or the driver shuts down.
-    tokio::select! {
-        _ = cancel.cancelled() => {
-            Ok(())
-        }
-        result = io::copy_bidirectional(&mut stream, &mut upstream) => {
+    let result = tokio::select! {
+        _ = cancel.cancelled() => Ok(()),
+        result = io::copy_bidirectional(&mut wrapped, &mut upstream) => {
             result.map(|_| ())
         }
+    };
+    let rx = counters.rx.load(Ordering::Acquire);
+    let tx = counters.tx.load(Ordering::Acquire);
+    if rx != 0 || tx != 0 {
+        let _ = traffic_tx.send(TrafficSample {
+            user_id: entry.user_id.clone(),
+            rx_bytes: rx,
+            tx_bytes: tx,
+        });
     }
+    result
 }
 
-async fn handshake(stream: &mut TcpStream, auth: &AuthMap) -> io::Result<(String, u16)> {
+async fn handshake(stream: &mut TcpStream, auth: &AuthMap) -> io::Result<(String, u16, AuthEntry)> {
     // -- method negotiation --
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).await?;
@@ -166,12 +190,14 @@ async fn handshake(stream: &mut TcpStream, auth: &AuthMap) -> io::Result<(String
     let mut passwd = vec![0u8; plen];
     stream.read_exact(&mut passwd).await?;
 
-    let ok = check_creds(auth, &uname, &passwd).await;
-    if !ok {
-        // RFC 1929 §2: any non-zero status indicates failure.
-        let _ = stream.write_all(&[VER_USERPASS, 0x01]).await;
-        return Err(io_other("socks5 auth failed"));
-    }
+    let entry = match check_creds(auth, &uname, &passwd).await {
+        Some(entry) => entry,
+        None => {
+            // RFC 1929 §2: any non-zero status indicates failure.
+            let _ = stream.write_all(&[VER_USERPASS, 0x01]).await;
+            return Err(io_other("socks5 auth failed"));
+        }
+    };
     stream.write_all(&[VER_USERPASS, 0x00]).await?;
 
     // -- request --
@@ -215,26 +241,27 @@ async fn handshake(stream: &mut TcpStream, auth: &AuthMap) -> io::Result<(String
         }
     };
     let port = stream.read_u16().await?;
-    Ok((host, port))
+    Ok((host, port, entry))
 }
 
 /// Constant-time password comparison. The username lookup is hash-based
 /// and therefore leaks existence; that's an accepted trade-off because
 /// usernames are publicly known (they ride on the wire in cleartext).
-/// The secret to protect is the password.
-async fn check_creds(auth: &AuthMap, uname: &[u8], pass: &[u8]) -> bool {
-    let user = match std::str::from_utf8(uname) {
-        Ok(s) => s,
-        Err(_) => return false,
-    };
+/// The secret to protect is the password. Returns the matched
+/// [`AuthEntry`] (cloned out of the read guard) on success so the
+/// listener can carry user identity into the byte-counting wrapper.
+async fn check_creds(auth: &AuthMap, uname: &[u8], pass: &[u8]) -> Option<AuthEntry> {
+    let user = std::str::from_utf8(uname).ok()?;
     let map = auth.read().await;
-    let Some(expected) = map.get(user) else {
-        return false;
-    };
-    if expected.len() != pass.len() {
-        return false;
+    let expected = map.get(user)?;
+    if expected.password.len() != pass.len() {
+        return None;
     }
-    expected.as_slice().ct_eq(pass).into()
+    if expected.password.as_slice().ct_eq(pass).into() {
+        Some(expected.clone())
+    } else {
+        None
+    }
 }
 
 async fn reply(stream: &mut TcpStream, rep: u8) -> io::Result<()> {
@@ -306,7 +333,14 @@ mod tests {
         let mut buf = [0u8; PASSWORD_LEN];
         let copy_len = pass.len().min(PASSWORD_LEN);
         buf[..copy_len].copy_from_slice(&pass[..copy_len]);
-        map.insert(user.to_owned(), buf);
+        map.insert(
+            user.to_owned(),
+            AuthEntry {
+                password: buf,
+                user_id: format!("{user}-uid"),
+                user_name: Arc::from(user),
+            },
+        );
         Arc::new(RwLock::new(map))
     }
 
@@ -315,28 +349,32 @@ mod tests {
         let mut pad = [0u8; PASSWORD_LEN];
         pad[..3].copy_from_slice(b"abc");
         let auth = auth_with("alice", b"abc");
-        let ok = check_creds(&auth, b"alice", &pad).await;
-        assert!(ok);
+        let entry = check_creds(&auth, b"alice", &pad).await.expect("ok");
+        assert_eq!(entry.user_id, "alice-uid");
+        assert_eq!(entry.user_name.as_ref(), "alice");
     }
 
     #[tokio::test]
     async fn check_creds_rejects_wrong_password() {
         let auth = auth_with("alice", b"abc");
-        let ok = check_creds(&auth, b"alice", &[0u8; PASSWORD_LEN]).await;
-        assert!(!ok);
+        assert!(check_creds(&auth, b"alice", &[0u8; PASSWORD_LEN])
+            .await
+            .is_none());
     }
 
     #[tokio::test]
     async fn check_creds_rejects_unknown_user() {
         let auth = auth_with("alice", b"abc");
-        let ok = check_creds(&auth, b"bob", &[0u8; PASSWORD_LEN]).await;
-        assert!(!ok);
+        assert!(check_creds(&auth, b"bob", &[0u8; PASSWORD_LEN])
+            .await
+            .is_none());
     }
 
     #[tokio::test]
     async fn check_creds_rejects_invalid_utf8_user() {
         let auth = auth_with("alice", b"abc");
-        let ok = check_creds(&auth, &[0xff, 0xff, 0xff], &[0u8; PASSWORD_LEN]).await;
-        assert!(!ok);
+        assert!(check_creds(&auth, &[0xff, 0xff, 0xff], &[0u8; PASSWORD_LEN])
+            .await
+            .is_none());
     }
 }

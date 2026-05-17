@@ -133,6 +133,16 @@ fn describe_all() {
         Unit::Bytes,
         "WireGuard peer TX bytes (aggregate since driver start)."
     );
+    describe_counter!(
+        METRIC_PROXY_RX_BYTES,
+        Unit::Bytes,
+        "Bytes the SOCKS5 / HTTP CONNECT proxy returned to the client, labeled by user and kind."
+    );
+    describe_counter!(
+        METRIC_PROXY_TX_BYTES,
+        Unit::Bytes,
+        "Bytes the SOCKS5 / HTTP CONNECT proxy received from the client, labeled by user and kind."
+    );
     describe_gauge!(
         METRIC_WG_LAST_HANDSHAKE_AGE,
         Unit::Seconds,
@@ -190,6 +200,10 @@ pub const METRIC_SS_ACTIVE_USERS: &str = "nsp_ss_active_users";
 pub const METRIC_WG_PEERS: &str = "nsp_wg_peers";
 pub const METRIC_WG_RX_BYTES: &str = "nsp_wg_rx_bytes_total";
 pub const METRIC_WG_TX_BYTES: &str = "nsp_wg_tx_bytes_total";
+// Re-exported names so dashboards reference one canonical source. The
+// counters themselves are emitted by `nsp-proxy-driver` on the data
+// path; this module owns the description in the global recorder.
+pub use nsp_proxy_driver::{METRIC_PROXY_RX_BYTES, METRIC_PROXY_TX_BYTES};
 pub const METRIC_WG_LAST_HANDSHAKE_AGE: &str = "nsp_wg_last_handshake_age_seconds";
 pub const METRIC_DB_POOL_IDLE: &str = "nsp_db_pool_idle";
 pub const METRIC_DB_POOL_SIZE: &str = "nsp_db_pool_size";

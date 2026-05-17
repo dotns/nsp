@@ -261,6 +261,184 @@ impl<'a> WgTrafficRepo<'a> {
     }
 }
 
+/// Cumulative traffic for one proxy-enabled user. Returned from
+/// [`ProxyTrafficRepo::get`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProxyTrafficSummary {
+    pub user_id: String,
+    pub total_rx_bytes: u64,
+    pub total_tx_bytes: u64,
+    pub updated_at: i64,
+}
+
+/// One hour-bucketed delta for a proxy-enabled user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyTrafficSample {
+    pub bucket_ts: i64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+/// Outcome of a single proxy `record` call.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ProxyRecordOutcome {
+    pub rx_delta: u64,
+    pub tx_delta: u64,
+    pub bucket_ts: i64,
+}
+
+/// Repository for per-user SOCKS5 + HTTP CONNECT proxy traffic
+/// statistics. Mirrors [`WgTrafficRepo`] in shape, but accepts raw
+/// deltas rather than cumulative counters because the proxy data plane
+/// observes byte counts at the chunk boundary in-process.
+pub struct ProxyTrafficRepo<'a> {
+    pub pool: &'a Pool,
+}
+
+type ProxySummaryTuple = (String, i64, i64, i64);
+
+fn tuple_to_proxy_summary(t: ProxySummaryTuple) -> ProxyTrafficSummary {
+    let (user_id, total_rx, total_tx, updated_at) = t;
+    ProxyTrafficSummary {
+        user_id,
+        total_rx_bytes: total_rx.max(0) as u64,
+        total_tx_bytes: total_tx.max(0) as u64,
+        updated_at,
+    }
+}
+
+impl<'a> ProxyTrafficRepo<'a> {
+    pub fn new(pool: &'a Pool) -> Self {
+        Self { pool }
+    }
+
+    pub async fn get(&self, user_id: &str) -> Result<Option<ProxyTrafficSummary>> {
+        let row: Option<ProxySummaryTuple> = sqlx::query_as(
+            "SELECT user_id, total_rx_bytes, total_tx_bytes, updated_at
+               FROM proxy_user_traffic
+              WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(self.pool)
+        .await?;
+        Ok(row.map(tuple_to_proxy_summary))
+    }
+
+    pub async fn list_samples(
+        &self,
+        user_id: &str,
+        since_ts: i64,
+        limit: i64,
+    ) -> Result<Vec<ProxyTrafficSample>> {
+        let limit = if limit <= 0 { 168 } else { limit.min(10_000) };
+        let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+            "SELECT bucket_ts, rx_bytes, tx_bytes
+               FROM proxy_user_traffic_samples
+              WHERE user_id = ? AND bucket_ts >= ?
+              ORDER BY bucket_ts ASC
+              LIMIT ?",
+        )
+        .bind(user_id)
+        .bind(since_ts)
+        .bind(limit)
+        .fetch_all(self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(bucket_ts, rx, tx)| ProxyTrafficSample {
+                bucket_ts,
+                rx_bytes: rx.max(0) as u64,
+                tx_bytes: tx.max(0) as u64,
+            })
+            .collect())
+    }
+
+    /// Fold an observed `(rx_delta, tx_delta)` pair into the running
+    /// totals and the current hour bucket. `now` is the wall-clock epoch
+    /// at which the deltas were observed.
+    ///
+    /// Zero-byte deltas are a no-op — proxy connections drain the
+    /// channel periodically, and we don't want empty wakeups to spawn
+    /// rows.
+    pub async fn record(
+        &self,
+        user_id: &str,
+        rx_delta: u64,
+        tx_delta: u64,
+        now: i64,
+    ) -> Result<ProxyRecordOutcome> {
+        let bucket_ts = bucket_for(now);
+        if rx_delta == 0 && tx_delta == 0 {
+            return Ok(ProxyRecordOutcome {
+                rx_delta: 0,
+                tx_delta: 0,
+                bucket_ts,
+            });
+        }
+
+        let mut tx = self.pool.begin().await?;
+
+        let prev: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT total_rx_bytes, total_tx_bytes
+               FROM proxy_user_traffic
+              WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let (prev_rx, prev_tx) = prev.unwrap_or((0, 0));
+        let new_total_rx = (prev_rx.max(0) as u64).saturating_add(rx_delta);
+        let new_total_tx = (prev_tx.max(0) as u64).saturating_add(tx_delta);
+
+        sqlx::query(
+            "INSERT INTO proxy_user_traffic(
+                user_id, total_rx_bytes, total_tx_bytes, updated_at
+             ) VALUES (?, ?, ?, ?)
+             ON CONFLICT(user_id) DO UPDATE SET
+                total_rx_bytes = excluded.total_rx_bytes,
+                total_tx_bytes = excluded.total_tx_bytes,
+                updated_at     = excluded.updated_at",
+        )
+        .bind(user_id)
+        .bind(i64::try_from(new_total_rx).unwrap_or(i64::MAX))
+        .bind(i64::try_from(new_total_tx).unwrap_or(i64::MAX))
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+
+        sqlx::query(
+            "INSERT INTO proxy_user_traffic_samples(user_id, bucket_ts, rx_bytes, tx_bytes)
+             VALUES (?, ?, ?, ?)
+             ON CONFLICT(user_id, bucket_ts) DO UPDATE SET
+                rx_bytes = proxy_user_traffic_samples.rx_bytes + excluded.rx_bytes,
+                tx_bytes = proxy_user_traffic_samples.tx_bytes + excluded.tx_bytes",
+        )
+        .bind(user_id)
+        .bind(bucket_ts)
+        .bind(i64::try_from(rx_delta).unwrap_or(i64::MAX))
+        .bind(i64::try_from(tx_delta).unwrap_or(i64::MAX))
+        .execute(&mut *tx)
+        .await?;
+
+        tx.commit().await?;
+        Ok(ProxyRecordOutcome {
+            rx_delta,
+            tx_delta,
+            bucket_ts,
+        })
+    }
+
+    /// Drop every proxy sample older than `cutoff_ts`. Returns the
+    /// number of rows removed. Cumulative totals are not affected.
+    pub async fn prune_samples_before(&self, cutoff_ts: i64) -> Result<u64> {
+        let res = sqlx::query("DELETE FROM proxy_user_traffic_samples WHERE bucket_ts < ?")
+            .bind(cutoff_ts)
+            .execute(self.pool)
+            .await?;
+        Ok(res.rows_affected())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,5 +615,111 @@ mod tests {
         assert_eq!(bucket_for(3601), 3600);
         assert_eq!(bucket_for(7199), 3600);
         assert_eq!(bucket_for(7200), 7200);
+    }
+
+    // ---- ProxyTrafficRepo ----
+
+    async fn create_proxy_user(pool: &Pool, user_id: &str) {
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO users(id, name, created_at, ss_enabled, wg_enabled, proxy_enabled, note)
+             VALUES (?, ?, ?, 0, 0, 1, NULL)",
+        )
+        .bind(user_id)
+        .bind(format!("{user_id}-name"))
+        .bind(now)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_record_first_sample_seeds_totals_and_bucket() {
+        let pool = pool().await;
+        create_proxy_user(&pool, "u1").await;
+        let repo = ProxyTrafficRepo::new(&pool);
+
+        let now = 1_700_000_000;
+        let outcome = repo.record("u1", 100, 200, now).await.unwrap();
+        assert_eq!(outcome.rx_delta, 100);
+        assert_eq!(outcome.tx_delta, 200);
+        assert_eq!(outcome.bucket_ts, bucket_for(now));
+
+        let summary = repo.get("u1").await.unwrap().expect("summary present");
+        assert_eq!(summary.total_rx_bytes, 100);
+        assert_eq!(summary.total_tx_bytes, 200);
+
+        let samples = repo.list_samples("u1", 0, 100).await.unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].rx_bytes, 100);
+        assert_eq!(samples[0].tx_bytes, 200);
+    }
+
+    #[tokio::test]
+    async fn proxy_record_accumulates_deltas_within_same_bucket() {
+        let pool = pool().await;
+        create_proxy_user(&pool, "u1").await;
+        let repo = ProxyTrafficRepo::new(&pool);
+        let t = 1_700_000_000;
+
+        repo.record("u1", 100, 200, t).await.unwrap();
+        let outcome = repo.record("u1", 250, 300, t + 60).await.unwrap();
+        assert_eq!(outcome.rx_delta, 250);
+        assert_eq!(outcome.tx_delta, 300);
+
+        let summary = repo.get("u1").await.unwrap().unwrap();
+        assert_eq!(summary.total_rx_bytes, 350);
+        assert_eq!(summary.total_tx_bytes, 500);
+
+        let samples = repo.list_samples("u1", 0, 100).await.unwrap();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].rx_bytes, 350);
+        assert_eq!(samples[0].tx_bytes, 500);
+    }
+
+    #[tokio::test]
+    async fn proxy_record_splits_into_separate_hour_buckets() {
+        let pool = pool().await;
+        create_proxy_user(&pool, "u1").await;
+        let repo = ProxyTrafficRepo::new(&pool);
+        let t1 = 1_700_000_000;
+        let t2 = t1 + TRAFFIC_BUCKET_SECS + 30;
+
+        repo.record("u1", 100, 0, t1).await.unwrap();
+        repo.record("u1", 150, 0, t2).await.unwrap();
+
+        let samples = repo.list_samples("u1", 0, 100).await.unwrap();
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].bucket_ts, bucket_for(t1));
+        assert_eq!(samples[0].rx_bytes, 100);
+        assert_eq!(samples[1].bucket_ts, bucket_for(t2));
+        assert_eq!(samples[1].rx_bytes, 150);
+    }
+
+    #[tokio::test]
+    async fn proxy_record_zero_deltas_is_noop_on_samples() {
+        let pool = pool().await;
+        create_proxy_user(&pool, "u1").await;
+        let repo = ProxyTrafficRepo::new(&pool);
+        let outcome = repo.record("u1", 0, 0, 1_700_000_000).await.unwrap();
+        assert_eq!(outcome.rx_delta, 0);
+        assert_eq!(outcome.tx_delta, 0);
+        assert!(repo.get("u1").await.unwrap().is_none());
+        assert!(repo.list_samples("u1", 0, 100).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn proxy_cascade_delete_removes_traffic_rows() {
+        let pool = pool().await;
+        create_proxy_user(&pool, "u1").await;
+        let repo = ProxyTrafficRepo::new(&pool);
+        repo.record("u1", 100, 200, 1_700_000_000).await.unwrap();
+        sqlx::query("DELETE FROM users WHERE id = ?")
+            .bind("u1")
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert!(repo.get("u1").await.unwrap().is_none());
+        assert!(repo.list_samples("u1", 0, 100).await.unwrap().is_empty());
     }
 }

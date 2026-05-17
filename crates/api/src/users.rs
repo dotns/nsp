@@ -22,7 +22,7 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use nsp_db::{UserRow, UserSource, UsersRepo, WgRepo};
-use nsp_proxy_driver::ProxyDriver;
+use nsp_proxy_driver::{ProxyDriver, ProxyTrafficSample, ProxyTrafficSummary};
 use nsp_ss_driver::SsDriver;
 use nsp_wg_driver::{PeerSecrets, PeerView, WgDriver, WgTrafficSample, WgTrafficSummary};
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,7 @@ pub fn router() -> Router<Arc<AppState>> {
                 .delete(disable_proxy),
         )
         .route("/:id/proxy/rotate", post(rotate_proxy))
+        .route("/:id/proxy/traffic", get(proxy_traffic))
 }
 
 pub fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
@@ -766,5 +767,65 @@ async fn rotate_proxy(
         socks5_url: material.socks5_url,
         http_url: material.http_url,
         pending,
+    }))
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProxyTrafficResponse {
+    pub user_id: String,
+    pub total_rx_bytes: u64,
+    pub total_tx_bytes: u64,
+    pub updated_at: i64,
+    pub samples: Vec<ProxyTrafficSampleDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ProxyTrafficSampleDto {
+    pub bucket_ts: i64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+impl From<ProxyTrafficSample> for ProxyTrafficSampleDto {
+    fn from(s: ProxyTrafficSample) -> Self {
+        Self {
+            bucket_ts: s.bucket_ts,
+            rx_bytes: s.rx_bytes,
+            tx_bytes: s.tx_bytes,
+        }
+    }
+}
+
+fn empty_proxy_summary(user_id: &str) -> ProxyTrafficSummary {
+    ProxyTrafficSummary {
+        user_id: user_id.to_owned(),
+        ..Default::default()
+    }
+}
+
+async fn proxy_traffic(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<TrafficQuery>,
+) -> Result<Json<ProxyTrafficResponse>, ApiError> {
+    let users = UsersRepo::new(&state.db);
+    let user = users.get(&id).await?.ok_or(ApiError::NotFound)?;
+    if !user.proxy_enabled {
+        return Err(ApiError::NotFound);
+    }
+    let d = proxy_driver(&state)?;
+    let summary = d
+        .traffic_summary(&id)
+        .await?
+        .unwrap_or_else(|| empty_proxy_summary(&id));
+    let samples = d
+        .traffic_samples(&id, q.since.unwrap_or(0), q.limit.unwrap_or(168))
+        .await?;
+    Ok(Json(ProxyTrafficResponse {
+        user_id: id,
+        total_rx_bytes: summary.total_rx_bytes,
+        total_tx_bytes: summary.total_tx_bytes,
+        updated_at: summary.updated_at,
+        samples: samples.into_iter().map(ProxyTrafficSampleDto::from).collect(),
     }))
 }

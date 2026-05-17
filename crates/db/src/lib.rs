@@ -22,8 +22,8 @@ pub use repo::{
 };
 pub use settings::{SettingsPatch, SettingsRepo, SettingsRow};
 pub use traffic::{
-    bucket_for, RecordOutcome, WgTrafficRepo, WgTrafficSample, WgTrafficSummary,
-    TRAFFIC_BUCKET_SECS,
+    bucket_for, ProxyRecordOutcome, ProxyTrafficRepo, ProxyTrafficSample, ProxyTrafficSummary,
+    RecordOutcome, WgTrafficRepo, WgTrafficSample, WgTrafficSummary, TRAFFIC_BUCKET_SECS,
 };
 
 pub type Pool = SqlitePool;

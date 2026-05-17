@@ -1151,6 +1151,68 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn users_proxy_traffic_returns_summary_and_samples() {
+        let state = test_state_full().await;
+        let tok = token(&state);
+        let id = create_user_helper(state.clone(), &tok, "trent").await;
+
+        // Enable proxy so the user is treated as proxy-enabled by the
+        // endpoint (route returns 404 when the user has no credential
+        // row, mirroring the wg/traffic guard).
+        let response = send(
+            state.clone(),
+            Method::POST,
+            &format!("/api/users/{id}/proxy"),
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        // Seed two samples in different hour buckets.
+        let now = 1_700_000_000;
+        let repo = nsp_db::ProxyTrafficRepo::new(&state.db);
+        repo.record(&id, 1_000, 2_000, now).await.unwrap();
+        repo.record(&id, 4_000, 4_000, now + nsp_db::TRAFFIC_BUCKET_SECS + 30)
+            .await
+            .unwrap();
+
+        let response = send(
+            state,
+            Method::GET,
+            &format!("/api/users/{id}/proxy/traffic"),
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["user_id"], id);
+        assert_eq!(body["total_rx_bytes"], 5_000);
+        assert_eq!(body["total_tx_bytes"], 6_000);
+        let samples = body["samples"].as_array().expect("samples array");
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0]["rx_bytes"], 1_000);
+        assert_eq!(samples[1]["rx_bytes"], 4_000);
+    }
+
+    #[tokio::test]
+    async fn users_proxy_traffic_404_without_proxy() {
+        let state = test_state_full().await;
+        let tok = token(&state);
+        let id = create_user_helper(state.clone(), &tok, "uma").await;
+        let response = send(
+            state,
+            Method::GET,
+            &format!("/api/users/{id}/proxy/traffic"),
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
     async fn users_wg_traffic_returns_summary_and_samples() {
         let state = test_state_full().await;
         let tok = token(&state);

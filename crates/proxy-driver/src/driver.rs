@@ -23,7 +23,9 @@ use nsp_core::{
     reconciler::ReconcileTarget,
     Result as CoreResult,
 };
-use nsp_db::{Pool, ProxyRepo, UsersRepo};
+use nsp_db::{
+    Pool, ProxyRepo, ProxyTrafficRepo, ProxyTrafficSample, ProxyTrafficSummary, UsersRepo,
+};
 use rand::{rngs::OsRng, RngCore};
 use tokio::{
     net::TcpListener,
@@ -33,6 +35,12 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 use crate::{error::ProxyError, http::run_http_listener, socks5::run_socks5_listener};
+
+/// Periodic flush cadence for the in-process traffic-sample channel.
+/// Short enough that a long-lived connection sees its bucketed sample
+/// arrive within the same hour it generated the bytes; long enough that
+/// the flusher does not dominate SQLite write traffic on idle nodes.
+const TRAFFIC_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Per-user password length, in bytes. The password is rendered as
 /// printable alphanumeric ASCII so it can be typed into URL forms like
@@ -165,11 +173,37 @@ struct Listen {
     public_host: String,
 }
 
-/// Shared in-memory auth set. Keyed by username; the value is the raw
-/// password bytes (alphanumeric ASCII, exactly `PASSWORD_LEN` bytes).
-/// The driver rewrites the map wholesale on every apply, so readers
-/// can take a fresh `RwLock::read()` per request without races.
-pub(crate) type AuthMap = Arc<RwLock<HashMap<String, [u8; PASSWORD_LEN]>>>;
+/// In-memory entry for an authenticated proxy user. The username is
+/// the public identifier carried in the SOCKS5 / Basic credentials; the
+/// password is compared in constant time on every accepted connection;
+/// `user_id` and `user_name` are threaded through so the byte-counting
+/// stream can attribute traffic deltas to the right user without
+/// re-hitting the DB on every chunk.
+#[derive(Clone, Debug)]
+pub(crate) struct AuthEntry {
+    pub(crate) password: [u8; PASSWORD_LEN],
+    pub(crate) user_id: String,
+    pub(crate) user_name: Arc<str>,
+}
+
+/// Shared in-memory auth set. Keyed by username; the value is the
+/// per-user [`AuthEntry`]. The driver rewrites the map wholesale on
+/// every apply, so readers can take a fresh `RwLock::read()` per
+/// request without races.
+pub(crate) type AuthMap = Arc<RwLock<HashMap<String, AuthEntry>>>;
+
+/// Sample of in-process proxy traffic, produced by listener tasks at
+/// connection close and consumed by the traffic flusher. Buffered with
+/// `try_send` so a saturated flusher drops samples rather than blocking
+/// the data plane.
+#[derive(Debug, Clone)]
+pub(crate) struct TrafficSample {
+    pub(crate) user_id: String,
+    pub(crate) rx_bytes: u64,
+    pub(crate) tx_bytes: u64,
+}
+
+pub(crate) type TrafficSender = mpsc::UnboundedSender<TrafficSample>;
 
 /// Destination policy applied to every CONNECT target after DNS
 /// resolution but before the upstream `connect()`. The default policy
@@ -229,6 +263,22 @@ struct Inner {
     inflight: Arc<Semaphore>,
     /// Destination filter applied to every CONNECT target.
     destination_policy: DestinationPolicy,
+    /// In-memory traffic-sample channel. Sample channel ends with the
+    /// running driver; on stop the receiver is dropped and the senders
+    /// no-op for the lifetime of the connection.
+    traffic_ch: RwLock<TrafficChannel>,
+}
+
+struct TrafficChannel {
+    tx: TrafficSender,
+    rx: Option<mpsc::UnboundedReceiver<TrafficSample>>,
+}
+
+impl TrafficChannel {
+    fn fresh() -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        Self { tx, rx: Some(rx) }
+    }
 }
 
 struct ApplyChannel {
@@ -249,6 +299,7 @@ struct RunState {
     http_task: Option<JoinHandle<()>>,
     cancel: Option<CancellationToken>,
     apply_task: Option<JoinHandle<()>>,
+    traffic_task: Option<JoinHandle<()>>,
     running: bool,
     active_users: u64,
 }
@@ -296,6 +347,7 @@ impl ProxyDriver {
                 allow_loopback: config.allow_loopback_destinations,
                 block_private: config.block_private_destinations,
             },
+            traffic_ch: RwLock::new(TrafficChannel::fresh()),
         });
         Self { inner }
     }
@@ -375,19 +427,37 @@ impl ProxyDriver {
     }
 
     /// Idempotent converge-toward-DB. Re-reads the credential table,
-    /// decrypts every password, and swaps the in-memory auth map.
-    /// Safe to call whether or not the driver is running — the
-    /// listeners always read from the same shared map.
+    /// decrypts every password, joins each row with `users.name` so the
+    /// listeners can label byte-counting metrics by user name, and
+    /// swaps the in-memory auth map. Safe to call whether or not the
+    /// driver is running — the listeners always read from the same
+    /// shared map.
     pub async fn sync_from_db(&self) -> Result<(), ProxyError> {
         let started = Instant::now();
         let repo = ProxyRepo::new(&self.inner.db);
+        let users = UsersRepo::new(&self.inner.db);
         let rows = repo.list().await?;
         let dk = self.inner.master_key.data_key();
-        let mut next: HashMap<String, [u8; PASSWORD_LEN]> = HashMap::with_capacity(rows.len());
+        let mut next: HashMap<String, AuthEntry> = HashMap::with_capacity(rows.len());
         for row in rows {
             let plain = dk.open(&row.password_enc)?;
-            let pass = password_array(&plain)?;
-            next.insert(row.username, pass);
+            let password = password_array(&plain)?;
+            // Best-effort name lookup; fall back to user_id when the
+            // user row was deleted under us (FK cascade should prevent
+            // this, but a defensive label keeps cardinality bounded
+            // either way).
+            let user_name: Arc<str> = match users.get(&row.user_id).await? {
+                Some(u) => Arc::from(u.name),
+                None => Arc::from(row.user_id.clone()),
+            };
+            next.insert(
+                row.username,
+                AuthEntry {
+                    password,
+                    user_id: row.user_id,
+                    user_name,
+                },
+            );
         }
         let active = next.len() as u64;
         {
@@ -547,6 +617,10 @@ impl ProxyDriver {
             self.rollback_start().await;
             return Err(err);
         }
+        if let Err(err) = self.spawn_traffic_flusher().await {
+            self.rollback_start().await;
+            return Err(err);
+        }
         // Mark running only after every fallible step succeeded; this
         // keeps `status()` consistent with reality if any of the spawns
         // above had failed.
@@ -558,7 +632,7 @@ impl ProxyDriver {
     /// Tear down whatever subset of `start()` succeeded so the driver
     /// reverts to a clean stopped state. Idempotent.
     async fn rollback_start(&self) {
-        let (cancel, socks5_task, http_task, apply_task) = {
+        let (cancel, socks5_task, http_task, apply_task, traffic_task) = {
             let mut s = self.inner.state.write().await;
             s.running = false;
             s.active_users = 0;
@@ -567,6 +641,7 @@ impl ProxyDriver {
                 s.socks5_task.take(),
                 s.http_task.take(),
                 s.apply_task.take(),
+                s.traffic_task.take(),
             )
         };
         if let Some(c) = cancel {
@@ -582,14 +657,19 @@ impl ProxyDriver {
             t.abort();
             let _ = t.await;
         }
+        if let Some(t) = traffic_task {
+            t.abort();
+            let _ = t.await;
+        }
         *self.inner.apply_ch.write().await = ApplyChannel::fresh();
+        *self.inner.traffic_ch.write().await = TrafficChannel::fresh();
         self.inner.auth.write().await.clear();
         self.inner.metrics.active_users.store(0, Ordering::Relaxed);
     }
 
     /// Cancel both listener tasks and the apply loop. Idempotent.
     pub async fn stop(&self) -> Result<(), ProxyError> {
-        let (cancel, socks5_task, http_task, apply_task) = {
+        let (cancel, socks5_task, http_task, apply_task, traffic_task) = {
             let mut s = self.inner.state.write().await;
             s.running = false;
             s.active_users = 0;
@@ -598,6 +678,7 @@ impl ProxyDriver {
                 s.socks5_task.take(),
                 s.http_task.take(),
                 s.apply_task.take(),
+                s.traffic_task.take(),
             )
         };
         if let Some(c) = cancel {
@@ -613,13 +694,41 @@ impl ProxyDriver {
             t.abort();
             let _ = t.await;
         }
+        if let Some(t) = traffic_task {
+            t.abort();
+            let _ = t.await;
+        }
         *self.inner.apply_ch.write().await = ApplyChannel::fresh();
+        *self.inner.traffic_ch.write().await = TrafficChannel::fresh();
         // Clear the in-memory auth set so a stopped driver doesn't
         // accidentally serve cached creds if its listeners come back up
         // through some other path.
         self.inner.auth.write().await.clear();
         self.inner.metrics.active_users.store(0, Ordering::Relaxed);
         Ok(())
+    }
+
+    /// Cumulative byte totals for one proxy-enabled user, or `None`
+    /// when no traffic has been recorded yet.
+    pub async fn traffic_summary(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<ProxyTrafficSummary>, ProxyError> {
+        Ok(ProxyTrafficRepo::new(&self.inner.db).get(user_id).await?)
+    }
+
+    /// Hour-bucketed byte deltas for one proxy-enabled user. `since`
+    /// is an inclusive epoch-second lower bound; `limit` caps the
+    /// returned series (defaults applied by the repo when `<= 0`).
+    pub async fn traffic_samples(
+        &self,
+        user_id: &str,
+        since: i64,
+        limit: i64,
+    ) -> Result<Vec<ProxyTrafficSample>, ProxyError> {
+        Ok(ProxyTrafficRepo::new(&self.inner.db)
+            .list_samples(user_id, since, limit)
+            .await?)
     }
 
     pub async fn status(&self) -> ProxySnapshot {
@@ -724,6 +833,8 @@ impl ProxyDriver {
         let http_inflight = self.inner.inflight.clone();
         let socks5_policy = self.inner.destination_policy;
         let http_policy = self.inner.destination_policy;
+        let socks5_traffic_tx = self.inner.traffic_ch.read().await.tx.clone();
+        let http_traffic_tx = self.inner.traffic_ch.read().await.tx.clone();
 
         let socks5_task = tokio::spawn(async move {
             run_socks5_listener(
@@ -731,12 +842,21 @@ impl ProxyDriver {
                 socks5_auth,
                 socks5_inflight,
                 socks5_policy,
+                socks5_traffic_tx,
                 socks5_cancel,
             )
             .await
         });
         let http_task = tokio::spawn(async move {
-            run_http_listener(http, http_auth, http_inflight, http_policy, http_cancel).await
+            run_http_listener(
+                http,
+                http_auth,
+                http_inflight,
+                http_policy,
+                http_traffic_tx,
+                http_cancel,
+            )
+            .await
         });
 
         let mut s = self.inner.state.write().await;
@@ -779,6 +899,71 @@ impl ProxyDriver {
         });
         self.inner.state.write().await.apply_task = Some(handle);
         Ok(())
+    }
+
+    /// Drain the traffic-sample channel, coalesce deltas per user
+    /// within each `TRAFFIC_FLUSH_INTERVAL` window, and persist them
+    /// through [`ProxyTrafficRepo::record`]. The task exits when the
+    /// channel is closed (driver stop replaces the channel) or when it
+    /// is aborted directly.
+    async fn spawn_traffic_flusher(&self) -> Result<(), ProxyError> {
+        let mut rx = {
+            let mut ch = self.inner.traffic_ch.write().await;
+            ch.rx
+                .take()
+                .ok_or_else(|| ProxyError::Task("traffic flusher already started".to_owned()))?
+        };
+        let pool = self.inner.db.clone();
+        let handle = tokio::spawn(async move {
+            let mut buffer: HashMap<String, (u64, u64)> = HashMap::new();
+            let mut tick = tokio::time::interval(TRAFFIC_FLUSH_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    biased;
+                    received = rx.recv() => {
+                        let Some(sample) = received else { break };
+                        let entry = buffer.entry(sample.user_id).or_insert((0, 0));
+                        entry.0 = entry.0.saturating_add(sample.rx_bytes);
+                        entry.1 = entry.1.saturating_add(sample.tx_bytes);
+                    }
+                    _ = tick.tick() => {
+                        flush_traffic_buffer(&pool, &mut buffer).await;
+                    }
+                }
+            }
+            // Drain any remaining samples before exiting so a clean
+            // stop persists what we already observed.
+            while let Ok(sample) = rx.try_recv() {
+                let entry = buffer.entry(sample.user_id).or_insert((0, 0));
+                entry.0 = entry.0.saturating_add(sample.rx_bytes);
+                entry.1 = entry.1.saturating_add(sample.tx_bytes);
+            }
+            flush_traffic_buffer(&pool, &mut buffer).await;
+        });
+        self.inner.state.write().await.traffic_task = Some(handle);
+        Ok(())
+    }
+}
+
+async fn flush_traffic_buffer(pool: &Pool, buffer: &mut HashMap<String, (u64, u64)>) {
+    if buffer.is_empty() {
+        return;
+    }
+    let repo = ProxyTrafficRepo::new(pool);
+    let now = chrono::Utc::now().timestamp();
+    for (user_id, (rx, tx)) in buffer.drain() {
+        if rx == 0 && tx == 0 {
+            continue;
+        }
+        if let Err(err) = repo.record(&user_id, rx, tx, now).await {
+            tracing::warn!(
+                target: "nsp::proxy",
+                %user_id,
+                error = %err,
+                "proxy traffic record failed"
+            );
+        }
     }
 }
 
