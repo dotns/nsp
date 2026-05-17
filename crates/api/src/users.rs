@@ -23,7 +23,7 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use nsp_db::{UserRow, UserSource, UsersRepo, WgRepo};
 use nsp_proxy_driver::{ProxyDriver, ProxyTrafficSample, ProxyTrafficSummary};
-use nsp_ss_driver::SsDriver;
+use nsp_ss_driver::{SsDriver, SsTrafficSample, SsTrafficSummary};
 use nsp_wg_driver::{PeerSecrets, PeerView, WgDriver, WgTrafficSample, WgTrafficSummary};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -40,6 +40,7 @@ pub fn router() -> Router<Arc<AppState>> {
         )
         .route("/:id/ss/rotate", post(rotate_ss))
         .route("/:id/ss/qr", get(ss_qr))
+        .route("/:id/ss/traffic", get(ss_traffic))
         .route(
             "/:id/wg",
             get(get_wg_detail).post(enable_wg).delete(disable_wg),
@@ -527,6 +528,66 @@ async fn ss_qr(
         png,
     )
         .into_response())
+}
+
+#[derive(Debug, Serialize)]
+pub struct SsTrafficResponse {
+    pub user_id: String,
+    pub total_rx_bytes: u64,
+    pub total_tx_bytes: u64,
+    pub updated_at: i64,
+    pub samples: Vec<SsTrafficSampleDto>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct SsTrafficSampleDto {
+    pub bucket_ts: i64,
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+impl From<SsTrafficSample> for SsTrafficSampleDto {
+    fn from(s: SsTrafficSample) -> Self {
+        Self {
+            bucket_ts: s.bucket_ts,
+            rx_bytes: s.rx_bytes,
+            tx_bytes: s.tx_bytes,
+        }
+    }
+}
+
+fn empty_ss_summary(user_id: &str) -> SsTrafficSummary {
+    SsTrafficSummary {
+        user_id: user_id.to_owned(),
+        ..Default::default()
+    }
+}
+
+async fn ss_traffic(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    axum::extract::Query(q): axum::extract::Query<TrafficQuery>,
+) -> Result<Json<SsTrafficResponse>, ApiError> {
+    let users = UsersRepo::new(&state.db);
+    let user = users.get(&id).await?.ok_or(ApiError::NotFound)?;
+    if !user.ss_enabled {
+        return Err(ApiError::NotFound);
+    }
+    let d = ss_driver(&state)?;
+    let summary = d
+        .traffic_summary(&id)
+        .await?
+        .unwrap_or_else(|| empty_ss_summary(&id));
+    let samples = d
+        .traffic_samples(&id, q.since.unwrap_or(0), q.limit.unwrap_or(168))
+        .await?;
+    Ok(Json(SsTrafficResponse {
+        user_id: id,
+        total_rx_bytes: summary.total_rx_bytes,
+        total_tx_bytes: summary.total_tx_bytes,
+        updated_at: summary.updated_at,
+        samples: samples.into_iter().map(SsTrafficSampleDto::from).collect(),
+    }))
 }
 
 // ---------- WG per-user ----------

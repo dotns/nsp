@@ -34,13 +34,16 @@ use nsp_core::{
     reconciler::ReconcileTarget,
     Result as CoreResult,
 };
-use nsp_db::{Pool, ServerConfigRepo, SsRepo};
+use nsp_db::{Pool, ServerConfigRepo, SsRepo, SsTrafficRepo, SsTrafficSample, SsTrafficSummary};
 use rand::{rngs::OsRng, RngCore};
 use shadowsocks_service::{
     config::{Config as SsServiceConfig, ConfigType, ServerInstanceConfig},
+    net::FlowStat,
+    server::ServerBuilder,
     shadowsocks::{
         config::{ServerConfig, ServerUser, ServerUserManager},
         crypto::CipherKind,
+        net::AcceptOpts,
     },
 };
 use tokio::{
@@ -53,6 +56,7 @@ use uuid::Uuid;
 use crate::{
     error::SsError,
     url::{build_ss_qr_png, build_ss_url, ClientConfig},
+    METRIC_SS_RX_BYTES, METRIC_SS_TX_BYTES,
 };
 
 /// Default server PSK storage key in `server_config`.
@@ -64,6 +68,18 @@ pub const PSK_LEN: usize = 16;
 
 /// Default debounce window for coalescing apply bursts.
 pub const DEFAULT_APPLY_DEBOUNCE_MS: u64 = 500;
+
+/// Cadence at which the traffic flusher polls the embedded
+/// `shadowsocks-service` flow counter and persists hour-bucketed deltas
+/// to `ss_user_traffic_samples`. Mirrors `proxy-driver`'s 5 s window.
+const TRAFFIC_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+
+/// TCP keepalive upstream's `shadowsocks_service::server::run` applies
+/// when no explicit value is configured. nsp does not set a custom
+/// keepalive, so we mirror that default to keep the inbound socket
+/// behaviour byte-for-byte identical to the working `run_server`
+/// code path.
+const SERVER_DEFAULT_KEEPALIVE: Duration = Duration::from_secs(15);
 
 /// Static parameters the driver needs at construction time.
 #[derive(Clone, Debug)]
@@ -177,14 +193,35 @@ impl ApplyChannel {
     }
 }
 
+/// One SS-enabled user known to the live swap. The flusher uses this
+/// view to attribute global-FlowStat deltas to a per-user prom counter
+/// + database row.
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveUser {
+    pub(crate) user_id: String,
+    pub(crate) user_name: Arc<str>,
+}
+
 #[derive(Default)]
 struct RunState {
     server_psk: Option<[u8; PSK_LEN]>,
     task: Option<JoinHandle<std::io::Result<()>>>,
     cancel: Option<CancellationToken>,
     apply_task: Option<JoinHandle<()>>,
+    traffic_task: Option<JoinHandle<()>>,
     running: bool,
     active_users: u64,
+    /// Per-user attribution context, refreshed by every `do_swap`.
+    /// Cleared on `stop` so a halted driver does not attribute
+    /// late-arriving samples to stale users.
+    user_set: Vec<ActiveUser>,
+    /// `FlowStat` handle of the currently running `Server`. Replaced
+    /// on every swap; `None` outside a running window.
+    flow_stat: Option<Arc<FlowStat>>,
+    /// Last cumulative rx/tx observed off the live FlowStat. Reset
+    /// to zero on every swap (a new server has fresh counters).
+    last_rx: u64,
+    last_tx: u64,
 }
 
 /// Embedded Shadowsocks 2022 driver.
@@ -402,12 +439,36 @@ impl SsDriver {
             s.running = true;
         }
         self.spawn_apply_loop().await?;
+        self.spawn_traffic_flusher().await?;
         // Prime the loop so the server comes up even with zero users.
         self.apply_all().await?;
         // Wake the reconciler so any enablements queued while we were
         // down get applied through the normal sync path.
         self.notify_reconciler().await;
         Ok(())
+    }
+
+    /// Cumulative byte totals for one SS-enabled user, or `None` when
+    /// no traffic has been recorded yet.
+    pub async fn traffic_summary(
+        &self,
+        user_id: &str,
+    ) -> Result<Option<SsTrafficSummary>, SsError> {
+        Ok(SsTrafficRepo::new(&self.inner.db).get(user_id).await?)
+    }
+
+    /// Hour-bucketed byte deltas for one SS-enabled user. `since` is an
+    /// inclusive epoch-second lower bound; `limit` caps the returned
+    /// series (defaults applied by the repo when `<= 0`).
+    pub async fn traffic_samples(
+        &self,
+        user_id: &str,
+        since: i64,
+        limit: i64,
+    ) -> Result<Vec<SsTrafficSample>, SsError> {
+        Ok(SsTrafficRepo::new(&self.inner.db)
+            .list_samples(user_id, since, limit)
+            .await?)
     }
 
     /// Add a new SS user with a random 32-byte PSK.
@@ -592,11 +653,20 @@ impl SsDriver {
     /// Cancel the running server task and drop the apply loop. Idempotent:
     /// repeated calls on an already-stopped driver are a no-op.
     pub async fn stop(&self) -> Result<(), SsError> {
-        let (cancel, task, apply_task) = {
+        let (cancel, task, apply_task, traffic_task) = {
             let mut s = self.inner.state.write().await;
             s.running = false;
             s.active_users = 0;
-            (s.cancel.take(), s.task.take(), s.apply_task.take())
+            s.user_set.clear();
+            s.flow_stat = None;
+            s.last_rx = 0;
+            s.last_tx = 0;
+            (
+                s.cancel.take(),
+                s.task.take(),
+                s.apply_task.take(),
+                s.traffic_task.take(),
+            )
         };
         if let Some(c) = cancel {
             c.cancel();
@@ -608,6 +678,10 @@ impl SsDriver {
             t.abort();
             let _ = t.await;
         }
+        if let Some(t) = traffic_task {
+            t.abort();
+            let _ = t.await;
+        }
         // Replace the apply channel with a fresh pair so a subsequent
         // `start` can take a new receiver.
         *self.inner.apply_ch.write().await = ApplyChannel::fresh();
@@ -616,6 +690,26 @@ impl SsDriver {
     }
 
     // ------- internals -------
+
+    /// Drain the global SS `FlowStat` every [`TRAFFIC_FLUSH_INTERVAL`],
+    /// attribute the delta to the single active user (when exactly one
+    /// is enabled — see the wiring strategy at the top of
+    /// `counting.rs`), and persist deltas to `ss_user_traffic_samples`.
+    /// The task exits when the driver stops (state.flow_stat cleared
+    /// and the handle is aborted).
+    async fn spawn_traffic_flusher(&self) -> Result<(), SsError> {
+        let inner = self.inner.clone();
+        let handle = tokio::spawn(async move {
+            let mut tick = tokio::time::interval(TRAFFIC_FLUSH_INTERVAL);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                flush_ss_traffic(&inner).await;
+            }
+        });
+        self.inner.state.write().await.traffic_task = Some(handle);
+        Ok(())
+    }
 
     async fn spawn_apply_loop(&self) -> Result<(), SsError> {
         let mut rx = {
@@ -677,8 +771,10 @@ impl SsDriver {
 }
 
 /// Re-apply state: rebuild the `Config`, cancel the old task, await its
-/// drop, then spawn the new task. Emits a `tracing::info` with the swap
-/// duration and updates the `Metrics` counters.
+/// drop, then spawn a fresh `Server::run()`. Emits a `tracing::info`
+/// with the swap duration, updates the `Metrics` counters, refreshes
+/// the active-user attribution set used by the traffic flusher, and
+/// stores the new `FlowStat` handle.
 async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
     let started = Instant::now();
     let server_psk = {
@@ -688,15 +784,28 @@ async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
     let dk = inner.master_key.data_key();
     let repo = SsRepo::new(&inner.db);
     let rows = repo.list_users().await?;
-    let mut users: Vec<(String, [u8; PSK_LEN])> = Vec::with_capacity(rows.len());
+    let mut users: Vec<(String, String, [u8; PSK_LEN])> = Vec::with_capacity(rows.len());
     for row in rows {
         let plain = dk.open(&row.psk_enc)?;
         let psk = psk_array(&plain, &row.name)?;
-        users.push((row.name, psk));
+        users.push((row.id, row.name, psk));
     }
+    let active_user_views: Vec<ActiveUser> = users
+        .iter()
+        .map(|(id, name, _)| ActiveUser {
+            user_id: id.clone(),
+            user_name: Arc::from(name.as_str()),
+        })
+        .collect();
     let active_users = users.len() as u64;
     let listen = inner.listen.read().await.clone();
-    let config = build_service_config(listen.bind, listen.port, inner.method, &server_psk, users)?;
+    let config = build_service_config(
+        listen.bind,
+        listen.port,
+        inner.method,
+        &server_psk,
+        users.into_iter().map(|(_, n, p)| (n, p)).collect(),
+    )?;
 
     let (prev_cancel, prev_task) = {
         let mut s = inner.state.write().await;
@@ -709,11 +818,18 @@ async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
         let _ = t.await;
     }
 
+    // Path B: build the single server through `ServerBuilder` so we
+    // can capture `FlowStat`. `inst.config` carries the
+    // `ServerUserManager` we set in `build_service_config` (we never
+    // touch it again), so EIH continues to work the same as under
+    // `run_server`.
+    let (flow_stat, server) = build_single_server(config).await?;
+
     let cancel = CancellationToken::new();
     let child = cancel.clone();
     let task = tokio::spawn(async move {
         tokio::select! {
-            res = shadowsocks_service::run_server(config) => res,
+            res = server.run() => res,
             _ = child.cancelled() => Ok(()),
         }
     });
@@ -724,6 +840,12 @@ async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
         s.task = Some(task);
         s.running = true;
         s.active_users = active_users;
+        s.user_set = active_user_views;
+        s.flow_stat = Some(flow_stat);
+        // Fresh server -> fresh counters; the next flusher tick
+        // observes deltas from zero, not against the prior server.
+        s.last_rx = 0;
+        s.last_tx = 0;
     }
     inner.metrics.reload_count.fetch_add(1, Ordering::Relaxed);
     inner
@@ -742,6 +864,111 @@ async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
         "ss task swap complete"
     );
     Ok(())
+}
+
+/// Thin reimplementation of the single-server branch of
+/// `shadowsocks_service::server::run`. We accept exactly one server
+/// instance, pull the `ServerConfig` out of it (with `user_manager`
+/// intact), feed it through `ServerBuilder`, and return both the
+/// captured `FlowStat` and the built `Server`.
+///
+/// Apart from `flow_stat()` capture, the only deviation from a default
+/// `ServerBuilder` is the `AcceptOpts.tcp.keepalive = Some(15s)` that
+/// upstream's `run` applies when no explicit value is configured. nsp
+/// does not configure any other accept/connect option, ACL, DNS
+/// resolver, manager address, plugin, or security override, so the
+/// remaining fields match upstream's defaults trivially.
+async fn build_single_server(
+    config: SsServiceConfig,
+) -> Result<(Arc<FlowStat>, shadowsocks_service::server::Server), SsError> {
+    debug_assert_eq!(config.config_type, ConfigType::Server);
+    let inst = config
+        .server
+        .into_iter()
+        .next()
+        .ok_or_else(|| SsError::Config("ss service config has zero server instances".to_owned()))?;
+    let svr_cfg = inst.config; // carries `ServerUserManager` when EIH is configured
+
+    let mut builder = ServerBuilder::new(svr_cfg);
+    let mut accept_opts = AcceptOpts::default();
+    accept_opts.tcp.keepalive = Some(SERVER_DEFAULT_KEEPALIVE);
+    builder.set_accept_opts(accept_opts);
+
+    let flow_stat = builder.flow_stat();
+    let server = builder
+        .build()
+        .await
+        .map_err(|e| SsError::Config(format!("build ss server: {e}")))?;
+    Ok((flow_stat, server))
+}
+
+/// Read the live FlowStat, advance the watermark, and — when exactly
+/// one user is active — attribute the delta to that user via the
+/// per-user prom counter and the `ss_user_traffic_samples` table. The
+/// watermark advances unconditionally so a transient multi-user period
+/// does not produce one giant attribution when the set collapses back
+/// to a single user.
+async fn flush_ss_traffic(inner: &Arc<Inner>) {
+    let (delta_rx, delta_tx, attribution) = {
+        let mut s = inner.state.write().await;
+        let Some(flow) = s.flow_stat.clone() else {
+            return;
+        };
+        let raw_rx = flow.rx();
+        let raw_tx = flow.tx();
+        let drx = raw_rx.saturating_sub(s.last_rx);
+        let dtx = raw_tx.saturating_sub(s.last_tx);
+        s.last_rx = raw_rx;
+        s.last_tx = raw_tx;
+        let attribution: Option<ActiveUser> = if s.user_set.len() == 1 {
+            Some(s.user_set[0].clone())
+        } else {
+            None
+        };
+        (drx, dtx, attribution)
+    };
+    if delta_rx == 0 && delta_tx == 0 {
+        return;
+    }
+    let Some(user) = attribution else {
+        tracing::debug!(
+            target: "nsp::ss",
+            delta_rx,
+            delta_tx,
+            "dropping ss traffic delta: not exactly one active user (no per-user attribution from upstream FlowStat)"
+        );
+        return;
+    };
+    // Bump per-user prom counters first so a slow DB write does not
+    // delay metric visibility on /metrics. The flusher emits directly
+    // (instead of routing through `ByteObserver`) because no
+    // per-connection counter buffer exists here — the global FlowStat
+    // is the only source.
+    if delta_rx > 0 {
+        metrics::counter!(
+            METRIC_SS_RX_BYTES,
+            "user" => user.user_name.as_ref().to_owned(),
+        )
+        .increment(delta_rx);
+    }
+    if delta_tx > 0 {
+        metrics::counter!(
+            METRIC_SS_TX_BYTES,
+            "user" => user.user_name.as_ref().to_owned(),
+        )
+        .increment(delta_tx);
+    }
+
+    let now = chrono::Utc::now().timestamp();
+    let repo = SsTrafficRepo::new(&inner.db);
+    if let Err(err) = repo.record(&user.user_id, delta_rx, delta_tx, now).await {
+        tracing::warn!(
+            target: "nsp::ss",
+            user_id = %user.user_id,
+            error = %err,
+            "ss traffic record failed"
+        );
+    }
 }
 
 fn build_service_config(

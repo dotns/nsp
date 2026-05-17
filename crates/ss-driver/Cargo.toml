@@ -42,6 +42,8 @@ shadowsocks-service = { version = "1.24", default-features = false, features = [
 qrcodegen = "1.8"
 png = "0.17"
 percent-encoding = "2"
+metrics = { workspace = true }
+pin-project = "1"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
