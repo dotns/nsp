@@ -29,7 +29,7 @@ use nsp_db::{
 use rand::{rngs::OsRng, RngCore};
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, Notify, RwLock, Semaphore},
+    sync::{mpsc, oneshot, Notify, RwLock, Semaphore},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -281,9 +281,22 @@ impl TrafficChannel {
     }
 }
 
+/// One apply tick. Carries an optional `done` oneshot so callers that
+/// need the auth map to actually reflect their mutation before
+/// returning can wait for it ([`ProxyDriver::apply_all_blocking`]).
+/// Fire-and-forget callers (the reconciler periodic tick) leave it
+/// `None`.
+///
+/// Multiple ticks within a debounce window are coalesced into a single
+/// `sync_from_db` call; all their `done` senders are notified together
+/// once that sync completes.
+struct ApplyTick {
+    done: Option<oneshot::Sender<()>>,
+}
+
 struct ApplyChannel {
-    tx: mpsc::UnboundedSender<()>,
-    rx: Option<mpsc::UnboundedReceiver<()>>,
+    tx: mpsc::UnboundedSender<ApplyTick>,
+    rx: Option<mpsc::UnboundedReceiver<ApplyTick>>,
 }
 
 impl ApplyChannel {
@@ -291,6 +304,34 @@ impl ApplyChannel {
         let (tx, rx) = mpsc::unbounded_channel();
         Self { tx, rx: Some(rx) }
     }
+}
+
+/// Materialised fingerprint of the proxy auth set that the listener
+/// tasks are currently serving. Used by `sync_from_db` to short-circuit
+/// rebuilds when the desired state matches what we last applied. This
+/// turns the periodic reconciler tick and the post-mutation reconciler
+/// nudge (from API handlers calling `notify_reconciler` after a
+/// synchronous `apply_all_blocking`) into no-ops, avoiding redundant
+/// DB reads + password decryption and skipping the brief write-lock
+/// contention that the auth-map swap would otherwise impose on the
+/// listener tasks.
+///
+/// Password bytes are sensitive: same exposure as the live auth map,
+/// which already holds them in memory. Cleared on `stop()`.
+#[derive(Clone, PartialEq, Eq)]
+struct AppliedState {
+    /// Sorted by `username` so equality compares two stable
+    /// representations of the same set without depending on DB row
+    /// order.
+    users: Vec<AppliedUser>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct AppliedUser {
+    username: String,
+    password: [u8; PASSWORD_LEN],
+    user_id: String,
+    user_name: String,
 }
 
 #[derive(Default)]
@@ -302,6 +343,10 @@ struct RunState {
     traffic_task: Option<JoinHandle<()>>,
     running: bool,
     active_users: u64,
+    /// Fingerprint of the auth set the live listener tasks are
+    /// currently serving. `sync_from_db` compares freshly-loaded DB
+    /// state against this and short-circuits when they match.
+    applied: Option<AppliedState>,
 }
 
 /// SOCKS5 + HTTP CONNECT proxy driver.
@@ -408,11 +453,43 @@ impl ProxyDriver {
         Ok(())
     }
 
-    /// Emit an apply tick; the debounced loop consumes it.
+    /// Emit an apply tick; the debounced loop consumes it. Returns
+    /// immediately — see [`Self::apply_all_blocking`] when the caller
+    /// needs the auth map to actually reflect the mutation (e.g. a
+    /// user-mutation API whose client is about to retry with the new
+    /// credentials).
     pub async fn apply_all(&self) -> Result<(), ProxyError> {
         let tx = { self.inner.apply_ch.read().await.tx.clone() };
-        tx.send(())
+        tx.send(ApplyTick { done: None })
             .map_err(|e| ProxyError::Task(format!("apply channel closed: {e}")))
+    }
+
+    /// Emit an apply tick and await its completion. Multiple
+    /// concurrent callers debounce-coalesce into a single sync; each
+    /// gets notified together once that sync finishes. The receiver
+    /// being dropped (driver stopped, apply loop exited) is treated
+    /// as success so a synchronous mutation API can still return —
+    /// the caller's effect has been persisted to the DB and the
+    /// reconciler will pick it up on its next tick.
+    pub async fn apply_all_blocking(&self) -> Result<(), ProxyError> {
+        let (done_tx, done_rx) = oneshot::channel();
+        {
+            let tx = self.inner.apply_ch.read().await.tx.clone();
+            tx.send(ApplyTick {
+                done: Some(done_tx),
+            })
+            .map_err(|e| ProxyError::Task(format!("apply channel closed: {e}")))?;
+        }
+        // `Err(_)` here means the apply loop dropped the sender
+        // without notifying us; treat as completion. Logged at debug
+        // because driver shutdown legitimately takes this path.
+        if done_rx.await.is_err() {
+            tracing::debug!(
+                target: "nsp::proxy",
+                "apply_all_blocking: completion channel dropped (driver stopping?)",
+            );
+        }
+        Ok(())
     }
 
     /// Register the reconciler wake handle.
@@ -460,11 +537,50 @@ impl ProxyDriver {
             );
         }
         let active = next.len() as u64;
+
+        // Diff-skip: if the auth set we just loaded is byte-for-byte
+        // identical to what the listener tasks are already serving,
+        // do nothing. The periodic reconciler tick (every 30 s) and
+        // the post-mutation reconciler nudge (from API handlers
+        // calling `notify_reconciler` after a synchronous
+        // `apply_all_blocking`) routinely re-enter this path with no
+        // actual state change — short-circuiting here avoids the
+        // brief write-lock contention an empty swap would impose on
+        // the listener tasks.
+        let mut desired_users: Vec<AppliedUser> = next
+            .iter()
+            .map(|(username, entry)| AppliedUser {
+                username: username.clone(),
+                password: entry.password,
+                user_id: entry.user_id.clone(),
+                user_name: entry.user_name.as_ref().to_owned(),
+            })
+            .collect();
+        desired_users.sort_by(|a, b| a.username.cmp(&b.username));
+        let desired = AppliedState {
+            users: desired_users,
+        };
+        {
+            let s = self.inner.state.read().await;
+            if s.applied.as_ref() == Some(&desired) && s.running {
+                tracing::debug!(
+                    target: "nsp::proxy",
+                    active_users = active,
+                    "proxy sync skipped: state unchanged"
+                );
+                return Ok(());
+            }
+        }
+
         {
             let mut auth = self.inner.auth.write().await;
             *auth = next;
         }
-        self.inner.state.write().await.active_users = active;
+        {
+            let mut s = self.inner.state.write().await;
+            s.active_users = active;
+            s.applied = Some(desired);
+        }
         self.inner
             .metrics
             .active_users
@@ -507,7 +623,9 @@ impl ProxyDriver {
         let enc = dk.seal(password.as_bytes())?;
         repo.enable_user(user_id, &username, &enc).await?;
 
-        self.apply_all().await?;
+        if self.is_running().await {
+            self.apply_all_blocking().await?;
+        }
         self.notify_reconciler().await;
 
         let listen = self.inner.listen.read().await.clone();
@@ -528,7 +646,9 @@ impl ProxyDriver {
     pub async fn disable_user(&self, user_id: &str) -> Result<bool, ProxyError> {
         let repo = ProxyRepo::new(&self.inner.db);
         let removed = repo.disable_user(user_id).await?;
-        self.apply_all().await?;
+        if self.is_running().await {
+            self.apply_all_blocking().await?;
+        }
         self.notify_reconciler().await;
         if removed {
             tracing::info!(target: "nsp::proxy", %user_id, "proxy disable_user");
@@ -554,7 +674,9 @@ impl ProxyDriver {
         if !updated {
             return Err(ProxyError::NotFound);
         }
-        self.apply_all().await?;
+        if self.is_running().await {
+            self.apply_all_blocking().await?;
+        }
         self.notify_reconciler().await;
 
         let listen = self.inner.listen.read().await.clone();
@@ -636,6 +758,10 @@ impl ProxyDriver {
             let mut s = self.inner.state.write().await;
             s.running = false;
             s.active_users = 0;
+            // Drop the applied fingerprint so a subsequent `start()`
+            // does a real sync regardless of whether the desired
+            // state happens to match what was last live.
+            s.applied = None;
             (
                 s.cancel.take(),
                 s.socks5_task.take(),
@@ -673,6 +799,10 @@ impl ProxyDriver {
             let mut s = self.inner.state.write().await;
             s.running = false;
             s.active_users = 0;
+            // Drop the applied fingerprint so a subsequent `start()`
+            // does a real sync regardless of whether the desired
+            // state happens to match what was last live.
+            s.applied = None;
             (
                 s.cancel.take(),
                 s.socks5_task.take(),
@@ -876,7 +1006,12 @@ impl ProxyDriver {
         let driver = self.clone();
         let debounce = self.inner.debounce;
         let handle = tokio::spawn(async move {
-            while let Some(()) = rx.recv().await {
+            while let Some(first) = rx.recv().await {
+                let mut waiters: Vec<oneshot::Sender<()>> = first.done.into_iter().collect();
+                // Debounce: absorb additional ticks until `deadline`,
+                // collecting their `done` senders so the single sync
+                // we run notifies every caller that contributed a
+                // tick.
                 let deadline = tokio::time::Instant::now() + debounce;
                 loop {
                     let now = tokio::time::Instant::now();
@@ -886,14 +1021,28 @@ impl ProxyDriver {
                     tokio::select! {
                         _ = tokio::time::sleep_until(deadline) => break,
                         r = rx.recv() => {
-                            if r.is_none() {
-                                return;
+                            match r {
+                                Some(tick) => {
+                                    if let Some(tx) = tick.done {
+                                        waiters.push(tx);
+                                    }
+                                }
+                                None => return,
                             }
                         }
                     }
                 }
                 if let Err(err) = driver.sync_from_db().await {
                     tracing::warn!(target: "nsp::proxy", error = %err, "proxy apply failed");
+                }
+                // Notify every caller that contributed to this sync.
+                // We notify even on sync failure: the underlying DB
+                // change has already been persisted; the next
+                // reconciler tick will retry the sync, and blocking
+                // the caller indefinitely would be worse than
+                // returning early with stale runtime state.
+                for tx in waiters.drain(..) {
+                    let _ = tx.send(());
                 }
             }
         });
@@ -1127,6 +1276,65 @@ mod tests {
         };
         assert!(!policy.blocks("127.0.0.1".parse().unwrap()));
         assert!(!policy.blocks("169.254.169.254".parse().unwrap()));
+    }
+
+    /// Mirrors the SS-driver test by the same name: proves the new
+    /// `ApplyTick` plumbing notifies every waiter that contributed a
+    /// tick to a coalesced sync, and that fire-and-forget ticks
+    /// (done=None) coexist without panicking.
+    #[tokio::test(start_paused = true)]
+    async fn blocking_ticks_are_notified_after_coalesced_sync() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<ApplyTick>();
+        let debounce = Duration::from_millis(500);
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_t = counter.clone();
+        let handle = tokio::spawn(async move {
+            while let Some(first) = rx.recv().await {
+                let mut waiters: Vec<oneshot::Sender<()>> = first.done.into_iter().collect();
+                let deadline = tokio::time::Instant::now() + debounce;
+                loop {
+                    let now = tokio::time::Instant::now();
+                    if now >= deadline {
+                        break;
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        r = rx.recv() => {
+                            match r {
+                                Some(t) => if let Some(d) = t.done { waiters.push(d); },
+                                None => return,
+                            }
+                        }
+                    }
+                }
+                counter_t.fetch_add(1, Ordering::Relaxed);
+                for w in waiters.drain(..) {
+                    let _ = w.send(());
+                }
+            }
+        });
+
+        // Mix of blocking and fire-and-forget ticks within one
+        // debounce window. All blocking ones should observe the
+        // single coalesced sync.
+        let (d1_tx, d1_rx) = oneshot::channel();
+        let (d2_tx, d2_rx) = oneshot::channel();
+        tx.send(ApplyTick { done: Some(d1_tx) }).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        tx.send(ApplyTick { done: None }).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        tx.send(ApplyTick { done: Some(d2_tx) }).unwrap();
+
+        // Advance past the debounce window so the swap stub runs.
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(counter.load(Ordering::Relaxed), 1, "coalesced sync");
+        assert!(d1_rx.await.is_ok(), "first blocking waiter notified");
+        assert!(d2_rx.await.is_ok(), "second blocking waiter notified");
+
+        drop(tx);
+        let _ = handle.await;
     }
 
     #[test]
