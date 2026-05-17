@@ -2592,6 +2592,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tracing",
+ "tun",
  "uuid",
  "x25519-dalek",
  "zerocopy",

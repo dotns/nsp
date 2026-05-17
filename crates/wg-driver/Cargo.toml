@@ -46,3 +46,7 @@ zeroize = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+# Same major version that gotatun pulls in transitively. We only
+# reference the public `Error` enum to construct synthetic EBUSY
+# chains in unit tests; the default feature set is sufficient.
+tun = "0.8"

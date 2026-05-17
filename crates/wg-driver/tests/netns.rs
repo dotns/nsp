@@ -87,3 +87,32 @@ async fn spawn_real_and_add_peer() {
     driver.remove_peer(&view.id).await.expect("remove");
     assert!(driver.list_peers().await.expect("list").is_empty());
 }
+
+/// NSP-001 regression: stopping and immediately restarting the
+/// userspace driver must succeed even though gotatun's TUN-fd close
+/// is asynchronous. Before the fix the second `spawn_real` failed
+/// with EBUSY because the kernel still held the TUN slot from the
+/// previous device. Three back-to-back cycles guards against
+/// reintroductions that only show up after the first restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn rapid_stop_start_cycle_releases_tun() {
+    if !has_cap_net_admin() {
+        eprintln!("skipping netns test: missing CAP_NET_ADMIN");
+        return;
+    }
+
+    let (driver, _guard) = build_driver(51831, "10.77.78.0/24").await;
+    for i in 0..3 {
+        driver
+            .spawn_real()
+            .await
+            .unwrap_or_else(|e| panic!("spawn_real iteration {i}: {e}"));
+        assert!(driver.is_running().await, "iteration {i}: not running");
+        driver
+            .stop()
+            .await
+            .unwrap_or_else(|e| panic!("stop iteration {i}: {e}"));
+        assert!(!driver.is_running().await, "iteration {i}: still running");
+    }
+}

@@ -15,8 +15,8 @@
 //!   wrapper that drives this.
 
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Weak};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use gotatun::device::Device;
@@ -56,6 +56,21 @@ const EVICTION_INTERVAL: Duration = Duration::from_secs(60);
 /// older has no live session and would re-handshake before data
 /// flows again, so dropping it is safe.
 const EVICTION_IDLE: Duration = Duration::from_secs(180);
+
+/// Upper bound on how long `create_tun` may spin while the kernel
+/// releases a TUN slot from a previous `down()`. gotatun's
+/// `Device: Drop` spawns its connection-teardown task on the tokio
+/// handle and returns immediately, so the actual `close(2)` of the
+/// underlying tun fd is reaped asynchronously. A rapid stop→start
+/// (the WG lifecycle endpoint contract) races that teardown and the
+/// kernel returns EBUSY until the fd is gone. Three seconds is well
+/// above the observed teardown latency on Linux and still fits inside
+/// the API-side `wg.running` poll budget.
+const TUN_OPEN_RETRY_TOTAL: Duration = Duration::from_secs(3);
+
+/// Poll step between `create_tun` retries — short enough that even
+/// a sub-50ms teardown is observed promptly without burning CPU.
+const TUN_OPEN_RETRY_STEP: Duration = Duration::from_millis(25);
 
 struct EvictionTask {
     cancel: CancellationToken,
@@ -269,10 +284,10 @@ async fn bring_up_eager(
         return Ok(());
     }
     let static_secret = StaticSecret::from(params.server_private_key);
+    let tun = open_tun_retry(&params.interface).await?;
     let mut builder = gotatun::device::build()
         .with_default_udp()
-        .create_tun(&params.interface)
-        .map_err(|e| WgError::Gotatun(format!("create tun `{}`: {e}", params.interface)))?
+        .with_ip(tun)
         .with_private_key(static_secret)
         .with_listen_port(params.listen_port);
 
@@ -301,10 +316,10 @@ async fn bring_up_lazy(state: &LazyState, params: BackendBringUp) -> Result<()> 
     // peers are present, so we delay the connection start until
     // `set_private_key` below trips Reconfigure::Yes.
     let factory = LazyPeerUdpFactory::new(UdpSocketFactory, Arc::clone(&ctx));
+    let tun = open_tun_retry(&params.interface).await?;
     let device = gotatun::device::build()
         .with_udp(factory)
-        .create_tun(&params.interface)
-        .map_err(|e| WgError::Gotatun(format!("create tun `{}`: {e}", params.interface)))?
+        .with_ip(tun)
         .with_listen_port(params.listen_port)
         .build()
         .await
@@ -314,8 +329,21 @@ async fn bring_up_lazy(state: &LazyState, params: BackendBringUp) -> Result<()> 
     // Install the device-backed installer on the context BEFORE the
     // connection comes up, so the very first inbound packet that
     // races a `set_private_key` already has a working installer.
+    //
+    // NSP-001: the installer holds a `Weak<Device>` rather than a
+    // strong `Arc<Device>` to break the strong reference cycle that
+    // otherwise pins the device alive forever:
+    //
+    //   Device --owns--> DeviceState
+    //     --owns--> LazyPeerUdpFactory / LazyPeerUdpRecv
+    //       --Arc<LazyContext>--> installer
+    //         --Arc<Device>-->  (back here)
+    //
+    // With a strong installer ref the strong count never reached zero
+    // on `down()`, gotatun's `Device::Drop` never fired, and the next
+    // `up()` got EBUSY on the still-open TUN slot.
     let installer: Arc<dyn AddPeerCallback> = Arc::new(DeviceInstaller {
-        device: Arc::clone(&device),
+        device: Arc::downgrade(&device),
     });
     ctx.install_add_peer(installer)?;
 
@@ -402,19 +430,93 @@ fn snapshot_peers(peers: Vec<gotatun::device::configure::PeerStats>) -> Vec<Back
 
 /// Type-erased shim that hands a freshly-resolved peer to the live
 /// gotatun device.
+///
+/// Holds a [`Weak<Device>`] to break the reference cycle with
+/// [`LazyContext`]; see `bring_up_lazy` for the full rationale. The
+/// upgrade-and-call pattern in `add` means the installer becomes a
+/// no-op once the device has been torn down, which is exactly the
+/// desired behaviour: any handshake init that races a stop should
+/// silently drop on the wire rather than resurrect the device.
 struct DeviceInstaller {
-    device: Arc<Device<LazyTransports>>,
+    device: Weak<Device<LazyTransports>>,
 }
 
 #[async_trait]
 impl AddPeerCallback for DeviceInstaller {
     async fn add(&self, peer: BackendPeer) -> Result<()> {
+        let Some(device) = self.device.upgrade() else {
+            return Err(WgError::NotStarted);
+        };
         let gtp = peer_to_gotatun(&peer)?;
-        self.device
+        device
             .add_or_update_peer(gtp)
             .await
             .map_err(|e| WgError::Gotatun(format!("lazy add_peer: {e}")))
     }
+}
+
+/// Open a TUN device by name, retrying for [`TUN_OPEN_RETRY_TOTAL`] on
+/// kernel `EBUSY`. The previous `down()` may still be reaping the
+/// gotatun connection-teardown task (see [`super::userspace`] module
+/// docs); during that window the kernel keeps the named TUN slot
+/// busy. Any non-EBUSY error returns immediately.
+async fn open_tun_retry(
+    interface: &str,
+) -> Result<gotatun::tun::tun_async_device::TunDevice> {
+    let deadline = Instant::now() + TUN_OPEN_RETRY_TOTAL;
+    let mut attempts = 0_u32;
+    loop {
+        match gotatun::tun::tun_async_device::TunDevice::from_name(interface) {
+            Ok(tun) => {
+                if attempts > 0 {
+                    tracing::info!(
+                        target: "nsp::wg",
+                        iface = interface,
+                        attempts,
+                        "tun slot freed; opened after retry",
+                    );
+                }
+                return Ok(tun);
+            }
+            Err(err) => {
+                attempts += 1;
+                if Instant::now() < deadline && is_tun_busy(&err) {
+                    tracing::debug!(
+                        target: "nsp::wg",
+                        iface = interface,
+                        attempts,
+                        %err,
+                        "tun slot busy; retrying",
+                    );
+                    tokio::time::sleep(TUN_OPEN_RETRY_STEP).await;
+                    continue;
+                }
+                return Err(WgError::Gotatun(format!(
+                    "create tun `{interface}`: TUN device error: {err}"
+                )));
+            }
+        }
+    }
+}
+
+/// Whether the supplied tun-open error indicates the kernel is still
+/// holding the TUN slot from a recent close. Walks the `Error::source`
+/// chain looking for an [`std::io::Error`] with `raw_os_error() == EBUSY`
+/// (16 on Linux); falls back to a stringified `"resource busy"` match
+/// if the chain is interrupted by a non-downcastable wrapper.
+fn is_tun_busy(err: &gotatun::tun::tun_async_device::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if let Some(io) = e.downcast_ref::<std::io::Error>() {
+            // EBUSY on Linux. Hard-coded to keep this crate free of a
+            // libc direct dependency.
+            if io.raw_os_error() == Some(16) {
+                return true;
+            }
+        }
+        cur = e.source();
+    }
+    err.to_string().to_lowercase().contains("resource busy")
 }
 
 /// Read `/proc/self/status` and return whether `CAP_NET_ADMIN` (bit 12) is
@@ -431,4 +533,52 @@ fn has_cap_net_admin() -> Option<bool> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// EBUSY io::Error wrapped through the tun-crate `Io` variant and
+    /// the gotatun-tun `OpenTun` wrapper must be classified as busy.
+    /// This is the exact chain create_tun produces on a fast restart.
+    #[test]
+    fn ebusy_chain_is_recognised_as_busy() {
+        let io_err = std::io::Error::from_raw_os_error(16);
+        let tun_err = tun::Error::Io(io_err);
+        let err = gotatun::tun::tun_async_device::Error::OpenTun(tun_err);
+        assert!(is_tun_busy(&err), "EBUSY chain should be classified busy");
+    }
+
+    /// Permission-denied io::Error is *not* EBUSY — the retry loop
+    /// must surface it immediately. EACCES = 13 on Linux.
+    #[test]
+    fn eacces_chain_is_not_busy() {
+        let io_err = std::io::Error::from_raw_os_error(13);
+        let tun_err = tun::Error::Io(io_err);
+        let err = gotatun::tun::tun_async_device::Error::OpenTun(tun_err);
+        assert!(
+            !is_tun_busy(&err),
+            "EACCES must not trigger the busy-retry path",
+        );
+    }
+
+    /// Non-io tun error (string-wrapped) without an EBUSY source must
+    /// not be retried.
+    #[test]
+    fn non_io_error_is_not_busy() {
+        let tun_err = tun::Error::String("misc kernel weirdness".into());
+        let err = gotatun::tun::tun_async_device::Error::OpenTun(tun_err);
+        assert!(!is_tun_busy(&err));
+    }
+
+    /// Stringified-but-source-chain-broken errors still get recognised
+    /// via the fallback substring match — defends against future
+    /// wrapper layers that strip downcast access.
+    #[test]
+    fn stringified_busy_falls_back_to_substring_match() {
+        let tun_err = tun::Error::String("Resource busy (os error 16)".into());
+        let err = gotatun::tun::tun_async_device::Error::OpenTun(tun_err);
+        assert!(is_tun_busy(&err));
+    }
 }
