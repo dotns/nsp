@@ -79,4 +79,44 @@ describe("phase 10 — auth rotation", () => {
     });
     client.setToken(body.token);
   });
+
+  test("rotate invalidates ALL pre-rotation sessions", async () => {
+    // Issue two distinct JWTs from two independent logins, then
+    // rotate the password and confirm both are 401. The auth
+    // middleware compares the embedded `tgen` claim against the
+    // current settings row, so any token issued before the bump must
+    // be rejected — including ones the rotating client doesn't know
+    // about.
+    const sessionA = new Client(env.base);
+    await sessionA.login(env.adminPassword);
+    const sessionB = new Client(env.base);
+    await sessionB.login(env.adminPassword);
+    expect(sessionA.getToken()).toBeTruthy();
+    expect(sessionB.getToken()).toBeTruthy();
+    // Cheap pre-check: both tokens work right now.
+    expect((await sessionA.status("GET", "/api/me")).status).toBe(200);
+    expect((await sessionB.status("GET", "/api/me")).status).toBe(200);
+
+    const rotatePassword = `multi-${uniqueSuffix()}`;
+    try {
+      await client.ok<Settings>("PATCH", "/api/settings", {
+        new_password: rotatePassword,
+      });
+
+      expect((await sessionA.status("GET", "/api/me")).status).toBe(401);
+      expect((await sessionB.status("GET", "/api/me")).status).toBe(401);
+    } finally {
+      // Restore: log in with the rotated password and put it back.
+      const restoreClient = new Client(env.base);
+      await restoreClient.login(rotatePassword);
+      await restoreClient.ok<Settings>("PATCH", "/api/settings", {
+        new_password: env.adminPassword,
+      });
+      // The shared `client` token is now stale (rotate bumped tgen
+      // twice); replace it so the suite can keep using it.
+      const fresh = new Client(env.base);
+      await fresh.login(env.adminPassword);
+      client.setToken(fresh.getToken());
+    }
+  });
 });

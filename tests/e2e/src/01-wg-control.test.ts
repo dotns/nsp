@@ -4,14 +4,21 @@
 // `total_peers` value is read but not pinned to 0 — by the time this
 // phase runs the test fixture may already have other peers in flight
 // (parallel re-runs, phases left behind), so the assertion is
-// limited to what's structurally invariant: kernel backend, correct
-// interface/subnet/port, server pubkey populated.
+// limited to what's structurally invariant: backend label matches
+// the runner-injected mode, correct interface/subnet/port, server
+// pubkey populated.
 
 import { beforeAll, describe, expect, test } from "bun:test";
 
 import type { Client } from "./lib/client.ts";
 import { bootstrapClient } from "./lib/setup.ts";
 import type { WgStatus } from "./lib/types.ts";
+
+// Which backend the runner brought nsp up with. The wg-userspace
+// overlay sets `E2E_WG_BACKEND=userspace`; every other mode leaves
+// the variable unset and defaults to kernel.
+const EXPECTED_BACKEND =
+  process.env["E2E_WG_BACKEND"] === "userspace" ? "userspace" : "kernel";
 
 let client: Client;
 
@@ -20,10 +27,10 @@ beforeAll(async () => {
 });
 
 describe("phase 1 — WireGuard control plane", () => {
-  test("kernel backend running with seeded subnet", async () => {
+  test(`${EXPECTED_BACKEND} backend running with seeded subnet`, async () => {
     const wg = await client.ok<WgStatus>("GET", "/api/protocol/wg/status");
     expect(wg.running).toBe(true);
-    expect(wg.backend).toBe("kernel");
+    expect(wg.backend).toBe(EXPECTED_BACKEND);
     expect(wg.available).toBe(true);
     expect(wg.interface).toBe("wg0");
     expect(wg.subnet).toBe("10.99.99.0/24");

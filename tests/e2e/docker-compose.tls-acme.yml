@@ -1,0 +1,104 @@
+# Overlay: ACME-driven TLS, with a Pebble sidecar as the staging-
+# like CA.
+#
+# Layered onto the base compose with `-f docker-compose.yml -f
+# docker-compose.tls-acme.yml`. Sets `NSP_ACME=true` so the
+# `tls/acme::start` branch runs in `crates/nsp/src/tls/mod.rs`
+# and an `Acceptor::Acme` is installed on the listener.
+#
+# Pebble (https://github.com/letsencrypt/pebble) is a tiny ACME
+# CA designed for testing. Its `:14000/dir` endpoint speaks the
+# ACME wire protocol. It is wired onto the e2e bridge so the
+# tester can reach it for sanity probes.
+#
+# Architectural gap (documented in DEFERRED.md):
+#   The version of `rustls-acme` (0.14.1) used by nsp pins its
+#   directory URL via `directory_lets_encrypt(production)` —
+#   there is no env knob to redirect ACME at a custom URL.
+#   Pebble therefore cannot be used as the ACME directory for the
+#   nsp client without an nsp source change. This overlay still
+#   sets up Pebble + ACME mode end-to-end because:
+#     1. It proves nsp boots cleanly with `NSP_ACME=true` and
+#        installs the ACME acceptor (verified via log line).
+#     2. It proves Pebble itself is reachable on the bridge, so a
+#        future nsp change (directory URL override) flips on
+#        full issuance assertions without a compose rewrite.
+#     3. It pins the env var surface area (NSP_ACME_DOMAINS,
+#        NSP_ACME_EMAIL, NSP_ACME_CACHE, NSP_ACME_PRODUCTION) so a
+#        regression in CLI parsing surfaces here rather than in
+#        a follow-up PR.
+#   The TLS-ALPN-01 issuance + cert-rotation assertions remain
+#   parked in DEFERRED.md ("ACME issuance via Pebble" + "ACME
+#   rotation does not drop existing connections") until the
+#   directory URL becomes configurable.
+#
+# Healthcheck:
+#   Disabled. Without a successful ACME issuance the listener
+#   handshakes never complete, so no readiness probe can succeed.
+#   The tester relies on `service_started` plus its own polling.
+
+services:
+  pebble:
+    # `ghcr.io/letsencrypt/pebble:latest` is the only published tag
+    # at upstream's container registry — the Docker Hub mirror
+    # referenced in older docs is gone. The image is a distroless
+    # scratch build (~10MB, entrypoint `/app`, no shell) that picks
+    # up its config from the baked-in `test/config/pebble-config.json`.
+    image: ghcr.io/letsencrypt/pebble:latest
+    container_name: nsp-e2e-pebble
+    hostname: pebble
+    labels:
+      nsp.e2e: "true"
+    networks:
+      e2e:
+        aliases: [pebble]
+    environment:
+      # `PEBBLE_VA_ALWAYS_VALID=1` is intentionally NOT set so the
+      # VA path mirrors a real ACME flow as closely as possible.
+      # `PEBBLE_VA_NOSLEEP=1` removes the artificial jitter the
+      # demo image injects on each validation attempt, which would
+      # otherwise add 5–15s to every issuance attempt.
+      PEBBLE_VA_NOSLEEP: "1"
+    expose:
+      - "14000"
+      - "15000"
+    # No explicit healthcheck: the distroless image has no shell
+    # and no `wget`/`curl`, so a CMD-SHELL probe cannot run. We
+    # depend on `service_started` instead and let the tester poll
+    # `/dir` itself with a `waitUntil`.
+
+  nsp:
+    environment:
+      NSP_TLS: "true"
+      NSP_ACME: "true"
+      NSP_ACME_PRODUCTION: "false"
+      NSP_ACME_EMAIL: "e2e@nsp.local"
+      # `nsp` and `nsp.e2e.local` cover both the in-bridge alias
+      # and the production-mode domain — same SAN list as the
+      # static cert overlay.
+      NSP_ACME_DOMAINS: "nsp,nsp.e2e.local"
+      NSP_ACME_CACHE: /work/data/acme
+      NSP_DOMAIN: nsp.e2e.local
+    depends_on:
+      pebble:
+        condition: service_started
+    healthcheck:
+      disable: true
+
+  tester:
+    environment:
+      E2E_TLS_MODE: acme-staging
+      # Tester knows it cannot talk to the admin API directly under
+      # this mode; phase 19 short-circuits to log-based assertions.
+      NSP_BASE: https://nsp:8443
+      PEBBLE_BASE: https://pebble:14000
+      PEBBLE_MGMT_BASE: https://pebble:15000
+    depends_on:
+      nsp:
+        condition: service_started
+      pebble:
+        condition: service_started
+    command:
+      - sh
+      - -c
+      - bun test --timeout 90000 --reporter=junit --reporter-outfile=/results/junit.xml src/19-tls.test.ts

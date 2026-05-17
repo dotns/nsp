@@ -1,0 +1,73 @@
+# Overlay: API disabled lockdown.
+#
+# Layered onto the base compose with `-f docker-compose.yml -f
+# docker-compose.disabled.yml`. Sets `NSP_API=disabled` so the nsp
+# process never binds an admin listener (see
+# `crates/nsp/src/main.rs` — `bind_listener = api.binds_listener()`
+# branches around the router entirely). Background tasks
+# (reconciler, backup loop, control poller) still run.
+#
+# Because the listener is absent, the base healthcheck would fail
+# forever and the tester would never start. We disable the
+# healthcheck and relax the tester's dependency to
+# `service_started`. The mock control server is wired in so this
+# phase can prove the outbound control poller keeps ticking even
+# when the inbound admin surface is gone.
+
+services:
+  nsp:
+    environment:
+      NSP_API: disabled
+      # Outbound poller stays on so phase 20 can verify it.
+      NSP_CONTROL: "true"
+      NSP_CONTROL_URL: http://mock-control:9090
+      NSP_CONTROL_NODE_ID: node-e2e
+      NSP_CONTROL_TOKEN: ${MOCK_CONTROL_TOKEN:-e2e-control-secret}
+      NSP_CONTROL_INTERVAL_SECS: "2"
+      NSP_CONTROL_STATUS_INTERVAL_SECS: "2"
+      NSP_CONTROL_CONFLICT_POLICY: keep
+    healthcheck:
+      disable: true
+    depends_on:
+      mock-control:
+        condition: service_healthy
+
+  mock-control:
+    build:
+      context: ./mock-control
+      dockerfile: Dockerfile
+    image: nsp-e2e-mock-control:latest
+    container_name: nsp-e2e-mock-control
+    hostname: mock-control
+    labels:
+      nsp.e2e: "true"
+    networks:
+      e2e:
+        aliases: [mock-control]
+    environment:
+      MOCK_CONTROL_TOKEN: ${MOCK_CONTROL_TOKEN:-e2e-control-secret}
+      PORT: "9090"
+    expose:
+      - "9090"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/__test__/health"]
+      interval: 1s
+      timeout: 2s
+      retries: 15
+      start_period: 1s
+
+  tester:
+    environment:
+      E2E_API_MODE: disabled
+      MOCK_CONTROL_BASE: http://mock-control:9090
+      MOCK_CONTROL_NODE_ID: node-e2e
+      MOCK_CONTROL_TOKEN: ${MOCK_CONTROL_TOKEN:-e2e-control-secret}
+    depends_on:
+      nsp:
+        condition: service_started
+      mock-control:
+        condition: service_healthy
+    command:
+      - sh
+      - -c
+      - bun test --timeout 60000 --reporter=junit --reporter-outfile=/results/junit.xml src/20-api-lockdown.test.ts

@@ -142,6 +142,21 @@ describe("phase 13 — SOCKS5 + HTTP CONNECT proxy", () => {
     expect(r.stdout).toContain('"ok":true');
   });
 
+  test("GET /metrics — proxy byte counters are present (NSP-002 proxy fix)", async () => {
+    // Asserted here (not phase 9) because Prometheus counters are not
+    // emitted until the first observation. The SOCKS5 + HTTP CONNECT
+    // data-plane tests above have driven bytes through the proxy under
+    // a known user, so `nsp_proxy_{rx,tx}_bytes_total{user,kind}` must
+    // appear in /metrics now.
+    const resp = await fetch(`${env.base}/metrics`, {
+      headers: { Authorization: `Bearer ${env.metricsToken}` },
+    });
+    expect(resp.status).toBe(200);
+    const text = await resp.text();
+    expect(text).toMatch(/^nsp_proxy_rx_bytes_total/m);
+    expect(text).toMatch(/^nsp_proxy_tx_bytes_total/m);
+  });
+
   test("data plane — SOCKS5 rejects a bad password", async () => {
     const r = await sh(
       [

@@ -1,0 +1,54 @@
+# Overlay: WireGuard userspace backend (gotatun + TUN).
+#
+# Layered onto the base compose with `-f docker-compose.yml -f
+# docker-compose.gotatun.yml`. Forces nsp onto the userspace
+# WireGuard data plane so phase 21 can prove the gotatun-backed
+# path carries real packets end-to-end.
+#
+# Container privileges:
+#   - `device_cgroup_rules: c 10:200 rwm` lets the container open
+#     (and create, if missing) the TUN character device. The
+#     entrypoint wrapper below `mknod`s /dev/net/tun on cold start
+#     so the overlay also works on hosts that haven't populated the
+#     node themselves (the `tun` module being loaded host-side is
+#     still required — there's no portable way to load a module
+#     from inside a userspace container).
+#   - The base compose already grants `cap_add: NET_ADMIN`, which
+#     is what gotatun needs to bring the TUN interface up. CAP_MKNOD
+#     is granted by Docker's default capability set, so no extra
+#     `cap_add:` entry is needed for the device-node creation.
+#   - `E2E_WG_BACKEND=userspace` is surfaced to the tester so phase
+#     files can branch assertions (phase 01 expects
+#     backend=userspace, phase 08 self-skips, phase 21 activates).
+#
+# Auto-probe gap: NSP_WG_BACKEND is set explicitly to `userspace`
+# rather than `auto` because hiding /sys/module/wireguard inside an
+# unprivileged container (which would let the auto-probe fall
+# through to userspace) requires either `--privileged` or a tmpfs
+# mount that depends on host configuration. The auto-probe branch
+# is covered by Rust unit tests (`backend::tests`); the E2E suite
+# documents the gap in DEFERRED.md.
+
+services:
+  nsp:
+    environment:
+      NSP_WG_BACKEND: userspace
+    # Allow the container to access major 10 minor 200 (the TUN
+    # device). Combined with the entrypoint wrapper below, this is
+    # enough for gotatun to open /dev/net/tun without --privileged.
+    device_cgroup_rules:
+      - "c 10:200 rwm"
+    # Wrap the upstream `tini -- nsp serve` entrypoint with a tiny
+    # shim that ensures /dev/net/tun exists before nsp boots. The
+    # node may be absent on hosts that haven't seeded it manually
+    # (Docker only auto-creates it under `--privileged`). Falling
+    # through to `exec` keeps tini as PID 1 so signal handling and
+    # zombie reaping match the production image.
+    entrypoint:
+      - "/bin/sh"
+      - "-c"
+      - "mkdir -p /dev/net && { [ -c /dev/net/tun ] || mknod /dev/net/tun c 10 200; } && exec /sbin/tini -- /usr/local/bin/nsp serve"
+
+  tester:
+    environment:
+      E2E_WG_BACKEND: userspace

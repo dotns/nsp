@@ -1,0 +1,25 @@
+# Overlay: API readonly lockdown.
+#
+# Layered onto the base compose with `-f docker-compose.yml -f
+# docker-compose.readonly.yml`. Sets `NSP_API=readonly` so the
+# admin surface accepts GET / HEAD / OPTIONS but rejects every
+# mutating method with 403 (see `crates/api/src/lib.rs`
+# `enforce_api_mode`).
+#
+# In this mode only `tests/e2e/src/20-api-lockdown.test.ts` runs.
+# Every other phase boots through `bootstrapClient()`, whose
+# `POST /api/auth/login` is itself blocked under readonly — so the
+# tester command is narrowed to the lockdown phase via `command:`.
+
+services:
+  nsp:
+    environment:
+      NSP_API: readonly
+
+  tester:
+    environment:
+      E2E_API_MODE: readonly
+    command:
+      - sh
+      - -c
+      - bun test --timeout 60000 --reporter=junit --reporter-outfile=/results/junit.xml src/20-api-lockdown.test.ts

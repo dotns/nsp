@@ -46,7 +46,11 @@ services:
       # Metrics — bearer-token auth so we can scrape from the tester.
       NSP_METRICS: "true"
       NSP_METRICS_TOKEN: ${NSP_METRICS_TOKEN:-e2e-metrics-secret}
-      NSP_BACKUP: "false"
+      # Backup task runs at every NSP_BACKUP_INTERVAL_SECS (clamped to a 60s
+      # floor by `crates/nsp/src/backup.rs`). Enabling it for the e2e suite
+      # is what phase 18 exercises (snapshot, retention prune, restore).
+      NSP_BACKUP: "true"
+      NSP_BACKUP_INTERVAL_SECS: "60"
       NSP_ALLOW_INSECURE_NO_MASTER_KEY: "false"
       NSP_DB: /work/data/proxy.db
       NSP_WORK_DIR: /work
@@ -97,6 +101,10 @@ services:
     # invocation.
     volumes:
       - ./results:/results
+      # Phases 15/17/18 drive `docker compose restart`, `docker exec`, and
+      # `docker cp` against the nsp container from inside the tester. The
+      # docker CLI in this image talks to the host daemon over this socket.
+      - /var/run/docker.sock:/var/run/docker.sock
     depends_on:
       nsp:
         condition: service_healthy

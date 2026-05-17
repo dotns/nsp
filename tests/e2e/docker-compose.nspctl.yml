@@ -1,0 +1,54 @@
+# Overlay: replaces the TS mock-control with a real nspctl container.
+#
+# Used by the `control-real` mode in PLAN-002 / PLAN-003 runner. The
+# TS mock at `mock-control/` stays in tree as a cheap unit-style
+# oracle but the regression suite points at nspctl once P2 lands.
+#
+# Layered:
+#
+#   docker compose \
+#     -f tests/e2e/docker-compose.yml \
+#     -f tests/e2e/docker-compose.nspctl.yml \
+#     up -d
+#
+# Bootstrap inside the tester:
+#   1. POST /api/admin/auth/login -> JWT
+#   2. POST /api/admin/nodes      -> { id: "node-e2e", token: "<plain>" }
+#   3. Persist token into nsp env via runner so NSP_CONTROL_TOKEN matches.
+
+services:
+  nspctl:
+    build:
+      context: ../..
+      dockerfile: Dockerfile.ctl
+    image: nspctl:e2e
+    container_name: nspctl-e2e
+    hostname: nspctl
+    labels:
+      nsp.e2e: "true"
+    networks:
+      e2e:
+        aliases: [nspctl]
+    init: true
+    environment:
+      NSPCTL_LISTEN: 0.0.0.0:8443
+      NSPCTL_DOMAIN: nspctl.e2e.local
+      NSPCTL_DB: /data/control.db
+      NSPCTL_TLS: "false"
+      NSPCTL_MASTER_KEY: ${NSPCTL_MASTER_KEY:?set NSPCTL_MASTER_KEY}
+      NSPCTL_ADMIN_PASSWORD: ${NSPCTL_ADMIN_PASSWORD:-changeme}
+      RUST_LOG: ${RUST_LOG:-info}
+
+  # When this overlay is active, nsp polls nspctl directly (no mock).
+  nsp:
+    environment:
+      NSP_CONTROL: "true"
+      NSP_CONTROL_URL: http://nspctl:8443
+      NSP_CONTROL_NODE_ID: node-e2e
+      # Token wiring happens at runner.ts level — bootstrap creates a
+      # node on nspctl and re-launches nsp with the returned bearer.
+      NSP_CONTROL_INTERVAL_SECS: ${NSP_CONTROL_INTERVAL_SECS:-2}
+      NSP_CONTROL_STATUS_INTERVAL_SECS: ${NSP_CONTROL_STATUS_INTERVAL_SECS:-2}
+      NSP_CONTROL_CONFLICT_POLICY: ${NSP_CONTROL_CONFLICT_POLICY:-keep}
+    depends_on:
+      - nspctl

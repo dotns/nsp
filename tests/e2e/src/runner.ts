@@ -24,6 +24,12 @@ const E2E_DIR = resolve(HERE, "..");
 const REPO_ROOT = resolve(E2E_DIR, "../..");
 const COMPOSE_FILE = join(E2E_DIR, "docker-compose.yml");
 const COMPOSE_CONTROL_OVERLAY = join(E2E_DIR, "docker-compose.control.yml");
+const COMPOSE_READONLY_OVERLAY = join(E2E_DIR, "docker-compose.readonly.yml");
+const COMPOSE_DISABLED_OVERLAY = join(E2E_DIR, "docker-compose.disabled.yml");
+const COMPOSE_GOTATUN_OVERLAY = join(E2E_DIR, "docker-compose.gotatun.yml");
+const COMPOSE_TLS_STATIC_OVERLAY = join(E2E_DIR, "docker-compose.tls-static.yml");
+const COMPOSE_TLS_SELFSIGN_OVERLAY = join(E2E_DIR, "docker-compose.tls-selfsign.yml");
+const COMPOSE_TLS_ACME_OVERLAY = join(E2E_DIR, "docker-compose.tls-acme.yml");
 const RESULTS_DIR = join(E2E_DIR, "results");
 const PROJECT = "nsp-e2e";
 
@@ -76,19 +82,104 @@ const MODES: Record<string, E2eMode> = {
       E2E_CONTROL_MODE: "control-prune",
     },
   },
+  // Admin surface in `readonly` lockdown: GET/HEAD/OPTIONS pass
+  // through, every mutating method returns 403. The tester command
+  // is narrowed to `20-api-lockdown.test.ts` because every other
+  // phase needs `POST /api/auth/login`, which is itself blocked
+  // under readonly.
+  "api-readonly": {
+    tag: "api-readonly",
+    composeFiles: [COMPOSE_FILE, COMPOSE_READONLY_OVERLAY],
+    env: {
+      E2E_API_MODE: "readonly",
+    },
+  },
+  // Admin surface `disabled`: no listener bound at all. The mock
+  // control center is wired in so phase 20 can prove the outbound
+  // poller and the backup loop still tick while the inbound admin
+  // port is absent.
+  "api-disabled": {
+    tag: "api-disabled",
+    composeFiles: [COMPOSE_FILE, COMPOSE_DISABLED_OVERLAY],
+    env: {
+      E2E_API_MODE: "disabled",
+    },
+  },
+  // Userspace WG backend (gotatun + TUN). Forces nsp off the
+  // kernel module so phase 21 can prove the userspace data plane
+  // carries real packets, and so phase 7 (start-after-stop)
+  // exercises the NSP-001 regression site.
+  "wg-userspace": {
+    tag: "wg-userspace",
+    composeFiles: [COMPOSE_FILE, COMPOSE_GOTATUN_OVERLAY],
+    env: {
+      E2E_WG_BACKEND: "userspace",
+    },
+  },
+  // Static TLS: a tester-generated cert + key dropped onto a
+  // shared named volume by a one-shot `tls-init` service. Phase
+  // 19 verifies the HTTPS handshake against the matching CA.
+  "tls-static": {
+    tag: "tls-static",
+    composeFiles: [COMPOSE_FILE, COMPOSE_TLS_STATIC_OVERLAY],
+    env: {
+      E2E_TLS_MODE: "static",
+    },
+  },
+  // Self-signed TLS fallback: NSP_TLS=true with no cert paths and
+  // no ACME triggers the built-in `rcgen` self-signed branch.
+  // Phase 19 verifies the cert has subject == issuer.
+  "tls-selfsign": {
+    tag: "tls-selfsign",
+    composeFiles: [COMPOSE_FILE, COMPOSE_TLS_SELFSIGN_OVERLAY],
+    env: {
+      E2E_TLS_MODE: "selfsign",
+    },
+  },
+  // ACME staging-like flow against a Pebble sidecar. The current
+  // rustls-acme pin hardcodes the directory URL to Let's Encrypt,
+  // so true Pebble-driven issuance is parked in DEFERRED.md. Phase
+  // 19 still verifies the ACME acceptor is selected and Pebble is
+  // reachable so a future nsp change flips on issuance assertions
+  // without a compose rewrite.
+  "tls-acme-staging": {
+    tag: "tls-acme-staging",
+    composeFiles: [COMPOSE_FILE, COMPOSE_TLS_ACME_OVERLAY],
+    env: {
+      E2E_TLS_MODE: "acme-staging",
+    },
+  },
 };
 
 /** Resolve the requested mode string into one or more E2eMode entries. */
 function resolveModes(arg: string): E2eMode[] {
   if (arg === "all") {
-    return ["default", "control-keep", "control-prune"].map((k) => MODES[k]!);
+    return [
+      "default",
+      "control-keep",
+      "control-prune",
+      "api-readonly",
+      "api-disabled",
+      "wg-userspace",
+      "tls-static",
+      "tls-selfsign",
+      "tls-acme-staging",
+    ].map((k) => MODES[k]!);
   }
   if (arg === "control") {
     return ["control-keep", "control-prune"].map((k) => MODES[k]!);
   }
+  if (arg === "lockdown") {
+    return ["api-readonly", "api-disabled"].map((k) => MODES[k]!);
+  }
+  if (arg === "tls") {
+    return ["tls-static", "tls-selfsign", "tls-acme-staging"].map(
+      (k) => MODES[k]!,
+    );
+  }
   const m = MODES[arg];
   if (!m) {
-    const known = Object.keys(MODES).concat(["control", "all"]).sort();
+    const known = Object.keys(MODES).concat(["control", "lockdown", "tls", "all"]).sort();
     throw new Error(`unknown E2E_MODE=${arg}; known: ${known.join(", ")}`);
   }
   return [m];
@@ -141,16 +232,23 @@ function header(message: string): void {
 }
 
 async function checkWireguardModule(): Promise<void> {
-  // `lsmod` may legitimately be missing on non-Linux hosts (macOS dev,
-  // CI runners with restricted /proc). Treat that as "warn and move
-  // on" — the assertion against `backend: kernel` will surface a real
-  // failure if the data plane can't come up.
-  const r = await run(["lsmod"]);
-  if (r.code !== 0) {
-    console.warn("WARNING: lsmod failed; cannot verify the wireguard module.");
+  // Read /proc/modules directly. It's the canonical Linux source and
+  // doesn't depend on the `kmod` package — lightweight cloud images
+  // (e.g. debian-13-cloud) ship without `lsmod`, and Bun.spawn throws
+  // rather than returning a non-zero exit when the binary is absent.
+  // Non-Linux hosts (macOS dev) have no /proc/modules at all; treat
+  // that as "warn and move on" — the assertion against `backend:
+  // kernel` will surface a real failure if the data plane can't come
+  // up.
+  const procModules = Bun.file("/proc/modules");
+  if (!(await procModules.exists())) {
+    console.warn(
+      "WARNING: /proc/modules not readable; cannot verify the wireguard module.",
+    );
     return;
   }
-  const present = r.stdout
+  const text = await procModules.text();
+  const present = text
     .split("\n")
     .some((line) => line.startsWith("wireguard "));
   if (!present) {

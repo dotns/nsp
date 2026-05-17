@@ -6,6 +6,13 @@
 // observes byte counters incrementing, and verifies `wg show`
 // reports a live handshake. afterAll always tears the link down and
 // drops the user.
+//
+// Self-skips under the wg-userspace overlay: this phase relies on
+// the kernel backend auto-assigning the server-side WG address to
+// wg0 (so ICMP echo to 10.99.99.1 lands on a local socket). The
+// userspace backend ships a bare TUN with no IPv4, so the ping
+// path is exercised by the dedicated phase 21 file which assigns
+// the address externally.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { unlink } from "node:fs/promises";
@@ -23,6 +30,8 @@ import type {
 import { waitUntil } from "./lib/wait.ts";
 
 const WG_IF = "wgtest0";
+
+const USERSPACE_MODE = process.env["E2E_WG_BACKEND"] === "userspace";
 
 let client: Client;
 let userId = "";
@@ -78,6 +87,7 @@ async function setupTunnel(): Promise<string> {
 }
 
 beforeAll(async () => {
+  if (USERSPACE_MODE) return;
   client = await bootstrapClient();
   const suffix = uniqueSuffix();
 
@@ -102,13 +112,14 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  if (USERSPACE_MODE) return;
   await sh(["ip", "link", "del", WG_IF], { failOk: true });
   if (client && userId) {
     await client.status("DELETE", `/api/users/${userId}`);
   }
 });
 
-describe("phase 8 — WG data plane", () => {
+describe.skipIf(USERSPACE_MODE)("phase 8 — WG data plane", () => {
   test("bring up kernel WG client inside tester", async () => {
     const serverIp = await setupTunnel();
     expect(serverIp).toBeTruthy();

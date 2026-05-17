@@ -22,6 +22,7 @@ export interface WgStatus {
   listen_port: number;
   server_public_key: string;
   total_peers: number;
+  endpoint_host?: string | null;
 }
 
 export interface Settings {
@@ -60,16 +61,26 @@ export interface WgEnableResponse {
 
 export interface SsStatus {
   running: boolean;
+  listen_port?: number;
+  public_host?: string;
+  method?: string;
+  users?: number;
+  reload_count?: number;
+  available?: boolean;
 }
 
 export interface SsEnableResponse {
+  /** Hex of the per-user iPSK. Embedded as the trailing b64 segment in `url`. */
   psk: string;
+  /** Hex of the shared server uPSK. Embedded as the leading b64 segment in `url`. */
+  server_psk: string;
   url: string;
 }
 
 export interface SsDetail {
   user_id: string;
   psk?: string;
+  url?: string;
 }
 
 export interface WgTrafficResponse {
@@ -89,11 +100,12 @@ export interface WgTrafficResponse {
 }
 
 export interface AuditEntry {
+  id: number;
+  ts: number;
   actor: string;
   action: string;
-  target: string | null;
-  detail: string | null;
-  at: number;
+  target?: string | null;
+  detail?: string | null;
 }
 
 export interface IptablesRule {

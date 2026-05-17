@@ -140,4 +140,28 @@ describe("phase 3 — users + per-user WG", () => {
     });
     expect(r.status).toBe(400);
   });
+
+  test("rotate with caller-supplied pubkey replaces the key, no private returned", async () => {
+    // bob already has a caller-supplied keypair on file. Rotating with
+    // a fresh caller pubkey must store the new key verbatim and must
+    // NOT return a server-generated private half (the server still
+    // never sees one). The PSK is regenerated so `preshared_key` is
+    // surfaced once.
+    const { publicKey: newPubkey } = await generateWgKeypair();
+    expect(newPubkey).not.toBe(created.bob.publicKey);
+
+    const rotated = await client.ok<WgEnableResponse>(
+      "POST",
+      `/api/users/${created.bob.id}/wg/rotate`,
+      { public_key: newPubkey },
+    );
+    expect(rotated.peer.public_key).toBe(newPubkey);
+    expect(rotated.peer.public_key).not.toBe(created.bob.publicKey);
+    expect(rotated.secrets?.private_key).toBeFalsy();
+    expect(rotated.secrets?.preshared_key).toBeTruthy();
+
+    // Update the stored pubkey so this remains correct if a future
+    // test in this file rotates again.
+    created.bob.publicKey = newPubkey;
+  });
 });

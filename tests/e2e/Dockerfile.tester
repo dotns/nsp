@@ -11,9 +11,12 @@ RUN apk add --no-cache \
         bash \
         bind-tools \
         curl \
+        docker-cli \
         iproute2 \
         iputils \
         openssl \
+        shadowsocks-rust \
+        sqlite \
         wireguard-tools
 
 WORKDIR /e2e
