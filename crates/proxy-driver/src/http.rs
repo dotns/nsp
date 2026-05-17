@@ -144,8 +144,11 @@ async fn handle_http(
     write_status(&mut stream, "HTTP/1.1 200 Connection established\r\n\r\n").await?;
 
     let counters = Arc::new(TrafficCounters::new());
-    let observer =
-        ByteObserver::new(counters.clone(), entry.user_name.clone(), ProxyKind::Connect);
+    let observer = ByteObserver::new(
+        counters.clone(),
+        entry.user_name.clone(),
+        ProxyKind::Connect,
+    );
     let mut wrapped = CountingStream::new(stream, observer);
 
     let result = tokio::select! {

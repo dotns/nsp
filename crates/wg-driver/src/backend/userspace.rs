@@ -460,9 +460,7 @@ impl AddPeerCallback for DeviceInstaller {
 /// gotatun connection-teardown task (see [`super::userspace`] module
 /// docs); during that window the kernel keeps the named TUN slot
 /// busy. Any non-EBUSY error returns immediately.
-async fn open_tun_retry(
-    interface: &str,
-) -> Result<gotatun::tun::tun_async_device::TunDevice> {
+async fn open_tun_retry(interface: &str) -> Result<gotatun::tun::tun_async_device::TunDevice> {
     let deadline = Instant::now() + TUN_OPEN_RETRY_TOTAL;
     let mut attempts = 0_u32;
     loop {

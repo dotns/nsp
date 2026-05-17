@@ -887,6 +887,9 @@ async fn proxy_traffic(
         total_rx_bytes: summary.total_rx_bytes,
         total_tx_bytes: summary.total_tx_bytes,
         updated_at: summary.updated_at,
-        samples: samples.into_iter().map(ProxyTrafficSampleDto::from).collect(),
+        samples: samples
+            .into_iter()
+            .map(ProxyTrafficSampleDto::from)
+            .collect(),
     }))
 }

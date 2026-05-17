@@ -111,11 +111,11 @@ async fn handle_socks5(
     traffic_tx: TrafficSender,
     cancel: CancellationToken,
 ) -> io::Result<()> {
-    let (host, port, entry) =
-        match timeout(HANDSHAKE_TIMEOUT, handshake(&mut stream, &auth)).await {
-            Ok(res) => res?,
-            Err(_) => return Err(io_other("socks5 handshake timeout")),
-        };
+    let (host, port, entry) = match timeout(HANDSHAKE_TIMEOUT, handshake(&mut stream, &auth)).await
+    {
+        Ok(res) => res?,
+        Err(_) => return Err(io_other("socks5 handshake timeout")),
+    };
 
     // Resolve + filter + connect outside the handshake timeout: target
     // latency depends on the upstream, not the client. Resolution-first
@@ -373,8 +373,10 @@ mod tests {
     #[tokio::test]
     async fn check_creds_rejects_invalid_utf8_user() {
         let auth = auth_with("alice", b"abc");
-        assert!(check_creds(&auth, &[0xff, 0xff, 0xff], &[0u8; PASSWORD_LEN])
-            .await
-            .is_none());
+        assert!(
+            check_creds(&auth, &[0xff, 0xff, 0xff], &[0u8; PASSWORD_LEN])
+                .await
+                .is_none()
+        );
     }
 }
