@@ -51,11 +51,11 @@ regardless of how long the deadline has been in the past.
 
 ### Re-enabling an expired user
 
-`expires_at` does not delete the user — the user row itself, audit
-history, and traffic samples all survive. To re-activate, either
-clear the deadline (`PATCH /api/users/:id` with `{"expires_at":
-null}`) or push it into the future, and then re-enable the protocols
-the user needs.
+`expires_at` does not delete the user — the user row itself, the
+`audit_log` history, and the proxy traffic samples all survive. To
+re-activate, either clear the deadline (`PATCH /api/users/:id` with
+`{"expires_at": null}`) or push it into the future, and then
+re-enable the protocols the user needs.
 
 **Re-enabling rotates the WireGuard keypair and the proxy
 password.** Because expiry drops the user's `wg_peers` and
@@ -72,13 +72,47 @@ user-detail page; the expiry field is rendered read-only for
 `source = control` rows because the control center is the
 authoritative writer there.
 
+### What expiry drops, what it keeps
+
+Per-row impact of one sweep tick:
+
+* `users` — kept (flags zeroed, `expires_at` preserved as-is).
+* `ss_credentials` — kept (re-enable rotates the PSK in place).
+* `wg_peers` — **deleted**. `wg_peer_traffic` and
+  `wg_peer_traffic_samples` reference `wg_peers(id)` with
+  `ON DELETE CASCADE` (see `migrations/0002_traffic_stats.sql`),
+  so the per-peer traffic history goes with it. Operators who need
+  WireGuard byte counts across an expiry/re-enable cycle must
+  export them before the deadline or scrape Prometheus.
+* `proxy_credentials` — **deleted**.
+* `proxy_user_traffic` / `proxy_user_traffic_samples` — kept. The
+  cascade FK is on `users(id)` (see
+  `migrations/0004_proxy_user_traffic_samples.sql`), not on the
+  credential row, so proxy traffic history survives soft-disable
+  and is reattached cleanly to the next `proxy_credentials` row.
+* `audit_log` — kept; one `user.expired` row appended per affected
+  user.
+
+The pre-NSP-005 sweeper only flipped the flags. Deployments that
+ran USR-001 (`3cdf370`) without NSP-005 (`7517d5e`) carry orphan
+`wg_peers` / `proxy_credentials` rows for every user that expired
+in that window: the WG and proxy data planes kept serving them
+because they scan those tables directly. NSP-007 widens the
+candidate SELECT to reach those orphans, so the next sweep tick on
+an upgraded process self-heals the state — no migration or backfill
+is required. The orphan path still routes through the audit guard,
+so a user already reduced to flags=0 with no per-protocol rows
+attached generates no audit entry on subsequent ticks.
+
 ### Why soft-disable instead of delete
 
 Three reasons:
 
 * The operator usually wants to renew an expiring user rather than
   re-issue credentials from scratch.
-* Audit history (`audit_log`, traffic samples) survives because the
-  user row is still there.
+* The user row stays around so the `audit_log` history and the
+  proxy traffic samples (cascaded off `users(id)`, not the
+  credential row) stay attached to a real identity. The WireGuard
+  traffic history is the one exception — see the table above.
 * The behavior is symmetric with how the admin toggles work today
   — flipping a protocol off doesn't drop the user row either.

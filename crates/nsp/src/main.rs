@@ -293,6 +293,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             pool.clone(),
             config.expiry.clone(),
             state.reconciler.clone(),
+            wg.clone(),
         ))
     } else {
         tracing::info!("expiry sweeper disabled by config");

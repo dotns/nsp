@@ -860,6 +860,40 @@ impl WgDriver {
         ))
     }
 
+    /// Release a batch of previously-allocated IPv4 addresses back to
+    /// the in-memory IPAM allocator.
+    ///
+    /// Used by the periodic user-expiry sweeper after it deletes the
+    /// matching `wg_peers` rows in bulk: that DELETE only drops the
+    /// database row, not the IPAM bookkeeping that
+    /// [`WgDriver::disable_user_wg`] would normally take care of
+    /// per-user. Without this hand-off the allocator would double-book
+    /// the freed IPs on the next enable until process restart.
+    ///
+    /// Inputs come straight from `wg_peers.allowed_ip` text (epoch
+    /// shape: bare dotted-quad like `10.0.0.42`), so unparseable
+    /// strings and addresses outside the configured subnet are
+    /// silently skipped, mirroring `disable_user_wg`'s tolerance.
+    /// Returns the number of IPs the allocator actually released.
+    #[tracing::instrument(skip(self, ips), fields(count = ips.len()))]
+    pub async fn release_ips_for_users(&self, ips: &[String]) -> usize {
+        let mut ipam_lock = self.inner.ipam.lock().await;
+        let Some(ipam) = ipam_lock.as_mut() else {
+            return 0;
+        };
+        let mut released = 0usize;
+        for raw in ips {
+            let Ok(ip) = raw.parse::<Ipv4Addr>() else {
+                tracing::debug!(target: "nsp::wg", %raw, "release_ips_for_users: unparseable address, skipping");
+                continue;
+            };
+            if ipam.release(ip).is_ok() {
+                released += 1;
+            }
+        }
+        released
+    }
+
     /// Disable WG for `user_id`: remove the peer row (if any), pull it
     /// from the live device, release its IP, and clear
     /// `users.wg_enabled`. Idempotent when no peer is attached.

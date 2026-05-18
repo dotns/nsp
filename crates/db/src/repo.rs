@@ -127,6 +127,24 @@ type UserTuple = (
     Option<i64>,
 );
 
+/// Result of one tick of [`UsersRepo::expire_due`]. The repo handles
+/// every mutation against `users`, `wg_peers`, and `proxy_credentials`
+/// itself; callers consume this struct to:
+///
+/// - emit exactly one `user.expired` audit row per id in
+///   `changed_user_ids` (rows whose state was already fully clean
+///   are filtered out here, not by the caller);
+/// - release the in-memory IPAM entries via
+///   [`WgDriver::release_ips_for_users`] using `released_wg_ips`. The
+///   per-row DELETE on `wg_peers` only frees the row, not the IP
+///   bookkeeping, so without this hand-off the allocator double-books
+///   the next enable until process restart.
+#[derive(Debug, Default, Clone)]
+pub struct ExpireSweep {
+    pub changed_user_ids: Vec<String>,
+    pub released_wg_ips: Vec<String>,
+}
+
 fn user_row_from_tuple(t: UserTuple) -> UserRow {
     let (id, name, created_at, ss_enabled, wg_enabled, proxy_enabled, note, source, expires_at) = t;
     UserRow {
@@ -322,61 +340,128 @@ impl<'a> UsersRepo<'a> {
     /// intact (re-enabling rotates the PSK in place via
     /// `INSERT … ON CONFLICT DO UPDATE`).
     ///
-    /// All steps run inside a single SQLite transaction so the SELECT
-    /// that determines `due_ids` and the UPDATE/DELETEs that mutate
-    /// them see the same snapshot — preventing the audit-race where
-    /// the returned id set diverged from the rows actually touched.
+    /// The candidate SELECT also reaches users whose enable flags are
+    /// already all zero but who still have leftover `wg_peers` or
+    /// `proxy_credentials` rows. That branch is the self-heal for
+    /// USR-001's pre-NSP-005 deployments: that revision flipped the
+    /// flags but never dropped the per-protocol rows, leaving the WG
+    /// and proxy data planes serving traffic until process restart.
+    /// On the next sweep tick those orphan rows are reachable again
+    /// without a migration.
     ///
-    /// Returns the ids that were flipped from "any flag set" to "all
-    /// flags clear" in this call so callers can write one audit row
-    /// per affected user. Rows already fully disabled
-    /// (`ss=wg=proxy=0`) are skipped.
-    pub async fn expire_due(&self, now: i64) -> crate::Result<Vec<String>> {
-        let mut tx = self.pool.begin().await?;
-        let due: Vec<(String,)> = sqlx::query_as(
+    /// Mutations are split into per-chunk transactions to keep the
+    /// `IN (?, ?, …)` placeholder list well below SQLite's
+    /// `SQLITE_MAX_VARIABLE_NUMBER` (default 999 on older builds) and
+    /// to bound transaction duration on large batches. Each chunk
+    /// snapshots its rows inside the same transaction that does the
+    /// UPDATE/DELETE so the returned id set matches exactly what the
+    /// chunk touched (the audit-race guard from NSP-005 still holds).
+    ///
+    /// Returns [`ExpireSweep`] carrying the user ids whose state
+    /// actually changed (any flag was 1 OR a `wg_peers` row existed
+    /// OR a `proxy_credentials` row existed at the start of the
+    /// chunk transaction) plus the `wg_peers.allowed_ip` strings that
+    /// were deleted. Truly clean rows (flags=0 and no peer/credential)
+    /// produce no audit entry — the previous shape would have emitted
+    /// a spurious `user.expired` row every tick now that the SELECT
+    /// can return zero-flag candidates.
+    pub async fn expire_due(&self, now: i64) -> crate::Result<ExpireSweep> {
+        const CHUNK: usize = 500;
+
+        // The candidate scan runs outside a transaction. Per-chunk
+        // SELECTs below re-check state inside their own transactions,
+        // so transient races between this scan and the chunk loop are
+        // self-correcting: a re-enable that lands between scans is
+        // observed and processed; a concurrent delete drops the id
+        // from the chunk SELECT and the UPDATE/DELETE no-ops.
+        let candidates: Vec<(String,)> = sqlx::query_as(
             "SELECT id FROM users
               WHERE expires_at IS NOT NULL
                 AND expires_at <= ?
-                AND (ss_enabled = 1 OR wg_enabled = 1 OR proxy_enabled = 1)",
+                AND ( ss_enabled = 1
+                   OR wg_enabled = 1
+                   OR proxy_enabled = 1
+                   OR EXISTS (SELECT 1 FROM wg_peers          wp WHERE wp.user_id = users.id)
+                   OR EXISTS (SELECT 1 FROM proxy_credentials pc WHERE pc.user_id = users.id))",
         )
         .bind(now)
-        .fetch_all(&mut *tx)
+        .fetch_all(self.pool)
         .await?;
-        if due.is_empty() {
+        if candidates.is_empty() {
+            return Ok(ExpireSweep::default());
+        }
+        let ids: Vec<String> = candidates.into_iter().map(|(id,)| id).collect();
+
+        let mut sweep = ExpireSweep::default();
+        for chunk in ids.chunks(CHUNK) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let mut tx = self.pool.begin().await?;
+
+            // Pre-state per id inside the same transaction the
+            // UPDATE/DELETEs run in. Drives both the audit decision
+            // (any flag set OR any leftover row) and the IPAM-release
+            // hand-off without a second round-trip.
+            let pre_sql = format!(
+                "SELECT u.id, u.ss_enabled, u.wg_enabled, u.proxy_enabled,
+                        (SELECT COUNT(*) FROM wg_peers wp WHERE wp.user_id = u.id) AS has_wg,
+                        (SELECT COUNT(*) FROM proxy_credentials pc WHERE pc.user_id = u.id) AS has_proxy
+                   FROM users u
+                  WHERE u.id IN ({placeholders})"
+            );
+            let mut q = sqlx::query_as::<_, (String, i64, i64, i64, i64, i64)>(&pre_sql);
+            for id in chunk {
+                q = q.bind(id);
+            }
+            let pre = q.fetch_all(&mut *tx).await?;
+
+            let ip_sql =
+                format!("SELECT allowed_ip FROM wg_peers WHERE user_id IN ({placeholders})");
+            let mut q = sqlx::query_as::<_, (String,)>(&ip_sql);
+            for id in chunk {
+                q = q.bind(id);
+            }
+            let ip_rows: Vec<(String,)> = q.fetch_all(&mut *tx).await?;
+            for (ip,) in ip_rows {
+                sweep.released_wg_ips.push(ip);
+            }
+
+            let update_sql = format!(
+                "UPDATE users
+                    SET ss_enabled = 0, wg_enabled = 0, proxy_enabled = 0
+                  WHERE id IN ({placeholders})"
+            );
+            let mut q = sqlx::query(&update_sql);
+            for id in chunk {
+                q = q.bind(id);
+            }
+            q.execute(&mut *tx).await?;
+
+            let del_wg_sql = format!("DELETE FROM wg_peers WHERE user_id IN ({placeholders})");
+            let mut q = sqlx::query(&del_wg_sql);
+            for id in chunk {
+                q = q.bind(id);
+            }
+            q.execute(&mut *tx).await?;
+
+            let del_proxy_sql =
+                format!("DELETE FROM proxy_credentials WHERE user_id IN ({placeholders})");
+            let mut q = sqlx::query(&del_proxy_sql);
+            for id in chunk {
+                q = q.bind(id);
+            }
+            q.execute(&mut *tx).await?;
+
             tx.commit().await?;
-            return Ok(Vec::new());
-        }
-        let ids: Vec<String> = due.into_iter().map(|(id,)| id).collect();
-        let placeholders = vec!["?"; ids.len()].join(",");
 
-        let update_sql = format!(
-            "UPDATE users
-                SET ss_enabled = 0, wg_enabled = 0, proxy_enabled = 0
-              WHERE id IN ({placeholders})"
-        );
-        let mut q = sqlx::query(&update_sql);
-        for id in &ids {
-            q = q.bind(id);
+            for (id, ss, wg, pr, has_wg, has_proxy) in pre {
+                if ss != 0 || wg != 0 || pr != 0 || has_wg != 0 || has_proxy != 0 {
+                    sweep.changed_user_ids.push(id);
+                }
+            }
         }
-        q.execute(&mut *tx).await?;
-
-        let del_wg_sql = format!("DELETE FROM wg_peers WHERE user_id IN ({placeholders})");
-        let mut q = sqlx::query(&del_wg_sql);
-        for id in &ids {
-            q = q.bind(id);
-        }
-        q.execute(&mut *tx).await?;
-
-        let del_proxy_sql =
-            format!("DELETE FROM proxy_credentials WHERE user_id IN ({placeholders})");
-        let mut q = sqlx::query(&del_proxy_sql);
-        for id in &ids {
-            q = q.bind(id);
-        }
-        q.execute(&mut *tx).await?;
-
-        tx.commit().await?;
-        Ok(ids)
+        Ok(sweep)
     }
 
     /// Delete a user. Cascades to `ss_credentials` and `wg_peers` via
@@ -1204,11 +1289,12 @@ mod tests {
         let proxy_repo = ProxyRepo::new(&pool);
         assert!(proxy_repo.get_by_user("u-exp").await.unwrap().is_some());
 
-        let ids = users
+        let sweep = users
             .expire_due(chrono::Utc::now().timestamp())
             .await
             .unwrap();
-        assert_eq!(ids, vec!["u-exp".to_owned()]);
+        assert_eq!(sweep.changed_user_ids, vec!["u-exp".to_owned()]);
+        assert_eq!(sweep.released_wg_ips, vec!["10.0.0.42/32".to_owned()]);
 
         // Flags cleared.
         let row = users.get("u-exp").await.unwrap().unwrap();
@@ -1256,8 +1342,9 @@ mod tests {
             .unwrap();
 
         let now = chrono::Utc::now().timestamp();
-        let ids = repo.expire_due(now).await.unwrap();
-        assert_eq!(ids, vec!["u-due".to_owned()]);
+        let sweep = repo.expire_due(now).await.unwrap();
+        assert_eq!(sweep.changed_user_ids, vec!["u-due".to_owned()]);
+        assert!(sweep.released_wg_ips.is_empty(), "no wg peer rows seeded");
 
         // The due row's flags are cleared.
         let due = repo.get("u-due").await.unwrap().unwrap();
@@ -1268,5 +1355,139 @@ mod tests {
         assert!(fut.wg_enabled);
         let none = repo.get("u-none").await.unwrap().unwrap();
         assert!(none.proxy_enabled);
+    }
+
+    #[tokio::test]
+    async fn expire_due_picks_up_orphan_rows() {
+        // Pins NSP-007 #1: pre-NSP-005 deployments swept the flags
+        // but left wg_peers + proxy_credentials behind. The sweeper
+        // must reach those rows on its next tick without a backfill
+        // migration, otherwise the WG and proxy data planes keep
+        // accepting expired users until process restart.
+        let pool = pool().await;
+        let users = UsersRepo::new(&pool);
+        users
+            .create("u-orphan", "orphan", None, Some(0))
+            .await
+            .expect("create user");
+        // Flags are already 0 — this is exactly the state USR-001
+        // left behind on main between `3cdf370` and `7517d5e`.
+        assert!(!users.get("u-orphan").await.unwrap().unwrap().wg_enabled);
+
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO wg_peers(id, user_id, name, public_key, preshared_key_enc,
+                                  allowed_ip, endpoint, keepalive, created_at, updated_at)
+             VALUES (?, ?, NULL, ?, NULL, ?, NULL, NULL, ?, ?)",
+        )
+        .bind("peer-orphan")
+        .bind("u-orphan")
+        .bind([7u8; 32].as_slice())
+        .bind("10.0.0.7")
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO proxy_credentials(user_id, username, password_enc, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind("u-orphan")
+        .bind("orphan-user")
+        .bind(b"sealed-blob".as_slice())
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let sweep = users.expire_due(now).await.unwrap();
+        assert_eq!(sweep.changed_user_ids, vec!["u-orphan".to_owned()]);
+        assert_eq!(sweep.released_wg_ips, vec!["10.0.0.7".to_owned()]);
+
+        let wg_repo = WgRepo::new(&pool);
+        let proxy_repo = ProxyRepo::new(&pool);
+        assert!(wg_repo.get_by_user("u-orphan").await.unwrap().is_none());
+        assert!(proxy_repo.get_by_user("u-orphan").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn expire_due_skips_truly_clean_users() {
+        // Pins NSP-007 #2: now that the candidate SELECT can return
+        // zero-flag users (for the orphan-reach branch), the audit
+        // hand-off must distinguish "found, nothing to do" from "made
+        // a change". A row with flags=0 and no per-protocol blobs
+        // must NOT appear in changed_user_ids — otherwise the
+        // sweeper emits a spurious `user.expired` row on every tick.
+        let pool = pool().await;
+        let users = UsersRepo::new(&pool);
+        users
+            .create("u-clean", "clean", None, Some(0))
+            .await
+            .expect("create user");
+        // No flag flip, no wg_peers, no proxy_credentials. Past
+        // deadline alone is not a reason to audit.
+
+        let sweep = users
+            .expire_due(chrono::Utc::now().timestamp())
+            .await
+            .unwrap();
+        assert!(
+            sweep.changed_user_ids.is_empty(),
+            "clean row produced a spurious audit candidate: {:?}",
+            sweep.changed_user_ids
+        );
+        assert!(sweep.released_wg_ips.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expire_due_chunks_large_batches() {
+        // Pins NSP-007 #4: previously the SQL built one IN list with
+        // N placeholders, so a sweep with N > SQLITE_MAX_VARIABLE_NUMBER
+        // (default 999 on older SQLite builds) failed for the entire
+        // tick. The current implementation chunks at 500, well below
+        // that bound; 1500 ids forces three chunks so the per-chunk
+        // transaction loop is exercised end-to-end.
+        let pool = pool().await;
+        let users = UsersRepo::new(&pool);
+        let now = chrono::Utc::now().timestamp();
+        const N: usize = 1500;
+
+        // Batch the seed into one transaction so the test stays fast.
+        let mut tx = pool.begin().await.unwrap();
+        for i in 0..N {
+            sqlx::query(
+                "INSERT INTO users(id, name, created_at, ss_enabled, wg_enabled, proxy_enabled,
+                                   note, source, expires_at)
+                 VALUES (?, ?, ?, 1, 0, 0, NULL, 'local', 0)",
+            )
+            .bind(format!("u-batch-{i:04}"))
+            .bind(format!("user-{i:04}"))
+            .bind(now)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+
+        let sweep = users.expire_due(now).await.unwrap();
+        assert_eq!(
+            sweep.changed_user_ids.len(),
+            N,
+            "every seeded user must land in changed_user_ids"
+        );
+        assert!(sweep.released_wg_ips.is_empty(), "no peers seeded");
+
+        // Spot-check both ends of the id range to confirm the chunk
+        // boundary did not silently skip a slice.
+        let first = users.get("u-batch-0000").await.unwrap().unwrap();
+        let last = users
+            .get(&format!("u-batch-{:04}", N - 1))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!first.ss_enabled);
+        assert!(!last.ss_enabled);
     }
 }

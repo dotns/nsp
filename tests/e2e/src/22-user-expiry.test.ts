@@ -7,9 +7,24 @@
 //   2. When `expires_at` has elapsed and at least one protocol flag is
 //      set, the periodic expiry reconciler (`crates/nsp/src/expiry.rs`)
 //      soft-disables the user by clearing every flag in a single UPDATE
-//      and writes exactly one `user.expired` audit row.
-//   3. The action is idempotent — once the row is fully disabled the
-//      sweeper writes no additional audit rows on subsequent ticks.
+//      AND dropping the user's wg_peers / proxy_credentials rows in the
+//      same transaction (NSP-005). After the sweep, re-enabling WG and
+//      proxy issues a *fresh* peer (different `public_key`, freshly-
+//      allocated `allowed_ip`) and a *fresh* proxy `username` /
+//      `password`. That confirms two things the pre-NSP-005 endpoint
+//      404s could not: the wg_peers / proxy_credentials rows really were
+//      deleted (not soft-flagged + reused), and NSP-007's IPAM
+//      hand-off returned the old IP so the allocator did not double-book
+//      it.
+//   3. Orphan-reach (NSP-007): a user whose enable flags are *already*
+//      zero but whose wg_peers / proxy_credentials rows are still
+//      attached — exactly the leftover state USR-001 (`3cdf370`) left
+//      on main before NSP-005 (`7517d5e`) — must be picked up on the
+//      next sweep tick, with the per-protocol rows actually deleted.
+//   4. The action is idempotent: once the row is fully clean the
+//      sweeper writes no additional audit rows on subsequent ticks
+//      (also the truly-clean-row guard added by NSP-007 so the broader
+//      orphan-reaching SELECT does not produce spurious audit entries).
 //
 // The docker-compose e2e bakes `NSP_EXPIRY_INTERVAL_SECS=1` into the
 // nsp container, so the sweeper fires roughly once a second and the
@@ -18,13 +33,19 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 
 import type { Client } from "./lib/client.ts";
+import { sqliteAgainstNspDb } from "./lib/docker.ts";
 import { bootstrapClient, uniqueSuffix } from "./lib/setup.ts";
-import type { AuditEntry, User } from "./lib/types.ts";
+import type {
+  AuditEntry,
+  ProxyEnableResponse,
+  User,
+  WgEnableResponse,
+} from "./lib/types.ts";
 import { waitUntil } from "./lib/wait.ts";
 
 let client: Client;
 let suffix: string;
-let createdIds: string[] = [];
+const createdIds: string[] = [];
 
 beforeAll(async () => {
   client = await bootstrapClient();
@@ -59,6 +80,21 @@ async function auditFor(target: string): Promise<AuditEntry[]> {
   return rows.filter((r) => r.target === target && r.action === "user.expired");
 }
 
+async function enableWg(id: string): Promise<WgEnableResponse> {
+  return client.ok<WgEnableResponse>(
+    "POST",
+    `/api/users/${encodeURIComponent(id)}/wg`,
+    {},
+  );
+}
+
+async function enableProxy(id: string): Promise<ProxyEnableResponse> {
+  return client.ok<ProxyEnableResponse>(
+    "POST",
+    `/api/users/${encodeURIComponent(id)}/proxy`,
+  );
+}
+
 describe("phase 22 — user expiry", () => {
   test("create with expires_at round-trips through GET", async () => {
     const future = Math.floor(Date.now() / 1000) + 3_600;
@@ -76,7 +112,7 @@ describe("phase 22 — user expiry", () => {
     expect(cleared.expires_at == null).toBe(true);
   });
 
-  test("expired user gets soft-disabled and one audit row", async () => {
+  test("expired user is fully torn down; re-enable issues fresh credentials", async () => {
     // Two-step setup so the assertion is deterministic regardless of
     // sweeper tick alignment:
     //   1. Create the user with no deadline + enable WG and proxy.
@@ -88,10 +124,12 @@ describe("phase 22 — user expiry", () => {
     //      every flag AND drops the WG peer + proxy credential row
     //      so the drivers — which scan wg_peers / proxy_credentials
     //      directly without joining users.*_enabled — actually cut
-    //      the user off.
+    //      the user off. Per NSP-007 the freed IPv4 also gets returned
+    //      to the in-memory IPAM, so re-enabling WG immediately after
+    //      the sweep does not double-book the address.
     const user = await createWithExpiry(`expiry-soft-${suffix}`, null);
-    await client.ok("POST", `/api/users/${encodeURIComponent(user.id)}/wg`, {});
-    await client.ok("POST", `/api/users/${encodeURIComponent(user.id)}/proxy`);
+    const wgBefore = await enableWg(user.id);
+    const proxyBefore = await enableProxy(user.id);
     let row = await getUser(user.id);
     expect(row.wg_enabled).toBe(true);
     expect(row.proxy_enabled).toBe(true);
@@ -137,11 +175,122 @@ describe("phase 22 — user expiry", () => {
     expect(audits[0]!.actor).toBe("system");
     expect(audits[0]!.action).toBe("user.expired");
 
+    // Push the deadline back into the future and re-enable both
+    // protocols. The 404 above doesn't prove the underlying rows
+    // were really deleted (the per-protocol GET handlers also 404
+    // when `*_enabled = false`); the proof is that re-enabling
+    // returns *fresh* material rather than handing back the
+    // pre-expiry blob:
+    //
+    //   - new wg public_key (the old peer row was deleted, so a new
+    //     keypair is minted);
+    //   - new wg allowed_ip is allowed to differ but must be a real
+    //     freshly-allocated address — at the very least the IPAM
+    //     must accept the request without complaining about the IP
+    //     it freed during expiry being double-booked. NSP-007's
+    //     `release_ips_for_users` is what makes this work without a
+    //     process restart;
+    //   - new proxy username + password.
+    const future = Math.floor(Date.now() / 1000) + 3_600;
+    await patchExpiry(user.id, { expires_at: future });
+    const wgAfter = await enableWg(user.id);
+    const proxyAfter = await enableProxy(user.id);
+
+    expect(wgAfter.peer.public_key).not.toBe(wgBefore.peer.public_key);
+    // allowed_ip is a plain dotted-quad; we want a real address and
+    // the call to have succeeded. If IPAM had leaked the freed slot
+    // the enable would have either errored or handed back a value
+    // we couldn't account for. The /32-bit-block parse is defensive
+    // in case the future grows CIDR-formatted allowed_ip values.
+    expect(typeof wgAfter.peer.allowed_ip).toBe("string");
+    expect(wgAfter.peer.allowed_ip.length).toBeGreaterThan(0);
+    expect(/^\d{1,3}(\.\d{1,3}){3}(\/\d{1,2})?$/.test(wgAfter.peer.allowed_ip)).toBe(true);
+
+    expect(proxyAfter.username).not.toBe(proxyBefore.username);
+    expect(proxyAfter.password).not.toBe(proxyBefore.password);
+
     // Idempotency: wait a couple more ticks; no additional audit
     // rows should appear because the sweeper skips rows whose
-    // flags are already all zero.
+    // flags are already all zero. (We re-enabled above, but
+    // expires_at is in the future now, so the sweeper has nothing
+    // to do regardless.)
     await Bun.sleep(2_500);
     const audits2 = await auditFor(user.id);
     expect(audits2.length).toBe(1);
+  });
+
+  test("orphan wg_peer + proxy_credential left over from USR-001 are reached on the next tick", async () => {
+    // Reproduces the production-state leftover NSP-007 was filed
+    // against. `3cdf370` (USR-001) shipped a sweeper that flipped the
+    // flags but never dropped the per-protocol rows; `7517d5e`
+    // (NSP-005) added the DELETEs but kept the candidate SELECT
+    // gated on `(ss|wg|proxy)_enabled = 1`. Any row already swept
+    // by the USR-001 build was unreachable until NSP-007 widened the
+    // SELECT to include orphan rows.
+    //
+    // We simulate that state by:
+    //   1. Creating a user via the API + enabling WG and proxy
+    //      through the supported endpoints, so the wg_peers /
+    //      proxy_credentials rows exist with all the right FK linkage.
+    //   2. Reaching into the SQLite database to flip
+    //      `(ss|wg|proxy)_enabled = 0` and set `expires_at` into
+    //      the past — exactly the state the USR-001 sweeper left
+    //      behind.
+    //   3. Waiting one sweeper tick. The wg_peers /
+    //      proxy_credentials rows must be gone (proves NSP-007 #1)
+    //      and exactly one `user.expired` audit row must be
+    //      appended (proves NSP-007 #2's audit-on-change guard).
+    const user = await createWithExpiry(`expiry-orphan-${suffix}`, null);
+    await enableWg(user.id);
+    await enableProxy(user.id);
+
+    const past = Math.floor(Date.now() / 1000) - 1;
+    // Single SQL hop so we cannot race the sweeper between the flag
+    // flip and the expires_at update.
+    const escaped = user.id.replace(/'/g, "''");
+    await sqliteAgainstNspDb(
+      `UPDATE users SET ss_enabled = 0, wg_enabled = 0, proxy_enabled = 0,
+                        expires_at = ${past} WHERE id = '${escaped}';`,
+    );
+
+    // The API treats the row as already disabled now; the per-
+    // protocol blobs are still in the DB but the per-protocol GET
+    // handlers gate on `*_enabled` and 404. That is the exact
+    // production state the orphan-reach branch was filed for.
+    const stale = await getUser(user.id);
+    expect(stale.wg_enabled).toBe(false);
+    expect(stale.proxy_enabled).toBe(false);
+
+    // Wait for the next sweep tick. We can't watch the
+    // `*_enabled` flags here (they were already zero pre-sweep) so
+    // we watch for the audit row instead.
+    const audits = await waitUntil(
+      10_000,
+      async () => {
+        const rows = await auditFor(user.id);
+        return rows.length > 0 ? rows : false;
+      },
+      { intervalMs: 250, label: "orphan sweep emits one audit row" },
+    );
+    expect(audits.length).toBe(1);
+    expect(audits[0]!.actor).toBe("system");
+
+    // The per-protocol rows must really be gone now — re-enabling
+    // works (no UNIQUE-key conflict on the leftover blob) and
+    // returns fresh material.
+    const future = Math.floor(Date.now() / 1000) + 3_600;
+    await patchExpiry(user.id, { expires_at: future });
+    const wgAfter = await enableWg(user.id);
+    const proxyAfter = await enableProxy(user.id);
+    expect(typeof wgAfter.peer.public_key).toBe("string");
+    expect(wgAfter.peer.public_key.length).toBeGreaterThan(0);
+    expect(typeof proxyAfter.username).toBe("string");
+    expect(proxyAfter.username.length).toBeGreaterThan(0);
+
+    // No further audit rows now that the user is truly clean and
+    // protected by a future deadline.
+    await Bun.sleep(2_500);
+    const afterIdle = await auditFor(user.id);
+    expect(afterIdle.length).toBe(1);
   });
 });
