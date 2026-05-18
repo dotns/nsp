@@ -22,7 +22,7 @@
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -41,6 +41,8 @@ use x25519_dalek::StaticSecret;
 #[derive(Debug, Default)]
 struct RejectDuplicateBackend {
     peers: Mutex<HashMap<[u8; 32], BackendPeer>>,
+    reloads: AtomicUsize,
+    removes: AtomicUsize,
 }
 
 impl RejectDuplicateBackend {
@@ -56,6 +58,20 @@ impl RejectDuplicateBackend {
     async fn peer(&self, public_key: &[u8; 32]) -> Option<BackendPeer> {
         self.peers.lock().await.get(public_key).cloned()
     }
+
+    async fn set_peer_preshared_key(&self, public_key: &[u8; 32], preshared_key: Option<[u8; 32]>) {
+        let mut peers = self.peers.lock().await;
+        let peer = peers.get_mut(public_key).expect("live backend peer");
+        peer.preshared_key = preshared_key;
+    }
+
+    fn reload_count(&self) -> usize {
+        self.reloads.load(Ordering::Acquire)
+    }
+
+    fn remove_count(&self) -> usize {
+        self.removes.load(Ordering::Acquire)
+    }
 }
 
 #[async_trait]
@@ -67,6 +83,7 @@ impl WgBackend for RejectDuplicateBackend {
     async fn up(&self, params: BackendBringUp) -> WgResult<()> {
         let mut peers = self.peers.lock().await;
         peers.clear();
+        let mut inserted = 0;
         for peer in params.initial_peers {
             for (pk, existing) in peers.iter() {
                 if existing.allowed_ip == peer.allowed_ip && pk != &peer.public_key {
@@ -77,7 +94,9 @@ impl WgBackend for RejectDuplicateBackend {
                 }
             }
             peers.insert(peer.public_key, peer);
+            inserted += 1;
         }
+        self.reloads.fetch_add(inserted, Ordering::AcqRel);
         Ok(())
     }
 
@@ -101,11 +120,14 @@ impl WgBackend for RejectDuplicateBackend {
             }
         }
         peers.insert(peer.public_key, peer);
+        self.reloads.fetch_add(1, Ordering::AcqRel);
         Ok(())
     }
 
     async fn remove_peer(&self, public_key: &[u8; 32]) -> WgResult<()> {
-        self.peers.lock().await.remove(public_key);
+        if self.peers.lock().await.remove(public_key).is_some() {
+            self.removes.fetch_add(1, Ordering::AcqRel);
+        }
         Ok(())
     }
 
@@ -244,6 +266,14 @@ async fn delete_a_wg_peer_row_directly(pool: &nsp_db::Pool) {
         .await
         .unwrap();
     let result = sqlx::query("DELETE FROM wg_peers WHERE user_id = 'u-a'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(result.rows_affected(), 1);
+}
+
+async fn clear_a_preshared_key(pool: &nsp_db::Pool) {
+    let result = sqlx::query("UPDATE wg_peers SET preshared_key_enc = NULL WHERE user_id = 'u-a'")
         .execute(pool)
         .await
         .unwrap();
@@ -397,6 +427,66 @@ async fn driver_owned_ipam_interleavings_preserve_backend_db_pool_invariant() {
     enable_b_at_released_ip(&fx.driver, fx.a_ip).await;
     fx.driver.spawn_real().await.unwrap();
     fx.driver.sync_from_db().await.unwrap();
+    assert_backend_matches_db(&fx.pool, &fx.backend).await;
+}
+
+#[tokio::test]
+async fn sync_from_db_repairs_psk_mismatch() {
+    let fx = fixture().await;
+    let peer = backend_peer_for_a(&fx.pool, &fx.backend).await;
+    let expected_psk = peer.preshared_key.expect("enabled user peer has PSK");
+    let mut stale_psk = expected_psk;
+    stale_psk[0] ^= 0xff;
+
+    fx.backend
+        .set_peer_preshared_key(&peer.public_key, Some(stale_psk))
+        .await;
+    let reloads_before = fx.backend.reload_count();
+    let removes_before = fx.backend.remove_count();
+
+    fx.driver.sync_from_db().await.unwrap();
+
+    let repaired = fx
+        .backend
+        .peer(&peer.public_key)
+        .await
+        .expect("peer reinstalled");
+    let row = WgRepo::new(&fx.pool)
+        .get_by_user("u-a")
+        .await
+        .unwrap()
+        .expect("peer row");
+    assert!(row_matches_peer(&row, &fx.master_key, &repaired).unwrap());
+    assert_eq!(repaired.preshared_key, Some(expected_psk));
+    assert_eq!(fx.backend.remove_count(), removes_before + 1);
+    assert_eq!(fx.backend.reload_count(), reloads_before + 1);
+}
+
+#[tokio::test]
+async fn sync_from_db_keeps_normalized_absent_psk_current() {
+    let fx = fixture().await;
+    let peer = backend_peer_for_a(&fx.pool, &fx.backend).await;
+    clear_a_preshared_key(&fx.pool).await;
+    fx.backend
+        .set_peer_preshared_key(&peer.public_key, None)
+        .await;
+    assert_eq!(fx.backend.reload_count(), 1);
+
+    let row = WgRepo::new(&fx.pool)
+        .get_by_user("u-a")
+        .await
+        .unwrap()
+        .expect("peer row");
+    assert!(row.preshared_key_enc.is_none());
+
+    for _ in 0..3 {
+        fx.driver.sync_from_db().await.unwrap();
+    }
+
+    let live = fx.backend.peer(&peer.public_key).await.expect("live peer");
+    assert_eq!(live.preshared_key, None);
+    assert_eq!(fx.backend.reload_count(), 1);
+    assert_eq!(fx.backend.remove_count(), 0);
     assert_backend_matches_db(&fx.pool, &fx.backend).await;
 }
 

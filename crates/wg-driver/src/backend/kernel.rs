@@ -183,7 +183,9 @@ impl WgBackend for KernelBackend {
             .map(|p| BackendPeerStats {
                 public_key: p.public_key.as_array(),
                 allowed_ip: p.allowed_ips.iter().find_map(mask_to_ipv4_addr),
-                preshared_key: p.preshared_key.as_ref().map(|key| key.as_array()),
+                preshared_key: normalize_kernel_preshared_key(
+                    p.preshared_key.as_ref().map(|key| key.as_array()),
+                ),
                 rx_bytes: p.rx_bytes,
                 tx_bytes: p.tx_bytes,
                 last_handshake: p
@@ -213,6 +215,10 @@ impl WgBackend for KernelBackend {
 
 fn mask_to_ipv4_addr(mask: &IpAddrMask) -> Option<std::net::Ipv4Addr> {
     mask.to_string().split('/').next()?.parse().ok()
+}
+
+fn normalize_kernel_preshared_key(psk: Option<[u8; 32]>) -> Option<[u8; 32]> {
+    psk.filter(|psk| psk.iter().any(|byte| *byte != 0))
 }
 
 impl KernelBackend {
@@ -416,6 +422,16 @@ mod tests {
             df.preshared_key.as_ref().map(|k| k.as_array()),
             Some([9u8; 32])
         );
+    }
+
+    #[test]
+    fn kernel_zero_psk_normalizes_to_none() {
+        assert_eq!(normalize_kernel_preshared_key(Some([0u8; 32])), None);
+        assert_eq!(
+            normalize_kernel_preshared_key(Some([9u8; 32])),
+            Some([9u8; 32])
+        );
+        assert_eq!(normalize_kernel_preshared_key(None), None);
     }
 
     /// Live netlink smoke test: exercises the full bring-up /
