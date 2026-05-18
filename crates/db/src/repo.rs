@@ -353,27 +353,62 @@ impl<'a> UsersRepo<'a> {
     /// `IN (?, ?, …)` placeholder list well below SQLite's
     /// `SQLITE_MAX_VARIABLE_NUMBER` (default 999 on older builds) and
     /// to bound transaction duration on large batches. Each chunk
-    /// snapshots its rows inside the same transaction that does the
-    /// UPDATE/DELETE so the returned id set matches exactly what the
-    /// chunk touched (the audit-race guard from NSP-005 still holds).
+    /// re-applies the expiry predicate (`expires_at IS NOT NULL AND
+    /// expires_at <= ?`) inside its own transaction so a user whose
+    /// deadline was extended (or who was deleted entirely) between
+    /// the candidate scan and the chunk's UPDATE/DELETE drops out:
+    /// no flag flip, no row deletion, no IPAM release, no audit row.
+    /// Without that gate the sweeper would happily wipe a user whose
+    /// operator just bumped their deadline a second earlier.
     ///
-    /// Returns [`ExpireSweep`] carrying the user ids whose state
+    /// `on_chunk` is awaited after each chunk's transaction commits
+    /// with that chunk's [`ExpireSweep`]. Per-chunk emission (rather
+    /// than aggregated-at-the-end) is the partial-failure contract:
+    /// if chunk K+1 errors out, chunks 1..K have already had their
+    /// audit rows + IPAM releases handed off via `on_chunk`, so the
+    /// persistent state in `users` / `wg_peers` /
+    /// `proxy_credentials` and the audit-record / IPAM-bookkeeping
+    /// agree at every commit boundary. The returned `usize` is the
+    /// total number of user ids whose state actually changed across
+    /// the chunks that committed before any error.
+    ///
+    /// Each chunk's [`ExpireSweep`] carries the user ids whose state
     /// actually changed (any flag was 1 OR a `wg_peers` row existed
     /// OR a `proxy_credentials` row existed at the start of the
-    /// chunk transaction) plus the `wg_peers.allowed_ip` strings that
-    /// were deleted. Truly clean rows (flags=0 and no peer/credential)
-    /// produce no audit entry — the previous shape would have emitted
-    /// a spurious `user.expired` row every tick now that the SELECT
-    /// can return zero-flag candidates.
-    pub async fn expire_due(&self, now: i64) -> crate::Result<ExpireSweep> {
+    /// chunk transaction, AND the user was still due at chunk-tx
+    /// time) plus the `wg_peers.allowed_ip` strings that were
+    /// deleted. Truly clean rows (flags=0 and no peer/credential),
+    /// renewed rows, and deleted rows all produce no audit entry.
+    pub async fn expire_due<F, Fut>(&self, now: i64, on_chunk: F) -> crate::Result<usize>
+    where
+        F: FnMut(ExpireSweep) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         const CHUNK: usize = 500;
+        self.expire_due_chunked(now, CHUNK, on_chunk).await
+    }
 
-        // The candidate scan runs outside a transaction. Per-chunk
-        // SELECTs below re-check state inside their own transactions,
-        // so transient races between this scan and the chunk loop are
-        // self-correcting: a re-enable that lands between scans is
-        // observed and processed; a concurrent delete drops the id
-        // from the chunk SELECT and the UPDATE/DELETE no-ops.
+    /// Same as [`Self::expire_due`] but with an explicit chunk size.
+    /// Internal — exposed `pub(crate)` so unit tests can force a small
+    /// chunk size to exercise the multi-chunk paths (predicate re-check
+    /// across the boundary, partial-failure emission) without seeding
+    /// hundreds of users.
+    pub(crate) async fn expire_due_chunked<F, Fut>(
+        &self,
+        now: i64,
+        chunk_size: usize,
+        mut on_chunk: F,
+    ) -> crate::Result<usize>
+    where
+        F: FnMut(ExpireSweep) -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
+        let chunk_size = chunk_size.max(1);
+
+        // The candidate scan runs outside a transaction. The per-chunk
+        // statements below all re-apply the expiry predicate, so any
+        // races between this scan and a chunk-tx are self-correcting:
+        // renewed/deleted ids drop out cleanly.
         let candidates: Vec<(String,)> = sqlx::query_as(
             "SELECT id FROM users
               WHERE expires_at IS NOT NULL
@@ -388,80 +423,124 @@ impl<'a> UsersRepo<'a> {
         .fetch_all(self.pool)
         .await?;
         if candidates.is_empty() {
-            return Ok(ExpireSweep::default());
+            return Ok(0);
         }
         let ids: Vec<String> = candidates.into_iter().map(|(id,)| id).collect();
 
-        let mut sweep = ExpireSweep::default();
-        for chunk in ids.chunks(CHUNK) {
+        let mut total_changed = 0usize;
+        for chunk in ids.chunks(chunk_size) {
             let placeholders = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
                 .join(",");
             let mut tx = self.pool.begin().await?;
 
-            // Pre-state per id inside the same transaction the
-            // UPDATE/DELETEs run in. Drives both the audit decision
-            // (any flag set OR any leftover row) and the IPAM-release
-            // hand-off without a second round-trip.
+            // Pre-state inside the same transaction the UPDATE/DELETEs
+            // run in, AND inside the expiry predicate. Drives the audit
+            // decision (any flag set OR any leftover row) and the IPAM-
+            // release hand-off without a second round-trip. Any id whose
+            // deadline was bumped past `now` between the candidate scan
+            // and this SELECT is filtered out here and therefore can't
+            // land in `changed_user_ids`.
             let pre_sql = format!(
                 "SELECT u.id, u.ss_enabled, u.wg_enabled, u.proxy_enabled,
                         (SELECT COUNT(*) FROM wg_peers wp WHERE wp.user_id = u.id) AS has_wg,
                         (SELECT COUNT(*) FROM proxy_credentials pc WHERE pc.user_id = u.id) AS has_proxy
                    FROM users u
-                  WHERE u.id IN ({placeholders})"
+                  WHERE u.id IN ({placeholders})
+                    AND u.expires_at IS NOT NULL
+                    AND u.expires_at <= ?"
             );
             let mut q = sqlx::query_as::<_, (String, i64, i64, i64, i64, i64)>(&pre_sql);
             for id in chunk {
                 q = q.bind(id);
             }
+            q = q.bind(now);
             let pre = q.fetch_all(&mut *tx).await?;
 
-            let ip_sql =
-                format!("SELECT allowed_ip FROM wg_peers WHERE user_id IN ({placeholders})");
+            // IP scan is gated on the same predicate so a renewed user's
+            // IP doesn't end up in `released_wg_ips` — the DELETE below
+            // won't touch the row, and releasing the IP would let the
+            // allocator double-book it on the next enable.
+            let ip_sql = format!(
+                "SELECT wp.allowed_ip
+                   FROM wg_peers wp
+                  WHERE wp.user_id IN ({placeholders})
+                    AND EXISTS (
+                      SELECT 1 FROM users u
+                       WHERE u.id = wp.user_id
+                         AND u.expires_at IS NOT NULL
+                         AND u.expires_at <= ?
+                    )"
+            );
             let mut q = sqlx::query_as::<_, (String,)>(&ip_sql);
             for id in chunk {
                 q = q.bind(id);
             }
+            q = q.bind(now);
             let ip_rows: Vec<(String,)> = q.fetch_all(&mut *tx).await?;
-            for (ip,) in ip_rows {
-                sweep.released_wg_ips.push(ip);
-            }
+            let released_ips: Vec<String> = ip_rows.into_iter().map(|(ip,)| ip).collect();
 
             let update_sql = format!(
                 "UPDATE users
                     SET ss_enabled = 0, wg_enabled = 0, proxy_enabled = 0
-                  WHERE id IN ({placeholders})"
+                  WHERE id IN ({placeholders})
+                    AND expires_at IS NOT NULL
+                    AND expires_at <= ?"
             );
             let mut q = sqlx::query(&update_sql);
             for id in chunk {
                 q = q.bind(id);
             }
+            q = q.bind(now);
             q.execute(&mut *tx).await?;
 
-            let del_wg_sql = format!("DELETE FROM wg_peers WHERE user_id IN ({placeholders})");
+            let del_wg_sql = format!(
+                "DELETE FROM wg_peers
+                  WHERE user_id IN ({placeholders})
+                    AND user_id IN (
+                      SELECT id FROM users
+                       WHERE expires_at IS NOT NULL
+                         AND expires_at <= ?
+                    )"
+            );
             let mut q = sqlx::query(&del_wg_sql);
             for id in chunk {
                 q = q.bind(id);
             }
+            q = q.bind(now);
             q.execute(&mut *tx).await?;
 
-            let del_proxy_sql =
-                format!("DELETE FROM proxy_credentials WHERE user_id IN ({placeholders})");
+            let del_proxy_sql = format!(
+                "DELETE FROM proxy_credentials
+                  WHERE user_id IN ({placeholders})
+                    AND user_id IN (
+                      SELECT id FROM users
+                       WHERE expires_at IS NOT NULL
+                         AND expires_at <= ?
+                    )"
+            );
             let mut q = sqlx::query(&del_proxy_sql);
             for id in chunk {
                 q = q.bind(id);
             }
+            q = q.bind(now);
             q.execute(&mut *tx).await?;
 
             tx.commit().await?;
 
+            let mut chunk_sweep = ExpireSweep {
+                changed_user_ids: Vec::with_capacity(pre.len()),
+                released_wg_ips: released_ips,
+            };
             for (id, ss, wg, pr, has_wg, has_proxy) in pre {
                 if ss != 0 || wg != 0 || pr != 0 || has_wg != 0 || has_proxy != 0 {
-                    sweep.changed_user_ids.push(id);
+                    chunk_sweep.changed_user_ids.push(id);
                 }
             }
+            total_changed += chunk_sweep.changed_user_ids.len();
+            on_chunk(chunk_sweep).await;
         }
-        Ok(sweep)
+        Ok(total_changed)
     }
 
     /// Delete a user. Cascades to `ss_credentials` and `wg_peers` via
@@ -1190,6 +1269,20 @@ mod tests {
         crate::open(&dir.join("t.db")).await.expect("open")
     }
 
+    /// Test helper: drain `expire_due` into a single concatenated
+    /// `ExpireSweep` so the existing assertion shapes (single-user
+    /// vectors, totals) keep working with the per-chunk callback API.
+    async fn collect_sweep(repo: &UsersRepo<'_>, now: i64) -> crate::Result<ExpireSweep> {
+        let mut acc = ExpireSweep::default();
+        repo.expire_due(now, |chunk| {
+            acc.changed_user_ids.extend(chunk.changed_user_ids);
+            acc.released_wg_ips.extend(chunk.released_wg_ips);
+            async {}
+        })
+        .await?;
+        Ok(acc)
+    }
+
     #[tokio::test]
     async fn user_row_round_trips_expires_at() {
         let pool = pool().await;
@@ -1289,8 +1382,7 @@ mod tests {
         let proxy_repo = ProxyRepo::new(&pool);
         assert!(proxy_repo.get_by_user("u-exp").await.unwrap().is_some());
 
-        let sweep = users
-            .expire_due(chrono::Utc::now().timestamp())
+        let sweep = collect_sweep(&users, chrono::Utc::now().timestamp())
             .await
             .unwrap();
         assert_eq!(sweep.changed_user_ids, vec!["u-exp".to_owned()]);
@@ -1342,7 +1434,7 @@ mod tests {
             .unwrap();
 
         let now = chrono::Utc::now().timestamp();
-        let sweep = repo.expire_due(now).await.unwrap();
+        let sweep = collect_sweep(&repo, now).await.unwrap();
         assert_eq!(sweep.changed_user_ids, vec!["u-due".to_owned()]);
         assert!(sweep.released_wg_ips.is_empty(), "no wg peer rows seeded");
 
@@ -1402,7 +1494,7 @@ mod tests {
         .await
         .unwrap();
 
-        let sweep = users.expire_due(now).await.unwrap();
+        let sweep = collect_sweep(&users, now).await.unwrap();
         assert_eq!(sweep.changed_user_ids, vec!["u-orphan".to_owned()]);
         assert_eq!(sweep.released_wg_ips, vec!["10.0.0.7".to_owned()]);
 
@@ -1429,8 +1521,7 @@ mod tests {
         // No flag flip, no wg_peers, no proxy_credentials. Past
         // deadline alone is not a reason to audit.
 
-        let sweep = users
-            .expire_due(chrono::Utc::now().timestamp())
+        let sweep = collect_sweep(&users, chrono::Utc::now().timestamp())
             .await
             .unwrap();
         assert!(
@@ -1471,7 +1562,7 @@ mod tests {
         }
         tx.commit().await.unwrap();
 
-        let sweep = users.expire_due(now).await.unwrap();
+        let sweep = collect_sweep(&users, now).await.unwrap();
         assert_eq!(
             sweep.changed_user_ids.len(),
             N,
@@ -1489,5 +1580,120 @@ mod tests {
             .unwrap();
         assert!(!first.ss_enabled);
         assert!(!last.ss_enabled);
+    }
+
+    #[tokio::test]
+    async fn expire_due_skips_renewed_user_in_same_chunk() {
+        // Pins NSP-008 P1 #1: between the candidate scan (run outside
+        // any transaction) and a chunk's UPDATE/DELETE, an admin can
+        // bump the user's `expires_at` to a future timestamp. The
+        // per-chunk SQL must re-apply the expiry predicate so the
+        // renewed user's flags survive untouched. Forcing chunk_size=1
+        // gives us a deterministic window between u1's commit and u2's
+        // transaction begin to perform the renewal.
+        let pool = pool().await;
+        let users = UsersRepo::new(&pool);
+        let now = chrono::Utc::now().timestamp();
+
+        users.create("u1", "alice", None, Some(0)).await.unwrap();
+        users.create("u2", "bob", None, Some(0)).await.unwrap();
+        sqlx::query("UPDATE users SET ss_enabled = 1 WHERE id IN ('u1', 'u2')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut seen_chunks: Vec<Vec<String>> = Vec::new();
+        let pool_clone = pool.clone();
+        let total = users
+            .expire_due_chunked(now, 1, |chunk| {
+                seen_chunks.push(chunk.changed_user_ids.clone());
+                let renew_u2 = seen_chunks.len() == 1;
+                let pool = pool_clone.clone();
+                async move {
+                    if renew_u2 {
+                        sqlx::query("UPDATE users SET expires_at = ? WHERE id = 'u2'")
+                            .bind(i64::MAX)
+                            .execute(&pool)
+                            .await
+                            .unwrap();
+                    }
+                }
+            })
+            .await
+            .unwrap();
+
+        // u1's chunk fires with u1 in changed_user_ids; u2's chunk
+        // fires after the renewal, finds no still-due rows, and
+        // produces an empty sweep.
+        assert_eq!(seen_chunks.len(), 2, "both chunks must run");
+        assert_eq!(seen_chunks[0], vec!["u1".to_owned()]);
+        assert!(
+            seen_chunks[1].is_empty(),
+            "renewed user must not land in any chunk's changed_user_ids: {:?}",
+            seen_chunks[1]
+        );
+        assert_eq!(total, 1, "only u1's transition counts");
+
+        let u1 = users.get("u1").await.unwrap().unwrap();
+        assert!(!u1.ss_enabled, "u1's flag must be cleared");
+        let u2 = users.get("u2").await.unwrap().unwrap();
+        assert!(u2.ss_enabled, "u2's flag must survive the renewal");
+        assert_eq!(u2.expires_at, Some(i64::MAX), "renewal must persist");
+    }
+
+    #[tokio::test]
+    async fn expire_sweep_partial_failure_emits_completed_chunks() {
+        // Pins NSP-008 P1 #2: if chunk K+1's transaction errors out,
+        // chunks 1..K have already been emitted via `on_chunk`. The
+        // sweep layer relies on this to write audit rows and release
+        // IPAM entries for the committed chunks before propagating
+        // the failure; without it, those chunks' persistent mutations
+        // would silently outlive the audit trail and IPAM
+        // bookkeeping. We simulate a chunk-2 failure by dropping the
+        // `wg_peers` table between chunks so chunk 2's IP-scan SELECT
+        // hits a missing-table error.
+        let pool = pool().await;
+        let users = UsersRepo::new(&pool);
+        let now = chrono::Utc::now().timestamp();
+
+        users.create("u1", "alice", None, Some(0)).await.unwrap();
+        users.create("u2", "bob", None, Some(0)).await.unwrap();
+        sqlx::query("UPDATE users SET ss_enabled = 1 WHERE id IN ('u1', 'u2')")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let mut emitted: Vec<Vec<String>> = Vec::new();
+        let pool_clone = pool.clone();
+        let result = users
+            .expire_due_chunked(now, 1, |chunk| {
+                emitted.push(chunk.changed_user_ids.clone());
+                let trigger = emitted.len() == 1;
+                let pool = pool_clone.clone();
+                async move {
+                    if trigger {
+                        sqlx::query("DROP TABLE wg_peers")
+                            .execute(&pool)
+                            .await
+                            .unwrap();
+                    }
+                }
+            })
+            .await;
+
+        assert!(result.is_err(), "chunk 2 must propagate the error");
+        assert_eq!(
+            emitted.len(),
+            1,
+            "only the committed chunk's callback must have fired"
+        );
+        assert_eq!(emitted[0], vec!["u1".to_owned()]);
+
+        // u1's flag transition committed before the failure; u2's
+        // chunk-tx failed before its UPDATE, so u2 is unchanged.
+        let u1 = users.get("u1").await.unwrap().unwrap();
+        assert!(!u1.ss_enabled, "u1's chunk committed before the failure");
+        let u2 = users.get("u2").await.unwrap().unwrap();
+        assert!(u2.ss_enabled, "u2's chunk failed and rolled back");
     }
 }

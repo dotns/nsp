@@ -19,6 +19,14 @@
 //! - After the per-chunk transactions commit we feed the freed
 //!   `allowed_ip` set into [`WgDriver::release_ips_for_users`] so the
 //!   in-memory IPAM doesn't double-book the released IPs.
+//!
+//! NSP-008 moves the audit + IPAM hand-off from "once at the end of
+//! the sweep" to "once per chunk, right after that chunk's tx
+//! commits". A failure on chunk K+1 now loses only the future
+//! chunks' side-effects, not the audit rows / IPAM releases for
+//! chunks 1..K — the persistent state in `users` / `wg_peers` /
+//! `proxy_credentials` and the audit-record + IPAM bookkeeping
+//! therefore agree at every commit boundary.
 
 use std::time::Duration;
 
@@ -62,6 +70,11 @@ pub fn spawn(
 
 /// Run a single sweep. Public for tests so the e2e suite can advance
 /// expiry deterministically instead of waiting for the timer.
+///
+/// Audit rows and IPAM releases are emitted per chunk as soon as that
+/// chunk's transaction commits. If a later chunk's transaction errors
+/// out we still log the partial progress and propagate the error —
+/// the next sweep tick re-picks up any remaining due users.
 pub async fn run_once(
     pool: &Pool,
     reconciler: Option<&ReconcilerHandle>,
@@ -69,44 +82,71 @@ pub async fn run_once(
 ) -> nsp_db::Result<usize> {
     let now = chrono::Utc::now().timestamp();
     let users = UsersRepo::new(pool);
-    let sweep = users.expire_due(now).await?;
-    if sweep.changed_user_ids.is_empty() && sweep.released_wg_ips.is_empty() {
-        return Ok(0);
-    }
-    let audit = AuditRepo::new(pool);
-    for id in &sweep.changed_user_ids {
-        if let Err(err) = audit.append("system", "user.expired", Some(id), None).await {
-            tracing::warn!(user_id = %id, %err, "expiry: audit append failed");
+    let mut chunk_index: usize = 0;
+    let mut committed_with_work: usize = 0;
+    let result = users
+        .expire_due(now, |chunk| {
+            chunk_index += 1;
+            let idx = chunk_index;
+            let has_work = !chunk.changed_user_ids.is_empty() || !chunk.released_wg_ips.is_empty();
+            if has_work {
+                committed_with_work += 1;
+            }
+            async move {
+                if !has_work {
+                    return;
+                }
+                tracing::debug!(
+                    chunk = idx,
+                    changed = chunk.changed_user_ids.len(),
+                    ips = chunk.released_wg_ips.len(),
+                    "expiry: chunk committed"
+                );
+                // Audit rows go first so the trail lands even if the
+                // IPAM hand-off below is misconfigured (e.g. driver
+                // not wired in). Per-id append matches the existing
+                // contract: one `user.expired` row per state
+                // transition.
+                let audit = AuditRepo::new(pool);
+                for id in &chunk.changed_user_ids {
+                    if let Err(err) = audit.append("system", "user.expired", Some(id), None).await {
+                        tracing::warn!(user_id = %id, %err, "expiry: audit append failed");
+                    }
+                }
+                // Targeted IPAM release: hand the driver exactly the
+                // IPs this chunk just freed in DB. Avoids the rebuild
+                // race a wholesale `reload_ipam_from_db` would have
+                // with concurrent `enable_user_wg` (which allocates
+                // from IPAM before its DB insert lands).
+                if let Some(wg) = wg {
+                    if !chunk.released_wg_ips.is_empty() {
+                        let released = wg.release_ips_for_users(&chunk.released_wg_ips).await;
+                        tracing::debug!(
+                            chunk = idx,
+                            requested = chunk.released_wg_ips.len(),
+                            released,
+                            "expiry: returned wg IPs to IPAM"
+                        );
+                    }
+                }
+            }
+        })
+        .await;
+    // Wake the WG and proxy reconcilers if any chunk's transaction
+    // actually changed data-plane state. We still poke on partial
+    // failure because the chunks that did commit need the reconciler
+    // nudge to converge the active set with the now-shorter
+    // `wg_peers` / `proxy_credentials` tables.
+    if committed_with_work > 0 {
+        if let Some(r) = reconciler {
+            r.notify();
         }
     }
-    // Release the IPAM entries that belonged to the deleted peer
-    // rows. This is the targeted-release shape: we hand the driver
-    // exactly the IPs we just freed in DB, avoiding the rebuild race
-    // a wholesale `reload_ipam_from_db` would have with concurrent
-    // `enable_user_wg` (which allocates from IPAM before its DB
-    // insert lands).
-    if let Some(wg) = wg {
-        if !sweep.released_wg_ips.is_empty() {
-            let released = wg.release_ips_for_users(&sweep.released_wg_ips).await;
-            tracing::debug!(
-                requested = sweep.released_wg_ips.len(),
-                released,
-                "expiry: returned wg IPs to IPAM"
-            );
-        }
+    let total = result?;
+    if total > 0 {
+        tracing::info!(count = total, "expiry: soft-disabled users");
     }
-    // Wake the WG and proxy reconcilers immediately so an expired
-    // user's peer / credential rows — which expire_due just dropped
-    // from wg_peers and proxy_credentials — are torn out of the
-    // driver's active set without waiting for the next periodic tick.
-    if let Some(r) = reconciler {
-        r.notify();
-    }
-    let changed = sweep.changed_user_ids.len();
-    if changed > 0 {
-        tracing::info!(count = changed, "expiry: soft-disabled users");
-    }
-    Ok(changed)
+    Ok(total)
 }
 
 #[cfg(test)]
