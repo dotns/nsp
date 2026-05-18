@@ -550,13 +550,21 @@ interface ExpiryCardProps {
  * input is intentionally date-only — the API stores epoch seconds but
  * sub-day precision adds UI complexity that the soft-disable semantics
  * don't actually need.
+ *
+ * Exported so component-level Vitest cases can mount it directly
+ * without dragging in the full user-detail route + auth provider.
  */
-function ExpiryCard({ userId, expiresAt, readOnly }: ExpiryCardProps) {
+export function ExpiryCard({ userId, expiresAt, readOnly }: ExpiryCardProps) {
   const toaster = useToaster();
   const { t } = useTranslation();
   const updateUser = useUpdateUserMutation();
   const [pending, setPending] = useState<'save' | 'clear' | null>(null);
-  const initial = expiresAt ? epochToDateInput(expiresAt) : '';
+  // `expiresAt != null` (loose equality) is intentional: an epoch-zero
+  // deadline is a valid past date that must render as "expired", but a
+  // plain truthy check would treat 0 as "no expiry" and skip the
+  // formatting branch entirely.
+  const hasDeadline = expiresAt != null;
+  const initial = hasDeadline ? epochToDateInput(expiresAt) : '';
   const [draft, setDraft] = useState(initial);
 
   // Resync the draft when the upstream value changes (another tab
@@ -573,8 +581,8 @@ function ExpiryCard({ userId, expiresAt, readOnly }: ExpiryCardProps) {
   // The user-detail page reloads on navigation anyway, so a tab left
   // open across an expiry boundary will refresh on the next visit.
   const [nowSnapshot] = useState(() => Math.floor(Date.now() / 1000));
-  const isExpired = expiresAt !== null && expiresAt <= nowSnapshot;
-  const summary = expiresAt
+  const isExpired = hasDeadline && expiresAt <= nowSnapshot;
+  const summary = hasDeadline
     ? t(isExpired ? 'userDetail.expiry.expiredAt' : 'userDetail.expiry.activeUntil', {
         when: formatTimestamp(expiresAt),
       })
@@ -641,7 +649,7 @@ function ExpiryCard({ userId, expiresAt, readOnly }: ExpiryCardProps) {
                     ? t('userDetail.expiry.saving')
                     : t('userDetail.expiry.save')}
                 </Button>
-                {expiresAt !== null
+                {hasDeadline
                   ? (
                       <Button
                         type="button"

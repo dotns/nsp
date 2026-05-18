@@ -279,13 +279,21 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
 
     // Periodic user-expiry sweeper. Soft-disables users whose
     // `expires_at` has elapsed by clearing every protocol enable
-    // flag; per-protocol reconcilers pick up the change on their own.
+    // flag and dropping the user's wg_peers / proxy_credentials
+    // rows; per-protocol reconcilers pick up the change on their
+    // own. The reconciler handle is threaded in so a sweep tick
+    // can wake the WG / proxy drivers immediately instead of
+    // leaving an expired user usable until the next periodic tick.
     let expiry_task = if config.expiry.enabled {
         tracing::info!(
             interval_secs = config.expiry.interval_secs,
             "expiry sweeper enabled"
         );
-        Some(expiry::spawn(pool.clone(), config.expiry.clone()))
+        Some(expiry::spawn(
+            pool.clone(),
+            config.expiry.clone(),
+            state.reconciler.clone(),
+        ))
     } else {
         tracing::info!("expiry sweeper disabled by config");
         None

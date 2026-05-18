@@ -313,11 +313,26 @@ impl<'a> UsersRepo<'a> {
     }
 
     /// Clear every protocol enable flag on rows whose `expires_at` has
-    /// elapsed at `now`. Returns the ids of rows that flipped at least
-    /// one flag from 1 to 0 in this call so callers can write one
-    /// audit row per affected user. Rows that were already fully
-    /// disabled (`ss=wg=proxy=0`) are skipped.
+    /// elapsed at `now`, and drop the per-row WG peer and proxy
+    /// credential blobs so the drivers — which scan
+    /// `wg_peers` / `proxy_credentials` directly without joining
+    /// `users.*_enabled` — actually cut the user off. SS reads its
+    /// active set via a join on `users.ss_enabled`, so flipping the
+    /// flag alone is enough there and the `ss_credentials` row is left
+    /// intact (re-enabling rotates the PSK in place via
+    /// `INSERT … ON CONFLICT DO UPDATE`).
+    ///
+    /// All steps run inside a single SQLite transaction so the SELECT
+    /// that determines `due_ids` and the UPDATE/DELETEs that mutate
+    /// them see the same snapshot — preventing the audit-race where
+    /// the returned id set diverged from the rows actually touched.
+    ///
+    /// Returns the ids that were flipped from "any flag set" to "all
+    /// flags clear" in this call so callers can write one audit row
+    /// per affected user. Rows already fully disabled
+    /// (`ss=wg=proxy=0`) are skipped.
     pub async fn expire_due(&self, now: i64) -> crate::Result<Vec<String>> {
+        let mut tx = self.pool.begin().await?;
         let due: Vec<(String,)> = sqlx::query_as(
             "SELECT id FROM users
               WHERE expires_at IS NOT NULL
@@ -325,22 +340,43 @@ impl<'a> UsersRepo<'a> {
                 AND (ss_enabled = 1 OR wg_enabled = 1 OR proxy_enabled = 1)",
         )
         .bind(now)
-        .fetch_all(self.pool)
+        .fetch_all(&mut *tx)
         .await?;
         if due.is_empty() {
+            tx.commit().await?;
             return Ok(Vec::new());
         }
-        sqlx::query(
+        let ids: Vec<String> = due.into_iter().map(|(id,)| id).collect();
+        let placeholders = vec!["?"; ids.len()].join(",");
+
+        let update_sql = format!(
             "UPDATE users
                 SET ss_enabled = 0, wg_enabled = 0, proxy_enabled = 0
-              WHERE expires_at IS NOT NULL
-                AND expires_at <= ?
-                AND (ss_enabled = 1 OR wg_enabled = 1 OR proxy_enabled = 1)",
-        )
-        .bind(now)
-        .execute(self.pool)
-        .await?;
-        Ok(due.into_iter().map(|(id,)| id).collect())
+              WHERE id IN ({placeholders})"
+        );
+        let mut q = sqlx::query(&update_sql);
+        for id in &ids {
+            q = q.bind(id);
+        }
+        q.execute(&mut *tx).await?;
+
+        let del_wg_sql = format!("DELETE FROM wg_peers WHERE user_id IN ({placeholders})");
+        let mut q = sqlx::query(&del_wg_sql);
+        for id in &ids {
+            q = q.bind(id);
+        }
+        q.execute(&mut *tx).await?;
+
+        let del_proxy_sql =
+            format!("DELETE FROM proxy_credentials WHERE user_id IN ({placeholders})");
+        let mut q = sqlx::query(&del_proxy_sql);
+        for id in &ids {
+            q = q.bind(id);
+        }
+        q.execute(&mut *tx).await?;
+
+        tx.commit().await?;
+        Ok(ids)
     }
 
     /// Delete a user. Cascades to `ss_credentials` and `wg_peers` via
@@ -1107,6 +1143,87 @@ mod tests {
             list.into_iter().map(|r| (r.id.clone(), r)).collect();
         assert_eq!(by_id["u-1"].expires_at, None);
         assert_eq!(by_id["u-2"].expires_at, None);
+    }
+
+    #[tokio::test]
+    async fn expire_due_deletes_wg_peer_and_proxy_credential() {
+        // Pins NSP-005: expire_due must drop wg_peers and
+        // proxy_credentials for due users in the same transaction
+        // that flips their flags, because the WG and proxy drivers
+        // build their active set by reading those tables directly
+        // (no join on users.{wg,proxy}_enabled). Flag-only soft-disable
+        // would leave traffic flowing.
+        let pool = pool().await;
+        let users = UsersRepo::new(&pool);
+        users
+            .create("u-exp", "expiring", None, Some(0))
+            .await
+            .expect("create user");
+
+        // Seed every enable flag and the matching protocol rows. The
+        // public_key + allowed_ip values just need to be unique inside
+        // this test database — they never reach a real WG device here.
+        sqlx::query(
+            "UPDATE users SET ss_enabled = 1, wg_enabled = 1, proxy_enabled = 1 WHERE id = ?",
+        )
+        .bind("u-exp")
+        .execute(&pool)
+        .await
+        .unwrap();
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO wg_peers(id, user_id, name, public_key, preshared_key_enc,
+                                  allowed_ip, endpoint, keepalive, created_at, updated_at)
+             VALUES (?, ?, NULL, ?, NULL, ?, NULL, NULL, ?, ?)",
+        )
+        .bind("peer-exp")
+        .bind("u-exp")
+        .bind([1u8; 32].as_slice())
+        .bind("10.0.0.42/32")
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO proxy_credentials(user_id, username, password_enc, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?)",
+        )
+        .bind("u-exp")
+        .bind("expiring-user")
+        .bind(b"sealed-blob".as_slice())
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        // Sanity: rows exist pre-sweep.
+        let wg_repo = WgRepo::new(&pool);
+        assert!(wg_repo.get_by_user("u-exp").await.unwrap().is_some());
+        let proxy_repo = ProxyRepo::new(&pool);
+        assert!(proxy_repo.get_by_user("u-exp").await.unwrap().is_some());
+
+        let ids = users
+            .expire_due(chrono::Utc::now().timestamp())
+            .await
+            .unwrap();
+        assert_eq!(ids, vec!["u-exp".to_owned()]);
+
+        // Flags cleared.
+        let row = users.get("u-exp").await.unwrap().unwrap();
+        assert!(!row.ss_enabled);
+        assert!(!row.wg_enabled);
+        assert!(!row.proxy_enabled);
+
+        // WG peer + proxy credential blobs gone — the drivers will
+        // observe an empty active set on their next reconcile pass.
+        assert!(wg_repo.get_by_user("u-exp").await.unwrap().is_none());
+        assert!(proxy_repo.get_by_user("u-exp").await.unwrap().is_none());
+
+        // The user row itself survives so audit history and traffic
+        // samples stay attached to a real identity.
+        assert!(users.get("u-exp").await.unwrap().is_some());
     }
 
     #[tokio::test]

@@ -79,14 +79,21 @@ describe("phase 22 — user expiry", () => {
   test("expired user gets soft-disabled and one audit row", async () => {
     // Two-step setup so the assertion is deterministic regardless of
     // sweeper tick alignment:
-    //   1. Create the user with no deadline + enable proxy. The
-    //      sweeper has no reason to touch the row at this point, so
-    //      `proxy_enabled` is reliably `true` afterwards.
+    //   1. Create the user with no deadline + enable WG and proxy.
+    //      The sweeper has no reason to touch the row at this point,
+    //      so both flags + their per-protocol rows are reliably in
+    //      place afterwards.
     //   2. PATCH `expires_at` into the past. From here the sweeper
-    //      sees the row on its next tick and clears every flag.
+    //      sees the row on its next tick and (per NSP-005) clears
+    //      every flag AND drops the WG peer + proxy credential row
+    //      so the drivers — which scan wg_peers / proxy_credentials
+    //      directly without joining users.*_enabled — actually cut
+    //      the user off.
     const user = await createWithExpiry(`expiry-soft-${suffix}`, null);
+    await client.ok("POST", `/api/users/${encodeURIComponent(user.id)}/wg`, {});
     await client.ok("POST", `/api/users/${encodeURIComponent(user.id)}/proxy`);
     let row = await getUser(user.id);
+    expect(row.wg_enabled).toBe(true);
     expect(row.proxy_enabled).toBe(true);
 
     const past = Math.floor(Date.now() / 1000) - 1;
@@ -97,14 +104,32 @@ describe("phase 22 — user expiry", () => {
       10_000,
       async () => {
         const next = await getUser(user.id);
-        return next.proxy_enabled === false ? next : false;
+        return next.proxy_enabled === false && next.wg_enabled === false
+          ? next
+          : false;
       },
-      { intervalMs: 250, label: "proxy_enabled cleared by expiry sweeper" },
+      { intervalMs: 250, label: "wg/proxy flags cleared by expiry sweeper" },
     );
     expect(row.ss_enabled).toBe(false);
     expect(row.wg_enabled).toBe(false);
     expect(row.proxy_enabled).toBe(false);
     expect(row.expires_at).toBe(past);
+
+    // Beyond the flag flip, the per-protocol detail endpoints must
+    // 404: the wg_peers and proxy_credentials rows are gone, which
+    // is what actually severs the data plane. Pre-NSP-005 these
+    // endpoints kept returning the live blob even after expiry,
+    // because their drivers read those tables directly.
+    const wgDetail = await client.status(
+      "GET",
+      `/api/users/${encodeURIComponent(user.id)}/wg`,
+    );
+    expect(wgDetail.status).toBe(404);
+    const proxyDetail = await client.status(
+      "GET",
+      `/api/users/${encodeURIComponent(user.id)}/proxy`,
+    );
+    expect(proxyDetail.status).toBe(404);
 
     // Exactly one audit row written.
     const audits = await auditFor(user.id);

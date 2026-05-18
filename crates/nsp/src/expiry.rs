@@ -11,16 +11,29 @@
 use std::time::Duration;
 
 use nsp_core::config::ExpiryConfig;
+use nsp_core::ReconcilerHandle;
 use nsp_db::{AuditRepo, Pool, UsersRepo};
 use tokio::task::JoinHandle;
 
 /// Spawn the expiry sweeper. Returns the `JoinHandle`; callers keep
 /// it alive for the process lifetime (dropping aborts the task).
-pub fn spawn(pool: Pool, cfg: ExpiryConfig) -> JoinHandle<()> {
+///
+/// The handle is optional so tests can drive `run_once` without
+/// standing up a real reconciler — in production main passes
+/// `state.reconciler.clone()` so the WG and proxy drivers converge
+/// in the same loop iteration that expires the user instead of
+/// waiting for their next periodic tick. Without this nudge an
+/// expired user's WireGuard handshake / SOCKS5 auth keeps working
+/// for up to the reconciler tick interval (30 s by default).
+pub fn spawn(
+    pool: Pool,
+    cfg: ExpiryConfig,
+    reconciler: Option<ReconcilerHandle>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let interval = Duration::from_secs(cfg.interval_secs.max(1));
         loop {
-            if let Err(err) = run_once(&pool).await {
+            if let Err(err) = run_once(&pool, reconciler.as_ref()).await {
                 tracing::warn!(%err, "expiry: sweep failed");
             }
             tokio::time::sleep(interval).await;
@@ -30,7 +43,7 @@ pub fn spawn(pool: Pool, cfg: ExpiryConfig) -> JoinHandle<()> {
 
 /// Run a single sweep. Public for tests so the e2e suite can advance
 /// expiry deterministically instead of waiting for the timer.
-pub async fn run_once(pool: &Pool) -> nsp_db::Result<usize> {
+pub async fn run_once(pool: &Pool, reconciler: Option<&ReconcilerHandle>) -> nsp_db::Result<usize> {
     let now = chrono::Utc::now().timestamp();
     let users = UsersRepo::new(pool);
     let expired_ids = users.expire_due(now).await?;
@@ -42,6 +55,13 @@ pub async fn run_once(pool: &Pool) -> nsp_db::Result<usize> {
         if let Err(err) = audit.append("system", "user.expired", Some(id), None).await {
             tracing::warn!(user_id = %id, %err, "expiry: audit append failed");
         }
+    }
+    // Wake the WG and proxy reconcilers immediately so an expired
+    // user's peer / credential rows — which expire_due just dropped
+    // from wg_peers and proxy_credentials — are torn out of the
+    // driver's active set without waiting for the next periodic tick.
+    if let Some(r) = reconciler {
+        r.notify();
     }
     tracing::info!(count = expired_ids.len(), "expiry: soft-disabled users");
     Ok(expired_ids.len())
@@ -79,7 +99,7 @@ mod tests {
         .await
         .unwrap();
 
-        let n = run_once(&pool).await.expect("sweep");
+        let n = run_once(&pool, None).await.expect("sweep");
         assert_eq!(n, 1, "one user soft-disabled");
 
         let after = users.get("u1").await.unwrap().expect("user still exists");
@@ -119,7 +139,7 @@ mod tests {
             .await
             .unwrap();
 
-        let n = run_once(&pool).await.expect("sweep");
+        let n = run_once(&pool, None).await.expect("sweep");
         assert_eq!(n, 0, "no rows touched");
 
         let future_row = users.get("u-future").await.unwrap().unwrap();
@@ -135,7 +155,7 @@ mod tests {
         users.create("u2", "bob", None, Some(0)).await.unwrap();
         // No flags set, so even though the row is past its deadline
         // the sweeper should treat it as already-disabled.
-        let n = run_once(&pool).await.expect("sweep");
+        let n = run_once(&pool, None).await.expect("sweep");
         assert_eq!(n, 0);
         // And no audit row should have been written.
         let audit = AuditRepo::new(&pool);
