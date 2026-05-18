@@ -8,6 +8,7 @@
 //! against the updated user set.
 
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -47,7 +48,7 @@ use shadowsocks_service::{
     },
 };
 use tokio::{
-    sync::{mpsc, oneshot, Notify, RwLock},
+    sync::{mpsc, oneshot, Mutex, Notify, RwLock},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -195,6 +196,7 @@ struct Inner {
     // `start` / `stop` rebuild this channel pair, so the slot holds the
     // current sender alongside the receiver that `spawn_apply_loop` takes.
     apply_ch: RwLock<ApplyChannel>,
+    user_mutation_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     metrics: Metrics,
     availability_cache: RwLock<Option<(Instant, Availability)>>,
     reconcile_notify: RwLock<Option<Arc<Notify>>>,
@@ -310,6 +312,7 @@ impl SsDriver {
             debounce: config.debounce,
             state: RwLock::new(RunState::default()),
             apply_ch: RwLock::new(ApplyChannel::fresh()),
+            user_mutation_locks: Mutex::new(HashMap::new()),
             metrics: Metrics::default(),
             availability_cache: RwLock::new(None),
             reconcile_notify: RwLock::new(None),
@@ -386,10 +389,9 @@ impl SsDriver {
     /// rather than reporting 200 + new credential while the running
     /// server still embodies the old user set.
     ///
-    /// The receiver being dropped (driver stopped, apply loop exited
-    /// mid-shutdown) is the one case treated as success: the
-    /// caller's mutation has already been persisted to the DB, and
-    /// the next start / reconciler tick will pick it up.
+    /// If the completion sender is dropped before reporting a result
+    /// (driver stopped, apply loop exited mid-shutdown), the caller
+    /// receives [`SsError::ApplyAborted`] rather than a false success.
     pub async fn apply_all_blocking(&self) -> Result<(), SsError> {
         let (done_tx, done_rx) = oneshot::channel();
         {
@@ -403,15 +405,13 @@ impl SsDriver {
             Ok(Ok(())) => Ok(()),
             Ok(Err(msg)) => Err(SsError::Apply(msg)),
             Err(_) => {
-                // Sender dropped without notifying us — apply loop
-                // exited (driver stop). Log at debug because driver
-                // shutdown legitimately takes this path; bubbling an
-                // error here would race the stop() return.
+                // Sender dropped without notifying us; the runtime
+                // state may not reflect the caller's DB mutation.
                 tracing::debug!(
                     target: "nsp::ss",
                     "apply_all_blocking: swap completion channel dropped (driver stopping?)",
                 );
-                Ok(())
+                Err(SsError::ApplyAborted)
             }
         }
     }
@@ -463,6 +463,9 @@ impl SsDriver {
     ///
     /// Idempotent against repeated enables: the credential row is upserted.
     pub async fn enable_user(&self, user_id: &str) -> Result<SsClientMaterial, SsError> {
+        let mutation_lock = self.user_mutation_lock(user_id).await;
+        let _mutation_guard = mutation_lock.lock().await;
+
         let users = nsp_db::UsersRepo::new(&self.inner.db);
         let user = users.get(user_id).await?.ok_or(SsError::NotFound)?;
 
@@ -503,6 +506,9 @@ impl SsDriver {
     /// `users.ss_enabled=0`, and schedules an apply if running.
     /// Returns `true` when the user existed.
     pub async fn disable_user(&self, user_id: &str) -> Result<bool, SsError> {
+        let mutation_lock = self.user_mutation_lock(user_id).await;
+        let _mutation_guard = mutation_lock.lock().await;
+
         let repo = SsRepo::new(&self.inner.db);
         let removed = repo.disable_user(user_id).await?;
         if self.is_running().await {
@@ -614,6 +620,9 @@ impl SsDriver {
     }
 
     pub async fn remove_user(&self, id: &str) -> Result<(), SsError> {
+        let mutation_lock = self.user_mutation_lock(id).await;
+        let _mutation_guard = mutation_lock.lock().await;
+
         let repo = SsRepo::new(&self.inner.db);
         let removed = repo.delete_user(id).await?;
         if !removed {
@@ -627,6 +636,9 @@ impl SsDriver {
     }
 
     pub async fn rotate_user(&self, id: &str) -> Result<SsClientMaterial, SsError> {
+        let mutation_lock = self.user_mutation_lock(id).await;
+        let _mutation_guard = mutation_lock.lock().await;
+
         let mut psk = [0u8; PSK_LEN];
         OsRng.fill_bytes(&mut psk);
         let dk = self.inner.master_key.data_key();
@@ -897,13 +909,23 @@ impl SsDriver {
         let s = self.inner.state.read().await;
         s.server_psk.ok_or(SsError::NotRunning)
     }
+
+    async fn user_mutation_lock(&self, user_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.inner.user_mutation_locks.lock().await;
+        locks
+            .entry(user_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
 }
 
 /// Re-apply state: rebuild the `Config`, cancel the old task, await its
-/// drop, then spawn a fresh `Server::run()`. Emits a `tracing::info`
-/// with the swap duration, updates the `Metrics` counters, refreshes
-/// the active-user attribution set used by the traffic flusher, and
-/// stores the new `FlowStat` handle.
+/// drop, then spawn a fresh `Server::run()`. If the fresh bind fails
+/// after an existing task was cancelled, the previous listener is
+/// rebound before the error is returned. Successful swaps emit a
+/// `tracing::info` with the duration, update the `Metrics` counters,
+/// refresh the active-user attribution set used by the traffic flusher,
+/// and store the new `FlowStat` handle.
 async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
     let started = Instant::now();
     let server_psk = {
@@ -965,9 +987,15 @@ async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
         users.into_iter().map(|(_, n, p)| (n, p)).collect(),
     )?;
 
-    let (prev_cancel, prev_task) = {
+    let (prev_cancel, prev_task, prev_applied, prev_user_set, prev_active_users) = {
         let mut s = inner.state.write().await;
-        (s.cancel.take(), s.task.take())
+        (
+            s.cancel.take(),
+            s.task.take(),
+            s.applied.clone(),
+            s.user_set.clone(),
+            s.active_users,
+        )
     };
     if let Some(c) = prev_cancel {
         c.cancel();
@@ -989,7 +1017,45 @@ async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
     // `ServerUserManager` we set in `build_service_config` (we never
     // touch it again), so EIH continues to work the same as under
     // `run_server`.
-    let (flow_stat, server) = build_single_server_with_retry(config).await?;
+    let (flow_stat, server) = match build_single_server_with_retry(config).await {
+        Ok(pair) => pair,
+        Err(err) => {
+            if let Some(previous) = prev_applied {
+                tracing::warn!(
+                    target: "nsp::ss",
+                    error = %err,
+                    "ss rebind failed; restoring previous listener"
+                );
+                // The fallback restores EVENTUAL availability only. Between
+                // the cancel of the old listener above and a successful
+                // rebind (whether of the new config or this rollback to the
+                // previous config), any in-flight client connection attempt
+                // to the bound port will see connection-refused; existing
+                // sessions on the cancelled listener are torn down by the
+                // `tokio::select!` arm in the spawned task. A bind-new-first
+                // implementation (requires either the upstream
+                // `ServerBuilder` accepting a pre-bound `TcpListener`, or
+                // portable `SO_REUSEPORT`) is needed to close that
+                // cancel-to-rebind window.
+                // TODO(NSP-015): bind-new-first to eliminate the
+                // cancel-to-rebind connection-refused window.
+                if let Err(restore_err) = restore_previous_server(
+                    inner,
+                    previous,
+                    prev_user_set,
+                    prev_active_users,
+                    &listen,
+                )
+                .await
+                {
+                    return Err(SsError::Config(format!(
+                        "{err}; failed to restore previous ss listener: {restore_err}"
+                    )));
+                }
+            }
+            return Err(err);
+        }
+    };
 
     let cancel = CancellationToken::new();
     let child = cancel.clone();
@@ -1030,6 +1096,56 @@ async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
         elapsed_ms,
         "ss task swap complete"
     );
+    Ok(())
+}
+
+async fn restore_previous_server(
+    inner: &Arc<Inner>,
+    previous: AppliedState,
+    previous_user_set: Vec<ActiveUser>,
+    previous_active_users: u64,
+    failed_listen: &Listen,
+) -> Result<(), SsError> {
+    let config = build_service_config(
+        previous.bind,
+        previous.port,
+        inner.method,
+        &previous.server_psk,
+        previous.users.clone(),
+    )?;
+    let (flow_stat, server) = build_single_server_with_retry(config).await?;
+    let cancel = CancellationToken::new();
+    let child = cancel.clone();
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            res = server.run() => res,
+            _ = child.cancelled() => Ok(()),
+        }
+    });
+
+    {
+        let mut listen = inner.listen.write().await;
+        if listen.bind == failed_listen.bind && listen.port == failed_listen.port {
+            listen.bind = previous.bind;
+            listen.port = previous.port;
+        }
+    }
+    {
+        let mut s = inner.state.write().await;
+        s.cancel = Some(cancel);
+        s.task = Some(task);
+        s.running = true;
+        s.active_users = previous_active_users;
+        s.user_set = previous_user_set;
+        s.flow_stat = Some(flow_stat);
+        s.last_rx = 0;
+        s.last_tx = 0;
+        s.applied = Some(previous);
+    }
+    inner
+        .metrics
+        .active_users
+        .store(previous_active_users, Ordering::Relaxed);
     Ok(())
 }
 

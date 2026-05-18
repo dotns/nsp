@@ -2,8 +2,7 @@
 //!
 //! Companion to `crates/proxy-driver/tests/apply_path.rs`. NSP-003
 //! introduced the same "blocking apply" plumbing on the SS driver;
-//! the same two contract defects therefore apply by code-shape
-//! parity (codex never re-reviewed the SS commit `f0bc97d`):
+//! the same two contract defects therefore apply by code-shape parity:
 //!
 //! 1. Reconciler ticks must serialize through the apply loop — the
 //!    apply loop is the sole writer to the running SS user set so a
@@ -14,10 +13,16 @@
 //!    200 with credential material that the running server does not
 //!    recognise.
 
-use std::{net::IpAddr, sync::Arc};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use nsp_core::{crypto::MasterKey, reconciler::ReconcileTarget};
-use nsp_ss_driver::{SsDriver, SsDriverConfig, SsError};
+use nsp_db::SsRepo;
+use nsp_ss_driver::{driver::PSK_LEN, SsDriver, SsDriverConfig, SsError};
+use tokio::net::{TcpListener, TcpStream};
 
 async fn ephemeral_pool() -> nsp_db::Pool {
     let dir = std::env::temp_dir().join(format!(
@@ -30,12 +35,52 @@ async fn ephemeral_pool() -> nsp_db::Pool {
 }
 
 fn fresh_config() -> SsDriverConfig {
+    fresh_config_with_debounce(50)
+}
+
+fn fresh_config_with_debounce(debounce_ms: u64) -> SsDriverConfig {
     SsDriverConfig::new(
         IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
         0,
         "127.0.0.1".to_owned(),
-        50,
+        debounce_ms,
     )
+}
+
+async fn stored_psk(pool: &nsp_db::Pool, master: &MasterKey, user_id: &str) -> [u8; PSK_LEN] {
+    let row = SsRepo::new(pool)
+        .get_user(user_id)
+        .await
+        .expect("load ss user")
+        .expect("ss user row");
+    let plain = master.data_key().open(&row.psk_enc).expect("decrypt psk");
+    plain.try_into().expect("stored psk length")
+}
+
+async fn wait_for_psk_change(
+    pool: &nsp_db::Pool,
+    master: &MasterKey,
+    user_id: &str,
+    previous: [u8; PSK_LEN],
+) -> [u8; PSK_LEN] {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let current = stored_psk(pool, master, user_id).await;
+        if current != previous {
+            return current;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for stored psk to change"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn reserve_tcp_port() -> u16 {
+    let listener = std::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .expect("reserve tcp port");
+    listener.local_addr().expect("reserved addr").port()
 }
 
 // ---- T1: failure propagation ----
@@ -76,6 +121,31 @@ async fn apply_failure_propagates_to_caller() {
     );
 
     let _ = driver.stop().await;
+}
+
+#[tokio::test]
+async fn apply_completion_drop_returns_apply_aborted() {
+    let pool = ephemeral_pool().await;
+    let driver = SsDriver::new(
+        fresh_config_with_debounce(200),
+        pool,
+        Arc::new(MasterKey::generate()),
+    );
+    driver.start().await.expect("start");
+
+    let waiter_driver = driver.clone();
+    let waiter = tokio::spawn(async move { waiter_driver.apply_all_blocking().await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    driver.stop().await.expect("stop");
+
+    let err = waiter
+        .await
+        .expect("join waiter")
+        .expect_err("dropped completion sender must fail");
+    assert!(
+        matches!(err, SsError::ApplyAborted),
+        "expected SsError::ApplyAborted, got: {err:?}"
+    );
 }
 
 // ---- T2: reconciler ticks serialize through the apply loop ----
@@ -192,5 +262,90 @@ async fn blocking_apply_keeps_user_count_in_sync_with_db() {
     // Rotation does not change the count but the swap still ran.
     assert_eq!(driver.status().await.users, 1);
 
+    let _ = driver.stop().await;
+}
+
+#[tokio::test]
+async fn same_user_rotations_do_not_update_db_while_prior_apply_is_pending() {
+    let pool = ephemeral_pool().await;
+    let master = Arc::new(MasterKey::generate());
+    let driver = SsDriver::new(
+        fresh_config_with_debounce(300),
+        pool.clone(),
+        master.clone(),
+    );
+    driver.start().await.expect("start");
+
+    let alice = driver.add_user("alice", None).await.expect("add");
+    let original = stored_psk(&pool, master.as_ref(), &alice.id).await;
+
+    let first_driver = driver.clone();
+    let first_id = alice.id.clone();
+    let first = tokio::spawn(async move { first_driver.rotate_user(&first_id).await });
+    let first_db_psk = wait_for_psk_change(&pool, master.as_ref(), &alice.id, original).await;
+
+    let second_driver = driver.clone();
+    let second_id = alice.id.clone();
+    let second = tokio::spawn(async move { second_driver.rotate_user(&second_id).await });
+    tokio::time::sleep(Duration::from_millis(75)).await;
+
+    assert_eq!(
+        stored_psk(&pool, master.as_ref(), &alice.id).await,
+        first_db_psk,
+        "second rotation must not overwrite the DB before the first apply completes"
+    );
+
+    let first_material = first.await.expect("join first").expect("first rotate");
+    assert_eq!(first_material.psk_hex, hex::encode(first_db_psk));
+
+    let second_material = second.await.expect("join second").expect("second rotate");
+    assert_ne!(first_material.psk_hex, second_material.psk_hex);
+    assert_eq!(
+        second_material.psk_hex,
+        hex::encode(stored_psk(&pool, master.as_ref(), &alice.id).await)
+    );
+
+    let _ = driver.stop().await;
+}
+
+#[tokio::test]
+async fn failed_port_swap_restores_previous_listener() {
+    let pool = ephemeral_pool().await;
+    let old_port = reserve_tcp_port();
+    let occupied = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind occupied port");
+    let occupied_port = occupied.local_addr().expect("occupied addr").port();
+    let driver = SsDriver::new(
+        SsDriverConfig::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            old_port,
+            "127.0.0.1".to_owned(),
+            50,
+        ),
+        pool,
+        Arc::new(MasterKey::generate()),
+    );
+    driver.start().await.expect("start");
+    let old_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), old_port);
+    TcpStream::connect(old_addr)
+        .await
+        .expect("old listener accepts before failed swap");
+
+    let err = driver
+        .set_listen(None, Some(occupied_port), None)
+        .await
+        .expect_err("occupied port must fail swap");
+    assert!(
+        err.to_string().contains("build ss server"),
+        "unexpected swap error: {err}"
+    );
+
+    TcpStream::connect(old_addr)
+        .await
+        .expect("old listener accepts after failed swap rollback");
+    assert_eq!(driver.status().await.listen_port, old_port);
+
+    drop(occupied);
     let _ = driver.stop().await;
 }

@@ -29,7 +29,7 @@ use nsp_db::{
 use rand::{rngs::OsRng, RngCore};
 use tokio::{
     net::TcpListener,
-    sync::{mpsc, oneshot, Notify, RwLock, Semaphore},
+    sync::{mpsc, oneshot, Mutex, Notify, RwLock, Semaphore},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -252,6 +252,7 @@ struct Inner {
     debounce: Duration,
     state: RwLock<RunState>,
     apply_ch: RwLock<ApplyChannel>,
+    user_mutation_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     metrics: Metrics,
     availability_cache: RwLock<Option<(Instant, Availability)>>,
     reconcile_notify: RwLock<Option<Arc<Notify>>>,
@@ -381,6 +382,7 @@ impl ProxyDriver {
             debounce: config.debounce,
             state: RwLock::new(RunState::default()),
             apply_ch: RwLock::new(ApplyChannel::fresh()),
+            user_mutation_locks: Mutex::new(HashMap::new()),
             metrics: Metrics::default(),
             availability_cache: RwLock::new(None),
             reconcile_notify: RwLock::new(None),
@@ -474,10 +476,10 @@ impl ProxyDriver {
     /// rather than reporting 200 + new credential while the runtime
     /// auth map still holds the old one.
     ///
-    /// The receiver being dropped (driver stopped, apply loop exited
-    /// mid-shutdown) is the one case treated as success: the
-    /// caller's mutation has already been persisted to the DB, and
-    /// the next start / reconciler tick will pick it up.
+    /// If the completion sender is dropped before reporting a result
+    /// (driver stopped, apply loop exited mid-shutdown), the caller
+    /// receives [`ProxyError::ApplyAborted`] rather than a false
+    /// success.
     pub async fn apply_all_blocking(&self) -> Result<(), ProxyError> {
         let (done_tx, done_rx) = oneshot::channel();
         {
@@ -491,15 +493,13 @@ impl ProxyDriver {
             Ok(Ok(())) => Ok(()),
             Ok(Err(msg)) => Err(ProxyError::Apply(msg)),
             Err(_) => {
-                // Sender dropped without notifying us — apply loop
-                // exited (driver stop). Log at debug because driver
-                // shutdown legitimately takes this path; bubbling an
-                // error here would race the stop() return.
+                // Sender dropped without notifying us; the runtime
+                // state may not reflect the caller's DB mutation.
                 tracing::debug!(
                     target: "nsp::proxy",
                     "apply_all_blocking: completion channel dropped (driver stopping?)",
                 );
-                Ok(())
+                Err(ProxyError::ApplyAborted)
             }
         }
     }
@@ -586,6 +586,9 @@ impl ProxyDriver {
 
         {
             let mut auth = self.inner.auth.write().await;
+            // Proxy credential applies do not rebind listener sockets;
+            // existing listener tasks observe this atomic map replacement
+            // on their next auth lookup.
             *auth = next;
         }
         {
@@ -620,6 +623,9 @@ impl ProxyDriver {
     /// user. If the driver is running an apply is scheduled; the
     /// reconciler is woken in both cases.
     pub async fn enable_user(&self, user_id: &str) -> Result<ProxyClientMaterial, ProxyError> {
+        let mutation_lock = self.user_mutation_lock(user_id).await;
+        let _mutation_guard = mutation_lock.lock().await;
+
         let users = UsersRepo::new(&self.inner.db);
         let user = users.get(user_id).await?.ok_or(ProxyError::NotFound)?;
 
@@ -656,6 +662,9 @@ impl ProxyDriver {
     /// Disable the proxy for `user_id`. Removes the credential row and
     /// schedules an apply. Returns `true` when the user existed.
     pub async fn disable_user(&self, user_id: &str) -> Result<bool, ProxyError> {
+        let mutation_lock = self.user_mutation_lock(user_id).await;
+        let _mutation_guard = mutation_lock.lock().await;
+
         let repo = ProxyRepo::new(&self.inner.db);
         let removed = repo.disable_user(user_id).await?;
         if self.is_running().await {
@@ -672,6 +681,9 @@ impl ProxyDriver {
     /// username is preserved so client config templates that already
     /// quote it keep working; only the secret changes.
     pub async fn rotate_user(&self, user_id: &str) -> Result<ProxyClientMaterial, ProxyError> {
+        let mutation_lock = self.user_mutation_lock(user_id).await;
+        let _mutation_guard = mutation_lock.lock().await;
+
         let users = UsersRepo::new(&self.inner.db);
         let user = users.get(user_id).await?.ok_or(ProxyError::NotFound)?;
         let repo = ProxyRepo::new(&self.inner.db);
@@ -1106,6 +1118,14 @@ impl ProxyDriver {
         });
         self.inner.state.write().await.traffic_task = Some(handle);
         Ok(())
+    }
+
+    async fn user_mutation_lock(&self, user_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.inner.user_mutation_locks.lock().await;
+        locks
+            .entry(user_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
     }
 }
 

@@ -19,6 +19,9 @@ pub enum SsError {
     #[error("apply failed: {0}")]
     Apply(String),
 
+    #[error("apply aborted before completion")]
+    ApplyAborted,
+
     #[error("driver not running")]
     NotRunning,
 

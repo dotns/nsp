@@ -2,8 +2,8 @@
 //!
 //! NSP-003 / NSP-004 introduced "blocking apply" so admin mutations
 //! could wait for the driver's in-memory auth map to reflect the new
-//! DB state before returning. Two defects were found post-merge by
-//! codex review `v5emrqei` against `7ee39c7`:
+//! DB state before returning. Two defects were found in follow-up
+//! review:
 //!
 //! 1. The reconciler trait impl called `sync_from_db` directly,
 //!    bypassing the apply loop. A stale reconciler snapshot could
@@ -21,10 +21,11 @@
 use std::{
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 use nsp_core::{crypto::MasterKey, reconciler::ReconcileTarget};
-use nsp_db::UsersRepo;
+use nsp_db::{ProxyRepo, UsersRepo};
 use nsp_proxy_driver::{ProxyDriver, ProxyDriverConfig, ProxyError};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -43,16 +44,53 @@ async fn ephemeral_pool() -> nsp_db::Pool {
 }
 
 fn fresh_config() -> ProxyDriverConfig {
+    fresh_config_with_debounce(50)
+}
+
+fn fresh_config_with_debounce(debounce_ms: u64) -> ProxyDriverConfig {
     let mut cfg = ProxyDriverConfig::new(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         0,
         0,
         "127.0.0.1".to_owned(),
-        50,
+        debounce_ms,
     );
     // Loopback echo target; the production default rejects loopback.
     cfg.allow_loopback_destinations = true;
     cfg
+}
+
+async fn stored_password(pool: &nsp_db::Pool, master: &MasterKey, user_id: &str) -> String {
+    let row = ProxyRepo::new(pool)
+        .get_by_user(user_id)
+        .await
+        .expect("load proxy user")
+        .expect("proxy credential row");
+    let plain = master
+        .data_key()
+        .open(&row.password_enc)
+        .expect("decrypt password");
+    String::from_utf8(plain).expect("stored password is utf8")
+}
+
+async fn wait_for_password_change(
+    pool: &nsp_db::Pool,
+    master: &MasterKey,
+    user_id: &str,
+    previous: &str,
+) -> String {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        let current = stored_password(pool, master, user_id).await;
+        if current != previous {
+            return current;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for stored password to change"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 async fn create_user(pool: &nsp_db::Pool, name: &str) -> String {
@@ -100,6 +138,31 @@ async fn apply_failure_propagates_to_caller() {
     );
 
     let _ = driver.stop().await;
+}
+
+#[tokio::test]
+async fn apply_completion_drop_returns_apply_aborted() {
+    let pool = ephemeral_pool().await;
+    let master = Arc::new(MasterKey::generate());
+    let driver = ProxyDriver::new(fresh_config_with_debounce(200), pool.clone(), master);
+
+    let user_id = create_user(&pool, "abort-waiter").await;
+    driver.start().await.expect("start");
+    driver.enable_user(&user_id).await.expect("enable");
+
+    let waiter_driver = driver.clone();
+    let waiter = tokio::spawn(async move { waiter_driver.apply_all_blocking().await });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    driver.stop().await.expect("stop");
+
+    let err = waiter
+        .await
+        .expect("join waiter")
+        .expect_err("dropped completion sender must fail");
+    assert!(
+        matches!(err, ProxyError::ApplyAborted),
+        "expected ProxyError::ApplyAborted, got: {err:?}"
+    );
 }
 
 // ---- T2: reconciler ticks serialize through the apply loop ----
@@ -310,6 +373,51 @@ async fn rotate_blocking_apply_makes_new_password_immediately_usable() {
     let mut reply = [0u8; 2];
     s.read_exact(&mut reply).await.unwrap();
     assert_eq!(reply[1], 0x01, "old password must fail");
+
+    let _ = driver.stop().await;
+}
+
+#[tokio::test]
+async fn same_user_rotations_do_not_update_db_while_prior_apply_is_pending() {
+    let pool = ephemeral_pool().await;
+    let master = Arc::new(MasterKey::generate());
+    let driver = ProxyDriver::new(
+        fresh_config_with_debounce(300),
+        pool.clone(),
+        master.clone(),
+    );
+    let user_id = create_user(&pool, "dora").await;
+
+    driver.start().await.expect("start");
+    let first_enabled = driver.enable_user(&user_id).await.expect("enable");
+    let original = first_enabled.password.clone();
+
+    let first_driver = driver.clone();
+    let first_id = user_id.clone();
+    let first = tokio::spawn(async move { first_driver.rotate_user(&first_id).await });
+    let first_db_password =
+        wait_for_password_change(&pool, master.as_ref(), &user_id, &original).await;
+
+    let second_driver = driver.clone();
+    let second_id = user_id.clone();
+    let second = tokio::spawn(async move { second_driver.rotate_user(&second_id).await });
+    tokio::time::sleep(Duration::from_millis(75)).await;
+
+    assert_eq!(
+        stored_password(&pool, master.as_ref(), &user_id).await,
+        first_db_password,
+        "second rotation must not overwrite the DB before the first apply completes"
+    );
+
+    let first_material = first.await.expect("join first").expect("first rotate");
+    assert_eq!(first_material.password, first_db_password);
+
+    let second_material = second.await.expect("join second").expect("second rotate");
+    assert_ne!(first_material.password, second_material.password);
+    assert_eq!(
+        second_material.password,
+        stored_password(&pool, master.as_ref(), &user_id).await
+    );
 
     let _ = driver.stop().await;
 }

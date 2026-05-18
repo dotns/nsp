@@ -174,6 +174,17 @@ impl ApiError {
             _ => "Internal Server Error",
         }
     }
+
+    /// Seconds the caller should wait before retrying. Driven by error
+    /// variants that signal a transient apply-pipeline preemption rather
+    /// than a hard failure, so the HTTP client has a concrete backoff
+    /// hint instead of a bare 503. 5 s matches the typical apply debounce.
+    fn retry_after_secs(&self) -> Option<u64> {
+        match self {
+            Self::Ss(SsError::ApplyAborted) | Self::Proxy(ProxyError::ApplyAborted) => Some(5),
+            _ => None,
+        }
+    }
 }
 
 fn ss_status(err: &SsError) -> StatusCode {
@@ -184,8 +195,14 @@ fn ss_status(err: &SsError) -> StatusCode {
         // server still embodies the prior state — semantically
         // closer to "service unavailable, retry" than 500. The next
         // reconciler tick (30 s) will retry the swap; an HTTP client
-        // can also poll on a shorter cadence.
-        SsError::NotRunning | SsError::Apply(_) => StatusCode::SERVICE_UNAVAILABLE,
+        // can also poll on a shorter cadence. `ApplyAborted` is the
+        // race-loss variant of the same condition: a newer apply
+        // preempted ours before it observed our intent, so the safe
+        // client response is the same "retry shortly". The 503 there
+        // is paired with a `Retry-After` header in `IntoResponse`.
+        SsError::NotRunning | SsError::Apply(_) | SsError::ApplyAborted => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -194,6 +211,7 @@ fn ss_problem_type(err: &SsError) -> &'static str {
     match err {
         SsError::NotFound => "about:blank#not-found",
         SsError::Invalid(_) => "about:blank#bad-request",
+        SsError::ApplyAborted => "about:blank#apply-aborted",
         SsError::NotRunning | SsError::Apply(_) => "about:blank#unavailable",
         _ => "about:blank#internal",
     }
@@ -203,6 +221,7 @@ fn ss_title(err: &SsError) -> &'static str {
     match err {
         SsError::NotFound => "Not Found",
         SsError::Invalid(_) => "Bad Request",
+        SsError::ApplyAborted => "Apply Aborted, Retry",
         SsError::NotRunning | SsError::Apply(_) => "Service Unavailable",
         _ => "Internal Server Error",
     }
@@ -212,8 +231,10 @@ fn proxy_status(err: &ProxyError) -> StatusCode {
     match err {
         ProxyError::NotFound => StatusCode::NOT_FOUND,
         ProxyError::Invalid(_) => StatusCode::BAD_REQUEST,
-        // See note above on `SsError::Apply` mapping.
-        ProxyError::NotRunning | ProxyError::Apply(_) => StatusCode::SERVICE_UNAVAILABLE,
+        // See note above on `SsError::Apply` / `SsError::ApplyAborted`.
+        ProxyError::NotRunning | ProxyError::Apply(_) | ProxyError::ApplyAborted => {
+            StatusCode::SERVICE_UNAVAILABLE
+        }
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -222,6 +243,7 @@ fn proxy_problem_type(err: &ProxyError) -> &'static str {
     match err {
         ProxyError::NotFound => "about:blank#not-found",
         ProxyError::Invalid(_) => "about:blank#bad-request",
+        ProxyError::ApplyAborted => "about:blank#apply-aborted",
         ProxyError::NotRunning | ProxyError::Apply(_) => "about:blank#unavailable",
         _ => "about:blank#internal",
     }
@@ -231,6 +253,7 @@ fn proxy_title(err: &ProxyError) -> &'static str {
     match err {
         ProxyError::NotFound => "Not Found",
         ProxyError::Invalid(_) => "Bad Request",
+        ProxyError::ApplyAborted => "Apply Aborted, Retry",
         ProxyError::NotRunning | ProxyError::Apply(_) => "Service Unavailable",
         _ => "Internal Server Error",
     }
@@ -309,11 +332,82 @@ impl IntoResponse for ApiError {
         {
             tracing::error!(error = %self, "internal api error");
         }
-        (
+        let retry_after = self.retry_after_secs();
+        let mut response = (
             status,
             [(header::CONTENT_TYPE, "application/problem+json")],
             Json(problem),
         )
-            .into_response()
+            .into_response();
+        if let Some(secs) = retry_after {
+            response.headers_mut().insert(
+                header::RETRY_AFTER,
+                secs.to_string()
+                    .parse()
+                    .expect("integer seconds always serialize as a valid HeaderValue"),
+            );
+        }
+        response
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ss_apply_aborted_maps_to_503_with_retry_after() {
+        let err: ApiError = SsError::ApplyAborted.into();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.retry_after_secs(), Some(5));
+
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let retry = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .expect("Retry-After header present on ApplyAborted response");
+        assert_eq!(retry.to_str().unwrap(), "5");
+    }
+
+    #[test]
+    fn proxy_apply_aborted_maps_to_503_with_retry_after() {
+        let err: ApiError = ProxyError::ApplyAborted.into();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.retry_after_secs(), Some(5));
+
+        let response = err.into_response();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let retry = response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .expect("Retry-After header present on ApplyAborted response");
+        assert_eq!(retry.to_str().unwrap(), "5");
+    }
+
+    #[test]
+    fn ss_apply_aborted_uses_dedicated_problem_type_and_title() {
+        let err: ApiError = SsError::ApplyAborted.into();
+        assert_eq!(err.problem_type(), "about:blank#apply-aborted");
+        assert_eq!(err.title(), "Apply Aborted, Retry");
+    }
+
+    #[test]
+    fn proxy_apply_aborted_uses_dedicated_problem_type_and_title() {
+        let err: ApiError = ProxyError::ApplyAborted.into();
+        assert_eq!(err.problem_type(), "about:blank#apply-aborted");
+        assert_eq!(err.title(), "Apply Aborted, Retry");
+    }
+
+    #[test]
+    fn ss_apply_failure_remains_503_without_retry_after() {
+        let err: ApiError = SsError::Apply("test".into()).into();
+        assert_eq!(err.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err.retry_after_secs(), None);
+        let response = err.into_response();
+        assert!(
+            response.headers().get(header::RETRY_AFTER).is_none(),
+            "Retry-After is only emitted for ApplyAborted, not generic Apply failures"
+        );
     }
 }
