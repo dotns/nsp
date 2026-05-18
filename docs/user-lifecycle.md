@@ -42,8 +42,12 @@ After the sweep the reconciler is notified once. The proxy driver
 re-reads `proxy_credentials` and flushes its credential map. The WG
 driver removes any live peer whose `allowed_ip` no longer appears in
 `wg_peers`, then releases that IPAM slot in the same driver critical
-section. The expiry path itself never dispatches into a driver, so a
-slow driver swap cannot block subsequent chunks.
+section. If the peer is already absent from the live backend (for
+example after a stop/start boundary or lazy-userspace idle eviction),
+the same reconcile pass still releases the orphaned IPAM slot by
+diffing allocated IPAM entries against `wg_peers`. The expiry path
+itself never dispatches into a driver, so a slow driver swap cannot
+block subsequent chunks.
 
 The action is idempotent: rows whose flags are already all zero
 are skipped, so an expired user accumulates exactly one audit row
@@ -67,9 +71,11 @@ matches the behavior of admin-driven disable-then-enable cycles,
 which already rotate credentials for every protocol; soft-delete
 columns that would preserve keys across an expiry/re-enable cycle
 are deferred to a future change. Immediately after expiry, WG
-re-enable may wait for the notified reconciler to remove the old live
-peer and release IPAM; until then the allocator fails closed rather
-than handing out an address still present on the backend. The admin
+re-enable may wait for the notified reconciler if the old live peer
+is still present; until then the allocator fails closed rather than
+handing out an address still present on the backend. If the live peer
+is already absent, reconcile releases the orphaned IPAM slot without
+waiting for a backend remove. The admin
 UI surfaces both the expiry controls and the per-protocol enable
 toggles on the user-detail page; the expiry field is rendered
 read-only for `source = control` rows because the control center is

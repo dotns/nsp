@@ -1016,6 +1016,27 @@ impl WgDriver {
         }
     }
 
+    async fn release_orphaned_ipam_slots_locked(
+        &self,
+        desired_ips: &std::collections::HashSet<Ipv4Addr>,
+        live_ips: &std::collections::HashSet<Ipv4Addr>,
+    ) {
+        let mut ipam = self.inner.ipam.lock().await;
+        let Some(ipam) = ipam.as_mut() else {
+            return;
+        };
+        for ip in ipam.allocated_ips() {
+            if desired_ips.contains(&ip) || live_ips.contains(&ip) {
+                continue;
+            }
+            if let Err(err) = ipam.release(ip) {
+                tracing::debug!(target: "nsp::wg", %ip, %err, "skip orphan IPAM release");
+                continue;
+            }
+            tracing::debug!(target: "nsp::wg", %ip, "released orphan IPAM slot");
+        }
+    }
+
     /// Disable WG for `user_id`: remove the peer row (if any), pull it
     /// from the live device, release its IP, and clear
     /// `users.wg_enabled`. Idempotent when no peer is attached.
@@ -1033,16 +1054,13 @@ impl WgDriver {
         Ok(())
     }
 
-    /// Converge the live device toward the `wg_peers` table. Adds any
-    /// missing peers, removes any live peers without a matching DB
-    /// row. No-op when the device is stopped — the next `spawn_real`
-    /// builds from DB directly.
+    /// Converge the driver state toward the `wg_peers` table. Adds any
+    /// missing live peers while started, removes live peers without a
+    /// matching DB row, and releases IPAM slots that have neither a DB
+    /// row nor a live backend peer.
     #[tracing::instrument(skip(self))]
     pub async fn sync_from_db(&self) -> Result<()> {
         let _guard = self.inner.peer_state.lock().await;
-        if !*self.inner.started.read().await {
-            return Ok(());
-        }
 
         let rows = WgRepo::new(&self.inner.db).list().await?;
         let desired: std::collections::HashMap<[u8; 32], WgPeerRow> =
@@ -1052,60 +1070,82 @@ impl WgDriver {
             .filter_map(|row| row.allowed_ip.parse::<Ipv4Addr>().ok())
             .collect();
 
-        let live_stats = self.inner.backend.list_peer_stats().await?;
-        let mut live_keys: std::collections::HashSet<[u8; 32]> =
-            live_stats.iter().map(|s| s.public_key).collect();
+        let started = *self.inner.started.read().await;
+        let mut live_keys = std::collections::HashSet::<[u8; 32]>::new();
+        let mut live_remaining = std::collections::HashMap::<[u8; 32], Option<Ipv4Addr>>::new();
         let mut first_error: Option<WgError> = None;
+        let mut live_state_complete = true;
 
-        for stat in &live_stats {
-            let exact_match = desired
-                .get(&stat.public_key)
-                .and_then(|row| row.allowed_ip.parse::<Ipv4Addr>().ok())
-                .is_some_and(|ip| stat.allowed_ip == Some(ip));
-            if exact_match {
-                continue;
-            }
-            let Some(ip) = stat.allowed_ip else {
-                let err = WgError::Invalid("live peer missing allowed_ip in backend stats".into());
-                tracing::warn!(target: "nsp::wg", public_key = %B64.encode(stat.public_key), %err, "reconcile: cannot remove orphan peer");
-                if first_error.is_none() {
-                    first_error = Some(err);
+        if started {
+            let live_stats = self.inner.backend.list_peer_stats().await?;
+            live_keys = live_stats.iter().map(|s| s.public_key).collect();
+            live_remaining = live_stats
+                .iter()
+                .map(|s| (s.public_key, s.allowed_ip))
+                .collect();
+
+            for stat in &live_stats {
+                let exact_match = desired
+                    .get(&stat.public_key)
+                    .and_then(|row| row.allowed_ip.parse::<Ipv4Addr>().ok())
+                    .is_some_and(|ip| stat.allowed_ip == Some(ip));
+                if exact_match {
+                    continue;
                 }
-                continue;
-            };
-            let result = if desired_ips.contains(&ip) {
-                self.inner.backend.remove_peer(&stat.public_key).await
-            } else {
-                self.remove_live_peer_and_release_ip_locked(&stat.public_key, ip)
-                    .await
-            };
-            if let Err(err) = result {
-                tracing::warn!(target: "nsp::wg", %err, "reconcile: remove orphan peer");
-                if first_error.is_none() {
-                    first_error = Some(err);
+                let Some(ip) = stat.allowed_ip else {
+                    live_state_complete = false;
+                    let err =
+                        WgError::Invalid("live peer missing allowed_ip in backend stats".into());
+                    tracing::warn!(target: "nsp::wg", public_key = %B64.encode(stat.public_key), %err, "reconcile: cannot remove orphan peer");
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    continue;
+                };
+                let result = if desired_ips.contains(&ip) {
+                    self.inner.backend.remove_peer(&stat.public_key).await
+                } else {
+                    self.remove_live_peer_and_release_ip_locked(&stat.public_key, ip)
+                        .await
+                };
+                if let Err(err) = result {
+                    tracing::warn!(target: "nsp::wg", %err, "reconcile: remove orphan peer");
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                    continue;
                 }
-                continue;
+                live_keys.remove(&stat.public_key);
+                live_remaining.remove(&stat.public_key);
             }
-            live_keys.remove(&stat.public_key);
         }
 
-        for (pk_bytes, row) in &desired {
-            if live_keys.contains(pk_bytes) {
-                continue;
-            }
-            match peer_row_to_backend(row, self.data_key()) {
-                Ok(peer) => {
-                    if let Err(err) = self.inner.backend.add_or_update_peer(peer).await {
-                        tracing::warn!(target: "nsp::wg", peer_id = %row.id, %err, "reconcile: install peer");
+        let live_ips: std::collections::HashSet<Ipv4Addr> =
+            live_remaining.values().filter_map(|ip| *ip).collect();
+        if !started || live_state_complete {
+            self.release_orphaned_ipam_slots_locked(&desired_ips, &live_ips)
+                .await;
+        }
+
+        if started {
+            for (pk_bytes, row) in &desired {
+                if live_keys.contains(pk_bytes) {
+                    continue;
+                }
+                match peer_row_to_backend(row, self.data_key()) {
+                    Ok(peer) => {
+                        if let Err(err) = self.inner.backend.add_or_update_peer(peer).await {
+                            tracing::warn!(target: "nsp::wg", peer_id = %row.id, %err, "reconcile: install peer");
+                            if first_error.is_none() {
+                                first_error = Some(err);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(target: "nsp::wg", peer_id = %row.id, %err, "reconcile: decode peer row");
                         if first_error.is_none() {
                             first_error = Some(err);
                         }
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(target: "nsp::wg", peer_id = %row.id, %err, "reconcile: decode peer row");
-                    if first_error.is_none() {
-                        first_error = Some(err);
                     }
                 }
             }
@@ -1384,6 +1424,14 @@ impl PeerResolver for DbPeerResolver {
             Some(row) => Ok(Some(peer_row_to_backend(&row, self.master_key.data_key())?)),
             None => Ok(None),
         }
+    }
+
+    async fn is_current(&self, peer: &BackendPeer) -> Result<bool> {
+        let allowed_ip = peer.allowed_ip.to_string();
+        let row = WgRepo::new(&self.pool)
+            .find_by_public_key(&peer.public_key)
+            .await?;
+        Ok(row.is_some_and(|row| row.allowed_ip == allowed_ip))
     }
 }
 

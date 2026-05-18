@@ -123,6 +123,11 @@ impl Ipam {
         self.used.contains(&u32::from(ip))
     }
 
+    /// Snapshot every address currently allocated to a peer.
+    pub fn allocated_ips(&self) -> Vec<Ipv4Addr> {
+        self.used.iter().copied().map(Ipv4Addr::from).collect()
+    }
+
     fn check_in_range(&self, ip: Ipv4Addr) -> Result<(), IpamError> {
         if !self.subnet.contains(ip) {
             return Err(IpamError::OutOfSubnet(ip, self.subnet));

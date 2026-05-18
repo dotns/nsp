@@ -36,6 +36,7 @@
 //! unbounded between sweeps but it is not capped per-tick.
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex as StdMutex, RwLock as StdRwLock};
@@ -71,6 +72,15 @@ pub trait PeerResolver: Send + Sync + std::fmt::Debug {
     /// `Ok(None)` is cached as "unknown" for [`NEGATIVE_TTL`].
     /// `Err(_)` is logged and not cached — the next retry will retry.
     async fn resolve(&self, public_key: [u8; 32]) -> Result<Option<BackendPeer>>;
+
+    /// Re-check that a resolved peer is still present immediately
+    /// before installing it on the live backend. Resolver
+    /// implementations backed by persistent state should override
+    /// this to close resolve/install staleness windows.
+    async fn is_current(&self, peer: &BackendPeer) -> Result<bool> {
+        let _ = peer;
+        Ok(true)
+    }
 }
 
 /// Type-erased shim that lets [`LazyContext`] call
@@ -231,56 +241,92 @@ impl LazyContext {
     }
 
     async fn resolve_and_install(self: Arc<Self>, pubkey: [u8; 32]) {
-        let outcome = self.resolver.resolve(pubkey).await;
-        match outcome {
-            Ok(Some(peer)) => {
-                if let Some(cb) = self.add_peer.get() {
-                    match cb.add(peer).await {
-                        Ok(()) => {
-                            if let Ok(mut s) = self.installed.write() {
-                                s.insert(pubkey);
-                            }
-                            if let Ok(mut neg) = self.negative.lock() {
-                                neg.remove(&pubkey);
-                            }
-                            tracing::debug!(
-                                target: "nsp::wg::lazy",
-                                pubkey = %hex_short(&pubkey),
-                                "peer installed via lazy resolver",
-                            );
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                target: "nsp::wg::lazy",
-                                %err,
-                                pubkey = %hex_short(&pubkey),
-                                "lazy add_peer failed",
-                            );
-                        }
-                    }
-                }
+        let result = if let Some(cb) = self.add_peer.get() {
+            let cb = Arc::clone(cb);
+            self.resolve_and_install_with(pubkey, move |peer| {
+                let cb = Arc::clone(&cb);
+                async move { cb.add(peer).await }
+            })
+            .await
+        } else {
+            Ok(false)
+        };
+        if let Err(err) = result {
+            tracing::warn!(
+                target: "nsp::wg::lazy",
+                %err,
+                pubkey = %hex_short(&pubkey),
+                "lazy resolve/install failed",
+            );
+        }
+        if let Ok(mut flight) = self.in_flight.lock() {
+            flight.remove(&pubkey);
+        }
+    }
+
+    #[doc(hidden)]
+    pub async fn resolve_and_install_for_test<F, Fut>(
+        &self,
+        pubkey: [u8; 32],
+        install: F,
+    ) -> Result<bool>
+    where
+        F: FnOnce(BackendPeer) -> Fut + Send,
+        Fut: Future<Output = Result<()>> + Send,
+    {
+        self.resolve_and_install_with(pubkey, install).await
+    }
+
+    async fn resolve_and_install_with<F, Fut>(&self, pubkey: [u8; 32], install: F) -> Result<bool>
+    where
+        F: FnOnce(BackendPeer) -> Fut + Send,
+        Fut: Future<Output = Result<()>> + Send,
+    {
+        let Some(peer) = self.resolver.resolve(pubkey).await? else {
+            if let Ok(mut neg) = self.negative.lock() {
+                neg.insert(pubkey, Instant::now());
             }
-            Ok(None) => {
-                if let Ok(mut neg) = self.negative.lock() {
-                    neg.insert(pubkey, Instant::now());
+            tracing::trace!(
+                target: "nsp::wg::lazy",
+                pubkey = %hex_short(&pubkey),
+                "lazy resolve: unknown peer",
+            );
+            return Ok(false);
+        };
+
+        if !self.resolver.is_current(&peer).await? {
+            tracing::debug!(
+                target: "nsp::wg::lazy",
+                pubkey = %hex_short(&pubkey),
+                "lazy resolve: peer row disappeared before install",
+            );
+            return Ok(false);
+        }
+
+        match install(peer).await {
+            Ok(()) => {
+                if let Ok(mut s) = self.installed.write() {
+                    s.insert(pubkey);
                 }
-                tracing::trace!(
+                if let Ok(mut neg) = self.negative.lock() {
+                    neg.remove(&pubkey);
+                }
+                tracing::debug!(
                     target: "nsp::wg::lazy",
                     pubkey = %hex_short(&pubkey),
-                    "lazy resolve: unknown peer",
+                    "peer installed via lazy resolver",
                 );
+                Ok(true)
             }
             Err(err) => {
                 tracing::warn!(
                     target: "nsp::wg::lazy",
                     %err,
                     pubkey = %hex_short(&pubkey),
-                    "lazy resolve failed",
+                    "lazy add_peer failed",
                 );
+                Ok(false)
             }
-        }
-        if let Ok(mut flight) = self.in_flight.lock() {
-            flight.remove(&pubkey);
         }
     }
 }

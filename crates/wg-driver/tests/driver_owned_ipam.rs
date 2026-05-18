@@ -29,11 +29,13 @@ use ipnetwork::Ipv4Network;
 use nsp_core::crypto::MasterKey;
 use nsp_db::{UsersRepo, WgRepo};
 use nsp_wg_driver::{
-    backend::BackendAvailability, BackendBringUp, BackendKind, BackendPeer, BackendPeerStats,
-    ResolvedBackend, Result as WgResult, WgBackend, WgConfig, WgDriver, WgError,
+    backend::{BackendAvailability, LazyContext},
+    BackendBringUp, BackendKind, BackendPeer, BackendPeerStats, PeerResolver, ResolvedBackend,
+    Result as WgResult, WgBackend, WgConfig, WgDriver, WgError,
 };
 use tempfile::TempDir;
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, Notify};
+use x25519_dalek::StaticSecret;
 
 #[derive(Debug, Default)]
 struct RejectDuplicateBackend {
@@ -222,6 +224,54 @@ async fn rewrite_a_public_key(pool: &nsp_db::Pool) {
         .unwrap();
 }
 
+async fn delete_a_wg_peer_row_directly(pool: &nsp_db::Pool) {
+    sqlx::query("UPDATE users SET wg_enabled = 0 WHERE id = 'u-a'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let result = sqlx::query("DELETE FROM wg_peers WHERE user_id = 'u-a'")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(result.rows_affected(), 1);
+}
+
+struct BlockingCurrentResolver {
+    pool: nsp_db::Pool,
+    peer: BackendPeer,
+    resolve_started: Arc<Notify>,
+    release_resolve: Arc<Notify>,
+}
+
+impl std::fmt::Debug for BlockingCurrentResolver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlockingCurrentResolver")
+            .field("public_key", &self.peer.public_key)
+            .field("allowed_ip", &self.peer.allowed_ip)
+            .finish_non_exhaustive()
+    }
+}
+
+#[async_trait]
+impl PeerResolver for BlockingCurrentResolver {
+    async fn resolve(&self, public_key: [u8; 32]) -> WgResult<Option<BackendPeer>> {
+        if public_key != self.peer.public_key {
+            return Ok(None);
+        }
+        self.resolve_started.notify_one();
+        self.release_resolve.notified().await;
+        Ok(Some(self.peer.clone()))
+    }
+
+    async fn is_current(&self, peer: &BackendPeer) -> WgResult<bool> {
+        let allowed_ip = peer.allowed_ip.to_string();
+        let row = WgRepo::new(&self.pool)
+            .find_by_public_key(&peer.public_key)
+            .await?;
+        Ok(row.is_some_and(|row| row.allowed_ip == allowed_ip))
+    }
+}
+
 #[tokio::test]
 async fn driver_owned_ipam_interleavings_preserve_backend_db_pool_invariant() {
     let fx = fixture().await;
@@ -263,4 +313,64 @@ async fn driver_owned_ipam_interleavings_preserve_backend_db_pool_invariant() {
     fx.driver.sync_from_db().await.unwrap();
     assert_enable_b_exhausted(&fx.driver).await;
     assert_backend_matches_db(&fx.pool, &fx.backend).await;
+
+    let fx = fixture().await;
+    fx.driver.stop().await.unwrap();
+    delete_a_wg_peer_row_directly(&fx.pool).await;
+    fx.driver.sync_from_db().await.unwrap();
+    enable_b_at_released_ip(&fx.driver, fx.a_ip).await;
+    fx.driver.spawn_real().await.unwrap();
+    fx.driver.sync_from_db().await.unwrap();
+    assert_backend_matches_db(&fx.pool, &fx.backend).await;
+}
+
+#[tokio::test]
+async fn lazy_handshake_rechecks_wg_peer_row_before_install() {
+    let fx = fixture().await;
+    let row = WgRepo::new(&fx.pool)
+        .get_by_user("u-a")
+        .await
+        .unwrap()
+        .expect("peer row");
+    let peer = BackendPeer {
+        public_key: row.public_key,
+        allowed_ip: row.allowed_ip.parse().unwrap(),
+        endpoint: None,
+        keepalive: None,
+        preshared_key: None,
+    };
+    fx.backend.remove_peer(&peer.public_key).await.unwrap();
+
+    let resolve_started = Arc::new(Notify::new());
+    let release_resolve = Arc::new(Notify::new());
+    let resolver = Arc::new(BlockingCurrentResolver {
+        pool: fx.pool.clone(),
+        peer: peer.clone(),
+        resolve_started: Arc::clone(&resolve_started),
+        release_resolve: Arc::clone(&release_resolve),
+    });
+    let ctx = LazyContext::new(StaticSecret::random(), resolver);
+    let install_backend = Arc::clone(&fx.backend);
+    let public_key = peer.public_key;
+    let install = tokio::spawn({
+        let ctx = Arc::clone(&ctx);
+        async move {
+            ctx.resolve_and_install_for_test(public_key, move |peer| {
+                let install_backend = Arc::clone(&install_backend);
+                async move { install_backend.add_or_update_peer(peer).await }
+            })
+            .await
+        }
+    });
+
+    resolve_started.notified().await;
+    delete_a_wg_peer_row_directly(&fx.pool).await;
+    release_resolve.notify_one();
+
+    let installed = install.await.unwrap().unwrap();
+    assert!(!installed, "stale lazy resolve must not install");
+    assert!(
+        !fx.backend.snapshot().await.contains_key(&public_key),
+        "expired peer must stay absent from the live backend"
+    );
 }
