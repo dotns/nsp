@@ -145,6 +145,25 @@ pub struct ExpireSweep {
     pub released_wg_ips: Vec<String>,
 }
 
+/// Read-only snapshot handed to the pre-chunk callback of
+/// [`UsersRepo::expire_due`] BEFORE the chunk's mutation transaction
+/// begins. Callers use it to pull the about-to-be-deleted peers off
+/// the live WireGuard data plane so the SQL DELETE / IPAM release
+/// that follow can't race a concurrent `enable_user_wg` into the
+/// freed IP while its peer is still installed on the backend.
+///
+/// `wg_peer_public_keys` is gated by the same expiry predicate the
+/// mutation tx will re-apply, so renewed users are filtered out at
+/// scan time. A user who flips from "not due" to "due" between this
+/// scan and the mutation tx (a microsecond-scale window) can still
+/// slip past — the reconciler picks them up on its next tick the
+/// way it would for any drift between DB and live state.
+#[derive(Debug, Default, Clone)]
+pub struct ExpirePreChunk {
+    pub user_ids: Vec<String>,
+    pub wg_peer_public_keys: Vec<[u8; 32]>,
+}
+
 fn user_row_from_tuple(t: UserTuple) -> UserRow {
     let (id, name, created_at, ss_enabled, wg_enabled, proxy_enabled, note, source, expires_at) = t;
     UserRow {
@@ -361,6 +380,19 @@ impl<'a> UsersRepo<'a> {
     /// Without that gate the sweeper would happily wipe a user whose
     /// operator just bumped their deadline a second earlier.
     ///
+    /// `pre_chunk` is awaited BEFORE the chunk's mutation transaction
+    /// begins, with the `wg_peers.public_key` set the upcoming DELETE
+    /// will drop (predicate already applied). Callers use it to pull
+    /// the matching peers off the live WireGuard data plane first so
+    /// the IPAM release that follows can't race a concurrent
+    /// `enable_user_wg` into the freed IP while its peer is still
+    /// installed on the backend (NSP-009). Pre-chunk runs OUTSIDE the
+    /// SQLite transaction so a netlink syscall does not hold a write
+    /// lock; the mutation tx re-applies the predicate, so a renewed
+    /// user filtered out between scan and tx simply doesn't have
+    /// their row deleted (the reconciler re-installs the peer on its
+    /// next tick).
+    ///
     /// `on_chunk` is awaited after each chunk's transaction commits
     /// with that chunk's [`ExpireSweep`]. Per-chunk emission (rather
     /// than aggregated-at-the-end) is the partial-failure contract:
@@ -379,13 +411,21 @@ impl<'a> UsersRepo<'a> {
     /// time) plus the `wg_peers.allowed_ip` strings that were
     /// deleted. Truly clean rows (flags=0 and no peer/credential),
     /// renewed rows, and deleted rows all produce no audit entry.
-    pub async fn expire_due<F, Fut>(&self, now: i64, on_chunk: F) -> crate::Result<usize>
+    pub async fn expire_due<F1, Fut1, F2, Fut2>(
+        &self,
+        now: i64,
+        pre_chunk: F1,
+        on_chunk: F2,
+    ) -> crate::Result<usize>
     where
-        F: FnMut(ExpireSweep) -> Fut,
-        Fut: std::future::Future<Output = ()>,
+        F1: FnMut(ExpirePreChunk) -> Fut1,
+        Fut1: std::future::Future<Output = ()>,
+        F2: FnMut(ExpireSweep) -> Fut2,
+        Fut2: std::future::Future<Output = ()>,
     {
         const CHUNK: usize = 500;
-        self.expire_due_chunked(now, CHUNK, on_chunk).await
+        self.expire_due_chunked(now, CHUNK, pre_chunk, on_chunk)
+            .await
     }
 
     /// Same as [`Self::expire_due`] but with an explicit chunk size.
@@ -393,15 +433,18 @@ impl<'a> UsersRepo<'a> {
     /// chunk size to exercise the multi-chunk paths (predicate re-check
     /// across the boundary, partial-failure emission) without seeding
     /// hundreds of users.
-    pub(crate) async fn expire_due_chunked<F, Fut>(
+    pub(crate) async fn expire_due_chunked<F1, Fut1, F2, Fut2>(
         &self,
         now: i64,
         chunk_size: usize,
-        mut on_chunk: F,
+        mut pre_chunk: F1,
+        mut on_chunk: F2,
     ) -> crate::Result<usize>
     where
-        F: FnMut(ExpireSweep) -> Fut,
-        Fut: std::future::Future<Output = ()>,
+        F1: FnMut(ExpirePreChunk) -> Fut1,
+        Fut1: std::future::Future<Output = ()>,
+        F2: FnMut(ExpireSweep) -> Fut2,
+        Fut2: std::future::Future<Output = ()>,
     {
         let chunk_size = chunk_size.max(1);
 
@@ -432,15 +475,14 @@ impl<'a> UsersRepo<'a> {
             let placeholders = std::iter::repeat_n("?", chunk.len())
                 .collect::<Vec<_>>()
                 .join(",");
-            let mut tx = self.pool.begin().await?;
 
-            // Pre-state inside the same transaction the UPDATE/DELETEs
-            // run in, AND inside the expiry predicate. Drives the audit
-            // decision (any flag set OR any leftover row) and the IPAM-
-            // release hand-off without a second round-trip. Any id whose
-            // deadline was bumped past `now` between the candidate scan
-            // and this SELECT is filtered out here and therefore can't
-            // land in `changed_user_ids`.
+            // Pre-state read outside the mutation tx so the pre_chunk
+            // hook below can run a netlink syscall without holding a
+            // SQLite write lock. The mutation tx re-applies the expiry
+            // predicate, so a renewed/deleted user filtered out between
+            // this SELECT and the tx drops cleanly: their flags survive,
+            // their wg_peers / proxy_credentials rows are not touched,
+            // and they cannot land in `changed_user_ids`.
             let pre_sql = format!(
                 "SELECT u.id, u.ss_enabled, u.wg_enabled, u.proxy_enabled,
                         (SELECT COUNT(*) FROM wg_peers wp WHERE wp.user_id = u.id) AS has_wg,
@@ -455,12 +497,51 @@ impl<'a> UsersRepo<'a> {
                 q = q.bind(id);
             }
             q = q.bind(now);
-            let pre = q.fetch_all(&mut *tx).await?;
+            let pre = q.fetch_all(self.pool).await?;
 
-            // IP scan is gated on the same predicate so a renewed user's
-            // IP doesn't end up in `released_wg_ips` — the DELETE below
-            // won't touch the row, and releasing the IP would let the
-            // allocator double-book it on the next enable.
+            // Peer-pubkey scan (gated by the same predicate) feeds the
+            // pre_chunk hook so the caller can drop these peers from
+            // the live data plane BEFORE the SQL DELETE / IPAM release
+            // run below. A user renewed between this scan and the
+            // mutation tx may still get their live peer pulled — the
+            // wg-driver reconciler re-installs from the surviving
+            // wg_peers row on its next tick, so the residual race is
+            // self-healing.
+            let pk_sql = format!(
+                "SELECT wp.user_id, wp.public_key
+                   FROM wg_peers wp
+                  WHERE wp.user_id IN ({placeholders})
+                    AND EXISTS (
+                      SELECT 1 FROM users u
+                       WHERE u.id = wp.user_id
+                         AND u.expires_at IS NOT NULL
+                         AND u.expires_at <= ?
+                    )"
+            );
+            let mut q = sqlx::query_as::<_, (String, Vec<u8>)>(&pk_sql);
+            for id in chunk {
+                q = q.bind(id);
+            }
+            q = q.bind(now);
+            let pk_rows: Vec<(String, Vec<u8>)> = q.fetch_all(self.pool).await?;
+            let mut pre_chunk_payload = ExpirePreChunk {
+                user_ids: chunk.to_vec(),
+                wg_peer_public_keys: Vec::with_capacity(pk_rows.len()),
+            };
+            for (_uid, blob) in pk_rows {
+                if let Ok(pk) = <[u8; 32]>::try_from(blob.as_slice()) {
+                    pre_chunk_payload.wg_peer_public_keys.push(pk);
+                }
+            }
+            pre_chunk(pre_chunk_payload).await;
+
+            let mut tx = self.pool.begin().await?;
+
+            // IP scan inside the mutation tx so a user renewed between
+            // pre-scan and tx-begin doesn't have their IP land in
+            // `released_wg_ips`: the DELETE below won't touch the row,
+            // and releasing the IP would let the allocator double-book
+            // it on the next enable.
             let ip_sql = format!(
                 "SELECT wp.allowed_ip
                    FROM wg_peers wp
@@ -1274,11 +1355,15 @@ mod tests {
     /// vectors, totals) keep working with the per-chunk callback API.
     async fn collect_sweep(repo: &UsersRepo<'_>, now: i64) -> crate::Result<ExpireSweep> {
         let mut acc = ExpireSweep::default();
-        repo.expire_due(now, |chunk| {
-            acc.changed_user_ids.extend(chunk.changed_user_ids);
-            acc.released_wg_ips.extend(chunk.released_wg_ips);
-            async {}
-        })
+        repo.expire_due(
+            now,
+            |_| async {},
+            |chunk| {
+                acc.changed_user_ids.extend(chunk.changed_user_ids);
+                acc.released_wg_ips.extend(chunk.released_wg_ips);
+                async {}
+            },
+        )
         .await?;
         Ok(acc)
     }
@@ -1605,20 +1690,25 @@ mod tests {
         let mut seen_chunks: Vec<Vec<String>> = Vec::new();
         let pool_clone = pool.clone();
         let total = users
-            .expire_due_chunked(now, 1, |chunk| {
-                seen_chunks.push(chunk.changed_user_ids.clone());
-                let renew_u2 = seen_chunks.len() == 1;
-                let pool = pool_clone.clone();
-                async move {
-                    if renew_u2 {
-                        sqlx::query("UPDATE users SET expires_at = ? WHERE id = 'u2'")
-                            .bind(i64::MAX)
-                            .execute(&pool)
-                            .await
-                            .unwrap();
+            .expire_due_chunked(
+                now,
+                1,
+                |_| async {},
+                |chunk| {
+                    seen_chunks.push(chunk.changed_user_ids.clone());
+                    let renew_u2 = seen_chunks.len() == 1;
+                    let pool = pool_clone.clone();
+                    async move {
+                        if renew_u2 {
+                            sqlx::query("UPDATE users SET expires_at = ? WHERE id = 'u2'")
+                                .bind(i64::MAX)
+                                .execute(&pool)
+                                .await
+                                .unwrap();
+                        }
                     }
-                }
-            })
+                },
+            )
             .await
             .unwrap();
 
@@ -1666,19 +1756,24 @@ mod tests {
         let mut emitted: Vec<Vec<String>> = Vec::new();
         let pool_clone = pool.clone();
         let result = users
-            .expire_due_chunked(now, 1, |chunk| {
-                emitted.push(chunk.changed_user_ids.clone());
-                let trigger = emitted.len() == 1;
-                let pool = pool_clone.clone();
-                async move {
-                    if trigger {
-                        sqlx::query("DROP TABLE wg_peers")
-                            .execute(&pool)
-                            .await
-                            .unwrap();
+            .expire_due_chunked(
+                now,
+                1,
+                |_| async {},
+                |chunk| {
+                    emitted.push(chunk.changed_user_ids.clone());
+                    let trigger = emitted.len() == 1;
+                    let pool = pool_clone.clone();
+                    async move {
+                        if trigger {
+                            sqlx::query("DROP TABLE wg_peers")
+                                .execute(&pool)
+                                .await
+                                .unwrap();
+                        }
                     }
-                }
-            })
+                },
+            )
             .await;
 
         assert!(result.is_err(), "chunk 2 must propagate the error");

@@ -38,6 +38,7 @@ import { bootstrapClient, uniqueSuffix } from "./lib/setup.ts";
 import type {
   AuditEntry,
   ProxyEnableResponse,
+  Settings,
   User,
   WgEnableResponse,
 } from "./lib/types.ts";
@@ -292,5 +293,99 @@ describe("phase 22 — user expiry", () => {
     await Bun.sleep(2_500);
     const afterIdle = await auditFor(user.id);
     expect(afterIdle.length).toBe(1);
+  });
+
+  test("expiry tick pre-removes live WG peer so a concurrent enable on the freed IP succeeds", async () => {
+    // NSP-009 regression guard. The pre-NSP-009 sweep released the
+    // expired peer's IP back to IPAM BEFORE the WG backend forgot
+    // about that peer; a fresh `enable_user_wg` racing the
+    // reconciler could grab the IP from IPAM and then crash the
+    // backend install with a duplicate-`allowed_ip` conflict. We
+    // shrink the wg_subnet to a `/30` so the freed IP is the ONLY
+    // option for the next enable — without the live-remove the
+    // backend install would 5xx; with it, the second enable returns
+    // 2xx at exactly the recycled IP.
+    const settings = await client.ok<Settings>("GET", "/api/settings");
+    const originalSubnet = settings.wg_subnet;
+
+    // Any wg-enabled user from earlier phases would block the
+    // subnet shrink with a 409 (peers fall outside the new range).
+    // Disable their WG, then restore it after the test so the suite
+    // stays clean for any tail phases.
+    const everyone = await client.ok<User[]>("GET", "/api/users");
+    const previouslyEnabled = everyone
+      .filter((u) => u.wg_enabled && !createdIds.includes(u.id))
+      .map((u) => u.id);
+    for (const id of previouslyEnabled) {
+      await client.status("DELETE", `/api/users/${encodeURIComponent(id)}/wg`);
+    }
+
+    try {
+      await client.ok<Settings>("PATCH", "/api/settings", {
+        wg_subnet: "10.222.0.0/30",
+      });
+
+      const userA = await createWithExpiry(`expiry-race-a-${suffix}`, null);
+      const userB = await createWithExpiry(`expiry-race-b-${suffix}`, null);
+
+      // userA takes the only usable /30 slot. /30 → .0 net, .1
+      // server, .2 single peer, .3 broadcast.
+      const wgA = await enableWg(userA.id);
+      const aIp = wgA.peer.allowed_ip;
+      expect(/^10\.222\.0\.2(\/32)?$/.test(aIp)).toBe(true);
+
+      // userB must hit Ipam(Exhausted) until userA's slot frees up.
+      const blocked = await client.status(
+        "POST",
+        `/api/users/${encodeURIComponent(userB.id)}/wg`,
+        {},
+      );
+      expect(blocked.status).toBeGreaterThanOrEqual(400);
+
+      // Expire userA. The sweeper (NSP_EXPIRY_INTERVAL_SECS=1) runs
+      // every second and per NSP-009 must (a) pull A's peer off the
+      // live backend, (b) DELETE the wg_peers row, (c) return A's IP
+      // to IPAM — strictly in that order.
+      const past = Math.floor(Date.now() / 1000) - 1;
+      await patchExpiry(userA.id, { expires_at: past });
+      await waitUntil(
+        10_000,
+        async () => {
+          const next = await getUser(userA.id);
+          return next.wg_enabled === false ? next : false;
+        },
+        { intervalMs: 250, label: "userA wg_enabled cleared by expiry sweeper" },
+      );
+
+      // The post-sweep enable for userB must (i) succeed and (ii)
+      // hand back exactly the IP userA just lost. A 5xx here is the
+      // pre-NSP-009 regression signature: backend rejected the
+      // install because A's peer was still installed at .2.
+      const wgB = await enableWg(userB.id);
+      expect(wgB.peer.allowed_ip).toBe(aIp);
+      expect(wgB.peer.public_key).not.toBe(wgA.peer.public_key);
+    } finally {
+      // Best-effort restore: drop our test users' WG so the next
+      // subnet flip-back doesn't 409. Then put the operator's
+      // configured subnet back.
+      for (const id of createdIds) {
+        await client.status(
+          "DELETE",
+          `/api/users/${encodeURIComponent(id)}/wg`,
+        );
+      }
+      if (originalSubnet) {
+        await client.status("PATCH", "/api/settings", {
+          wg_subnet: originalSubnet,
+        });
+      }
+      for (const id of previouslyEnabled) {
+        await client.status(
+          "POST",
+          `/api/users/${encodeURIComponent(id)}/wg`,
+          {},
+        );
+      }
+    }
   });
 });

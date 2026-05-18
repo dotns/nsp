@@ -894,6 +894,47 @@ impl WgDriver {
         released
     }
 
+    /// Pull a batch of peers off the live WireGuard backend by their
+    /// public keys without touching `wg_peers` or IPAM. Returns the
+    /// number of `backend.remove_peer` calls that succeeded.
+    ///
+    /// Used by the periodic user-expiry sweeper as a pre-flight step
+    /// BEFORE it commits the chunk's SQL DELETE / IPAM release: the
+    /// DB layer hands us the public keys that will be deleted, we
+    /// drop the matching live peers first, and only then is it safe
+    /// to free the IP back to the allocator. Without this hand-off
+    /// (NSP-009) the freed IP could be reallocated by a concurrent
+    /// `enable_user_wg` while its peer is still installed on the
+    /// backend at the same `allowed_ip`, causing the new peer's
+    /// install to fail or — worse on the userspace backend — produce
+    /// two peers racing for the same IP.
+    ///
+    /// Tolerances mirror [`WgDriver::disable_user_wg`]: when the
+    /// device is not yet started this is a no-op (the next
+    /// `spawn_real` rebuilds from `wg_peers`); per-key remove errors
+    /// are logged and skipped rather than aborting the batch so a
+    /// transient netlink hiccup on one key doesn't block IPAM
+    /// release for the others.
+    #[tracing::instrument(skip(self, public_keys), fields(count = public_keys.len()))]
+    pub async fn remove_peers_blocking(&self, public_keys: &[[u8; 32]]) -> usize {
+        if public_keys.is_empty() {
+            return 0;
+        }
+        if !*self.inner.started.read().await {
+            return 0;
+        }
+        let mut removed = 0usize;
+        for pk in public_keys {
+            match self.inner.backend.remove_peer(pk).await {
+                Ok(()) => removed += 1,
+                Err(err) => {
+                    tracing::warn!(target: "nsp::wg", %err, "remove_peers_blocking: backend remove failed");
+                }
+            }
+        }
+        removed
+    }
+
     /// Disable WG for `user_id`: remove the peer row (if any), pull it
     /// from the live device, release its IP, and clear
     /// `users.wg_enabled`. Idempotent when no peer is attached.

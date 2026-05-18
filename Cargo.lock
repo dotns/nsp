@@ -2402,6 +2402,7 @@ dependencies = [
  "futures",
  "hex",
  "hyper",
+ "ipnetwork",
  "metrics",
  "metrics-exporter-prometheus",
  "nsp-api",
