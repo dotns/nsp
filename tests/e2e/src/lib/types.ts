@@ -38,7 +38,10 @@ export interface User {
   name: string;
   note: string | null;
   wg_enabled: boolean;
+  ss_enabled?: boolean;
+  proxy_enabled?: boolean;
   source?: "local" | "control" | string;
+  expires_at?: number | null;
 }
 
 export interface WgPeerDto {

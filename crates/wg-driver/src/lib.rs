@@ -1444,7 +1444,7 @@ mod tests {
         driver.prepare().await.unwrap();
 
         let users = nsp_db::UsersRepo::new(&pool);
-        users.create("user-1", "alice", None).await.unwrap();
+        users.create("user-1", "alice", None, None).await.unwrap();
 
         let (view, initial) = driver.enable_user_wg("user-1", None).await.unwrap();
         let initial = initial.expect("first enable returns secrets");
@@ -1466,7 +1466,7 @@ mod tests {
         driver.prepare().await.unwrap();
 
         let users = nsp_db::UsersRepo::new(&pool);
-        users.create("user-2", "bob", None).await.unwrap();
+        users.create("user-2", "bob", None, None).await.unwrap();
 
         let (_, _) = driver.enable_user_wg("user-2", None).await.unwrap();
         let caller_pub = [11u8; 32];

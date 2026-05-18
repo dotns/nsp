@@ -211,6 +211,14 @@ pub struct ServeArgs {
     #[arg(long, env = "NSP_BACKUP_RETENTION_DAYS")]
     pub backup_retention_days: Option<u32>,
 
+    /// Override `expiry.enabled`.
+    #[arg(long, env = "NSP_EXPIRY")]
+    pub expiry_enabled: Option<bool>,
+
+    /// Override `expiry.interval_secs`.
+    #[arg(long, env = "NSP_EXPIRY_INTERVAL_SECS")]
+    pub expiry_interval_secs: Option<u64>,
+
     /// Override `control.enabled`. When true, nsp polls the configured
     /// control center for settings + user snapshots.
     #[arg(long, env = "NSP_CONTROL")]
@@ -388,6 +396,12 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
     }
     if let Some(days) = args.backup_retention_days {
         cfg.backup.retention_days = days;
+    }
+    if let Some(enabled) = args.expiry_enabled {
+        cfg.expiry.enabled = enabled;
+    }
+    if let Some(secs) = args.expiry_interval_secs {
+        cfg.expiry.interval_secs = secs;
     }
     if let Some(enabled) = args.control_enabled {
         cfg.control.enabled = enabled;

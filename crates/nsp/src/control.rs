@@ -1634,6 +1634,7 @@ async fn upsert_user(
                     &incoming.name,
                     UserSource::Control,
                     incoming.note.as_deref(),
+                    None,
                 )
                 .await
                 .with_context(|| format!("create user {}", incoming.id))?;
@@ -1989,7 +1990,7 @@ mod tests {
     /// and is structurally off-limits to the reconciler.
     async fn seed_control_user(pool: &Pool, id: &str, name: &str, note: Option<&str>) {
         UsersRepo::new(pool)
-            .create_with_source(id, name, UserSource::Control, note)
+            .create_with_source(id, name, UserSource::Control, note, None)
             .await
             .expect("seed control user");
     }
@@ -2232,7 +2233,7 @@ mod tests {
         // — but `Local` rows are still structurally protected.
         let pool = test_pool().await;
         UsersRepo::new(&pool)
-            .create("admin-1", "admin-alice", None)
+            .create("admin-1", "admin-alice", None, None)
             .await
             .expect("seed local");
         seed_control_user(&pool, "ctl-1", "ctl-bob", None).await;
@@ -2257,7 +2258,7 @@ mod tests {
     async fn delta_delete_refuses_local_user() {
         let pool = test_pool().await;
         UsersRepo::new(&pool)
-            .create("admin-1", "admin-alice", None)
+            .create("admin-1", "admin-alice", None, None)
             .await
             .expect("seed local");
 
@@ -2280,7 +2281,7 @@ mod tests {
         let pool = test_pool().await;
         // Admin pre-created a user with id "shared".
         UsersRepo::new(&pool)
-            .create("shared", "admin-alice", Some("admin note"))
+            .create("shared", "admin-alice", Some("admin note"), None)
             .await
             .expect("seed local");
 
@@ -2499,7 +2500,7 @@ mod tests {
     async fn reconcile_outcome_emits_issue_for_local_id_collision() {
         let pool = test_pool().await;
         UsersRepo::new(&pool)
-            .create("shared", "admin-alice", None)
+            .create("shared", "admin-alice", None, None)
             .await
             .expect("seed local");
 
@@ -2521,7 +2522,7 @@ mod tests {
     async fn reconcile_outcome_emits_issue_when_delta_delete_targets_local() {
         let pool = test_pool().await;
         UsersRepo::new(&pool)
-            .create("admin-1", "admin-alice", None)
+            .create("admin-1", "admin-alice", None, None)
             .await
             .expect("seed local");
 
@@ -3163,7 +3164,7 @@ mod tests {
         let pool = test_pool().await;
         let baseline = collect_state(&pool, None).await;
         UsersRepo::new(&pool)
-            .create("admin-user", "admin-alice", None)
+            .create("admin-user", "admin-alice", None, None)
             .await
             .unwrap();
         let after_local = collect_state(&pool, None).await;
@@ -3269,7 +3270,7 @@ mod tests {
         seed_control_user(&pool, "u1", "alice", None).await;
         // A local row the config report should NOT include.
         UsersRepo::new(&pool)
-            .create("admin", "admin", None)
+            .create("admin", "admin", None, None)
             .await
             .unwrap();
         let state = collect_state(&pool, None).await;
@@ -3396,7 +3397,7 @@ mod tests {
         // structural and unaffected by the policy/mode knobs.
         let pool = test_pool().await;
         UsersRepo::new(&pool)
-            .create("admin-1", "admin-alice", None)
+            .create("admin-1", "admin-alice", None, None)
             .await
             .expect("seed local");
         seed_control_user(&pool, "ctl-1", "ctl-bob", None).await;

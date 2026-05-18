@@ -74,7 +74,7 @@ async fn fresh_driver_with_user(name: &str) -> (ProxyDriver, String, String, Str
 
     let user_id = Uuid::now_v7().to_string();
     UsersRepo::new(&pool)
-        .create(&user_id, name, None)
+        .create(&user_id, name, None, None)
         .await
         .expect("create user");
 
@@ -393,7 +393,7 @@ async fn socks5_blocks_loopback_by_default() {
     let driver = ProxyDriver::new(cfg, pool.clone(), master);
     let user_id = Uuid::now_v7().to_string();
     UsersRepo::new(&pool)
-        .create(&user_id, "isobel", None)
+        .create(&user_id, "isobel", None, None)
         .await
         .unwrap();
     driver.start().await.expect("start");

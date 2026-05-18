@@ -44,6 +44,10 @@ pub struct ProxyConfig {
     /// SQLite online backup scheduler.
     #[serde(default)]
     pub backup: BackupConfig,
+    /// Periodic user-expiry reconciler. Sweeps `users.expires_at` and
+    /// soft-disables expired rows by clearing every protocol flag.
+    #[serde(default)]
+    pub expiry: ExpiryConfig,
     /// Reverse-API control-center poller. When `enabled = true` the binary
     /// periodically pulls settings + user list from a remote control plane
     /// and reconciles them into the local SQLite database.
@@ -446,6 +450,36 @@ fn default_backup_dir() -> PathBuf {
 
 fn default_backup_retention_days() -> u32 {
     7
+}
+
+/// Periodic user-expiry reconciler. Each tick walks the indexed slice
+/// of `users` whose `expires_at` has elapsed and at least one protocol
+/// flag is still set, clears those flags in a single UPDATE, and
+/// writes one `user.expired` audit row per affected user. The
+/// per-protocol drivers' own reconcilers then pick up the flag change
+/// on their next pass — there is no direct driver dispatch from the
+/// expiry loop.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ExpiryConfig {
+    /// When false, the expiry sweeper is not spawned. Defaults to
+    /// `true`; an operator can disable it for a fully manual workflow.
+    pub enabled: bool,
+    /// Interval between sweeps (seconds). Default 60s.
+    #[serde(default = "default_expiry_interval_secs")]
+    pub interval_secs: u64,
+}
+
+impl Default for ExpiryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            interval_secs: default_expiry_interval_secs(),
+        }
+    }
+}
+
+fn default_expiry_interval_secs() -> u64 {
+    60
 }
 
 /// Reverse-API ("control center") poller.

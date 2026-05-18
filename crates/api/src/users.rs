@@ -98,6 +98,11 @@ pub struct UserDto {
     /// the reverse-API control center). The frontend uses this to
     /// decide whether to render edit/delete affordances.
     pub source: UserSource,
+    /// Optional soft-expiry deadline as epoch seconds. When set and
+    /// past, the expiry reconciler clears every protocol enable flag
+    /// on this row. Omitted from the JSON entirely when null.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<i64>,
 }
 
 impl From<UserRow> for UserDto {
@@ -111,6 +116,7 @@ impl From<UserRow> for UserDto {
             proxy_enabled: r.proxy_enabled,
             note: r.note,
             source: r.source,
+            expires_at: r.expires_at,
         }
     }
 }
@@ -120,6 +126,10 @@ pub struct CreateUserRequest {
     pub name: String,
     #[serde(default)]
     pub note: Option<String>,
+    /// Optional soft-expiry deadline as epoch seconds. Absent or null
+    /// means "no expiry".
+    #[serde(default)]
+    pub expires_at: Option<i64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -132,6 +142,11 @@ pub struct UpdateUserRequest {
     /// must send an explicit JSON `null`.
     #[serde(default, deserialize_with = "deserialize_optional_field")]
     pub note: Option<Option<String>>,
+    /// Same `Some(Some(..))` / `Some(None)` / `None` pattern as `note`:
+    /// JSON `null` clears the deadline, an explicit epoch second sets
+    /// it, and the field being absent leaves it untouched.
+    #[serde(default, deserialize_with = "deserialize_optional_field")]
+    pub expires_at: Option<Option<i64>>,
 }
 
 fn deserialize_optional_field<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
@@ -371,7 +386,8 @@ async fn create_user(
     let name = req.name.trim().to_owned();
     let id = Uuid::now_v7().to_string();
     let repo = UsersRepo::new(&state.db);
-    repo.create(&id, &name, req.note.as_deref()).await?;
+    repo.create(&id, &name, req.note.as_deref(), req.expires_at)
+        .await?;
     let row = repo.get(&id).await?.ok_or(ApiError::Internal)?;
     Ok((StatusCode::CREATED, Json(UserDto::from(row))))
 }
@@ -393,6 +409,11 @@ async fn update_user(
     }
     if let Some(note) = req.note.as_ref() {
         if !repo.update_note(&id, note.as_deref()).await? {
+            return Err(ApiError::NotFound);
+        }
+    }
+    if let Some(expires_at) = req.expires_at.as_ref() {
+        if !repo.update_expires_at(&id, *expires_at).await? {
             return Err(ApiError::NotFound);
         }
     }

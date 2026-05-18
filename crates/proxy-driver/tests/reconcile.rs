@@ -41,7 +41,7 @@ async fn enable_while_stopped_persists_and_start_installs_creds() {
     // Create user + enable while driver is stopped.
     let user_id = Uuid::now_v7().to_string();
     UsersRepo::new(&pool)
-        .create(&user_id, "lucia", None)
+        .create(&user_id, "lucia", None, None)
         .await
         .expect("create user");
 
@@ -90,7 +90,7 @@ async fn sync_from_db_swaps_auth_map_after_external_change() {
     // External DB write (mimicking another process / a manual edit).
     let user_id = Uuid::now_v7().to_string();
     UsersRepo::new(&pool)
-        .create(&user_id, "marco", None)
+        .create(&user_id, "marco", None, None)
         .await
         .unwrap();
     driver.enable_user(&user_id).await.expect("enable");

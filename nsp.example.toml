@@ -86,6 +86,15 @@ interval_secs = 3600
 dir = "/work/backups"
 retention_days = 7
 
+# Periodic user-expiry sweeper. When a row's `expires_at` (epoch
+# seconds, nullable) has elapsed and at least one protocol flag is
+# set, the sweeper clears every flag in a single UPDATE and appends
+# one `user.expired` audit row. The per-protocol reconcilers pick
+# up the flag change on their own next pass.
+[expiry]
+enabled = true
+interval_secs = 60
+
 # Reverse-API control center. When enabled, nsp periodically POSTs a
 # self-report (cursor + content hashes + service state) to the
 # configured control plane and reconciles the response into local DB

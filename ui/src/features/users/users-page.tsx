@@ -533,6 +533,12 @@ function NewUserDialog({
   const enableProxy = useEnableUserProxyMutation();
   const [name, setName] = useState('');
   const [note, setNote] = useState('');
+  // `expiresOn` is a `YYYY-MM-DD` string (the HTML5 date input's
+  // native value). We resolve it to end-of-day local-time → UTC
+  // epoch seconds only on submit, so the user sees the date they
+  // picked rendered as their wall-clock day, not a UTC midnight
+  // boundary that can shift the displayed day by ±1.
+  const [expiresOn, setExpiresOn] = useState('');
   const [enableSsOnCreate, setEnableSsOnCreate] = useState(ssAvailable);
   const [enableWgOnCreate, setEnableWgOnCreate] = useState(wgAvailable);
   const [enableProxyOnCreate, setEnableProxyOnCreate] = useState(proxyAvailable);
@@ -550,6 +556,7 @@ function NewUserDialog({
   const reset = () => {
     setName('');
     setNote('');
+    setExpiresOn('');
     setEnableSsOnCreate(ssAvailable);
     setEnableWgOnCreate(wgAvailable);
     setEnableProxyOnCreate(proxyAvailable);
@@ -564,6 +571,7 @@ function NewUserDialog({
       const user = await createUser.mutateAsync({
         name: trimmed,
         note: note.trim() ? note.trim() : null,
+        expires_at: endOfDayEpoch(expiresOn),
       });
       const failures: string[] = [];
       if (enableSsOnCreate) {
@@ -643,6 +651,16 @@ function NewUserDialog({
               placeholder={t('users.dialog.notePlaceholder')}
             />
           </div>
+          <div className="grid gap-2">
+            <Label htmlFor="expires-at">{t('users.dialog.expiresAtLabel')}</Label>
+            <Input
+              id="expires-at"
+              type="date"
+              value={expiresOn}
+              onChange={(e) => setExpiresOn(e.target.value)}
+            />
+            <p className="text-xs text-muted-foreground">{t('users.dialog.expiresAtHelp')}</p>
+          </div>
           <div className="grid gap-2 rounded-md border border-border p-3">
             <div className="flex items-center justify-between">
               <Label htmlFor="enable-ss">{t('users.dialog.shadowsocks')}</Label>
@@ -696,6 +714,25 @@ function NewUserDialog({
 
 function slug(s: string): string {
   return s.replace(/[^\w-]+/g, '_').slice(0, 64);
+}
+
+/**
+ * Convert a `YYYY-MM-DD` date-input value to UTC epoch seconds at the
+ * end of that calendar day in the browser's local timezone. An empty
+ * string maps to `null` so the API treats it as "no expiry".
+ */
+function endOfDayEpoch(date: string): number | null {
+  if (!date)
+    return null;
+  // `new Date('YYYY-MM-DD')` parses as UTC midnight, which can put the
+  // expiry on the wrong day for negative-offset zones. Splitting the
+  // parts and constructing in local time keeps "expires 2026-06-30"
+  // meaning "after the user's local 2026-06-30 ends".
+  const [y, m, d] = date.split('-').map(Number);
+  if (!y || !m || !d)
+    return null;
+  const eod = new Date(y, m - 1, d, 23, 59, 59, 999);
+  return Math.floor(eod.getTime() / 1000);
 }
 
 function formatApiError(err: unknown): string {

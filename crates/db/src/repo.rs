@@ -107,12 +107,28 @@ pub struct UserRow {
     pub proxy_enabled: bool,
     pub note: Option<String>,
     pub source: UserSource,
+    /// Soft-expiry deadline as epoch seconds, or `None` for "never
+    /// expires". When the periodic expiry tick (see
+    /// `crates/nsp/src/expiry.rs`) observes a row whose `expires_at`
+    /// has passed, it clears every protocol enable flag in a single
+    /// UPDATE and writes one audit row per affected user.
+    pub expires_at: Option<i64>,
 }
 
-type UserTuple = (String, String, i64, i64, i64, i64, Option<String>, String);
+type UserTuple = (
+    String,
+    String,
+    i64,
+    i64,
+    i64,
+    i64,
+    Option<String>,
+    String,
+    Option<i64>,
+);
 
 fn user_row_from_tuple(t: UserTuple) -> UserRow {
-    let (id, name, created_at, ss_enabled, wg_enabled, proxy_enabled, note, source) = t;
+    let (id, name, created_at, ss_enabled, wg_enabled, proxy_enabled, note, source, expires_at) = t;
     UserRow {
         id,
         name,
@@ -125,6 +141,7 @@ fn user_row_from_tuple(t: UserTuple) -> UserRow {
         // we treat them as Local to avoid the control reconciler
         // accidentally adopting and deleting them.
         source: UserSource::from_tag(&source).unwrap_or(UserSource::Local),
+        expires_at,
     }
 }
 
@@ -153,8 +170,14 @@ impl<'a> UsersRepo<'a> {
     /// Insert a naked Local user (all protocol flags 0). Returns
     /// `Err(DbError::Invalid)` when `name` conflicts with an existing
     /// row. Convenience wrapper for the admin API path.
-    pub async fn create(&self, id: &str, name: &str, note: Option<&str>) -> crate::Result<()> {
-        self.create_with_source(id, name, UserSource::Local, note)
+    pub async fn create(
+        &self,
+        id: &str,
+        name: &str,
+        note: Option<&str>,
+        expires_at: Option<i64>,
+    ) -> crate::Result<()> {
+        self.create_with_source(id, name, UserSource::Local, note, expires_at)
             .await
     }
 
@@ -167,17 +190,19 @@ impl<'a> UsersRepo<'a> {
         name: &str,
         source: UserSource,
         note: Option<&str>,
+        expires_at: Option<i64>,
     ) -> crate::Result<()> {
         let now = chrono::Utc::now().timestamp();
         sqlx::query(
-            "INSERT INTO users(id, name, created_at, ss_enabled, wg_enabled, proxy_enabled, note, source)
-             VALUES (?, ?, ?, 0, 0, 0, ?, ?)",
+            "INSERT INTO users(id, name, created_at, ss_enabled, wg_enabled, proxy_enabled, note, source, expires_at)
+             VALUES (?, ?, ?, 0, 0, 0, ?, ?, ?)",
         )
         .bind(id)
         .bind(name)
         .bind(now)
         .bind(note)
         .bind(source.as_tag())
+        .bind(expires_at)
         .execute(self.pool)
         .await
         .map_err(|e| {
@@ -193,7 +218,7 @@ impl<'a> UsersRepo<'a> {
     /// Fetch a single user row by id.
     pub async fn get(&self, id: &str) -> crate::Result<Option<UserRow>> {
         let row: Option<UserTuple> = sqlx::query_as(
-            "SELECT id, name, created_at, ss_enabled, wg_enabled, proxy_enabled, note, source
+            "SELECT id, name, created_at, ss_enabled, wg_enabled, proxy_enabled, note, source, expires_at
                FROM users WHERE id = ?",
         )
         .bind(id)
@@ -208,7 +233,7 @@ impl<'a> UsersRepo<'a> {
     pub async fn list(&self, source: Option<UserSource>) -> crate::Result<Vec<UserRow>> {
         let rows: Vec<UserTuple> = if let Some(s) = source {
             sqlx::query_as(
-                "SELECT id, name, created_at, ss_enabled, wg_enabled, proxy_enabled, note, source
+                "SELECT id, name, created_at, ss_enabled, wg_enabled, proxy_enabled, note, source, expires_at
                    FROM users
                   WHERE source = ?
                   ORDER BY created_at ASC, id ASC",
@@ -218,7 +243,7 @@ impl<'a> UsersRepo<'a> {
             .await?
         } else {
             sqlx::query_as(
-                "SELECT id, name, created_at, ss_enabled, wg_enabled, proxy_enabled, note, source
+                "SELECT id, name, created_at, ss_enabled, wg_enabled, proxy_enabled, note, source, expires_at
                    FROM users
                   ORDER BY created_at ASC, id ASC",
             )
@@ -269,6 +294,53 @@ impl<'a> UsersRepo<'a> {
             .execute(self.pool)
             .await?;
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Replace the soft-expiry deadline. `None` clears the deadline
+    /// (the row becomes "never expires"); `Some(ts)` sets a new epoch
+    /// second cutoff. Returns `true` when a row was updated.
+    pub async fn update_expires_at(
+        &self,
+        id: &str,
+        expires_at: Option<i64>,
+    ) -> crate::Result<bool> {
+        let result = sqlx::query("UPDATE users SET expires_at = ? WHERE id = ?")
+            .bind(expires_at)
+            .bind(id)
+            .execute(self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Clear every protocol enable flag on rows whose `expires_at` has
+    /// elapsed at `now`. Returns the ids of rows that flipped at least
+    /// one flag from 1 to 0 in this call so callers can write one
+    /// audit row per affected user. Rows that were already fully
+    /// disabled (`ss=wg=proxy=0`) are skipped.
+    pub async fn expire_due(&self, now: i64) -> crate::Result<Vec<String>> {
+        let due: Vec<(String,)> = sqlx::query_as(
+            "SELECT id FROM users
+              WHERE expires_at IS NOT NULL
+                AND expires_at <= ?
+                AND (ss_enabled = 1 OR wg_enabled = 1 OR proxy_enabled = 1)",
+        )
+        .bind(now)
+        .fetch_all(self.pool)
+        .await?;
+        if due.is_empty() {
+            return Ok(Vec::new());
+        }
+        sqlx::query(
+            "UPDATE users
+                SET ss_enabled = 0, wg_enabled = 0, proxy_enabled = 0
+              WHERE expires_at IS NOT NULL
+                AND expires_at <= ?
+                AND (ss_enabled = 1 OR wg_enabled = 1 OR proxy_enabled = 1)",
+        )
+        .bind(now)
+        .execute(self.pool)
+        .await?;
+        Ok(due.into_iter().map(|(id,)| id).collect())
     }
 
     /// Delete a user. Cascades to `ss_credentials` and `wg_peers` via
@@ -980,5 +1052,104 @@ impl<'a> ProxyRepo<'a> {
         .fetch_all(self.pool)
         .await?;
         Ok(rows.into_iter().map(proxy_row_from_tuple).collect())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn pool() -> crate::Pool {
+        let dir = std::env::temp_dir().join(format!(
+            "nsp-db-repo-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::open(&dir.join("t.db")).await.expect("open")
+    }
+
+    #[tokio::test]
+    async fn user_row_round_trips_expires_at() {
+        let pool = pool().await;
+        let repo = UsersRepo::new(&pool);
+
+        // Create with a deadline.
+        repo.create("u-1", "alice", Some("note"), Some(1_800_000_000))
+            .await
+            .expect("create");
+        let row = repo.get("u-1").await.expect("get").expect("present");
+        assert_eq!(row.expires_at, Some(1_800_000_000));
+        assert_eq!(row.note.as_deref(), Some("note"));
+
+        // Create without a deadline.
+        repo.create("u-2", "bob", None, None).await.expect("create");
+        let row = repo.get("u-2").await.expect("get").expect("present");
+        assert_eq!(row.expires_at, None);
+
+        // Patch the deadline.
+        assert!(repo
+            .update_expires_at("u-1", Some(2_000_000_000))
+            .await
+            .unwrap());
+        let row = repo.get("u-1").await.unwrap().unwrap();
+        assert_eq!(row.expires_at, Some(2_000_000_000));
+
+        // Clear the deadline.
+        assert!(repo.update_expires_at("u-1", None).await.unwrap());
+        let row = repo.get("u-1").await.unwrap().unwrap();
+        assert_eq!(row.expires_at, None);
+
+        // List preserves the column.
+        let list = repo.list(None).await.unwrap();
+        assert_eq!(list.len(), 2);
+        let by_id: std::collections::HashMap<_, _> =
+            list.into_iter().map(|r| (r.id.clone(), r)).collect();
+        assert_eq!(by_id["u-1"].expires_at, None);
+        assert_eq!(by_id["u-2"].expires_at, None);
+    }
+
+    #[tokio::test]
+    async fn expire_due_returns_only_active_protocol_rows() {
+        let pool = pool().await;
+        let repo = UsersRepo::new(&pool);
+        repo.create("u-due", "due", None, Some(0)).await.unwrap();
+        repo.create("u-future", "future", None, Some(i64::MAX))
+            .await
+            .unwrap();
+        repo.create("u-none", "none", None, None).await.unwrap();
+        // Past-deadline row whose protocol flags are already all zero;
+        // sweeper should ignore it so we don't write a redundant audit
+        // row.
+        repo.create("u-already-off", "off", None, Some(0))
+            .await
+            .unwrap();
+        // Flip flags on for the rows that should be considered.
+        sqlx::query("UPDATE users SET ss_enabled = 1 WHERE id = 'u-due'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET wg_enabled = 1 WHERE id = 'u-future'")
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE users SET proxy_enabled = 1 WHERE id = 'u-none'")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        let ids = repo.expire_due(now).await.unwrap();
+        assert_eq!(ids, vec!["u-due".to_owned()]);
+
+        // The due row's flags are cleared.
+        let due = repo.get("u-due").await.unwrap().unwrap();
+        assert!(!due.ss_enabled && !due.wg_enabled && !due.proxy_enabled);
+
+        // Untouched rows remain enabled.
+        let fut = repo.get("u-future").await.unwrap().unwrap();
+        assert!(fut.wg_enabled);
+        let none = repo.get("u-none").await.unwrap().unwrap();
+        assert!(none.proxy_enabled);
     }
 }

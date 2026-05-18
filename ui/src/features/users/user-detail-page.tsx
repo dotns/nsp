@@ -2,7 +2,7 @@ import type { SecretBlock } from '@/features/users/components/secret-reveal';
 import type { UserProxyEnabled, UserSsEnabled, UserWgEnabled } from '@/shared/types';
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
 import { ArrowLeft, KeyRound, RefreshCw, Trash2 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useProxyStatusQuery, useSsStatusQuery, useWgStatusQuery } from '@/features/services/api';
 import {
@@ -16,6 +16,7 @@ import {
   useRotateUserProxyMutation,
   useRotateUserSsMutation,
   useRotateUserWgMutation,
+  useUpdateUserMutation,
   useUserProxyDetailQuery,
   useUsersQuery,
   useUserSsDetailQuery,
@@ -398,6 +399,8 @@ export function UserDetailPage() {
           )
         : null}
 
+      <ExpiryCard userId={user.id} expiresAt={user.expires_at ?? null} readOnly={user.source === 'control'} />
+
       <Card className="border-destructive/40">
         <CardHeader>
           <CardTitle className="text-base text-destructive">
@@ -533,6 +536,153 @@ function ProtocolCard({
       </CardContent>
     </Card>
   );
+}
+
+interface ExpiryCardProps {
+  userId: string;
+  expiresAt: number | null;
+  readOnly: boolean;
+}
+
+/**
+ * Renders the user's expiry status and (for Local-source rows) lets the
+ * operator pick a new date or clear the existing one. The HTML5 date
+ * input is intentionally date-only — the API stores epoch seconds but
+ * sub-day precision adds UI complexity that the soft-disable semantics
+ * don't actually need.
+ */
+function ExpiryCard({ userId, expiresAt, readOnly }: ExpiryCardProps) {
+  const toaster = useToaster();
+  const { t } = useTranslation();
+  const updateUser = useUpdateUserMutation();
+  const [pending, setPending] = useState<'save' | 'clear' | null>(null);
+  const initial = expiresAt ? epochToDateInput(expiresAt) : '';
+  const [draft, setDraft] = useState(initial);
+
+  // Resync the draft when the upstream value changes (another tab
+  // saved, the row was refreshed, etc.). Mid-edit local changes are
+  // preserved between renders because this only fires on `initial`
+  // transitions, not every render.
+  /* eslint-disable react/set-state-in-effect */
+  useEffect(() => {
+    setDraft(initial);
+  }, [initial]);
+  /* eslint-enable react/set-state-in-effect */
+
+  // Snapshot "now" at mount so the comparison is pure across renders.
+  // The user-detail page reloads on navigation anyway, so a tab left
+  // open across an expiry boundary will refresh on the next visit.
+  const [nowSnapshot] = useState(() => Math.floor(Date.now() / 1000));
+  const isExpired = expiresAt !== null && expiresAt <= nowSnapshot;
+  const summary = expiresAt
+    ? t(isExpired ? 'userDetail.expiry.expiredAt' : 'userDetail.expiry.activeUntil', {
+        when: formatTimestamp(expiresAt),
+      })
+    : t('userDetail.expiry.none');
+
+  const onSave = () => {
+    const target = endOfDayEpoch(draft);
+    setPending('save');
+    updateUser.mutate(
+      { id: userId, body: { expires_at: target } },
+      {
+        onSuccess: () => toaster.success(t('userDetail.expiry.toasts.updated')),
+        onError: (e) => toaster.error(t('userDetail.expiry.toasts.failed'), e.message),
+        onSettled: () => setPending(null),
+      },
+    );
+  };
+
+  const onClear = () => {
+    setPending('clear');
+    setDraft('');
+    updateUser.mutate(
+      { id: userId, body: { expires_at: null } },
+      {
+        onSuccess: () => toaster.success(t('userDetail.expiry.toasts.cleared')),
+        onError: (e) => toaster.error(t('userDetail.expiry.toasts.failed'), e.message),
+        onSettled: () => setPending(null),
+      },
+    );
+  };
+
+  const inputId = `expires-at-${userId}`;
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">{t('userDetail.expiry.title')}</CardTitle>
+        <CardDescription>{t('userDetail.expiry.description')}</CardDescription>
+      </CardHeader>
+      <CardContent className="grid gap-3">
+        <p className="text-sm text-muted-foreground">{summary}</p>
+        <div className="grid gap-2">
+          <Label htmlFor={inputId}>{t('userDetail.expiry.label')}</Label>
+          <Input
+            id={inputId}
+            type="date"
+            value={draft}
+            disabled={readOnly || pending !== null}
+            onChange={(e) => setDraft(e.target.value)}
+          />
+          <p className="text-xs text-muted-foreground">
+            {readOnly ? t('userDetail.expiry.readonly') : t('userDetail.expiry.help')}
+          </p>
+        </div>
+        {!readOnly
+          ? (
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  onClick={onSave}
+                  disabled={pending !== null || draft === initial}
+                >
+                  {pending === 'save'
+                    ? t('userDetail.expiry.saving')
+                    : t('userDetail.expiry.save')}
+                </Button>
+                {expiresAt !== null
+                  ? (
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="outline"
+                        onClick={onClear}
+                        disabled={pending !== null}
+                      >
+                        {t('userDetail.expiry.clear')}
+                      </Button>
+                    )
+                  : null}
+              </div>
+            )
+          : null}
+      </CardContent>
+    </Card>
+  );
+}
+
+function epochToDateInput(epoch: number): string {
+  const d = new Date(epoch * 1000);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+/**
+ * Convert a `YYYY-MM-DD` date-input value to UTC epoch seconds at the
+ * end of that calendar day in the browser's local timezone. Empty
+ * string maps to `null` so callers can treat it as "clear".
+ */
+function endOfDayEpoch(date: string): number | null {
+  if (!date)
+    return null;
+  const [y, m, d] = date.split('-').map(Number);
+  if (!y || !m || !d)
+    return null;
+  const eod = new Date(y, m - 1, d, 23, 59, 59, 999);
+  return Math.floor(eod.getTime() / 1000);
 }
 
 // Validate a base64-encoded WireGuard public key. WG keys are 32 raw

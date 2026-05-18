@@ -51,6 +51,11 @@ services:
       # is what phase 18 exercises (snapshot, retention prune, restore).
       NSP_BACKUP: "true"
       NSP_BACKUP_INTERVAL_SECS: "60"
+      # User-expiry sweeper. Defaults to 60s in prod; the e2e suite
+      # cranks it to 1s so phase 22 can observe a soft-disable inside
+      # a few seconds instead of waiting a full minute.
+      NSP_EXPIRY: "true"
+      NSP_EXPIRY_INTERVAL_SECS: "1"
       NSP_ALLOW_INSECURE_NO_MASTER_KEY: "false"
       NSP_DB: /work/data/proxy.db
       NSP_WORK_DIR: /work

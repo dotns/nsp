@@ -828,7 +828,13 @@ mod tests {
 
         // Pre-seed a control-owned row directly through the repo.
         nsp_db::UsersRepo::new(&state.db)
-            .create_with_source("ctl-1", "ctl-alice", nsp_db::UserSource::Control, None)
+            .create_with_source(
+                "ctl-1",
+                "ctl-alice",
+                nsp_db::UserSource::Control,
+                None,
+                None,
+            )
             .await
             .expect("seed control user");
 
@@ -858,6 +864,125 @@ mod tests {
         let v = body_json(response).await;
         assert_eq!(v["source"], "control");
         assert_eq!(v["name"], "ctl-alice");
+    }
+
+    #[tokio::test]
+    async fn users_create_round_trips_expires_at() {
+        let state = test_state_full().await;
+        let tok = token(&state);
+
+        // POST with expires_at set.
+        let body = r#"{"name":"alice","expires_at":1800000000}"#;
+        let response = send(
+            state.clone(),
+            Method::POST,
+            "/api/users",
+            Some(&tok),
+            Some(body),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let v = body_json(response).await;
+        assert_eq!(v["expires_at"], 1_800_000_000_i64);
+        let id = v["id"].as_str().expect("user id").to_owned();
+
+        // GET serializes expires_at unchanged.
+        let response = send(
+            state.clone(),
+            Method::GET,
+            &format!("/api/users/{id}"),
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let v = body_json(response).await;
+        assert_eq!(v["expires_at"], 1_800_000_000_i64);
+
+        // Creating without expires_at omits the field from the JSON.
+        let body = r#"{"name":"bob"}"#;
+        let response = send(state, Method::POST, "/api/users", Some(&tok), Some(body)).await;
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let v = body_json(response).await;
+        assert!(
+            v.get("expires_at").is_none(),
+            "absent when unset, got {v:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn users_patch_updates_and_clears_expires_at() {
+        let state = test_state_full().await;
+        let tok = token(&state);
+        let id = create_user_helper(state.clone(), &tok, "alice").await;
+
+        // Set a deadline.
+        let response = send(
+            state.clone(),
+            Method::PATCH,
+            &format!("/api/users/{id}"),
+            Some(&tok),
+            Some(r#"{"expires_at":2000000000}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let v = body_json(response).await;
+        assert_eq!(v["expires_at"], 2_000_000_000_i64);
+
+        // Clear via explicit JSON null. The tri-state Option<Option<i64>>
+        // distinguishes "leave alone" (field absent) from "clear" (null).
+        let response = send(
+            state.clone(),
+            Method::PATCH,
+            &format!("/api/users/{id}"),
+            Some(&tok),
+            Some(r#"{"expires_at":null}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let v = body_json(response).await;
+        assert!(v.get("expires_at").is_none(), "cleared, got {v:?}");
+
+        // Omitting the field again leaves it untouched.
+        let response = send(
+            state.clone(),
+            Method::PATCH,
+            &format!("/api/users/{id}"),
+            Some(&tok),
+            Some(r#"{"note":"unrelated"}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let v = body_json(response).await;
+        assert!(
+            v.get("expires_at").is_none(),
+            "still cleared after unrelated patch"
+        );
+        assert_eq!(v["note"], "unrelated");
+    }
+
+    #[tokio::test]
+    async fn users_patch_expires_at_on_control_source_is_forbidden() {
+        // Even when the only field the admin touches is the (otherwise
+        // permissive) expires_at, a control-owned row must still 403 —
+        // the admin can't sneak around the source check on a single
+        // field.
+        let state = test_state_full().await;
+        let tok = token(&state);
+        nsp_db::UsersRepo::new(&state.db)
+            .create_with_source("ctl-2", "ctl-bob", nsp_db::UserSource::Control, None, None)
+            .await
+            .expect("seed control user");
+
+        let response = send(
+            state,
+            Method::PATCH,
+            "/api/users/ctl-2",
+            Some(&tok),
+            Some(r#"{"expires_at":2000000000}"#),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

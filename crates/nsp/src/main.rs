@@ -9,6 +9,7 @@
 mod backup;
 mod cli;
 mod control;
+mod expiry;
 mod observability;
 mod server;
 mod tls;
@@ -276,6 +277,20 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         None
     };
 
+    // Periodic user-expiry sweeper. Soft-disables users whose
+    // `expires_at` has elapsed by clearing every protocol enable
+    // flag; per-protocol reconcilers pick up the change on their own.
+    let expiry_task = if config.expiry.enabled {
+        tracing::info!(
+            interval_secs = config.expiry.interval_secs,
+            "expiry sweeper enabled"
+        );
+        Some(expiry::spawn(pool.clone(), config.expiry.clone()))
+    } else {
+        tracing::info!("expiry sweeper disabled by config");
+        None
+    };
+
     // Reverse-API control-center poller. Each tick POSTs a
     // self-report (cursor + content hashes + service state) and
     // reconciles the response into local DB + iptables. Disabled by
@@ -344,6 +359,9 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     };
 
     if let Some(t) = backup_task {
+        t.abort();
+    }
+    if let Some(t) = expiry_task {
         t.abort();
     }
     if let Some(t) = control_task {

@@ -24,6 +24,15 @@ export interface StatusResponse {
 
 // ---- Users ----
 
+/**
+ * Origin of a user row. `local` rows are mutable through the admin
+ * API; `control` rows are owned by the reverse-API control center and
+ * the admin API refuses to PATCH or DELETE them. The UI uses this to
+ * render edit affordances (including the `expires_at` field) as
+ * read-only when `source === 'control'`.
+ */
+export type UserSource = 'local' | 'control';
+
 export interface UserEntry {
   id: string;
   name: string;
@@ -32,16 +41,23 @@ export interface UserEntry {
   wg_enabled: boolean;
   proxy_enabled: boolean;
   note?: string | null;
+  source?: UserSource;
+  /** Soft-expiry deadline as epoch seconds; omitted when the row has no expiry. */
+  expires_at?: number | null;
 }
 
 export interface UserCreateRequest {
   name: string;
   note?: string | null;
+  /** Epoch seconds; omit or send null for no expiry. */
+  expires_at?: number | null;
 }
 
 export interface UserUpdateRequest {
   name?: string;
   note?: string | null;
+  /** Tri-state: omit to leave untouched, null to clear, value to set. */
+  expires_at?: number | null;
 }
 
 export interface UserProtocolAck {
