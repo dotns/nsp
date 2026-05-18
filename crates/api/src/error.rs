@@ -180,7 +180,12 @@ fn ss_status(err: &SsError) -> StatusCode {
     match err {
         SsError::NotFound => StatusCode::NOT_FOUND,
         SsError::Invalid(_) => StatusCode::BAD_REQUEST,
-        SsError::NotRunning => StatusCode::SERVICE_UNAVAILABLE,
+        // `Apply` means the DB write committed but the runtime
+        // server still embodies the prior state — semantically
+        // closer to "service unavailable, retry" than 500. The next
+        // reconciler tick (30 s) will retry the swap; an HTTP client
+        // can also poll on a shorter cadence.
+        SsError::NotRunning | SsError::Apply(_) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -189,7 +194,7 @@ fn ss_problem_type(err: &SsError) -> &'static str {
     match err {
         SsError::NotFound => "about:blank#not-found",
         SsError::Invalid(_) => "about:blank#bad-request",
-        SsError::NotRunning => "about:blank#unavailable",
+        SsError::NotRunning | SsError::Apply(_) => "about:blank#unavailable",
         _ => "about:blank#internal",
     }
 }
@@ -198,7 +203,7 @@ fn ss_title(err: &SsError) -> &'static str {
     match err {
         SsError::NotFound => "Not Found",
         SsError::Invalid(_) => "Bad Request",
-        SsError::NotRunning => "Service Unavailable",
+        SsError::NotRunning | SsError::Apply(_) => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }
@@ -207,7 +212,8 @@ fn proxy_status(err: &ProxyError) -> StatusCode {
     match err {
         ProxyError::NotFound => StatusCode::NOT_FOUND,
         ProxyError::Invalid(_) => StatusCode::BAD_REQUEST,
-        ProxyError::NotRunning => StatusCode::SERVICE_UNAVAILABLE,
+        // See note above on `SsError::Apply` mapping.
+        ProxyError::NotRunning | ProxyError::Apply(_) => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }
@@ -216,7 +222,7 @@ fn proxy_problem_type(err: &ProxyError) -> &'static str {
     match err {
         ProxyError::NotFound => "about:blank#not-found",
         ProxyError::Invalid(_) => "about:blank#bad-request",
-        ProxyError::NotRunning => "about:blank#unavailable",
+        ProxyError::NotRunning | ProxyError::Apply(_) => "about:blank#unavailable",
         _ => "about:blank#internal",
     }
 }
@@ -225,7 +231,7 @@ fn proxy_title(err: &ProxyError) -> &'static str {
     match err {
         ProxyError::NotFound => "Not Found",
         ProxyError::Invalid(_) => "Bad Request",
-        ProxyError::NotRunning => "Service Unavailable",
+        ProxyError::NotRunning | ProxyError::Apply(_) => "Service Unavailable",
         _ => "Internal Server Error",
     }
 }

@@ -10,6 +10,14 @@ pub enum ProxyError {
     #[error("task: {0}")]
     Task(String),
 
+    /// The apply loop ran but `sync_from_db` returned an error
+    /// (DB read failed, decryption failed, etc.). Surfaced to API
+    /// callers so a synchronous mutation that persisted to the DB
+    /// but failed to install in memory is honest about the runtime
+    /// divergence rather than reporting 200.
+    #[error("apply failed: {0}")]
+    Apply(String),
+
     #[error("driver not running")]
     NotRunning,
 

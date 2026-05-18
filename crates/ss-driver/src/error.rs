@@ -10,6 +10,15 @@ pub enum SsError {
     #[error("server task terminated: {0}")]
     Task(String),
 
+    /// The apply loop ran but the swap failed (DB read failed,
+    /// decryption failed, listener rebind exhausted retries, etc.).
+    /// Surfaced to API callers so a synchronous mutation that
+    /// persisted to the DB but failed to install in the running
+    /// server is honest about the runtime divergence rather than
+    /// reporting 200.
+    #[error("apply failed: {0}")]
+    Apply(String),
+
     #[error("driver not running")]
     NotRunning,
 

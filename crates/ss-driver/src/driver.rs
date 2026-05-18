@@ -207,9 +207,11 @@ struct Inner {
 ///
 /// Multiple ticks within a debounce window are coalesced into a single
 /// `do_swap` call; all their `done` senders are notified together once
-/// that swap completes.
+/// that swap completes — the payload carries the swap's success or
+/// the stringified failure, so a synchronous API caller can fail 5xx
+/// instead of returning 200 with stale runtime state.
 struct ApplyTick {
-    done: Option<oneshot::Sender<()>>,
+    done: Option<oneshot::Sender<Result<(), String>>>,
 }
 
 struct ApplyChannel {
@@ -378,11 +380,16 @@ impl SsDriver {
 
     /// Emit an apply tick and await its completion. Multiple
     /// concurrent callers debounce-coalesce into a single swap; each
-    /// gets notified together once that swap finishes. The receiver
-    /// being dropped (driver stopped, apply loop exited) is treated
-    /// as success so a synchronous mutation API can still return —
-    /// the caller's effect has been persisted to the DB and the
-    /// reconciler will pick it up on its next tick.
+    /// gets notified together once that swap finishes. The swap's
+    /// success or failure is propagated back through the oneshot so
+    /// the caller can fail a synchronous API mutation with a 5xx
+    /// rather than reporting 200 + new credential while the running
+    /// server still embodies the old user set.
+    ///
+    /// The receiver being dropped (driver stopped, apply loop exited
+    /// mid-shutdown) is the one case treated as success: the
+    /// caller's mutation has already been persisted to the DB, and
+    /// the next start / reconciler tick will pick it up.
     pub async fn apply_all_blocking(&self) -> Result<(), SsError> {
         let (done_tx, done_rx) = oneshot::channel();
         {
@@ -392,17 +399,21 @@ impl SsDriver {
             })
             .map_err(|e| SsError::Task(format!("apply channel closed: {e}")))?;
         }
-        // `Err(_)` here means the apply loop dropped the sender
-        // without notifying us; treat as completion. Logging it as
-        // debug rather than warn because driver shutdown legitimately
-        // takes this path.
-        if done_rx.await.is_err() {
-            tracing::debug!(
-                target: "nsp::ss",
-                "apply_all_blocking: swap completion channel dropped (driver stopping?)",
-            );
+        match done_rx.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(msg)) => Err(SsError::Apply(msg)),
+            Err(_) => {
+                // Sender dropped without notifying us — apply loop
+                // exited (driver stop). Log at debug because driver
+                // shutdown legitimately takes this path; bubbling an
+                // error here would race the stop() return.
+                tracing::debug!(
+                    target: "nsp::ss",
+                    "apply_all_blocking: swap completion channel dropped (driver stopping?)",
+                );
+                Ok(())
+            }
         }
-        Ok(())
     }
 
     /// Register the reconciler wake handle. Called once at wiring time
@@ -433,14 +444,16 @@ impl SsDriver {
         Ok(psk)
     }
 
-    /// Idempotent converge-toward-DB. For SS the swap already rebuilds
-    /// the full user set from the database, so this is a thin wrapper
-    /// over `apply_all` that no-ops when the driver is stopped.
+    /// Idempotent converge-toward-DB. Routes through the apply loop
+    /// (the sole writer to the running SS user set) and blocks until
+    /// the resulting swap completes so that the caller learns about
+    /// any failure. No-op when the driver is stopped — `start()`
+    /// rebuilds from DB on the next boot.
     pub async fn sync_from_db(&self) -> Result<(), SsError> {
         if !self.is_running().await {
             return Ok(());
         }
-        self.apply_all().await
+        self.apply_all_blocking().await
     }
 
     /// Enable SS for an existing `user_id`. Generates a fresh 32-byte
@@ -820,7 +833,8 @@ impl SsDriver {
         let inner = self.inner.clone();
         let handle = tokio::spawn(async move {
             while let Some(first) = rx.recv().await {
-                let mut waiters: Vec<oneshot::Sender<()>> = first.done.into_iter().collect();
+                let mut waiters: Vec<oneshot::Sender<Result<(), String>>> =
+                    first.done.into_iter().collect();
                 // Debounce: absorb additional ticks until `deadline`,
                 // collecting their `done` senders so the single swap
                 // we run notifies every caller that contributed a
@@ -845,20 +859,18 @@ impl SsDriver {
                         }
                     }
                 }
-                match do_swap(&inner).await {
-                    Ok(()) => {}
-                    Err(err) => {
-                        tracing::warn!(target: "nsp::ss", error = %err, "ss swap failed")
-                    }
+                // Capture the swap outcome so every waiter sees the
+                // same Ok/Err. The apply loop is the sole writer to
+                // the running SS user set post-`start()`, so a stale
+                // reconciler call serialized through here cannot
+                // overwrite a fresh admin mutation: the latest DB
+                // read wins for every waiter in the batch.
+                let outcome = do_swap(&inner).await.map_err(|e| e.to_string());
+                if let Err(err) = &outcome {
+                    tracing::warn!(target: "nsp::ss", error = %err, "ss swap failed");
                 }
-                // Notify every caller that contributed to this swap.
-                // We notify even on swap failure: the underlying DB
-                // change has already been persisted; the next
-                // reconciler tick will retry the swap, and blocking
-                // the caller indefinitely would be worse than
-                // returning early with stale runtime state.
                 for tx in waiters.drain(..) {
-                    let _ = tx.send(());
+                    let _ = tx.send(outcome.clone());
                 }
             }
         });
@@ -1265,6 +1277,11 @@ impl ReconcileTarget for SsDriver {
         "ss"
     }
 
+    /// Route reconciler ticks through the apply loop instead of
+    /// touching the swap path directly. The apply loop is the sole
+    /// writer to the running SS user set once the driver is up, so a
+    /// stale reconciler snapshot can no longer race a fresh admin
+    /// mutation and resurrect rotated / removed PSKs.
     async fn sync_from_db(&self) -> std::result::Result<(), String> {
         SsDriver::sync_from_db(self)
             .await
@@ -1358,8 +1375,12 @@ mod tests {
 
     /// Companion to `debounce_coalesces_bursts_into_single_swap`:
     /// proves the new `ApplyTick` plumbing notifies every waiter
-    /// that contributed a tick to a coalesced swap, and that
-    /// fire-and-forget ticks (done=None) coexist without panicking.
+    /// that contributed a tick to a coalesced swap, that
+    /// fire-and-forget ticks (done=None) coexist without panicking,
+    /// and that the outcome of the single coalesced swap is
+    /// broadcast to every waiter (success here; failure path is
+    /// covered by the `apply_failure_propagates_*` integration
+    /// tests).
     #[tokio::test(start_paused = true)]
     async fn blocking_ticks_are_notified_after_coalesced_swap() {
         let (tx, mut rx) = mpsc::unbounded_channel::<ApplyTick>();
@@ -1368,7 +1389,8 @@ mod tests {
         let counter_t = counter.clone();
         let handle = tokio::spawn(async move {
             while let Some(first) = rx.recv().await {
-                let mut waiters: Vec<oneshot::Sender<()>> = first.done.into_iter().collect();
+                let mut waiters: Vec<oneshot::Sender<Result<(), String>>> =
+                    first.done.into_iter().collect();
                 let deadline = tokio::time::Instant::now() + debounce;
                 loop {
                     let now = tokio::time::Instant::now();
@@ -1386,8 +1408,9 @@ mod tests {
                     }
                 }
                 counter_t.fetch_add(1, Ordering::Relaxed);
+                let outcome: Result<(), String> = Ok(());
                 for w in waiters.drain(..) {
-                    let _ = w.send(());
+                    let _ = w.send(outcome.clone());
                 }
             }
         });
@@ -1406,8 +1429,8 @@ mod tests {
         // Advance past the debounce window so the swap stub runs.
         tokio::time::sleep(Duration::from_millis(700)).await;
         assert_eq!(counter.load(Ordering::Relaxed), 1, "coalesced swap");
-        assert!(d1_rx.await.is_ok(), "first blocking waiter notified");
-        assert!(d2_rx.await.is_ok(), "second blocking waiter notified");
+        assert!(matches!(d1_rx.await, Ok(Ok(()))));
+        assert!(matches!(d2_rx.await, Ok(Ok(()))));
 
         drop(tx);
         let _ = handle.await;
