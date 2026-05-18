@@ -292,7 +292,7 @@ impl LazyContext {
         remove: R,
     ) -> Result<bool>
     where
-        F: FnOnce(BackendPeer) -> Fut + Send,
+        F: Fn(BackendPeer) -> Fut + Send,
         Fut: Future<Output = Result<()>> + Send,
         R: FnOnce([u8; 32]) -> RFut + Send,
         RFut: Future<Output = Result<()>> + Send,
@@ -307,7 +307,7 @@ impl LazyContext {
         remove: R,
     ) -> Result<bool>
     where
-        F: FnOnce(BackendPeer) -> Fut + Send,
+        F: Fn(BackendPeer) -> Fut + Send,
         Fut: Future<Output = Result<()>> + Send,
         R: FnOnce([u8; 32]) -> RFut + Send,
         RFut: Future<Output = Result<()>> + Send,
@@ -349,10 +349,18 @@ impl LazyContext {
                         );
                         return Err(err);
                     }
+                    if let Some(current_peer) = self.resolver.resolve(pubkey).await? {
+                        if self.resolver.is_current(&current_peer).await? {
+                            install(current_peer).await?;
+                            if let Ok(mut s) = self.installed.write() {
+                                s.insert(pubkey);
+                            }
+                        }
+                    }
                     tracing::debug!(
                         target: "nsp::wg::lazy",
                         pubkey = %hex_short(&pubkey),
-                        "lazy resolve: peer row disappeared during install",
+                        "lazy resolve: peer row changed or disappeared during install",
                     );
                     return Ok(false);
                 }

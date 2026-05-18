@@ -183,6 +183,7 @@ impl WgBackend for KernelBackend {
             .map(|p| BackendPeerStats {
                 public_key: p.public_key.as_array(),
                 allowed_ip: p.allowed_ips.iter().find_map(mask_to_ipv4_addr),
+                preshared_key: p.preshared_key.as_ref().map(|key| key.as_array()),
                 rx_bytes: p.rx_bytes,
                 tx_bytes: p.tx_bytes,
                 last_handshake: p

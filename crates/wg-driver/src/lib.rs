@@ -1114,8 +1114,9 @@ impl WgDriver {
             for stat in &live_stats {
                 let exact_match = desired
                     .get(&stat.public_key)
-                    .and_then(|row| row.allowed_ip.parse::<Ipv4Addr>().ok())
-                    .is_some_and(|ip| stat.allowed_ip == Some(ip));
+                    .map(|row| row_matches_live_peer(row, self.data_key(), stat))
+                    .transpose()?
+                    .unwrap_or(false);
                 if exact_match {
                     continue;
                 }
@@ -1459,11 +1460,13 @@ impl PeerResolver for DbPeerResolver {
     }
 
     async fn is_current(&self, peer: &BackendPeer) -> Result<bool> {
-        let allowed_ip = peer.allowed_ip.to_string();
         let row = WgRepo::new(&self.pool)
             .find_by_public_key(&peer.public_key)
             .await?;
-        Ok(row.is_some_and(|row| row.allowed_ip == allowed_ip))
+        match row {
+            Some(row) => row_matches_backend_peer(&row, self.master_key.data_key(), peer),
+            None => Ok(false),
+        }
     }
 
     fn install_guard(&self) -> Option<Arc<Mutex<()>>> {
@@ -1480,15 +1483,7 @@ fn peer_row_to_backend(row: &WgPeerRow, key: DataKey) -> Result<BackendPeer> {
         .endpoint
         .as_ref()
         .and_then(|s| s.parse::<SocketAddr>().ok());
-    let preshared_key = match row.preshared_key_enc.as_ref() {
-        Some(enc) => {
-            let bytes = key.open(enc)?;
-            let arr = <[u8; 32]>::try_from(bytes.as_slice())
-                .map_err(|_| WgError::Invalid("PSK length != 32".into()))?;
-            Some(arr)
-        }
-        None => None,
-    };
+    let preshared_key = row_preshared_key(row, key)?;
     let keepalive = row.keepalive.map(|k| k.clamp(0, u16::MAX as i64) as u16);
     Ok(BackendPeer {
         public_key: row.public_key,
@@ -1497,6 +1492,36 @@ fn peer_row_to_backend(row: &WgPeerRow, key: DataKey) -> Result<BackendPeer> {
         keepalive,
         preshared_key,
     })
+}
+
+fn row_preshared_key(row: &WgPeerRow, key: DataKey) -> Result<Option<[u8; 32]>> {
+    let Some(enc) = row.preshared_key_enc.as_ref() else {
+        return Ok(None);
+    };
+    let bytes = key.open(enc)?;
+    let arr = <[u8; 32]>::try_from(bytes.as_slice())
+        .map_err(|_| WgError::Invalid("PSK length != 32".into()))?;
+    Ok(Some(arr))
+}
+
+fn row_matches_backend_peer(row: &WgPeerRow, key: DataKey, peer: &BackendPeer) -> Result<bool> {
+    let allowed_ip: Ipv4Addr = row
+        .allowed_ip
+        .parse()
+        .map_err(|e| WgError::Invalid(format!("peer allowed_ip: {e}")))?;
+    Ok(row.public_key == peer.public_key
+        && allowed_ip == peer.allowed_ip
+        && row_preshared_key(row, key)? == peer.preshared_key)
+}
+
+fn row_matches_live_peer(row: &WgPeerRow, key: DataKey, stat: &BackendPeerStats) -> Result<bool> {
+    let allowed_ip: Ipv4Addr = row
+        .allowed_ip
+        .parse()
+        .map_err(|e| WgError::Invalid(format!("peer allowed_ip: {e}")))?;
+    Ok(row.public_key == stat.public_key
+        && stat.allowed_ip == Some(allowed_ip)
+        && row_preshared_key(row, key)? == stat.preshared_key)
 }
 
 fn new_static_secret() -> StaticSecret {
@@ -1992,6 +2017,7 @@ mod tests {
             .set_stats(vec![BackendPeerStats {
                 public_key: caller_pub,
                 allowed_ip: Some(view.allowed_ip),
+                preshared_key: None,
                 rx_bytes: 1_500,
                 tx_bytes: 2_500,
                 last_handshake: Some(std::time::Duration::from_secs(30)),
@@ -2019,6 +2045,7 @@ mod tests {
             .set_stats(vec![BackendPeerStats {
                 public_key: caller_pub,
                 allowed_ip: Some(view.allowed_ip),
+                preshared_key: None,
                 rx_bytes: 4_000,
                 tx_bytes: 5_000,
                 last_handshake: None,

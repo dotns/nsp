@@ -22,12 +22,13 @@
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use async_trait::async_trait;
 use ipnetwork::Ipv4Network;
 use nsp_core::crypto::MasterKey;
-use nsp_db::{UsersRepo, WgRepo};
+use nsp_db::{UsersRepo, WgPeerRow, WgRepo};
 use nsp_wg_driver::{
     backend::{BackendAvailability, LazyContext},
     BackendBringUp, BackendKind, BackendPeer, BackendPeerStats, PeerResolver, ResolvedBackend,
@@ -39,12 +40,21 @@ use x25519_dalek::StaticSecret;
 
 #[derive(Debug, Default)]
 struct RejectDuplicateBackend {
-    peers: Mutex<HashMap<[u8; 32], Ipv4Addr>>,
+    peers: Mutex<HashMap<[u8; 32], BackendPeer>>,
 }
 
 impl RejectDuplicateBackend {
     async fn snapshot(&self) -> HashMap<[u8; 32], Ipv4Addr> {
-        self.peers.lock().await.clone()
+        self.peers
+            .lock()
+            .await
+            .iter()
+            .map(|(public_key, peer)| (*public_key, peer.allowed_ip))
+            .collect()
+    }
+
+    async fn peer(&self, public_key: &[u8; 32]) -> Option<BackendPeer> {
+        self.peers.lock().await.get(public_key).cloned()
     }
 }
 
@@ -58,15 +68,15 @@ impl WgBackend for RejectDuplicateBackend {
         let mut peers = self.peers.lock().await;
         peers.clear();
         for peer in params.initial_peers {
-            for (pk, ip) in peers.iter() {
-                if *ip == peer.allowed_ip && pk != &peer.public_key {
+            for (pk, existing) in peers.iter() {
+                if existing.allowed_ip == peer.allowed_ip && pk != &peer.public_key {
                     return Err(WgError::Invalid(format!(
                         "duplicate allowed_ip {} during up",
                         peer.allowed_ip
                     )));
                 }
             }
-            peers.insert(peer.public_key, peer.allowed_ip);
+            peers.insert(peer.public_key, peer);
         }
         Ok(())
     }
@@ -82,15 +92,15 @@ impl WgBackend for RejectDuplicateBackend {
 
     async fn add_or_update_peer(&self, peer: BackendPeer) -> WgResult<()> {
         let mut peers = self.peers.lock().await;
-        for (pk, ip) in peers.iter() {
-            if *ip == peer.allowed_ip && pk != &peer.public_key {
+        for (pk, existing) in peers.iter() {
+            if existing.allowed_ip == peer.allowed_ip && pk != &peer.public_key {
                 return Err(WgError::Invalid(format!(
                     "duplicate allowed_ip {}",
                     peer.allowed_ip
                 )));
             }
         }
-        peers.insert(peer.public_key, peer.allowed_ip);
+        peers.insert(peer.public_key, peer);
         Ok(())
     }
 
@@ -105,9 +115,10 @@ impl WgBackend for RejectDuplicateBackend {
             .lock()
             .await
             .iter()
-            .map(|(public_key, allowed_ip)| BackendPeerStats {
+            .map(|(public_key, peer)| BackendPeerStats {
                 public_key: *public_key,
-                allowed_ip: Some(*allowed_ip),
+                allowed_ip: Some(peer.allowed_ip),
+                preshared_key: peer.preshared_key,
                 rx_bytes: 0,
                 tx_bytes: 0,
                 last_handshake: None,
@@ -124,6 +135,7 @@ struct Fixture {
     driver: WgDriver,
     backend: Arc<RejectDuplicateBackend>,
     pool: nsp_db::Pool,
+    master_key: Arc<MasterKey>,
     _dir: TempDir,
     a_ip: Ipv4Addr,
 }
@@ -143,10 +155,11 @@ async fn fixture() -> Fixture {
         backend: BackendKind::Userspace,
     };
     let backend = Arc::new(RejectDuplicateBackend::default());
+    let master_key = Arc::new(MasterKey::generate());
     let driver = WgDriver::with_backend(
         cfg,
         pool.clone(),
-        Arc::new(MasterKey::generate()),
+        Arc::clone(&master_key),
         backend.clone() as Arc<dyn WgBackend>,
         ResolvedBackend {
             requested: BackendKind::Userspace,
@@ -170,6 +183,7 @@ async fn fixture() -> Fixture {
         driver,
         backend,
         pool,
+        master_key,
         _dir: dir,
         a_ip: view_a.allowed_ip,
     }
@@ -236,26 +250,59 @@ async fn delete_a_wg_peer_row_directly(pool: &nsp_db::Pool) {
     assert_eq!(result.rows_affected(), 1);
 }
 
-async fn backend_peer_for_a(pool: &nsp_db::Pool) -> BackendPeer {
+async fn backend_peer_for_a(pool: &nsp_db::Pool, backend: &RejectDuplicateBackend) -> BackendPeer {
     let row = WgRepo::new(pool)
         .get_by_user("u-a")
         .await
         .unwrap()
         .expect("peer row");
-    BackendPeer {
+    backend
+        .peer(&row.public_key)
+        .await
+        .expect("live backend peer")
+}
+
+fn row_preshared_key(row: &WgPeerRow, master_key: &MasterKey) -> WgResult<Option<[u8; 32]>> {
+    let Some(enc) = row.preshared_key_enc.as_ref() else {
+        return Ok(None);
+    };
+    let bytes = master_key.data_key().open(enc)?;
+    let arr = <[u8; 32]>::try_from(bytes.as_slice())
+        .map_err(|_| WgError::Invalid("PSK length != 32".into()))?;
+    Ok(Some(arr))
+}
+
+fn row_matches_peer(row: &WgPeerRow, master_key: &MasterKey, peer: &BackendPeer) -> WgResult<bool> {
+    let allowed_ip: Ipv4Addr = row
+        .allowed_ip
+        .parse()
+        .map_err(|e| WgError::Invalid(format!("peer allowed_ip: {e}")))?;
+    Ok(row.public_key == peer.public_key
+        && allowed_ip == peer.allowed_ip
+        && row_preshared_key(row, master_key)? == peer.preshared_key)
+}
+
+fn row_to_backend_peer(row: &WgPeerRow, master_key: &MasterKey) -> WgResult<BackendPeer> {
+    let allowed_ip: Ipv4Addr = row
+        .allowed_ip
+        .parse()
+        .map_err(|e| WgError::Invalid(format!("peer allowed_ip: {e}")))?;
+    Ok(BackendPeer {
         public_key: row.public_key,
-        allowed_ip: row.allowed_ip.parse().unwrap(),
-        endpoint: None,
-        keepalive: None,
-        preshared_key: None,
-    }
+        allowed_ip,
+        endpoint: row.endpoint.as_ref().and_then(|s| s.parse().ok()),
+        keepalive: row.keepalive.map(|k| k.clamp(0, u16::MAX as i64) as u16),
+        preshared_key: row_preshared_key(row, master_key)?,
+    })
 }
 
 struct BlockingCurrentResolver {
     pool: nsp_db::Pool,
+    master_key: Arc<MasterKey>,
     peer: BackendPeer,
     resolve_started: Arc<Notify>,
     release_resolve: Arc<Notify>,
+    block_next_resolve: AtomicBool,
     install_guard: Option<Arc<Mutex<()>>>,
 }
 
@@ -275,16 +322,25 @@ impl PeerResolver for BlockingCurrentResolver {
             return Ok(None);
         }
         self.resolve_started.notify_one();
-        self.release_resolve.notified().await;
-        Ok(Some(self.peer.clone()))
+        if self.block_next_resolve.swap(false, Ordering::AcqRel) {
+            self.release_resolve.notified().await;
+            return Ok(Some(self.peer.clone()));
+        }
+        WgRepo::new(&self.pool)
+            .find_by_public_key(&public_key)
+            .await?
+            .map(|row| row_to_backend_peer(&row, &self.master_key))
+            .transpose()
     }
 
     async fn is_current(&self, peer: &BackendPeer) -> WgResult<bool> {
-        let allowed_ip = peer.allowed_ip.to_string();
         let row = WgRepo::new(&self.pool)
             .find_by_public_key(&peer.public_key)
             .await?;
-        Ok(row.is_some_and(|row| row.allowed_ip == allowed_ip))
+        match row {
+            Some(row) => row_matches_peer(&row, &self.master_key, peer),
+            None => Ok(false),
+        }
     }
 
     fn install_guard(&self) -> Option<Arc<Mutex<()>>> {
@@ -347,16 +403,18 @@ async fn driver_owned_ipam_interleavings_preserve_backend_db_pool_invariant() {
 #[tokio::test]
 async fn lazy_handshake_rechecks_wg_peer_row_before_install() {
     let fx = fixture().await;
-    let peer = backend_peer_for_a(&fx.pool).await;
+    let peer = backend_peer_for_a(&fx.pool, &fx.backend).await;
     fx.backend.remove_peer(&peer.public_key).await.unwrap();
 
     let resolve_started = Arc::new(Notify::new());
     let release_resolve = Arc::new(Notify::new());
     let resolver = Arc::new(BlockingCurrentResolver {
         pool: fx.pool.clone(),
+        master_key: Arc::clone(&fx.master_key),
         peer: peer.clone(),
         resolve_started: Arc::clone(&resolve_started),
         release_resolve: Arc::clone(&release_resolve),
+        block_next_resolve: AtomicBool::new(true),
         install_guard: None,
     });
     let ctx = LazyContext::new(StaticSecret::random(), resolver);
@@ -393,14 +451,16 @@ async fn lazy_handshake_rechecks_wg_peer_row_before_install() {
 #[tokio::test]
 async fn lazy_handshake_rollback_blocks_ipam_release_during_install() {
     let fx = fixture().await;
-    let peer = backend_peer_for_a(&fx.pool).await;
+    let peer = backend_peer_for_a(&fx.pool, &fx.backend).await;
     fx.backend.remove_peer(&peer.public_key).await.unwrap();
 
     let resolver = Arc::new(BlockingCurrentResolver {
         pool: fx.pool.clone(),
+        master_key: Arc::clone(&fx.master_key),
         peer: peer.clone(),
         resolve_started: Arc::new(Notify::new()),
         release_resolve: Arc::new(Notify::new()),
+        block_next_resolve: AtomicBool::new(true),
         install_guard: Some(fx.driver.peer_state_lock_for_test()),
     });
     resolver.release_resolve.notify_one();
@@ -408,22 +468,28 @@ async fn lazy_handshake_rollback_blocks_ipam_release_during_install() {
 
     let install_started = Arc::new(Notify::new());
     let (resume_install, wait_install) = oneshot::channel();
+    let wait_install = Arc::new(Mutex::new(Some(wait_install)));
     let install_backend = Arc::clone(&fx.backend);
     let remove_backend = Arc::clone(&fx.backend);
     let public_key = peer.public_key;
     let install = tokio::spawn({
         let ctx = Arc::clone(&ctx);
         let install_started = Arc::clone(&install_started);
+        let wait_install = Arc::clone(&wait_install);
         async move {
             ctx.resolve_and_install_for_test(
                 public_key,
                 move |peer| {
                     let install_backend = Arc::clone(&install_backend);
+                    let install_started = Arc::clone(&install_started);
+                    let wait_install = Arc::clone(&wait_install);
                     async move {
-                        install_started.notify_one();
-                        wait_install
-                            .await
-                            .map_err(|_| WgError::Invalid("install gate dropped".into()))?;
+                        let wait = wait_install.lock().await.take();
+                        if let Some(wait) = wait {
+                            install_started.notify_one();
+                            wait.await
+                                .map_err(|_| WgError::Invalid("install gate dropped".into()))?;
+                        }
                         install_backend.add_or_update_peer(peer).await
                     }
                 },
@@ -464,5 +530,89 @@ async fn lazy_handshake_rollback_blocks_ipam_release_during_install() {
         "expired peer must stay absent after expiry reconcile"
     );
     enable_b_at_released_ip(&fx.driver, fx.a_ip).await;
+    assert_backend_matches_db(&fx.pool, &fx.backend).await;
+}
+
+#[tokio::test]
+async fn lazy_handshake_rolls_back_stale_psk_install_after_rotate() {
+    let fx = fixture().await;
+    let peer = backend_peer_for_a(&fx.pool, &fx.backend).await;
+    let public_key = peer.public_key;
+
+    let resolver = Arc::new(BlockingCurrentResolver {
+        pool: fx.pool.clone(),
+        master_key: Arc::clone(&fx.master_key),
+        peer,
+        resolve_started: Arc::new(Notify::new()),
+        release_resolve: Arc::new(Notify::new()),
+        block_next_resolve: AtomicBool::new(true),
+        install_guard: None,
+    });
+    resolver.release_resolve.notify_one();
+    let ctx = LazyContext::new(StaticSecret::random(), resolver);
+
+    let install_started = Arc::new(Notify::new());
+    let (resume_install, wait_install) = oneshot::channel();
+    let wait_install = Arc::new(Mutex::new(Some(wait_install)));
+    let install_backend = Arc::clone(&fx.backend);
+    let remove_backend = Arc::clone(&fx.backend);
+    let install = tokio::spawn({
+        let ctx = Arc::clone(&ctx);
+        let install_started = Arc::clone(&install_started);
+        let wait_install = Arc::clone(&wait_install);
+        async move {
+            ctx.resolve_and_install_for_test(
+                public_key,
+                move |peer| {
+                    let install_backend = Arc::clone(&install_backend);
+                    let install_started = Arc::clone(&install_started);
+                    let wait_install = Arc::clone(&wait_install);
+                    async move {
+                        let wait = wait_install.lock().await.take();
+                        if let Some(wait) = wait {
+                            install_started.notify_one();
+                            wait.await
+                                .map_err(|_| WgError::Invalid("install gate dropped".into()))?;
+                        }
+                        install_backend.add_or_update_peer(peer).await
+                    }
+                },
+                move |public_key| async move { remove_backend.remove_peer(&public_key).await },
+            )
+            .await
+        }
+    });
+
+    install_started.notified().await;
+    let (_, rotated_secrets) = fx
+        .driver
+        .rotate_user_wg("u-a", Some(public_key))
+        .await
+        .unwrap();
+    let rotated_psk = rotated_secrets.preshared_key.expect("rotated PSK");
+    assert_eq!(
+        fx.backend
+            .peer(&public_key)
+            .await
+            .expect("rotated peer live")
+            .preshared_key,
+        Some(rotated_psk)
+    );
+
+    resume_install.send(()).unwrap();
+    let installed = install.await.unwrap().unwrap();
+    assert!(
+        !installed,
+        "stale lazy install must roll back after PSK rotation"
+    );
+    assert_eq!(
+        fx.backend
+            .peer(&public_key)
+            .await
+            .expect("current peer restored")
+            .preshared_key,
+        Some(rotated_psk),
+        "live backend must keep the rotated PSK"
+    );
     assert_backend_matches_db(&fx.pool, &fx.backend).await;
 }

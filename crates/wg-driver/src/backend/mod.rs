@@ -103,6 +103,7 @@ pub struct BackendPeer {
 pub struct BackendPeerStats {
     pub public_key: [u8; 32],
     pub allowed_ip: Option<Ipv4Addr>,
+    pub preshared_key: Option<[u8; 32]>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub last_handshake: Option<Duration>,

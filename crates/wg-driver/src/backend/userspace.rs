@@ -426,6 +426,7 @@ fn snapshot_peers(peers: Vec<gotatun::device::configure::PeerStats>) -> Vec<Back
                 IpNetwork::V4(v4) => Some(v4.ip()),
                 IpNetwork::V6(_) => None,
             }),
+            preshared_key: ps.peer.preshared_key,
             rx_bytes: ps.stats.rx_bytes as u64,
             tx_bytes: ps.stats.tx_bytes as u64,
             last_handshake: ps.stats.last_handshake,
