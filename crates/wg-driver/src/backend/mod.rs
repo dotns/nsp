@@ -102,6 +102,7 @@ pub struct BackendPeer {
 #[derive(Debug, Clone, Default)]
 pub struct BackendPeerStats {
     pub public_key: [u8; 32],
+    pub allowed_ip: Option<Ipv4Addr>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub last_handshake: Option<Duration>,

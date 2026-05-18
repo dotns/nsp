@@ -1,0 +1,266 @@
+//! PLAN-007 / NSP-010: IPAM is owned by the WireGuard driver.
+//!
+//! The meaningful orderings collapse to where the only IPAM-release
+//! owner, `WgDriver::sync_from_db`, lands relative to expiry's SQL
+//! DELETE and admin disable/enable calls:
+//!
+//! 1. expiry deletes the `wg_peers` row before reconcile; enable must
+//!    not receive the still-live IP;
+//! 2. admin disable wins before expiry; the shared helper removes live
+//!    state, deletes SQL, and releases IPAM synchronously;
+//! 3. expiry wins before admin disable; disable is idempotent and
+//!    reconcile still owns live removal + IPAM release;
+//! 4. a reconciler tick before expiry sees the DB row and keeps the
+//!    peer; the next tick after expiry removes it;
+//! 5. a stale live public key for an IP still owned by `wg_peers` is
+//!    removed without releasing that IPAM slot.
+//!
+//! A `/30` subnet gives exactly one peer address, so any premature IPAM
+//! release is observable: the next enable either gets the live IP and
+//! the conflict-rejecting backend fails, or the allocator correctly
+//! reports exhaustion until reconcile removes the old live peer.
+
+use std::collections::HashMap;
+use std::net::Ipv4Addr;
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use ipnetwork::Ipv4Network;
+use nsp_core::crypto::MasterKey;
+use nsp_db::{UsersRepo, WgRepo};
+use nsp_wg_driver::{
+    backend::BackendAvailability, BackendBringUp, BackendKind, BackendPeer, BackendPeerStats,
+    ResolvedBackend, Result as WgResult, WgBackend, WgConfig, WgDriver, WgError,
+};
+use tempfile::TempDir;
+use tokio::sync::Mutex;
+
+#[derive(Debug, Default)]
+struct RejectDuplicateBackend {
+    peers: Mutex<HashMap<[u8; 32], Ipv4Addr>>,
+}
+
+impl RejectDuplicateBackend {
+    async fn snapshot(&self) -> HashMap<[u8; 32], Ipv4Addr> {
+        self.peers.lock().await.clone()
+    }
+}
+
+#[async_trait]
+impl WgBackend for RejectDuplicateBackend {
+    fn kind(&self) -> BackendKind {
+        BackendKind::Userspace
+    }
+
+    async fn up(&self, params: BackendBringUp) -> WgResult<()> {
+        let mut peers = self.peers.lock().await;
+        peers.clear();
+        for peer in params.initial_peers {
+            for (pk, ip) in peers.iter() {
+                if *ip == peer.allowed_ip && pk != &peer.public_key {
+                    return Err(WgError::Invalid(format!(
+                        "duplicate allowed_ip {} during up",
+                        peer.allowed_ip
+                    )));
+                }
+            }
+            peers.insert(peer.public_key, peer.allowed_ip);
+        }
+        Ok(())
+    }
+
+    async fn down(&self) -> WgResult<()> {
+        self.peers.lock().await.clear();
+        Ok(())
+    }
+
+    async fn is_running(&self) -> bool {
+        true
+    }
+
+    async fn add_or_update_peer(&self, peer: BackendPeer) -> WgResult<()> {
+        let mut peers = self.peers.lock().await;
+        for (pk, ip) in peers.iter() {
+            if *ip == peer.allowed_ip && pk != &peer.public_key {
+                return Err(WgError::Invalid(format!(
+                    "duplicate allowed_ip {}",
+                    peer.allowed_ip
+                )));
+            }
+        }
+        peers.insert(peer.public_key, peer.allowed_ip);
+        Ok(())
+    }
+
+    async fn remove_peer(&self, public_key: &[u8; 32]) -> WgResult<()> {
+        self.peers.lock().await.remove(public_key);
+        Ok(())
+    }
+
+    async fn list_peer_stats(&self) -> WgResult<Vec<BackendPeerStats>> {
+        Ok(self
+            .peers
+            .lock()
+            .await
+            .iter()
+            .map(|(public_key, allowed_ip)| BackendPeerStats {
+                public_key: *public_key,
+                allowed_ip: Some(*allowed_ip),
+                rx_bytes: 0,
+                tx_bytes: 0,
+                last_handshake: None,
+            })
+            .collect())
+    }
+
+    fn availability(&self) -> BackendAvailability {
+        BackendAvailability::ok()
+    }
+}
+
+struct Fixture {
+    driver: WgDriver,
+    backend: Arc<RejectDuplicateBackend>,
+    pool: nsp_db::Pool,
+    _dir: TempDir,
+    a_ip: Ipv4Addr,
+}
+
+async fn fixture() -> Fixture {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pool = nsp_db::open(&dir.path().join("t.db"))
+        .await
+        .expect("open db");
+    let subnet: Ipv4Network = "10.77.0.0/30".parse().expect("subnet");
+    let cfg = WgConfig {
+        interface: "wgtest-driver-owned-ipam".into(),
+        listen_port: 0,
+        subnet: Some(subnet),
+        endpoint_host: Some("127.0.0.1".into()),
+        wan_interface: None,
+        backend: BackendKind::Userspace,
+    };
+    let backend = Arc::new(RejectDuplicateBackend::default());
+    let driver = WgDriver::with_backend(
+        cfg,
+        pool.clone(),
+        Arc::new(MasterKey::generate()),
+        backend.clone() as Arc<dyn WgBackend>,
+        ResolvedBackend {
+            requested: BackendKind::Userspace,
+            effective: BackendKind::Userspace,
+        },
+    );
+    driver.spawn_real().await.expect("spawn driver");
+
+    let users = UsersRepo::new(&pool);
+    users.create("u-a", "alpha", None, None).await.unwrap();
+    users.create("u-b", "bravo", None, None).await.unwrap();
+    let (view_a, _) = driver.enable_user_wg("u-a", None).await.unwrap();
+    assert_eq!(view_a.allowed_ip, "10.77.0.2".parse::<Ipv4Addr>().unwrap());
+
+    match driver.enable_user_wg("u-b", None).await {
+        Err(WgError::Ipam(_)) => {}
+        other => panic!("expected exhausted /30 before release, got {other:?}"),
+    }
+
+    Fixture {
+        driver,
+        backend,
+        pool,
+        _dir: dir,
+        a_ip: view_a.allowed_ip,
+    }
+}
+
+async fn mark_a_expired(pool: &nsp_db::Pool) {
+    sqlx::query("UPDATE users SET expires_at = 0 WHERE id = 'u-a'")
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn expire_due(pool: &nsp_db::Pool) -> usize {
+    UsersRepo::new(pool)
+        .expire_due(chrono::Utc::now().timestamp(), |_| async {})
+        .await
+        .unwrap()
+}
+
+async fn assert_enable_b_exhausted(driver: &WgDriver) {
+    match driver.enable_user_wg("u-b", None).await {
+        Err(WgError::Ipam(_)) => {}
+        other => panic!("enable before reconcile must not receive the live IP: {other:?}"),
+    }
+}
+
+async fn enable_b_at_released_ip(driver: &WgDriver, expected: Ipv4Addr) {
+    let (view_b, _) = driver.enable_user_wg("u-b", None).await.unwrap();
+    assert_eq!(view_b.allowed_ip, expected);
+}
+
+async fn assert_backend_matches_db(pool: &nsp_db::Pool, backend: &RejectDuplicateBackend) {
+    let rows = WgRepo::new(pool).list().await.unwrap();
+    let db: HashMap<[u8; 32], Ipv4Addr> = rows
+        .into_iter()
+        .map(|row| {
+            (
+                row.public_key,
+                row.allowed_ip.parse::<Ipv4Addr>().expect("db allowed_ip"),
+            )
+        })
+        .collect();
+    let live = backend.snapshot().await;
+    assert_eq!(live, db, "live backend peers must match wg_peers rows");
+}
+
+async fn rewrite_a_public_key(pool: &nsp_db::Pool) {
+    sqlx::query("UPDATE wg_peers SET public_key = ? WHERE user_id = 'u-a'")
+        .bind([42u8; 32].as_slice())
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn driver_owned_ipam_interleavings_preserve_backend_db_pool_invariant() {
+    let fx = fixture().await;
+    mark_a_expired(&fx.pool).await;
+    assert_eq!(expire_due(&fx.pool).await, 1);
+    assert_enable_b_exhausted(&fx.driver).await;
+    fx.driver.sync_from_db().await.unwrap();
+    enable_b_at_released_ip(&fx.driver, fx.a_ip).await;
+    assert_backend_matches_db(&fx.pool, &fx.backend).await;
+
+    let fx = fixture().await;
+    mark_a_expired(&fx.pool).await;
+    fx.driver.disable_user_wg("u-a").await.unwrap();
+    assert_eq!(expire_due(&fx.pool).await, 0);
+    enable_b_at_released_ip(&fx.driver, fx.a_ip).await;
+    fx.driver.sync_from_db().await.unwrap();
+    assert_backend_matches_db(&fx.pool, &fx.backend).await;
+
+    let fx = fixture().await;
+    mark_a_expired(&fx.pool).await;
+    assert_eq!(expire_due(&fx.pool).await, 1);
+    fx.driver.disable_user_wg("u-a").await.unwrap();
+    assert_enable_b_exhausted(&fx.driver).await;
+    fx.driver.sync_from_db().await.unwrap();
+    enable_b_at_released_ip(&fx.driver, fx.a_ip).await;
+    assert_backend_matches_db(&fx.pool, &fx.backend).await;
+
+    let fx = fixture().await;
+    fx.driver.sync_from_db().await.unwrap();
+    mark_a_expired(&fx.pool).await;
+    assert_eq!(expire_due(&fx.pool).await, 1);
+    assert_enable_b_exhausted(&fx.driver).await;
+    fx.driver.sync_from_db().await.unwrap();
+    enable_b_at_released_ip(&fx.driver, fx.a_ip).await;
+    assert_backend_matches_db(&fx.pool, &fx.backend).await;
+
+    let fx = fixture().await;
+    rewrite_a_public_key(&fx.pool).await;
+    fx.driver.sync_from_db().await.unwrap();
+    assert_enable_b_exhausted(&fx.driver).await;
+    assert_backend_matches_db(&fx.pool, &fx.backend).await;
+}

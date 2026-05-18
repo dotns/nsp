@@ -164,6 +164,16 @@ struct WgDriverInner {
     /// Live endpoint host. Seeded from `cfg.endpoint_host`; mutated via
     /// [`WgDriver::set_endpoint_host`].
     endpoint_host: RwLock<Option<String>>,
+    /// Serializes peer DB rows, live backend peer mutations, and IPAM
+    /// mutations.
+    ///
+    /// Invariant: An IP is in the IPAM pool iff there is no `wg_peers`
+    /// row with that `allowed_ip` AND no live backend peer with that
+    /// `allowed_ip`.
+    ///
+    /// Lock ordering is `peer_state` first, then `ipam` when needed.
+    /// No path may acquire `ipam` and then wait on `peer_state`.
+    peer_state: Mutex<()>,
     ipam: Mutex<Option<Ipam>>,
     availability_cache: RwLock<Option<(Instant, Availability)>>,
     /// When set, baseline MASQUERADE / FORWARD rules are registered through
@@ -242,6 +252,7 @@ impl WgDriver {
                 started: RwLock::new(false),
                 subnet: RwLock::new(subnet),
                 endpoint_host: RwLock::new(endpoint_host),
+                peer_state: Mutex::new(()),
                 ipam: Mutex::new(None),
                 availability_cache: RwLock::new(None),
                 iptables: RwLock::new(None),
@@ -274,6 +285,7 @@ impl WgDriver {
     /// [`WgDriver::peers_outside_subnet`] before calling; this method
     /// applies the change unconditionally.
     pub async fn set_subnet(&self, subnet: Option<Ipv4Network>) -> Result<()> {
+        let _guard = self.inner.peer_state.lock().await;
         *self.inner.subnet.write().await = subnet;
         // Rebuild IPAM from DB peers so pre-existing in-subnet leases
         // stay marked. Peers whose allowed_ip is outside the new range
@@ -357,6 +369,7 @@ impl WgDriver {
     /// — calling `spawn_real` after a successful spawn is a no-op.
     #[tracing::instrument(skip(self), fields(iface = %self.inner.cfg.interface, port = self.inner.cfg.listen_port, backend = %self.backend_kind().label()))]
     pub async fn spawn_real(&self) -> Result<()> {
+        let _guard = self.inner.peer_state.lock().await;
         if *self.inner.started.read().await {
             return Ok(());
         }
@@ -462,6 +475,7 @@ impl WgDriver {
     /// the kernel module / TUN device is unavailable.
     #[tracing::instrument(skip(self), fields(iface = %self.inner.cfg.interface))]
     pub async fn prepare(&self) -> Result<()> {
+        let _guard = self.inner.peer_state.lock().await;
         self.load_or_generate_server_keys().await?;
         self.seed_ipam().await?;
         Ok(())
@@ -485,6 +499,7 @@ impl WgDriver {
     /// said at startup.
     #[tracing::instrument(skip(self))]
     pub async fn stop(&self) -> Result<()> {
+        let _guard = self.inner.peer_state.lock().await;
         let was_started = {
             let mut guard = self.inner.started.write().await;
             let prev = *guard;
@@ -652,19 +667,10 @@ impl WgDriver {
     ///   caller must provide an explicit IP).
     #[tracing::instrument(skip(self, req), fields(name = ?req.name))]
     pub async fn add_peer(&self, req: PeerCreate) -> Result<(PeerView, PeerSecrets)> {
+        let _guard = self.inner.peer_state.lock().await;
         let (ip, reserved_in_ipam) = self.acquire_peer_ip(req.ip).await?;
 
-        // Any downstream failure must release anything we marked in IPAM,
-        // regardless of whether it came from the allocator or from the
-        // caller's explicit IP.
-        let outcome = self.add_peer_after_ip(req, ip).await;
-        if outcome.is_err() && reserved_in_ipam {
-            let mut ipam = self.inner.ipam.lock().await;
-            if let Some(ipam) = ipam.as_mut() {
-                let _ = ipam.release(ip);
-            }
-        }
-        outcome
+        self.add_peer_after_ip(req, ip, reserved_in_ipam).await
     }
 
     /// Resolve the target IP for a new peer. Returns the address plus a
@@ -711,8 +717,17 @@ impl WgDriver {
         &self,
         req: PeerCreate,
         ip: Ipv4Addr,
+        reserved_in_ipam: bool,
     ) -> Result<(PeerView, PeerSecrets)> {
-        let (public_key_bytes, client_private) = resolve_client_keypair(req.public_key)?;
+        let (public_key_bytes, client_private) = match resolve_client_keypair(req.public_key) {
+            Ok(keypair) => keypair,
+            Err(err) => {
+                if reserved_in_ipam {
+                    self.release_ip_locked(ip).await;
+                }
+                return Err(err);
+            }
+        };
 
         let preshared = if req.preshared {
             let mut buf = [0u8; 32];
@@ -724,7 +739,15 @@ impl WgDriver {
 
         let key = self.data_key();
         let preshared_key_enc = match preshared.as_ref() {
-            Some(psk) => Some(key.seal(psk)?),
+            Some(psk) => match key.seal(psk) {
+                Ok(sealed) => Some(sealed),
+                Err(err) => {
+                    if reserved_in_ipam {
+                        self.release_ip_locked(ip).await;
+                    }
+                    return Err(err.into());
+                }
+            },
             None => None,
         };
 
@@ -738,11 +761,36 @@ impl WgDriver {
             endpoint: req.endpoint.map(|a| a.to_string()),
             keepalive: req.keepalive.map(i64::from),
         };
-        let row = WgRepo::new(&self.inner.db).insert(insert).await?;
+        let row = match WgRepo::new(&self.inner.db).insert(insert).await {
+            Ok(row) => row,
+            Err(err) => {
+                if reserved_in_ipam {
+                    self.release_ip_locked(ip).await;
+                }
+                return Err(err.into());
+            }
+        };
 
         if *self.inner.started.read().await {
             let peer = peer_row_to_backend(&row, self.data_key())?;
-            self.inner.backend.add_or_update_peer(peer).await?;
+            if let Err(err) = self.inner.backend.add_or_update_peer(peer).await {
+                match WgRepo::new(&self.inner.db).delete(&row.id).await {
+                    Ok(_) => {
+                        if reserved_in_ipam {
+                            self.release_ip_locked(ip).await;
+                        }
+                    }
+                    Err(delete_err) => {
+                        tracing::warn!(
+                            target: "nsp::wg",
+                            %delete_err,
+                            peer_id = %row.id,
+                            "add_peer: rollback DB peer delete failed; keeping IPAM reservation"
+                        );
+                    }
+                }
+                return Err(err);
+            }
         }
 
         let stats = self.peer_stats_map().await;
@@ -781,6 +829,7 @@ impl WgDriver {
         user_id: &str,
         client_public_key: Option<[u8; 32]>,
     ) -> Result<(PeerView, Option<PeerSecrets>)> {
+        let _guard = self.inner.peer_state.lock().await;
         let repo = WgRepo::new(&self.inner.db);
         if let Some(row) = repo.get_by_user(user_id).await? {
             let stats = self.peer_stats_map().await;
@@ -799,35 +848,47 @@ impl WgDriver {
             ipam.allocate()?
         };
 
-        let outcome = self
-            .enable_user_wg_after_ip(user_id, ip, client_public_key)
-            .await;
-        if outcome.is_err() {
-            let mut ipam = self.inner.ipam.lock().await;
-            if let Some(ipam) = ipam.as_mut() {
-                let _ = ipam.release(ip);
-            }
-        }
-        outcome.map(|(v, s)| (v, Some(s)))
+        self.enable_user_wg_after_ip_locked(user_id, ip, client_public_key)
+            .await
+            .map(|(v, s)| (v, Some(s)))
     }
 
-    async fn enable_user_wg_after_ip(
+    async fn enable_user_wg_after_ip_locked(
         &self,
         user_id: &str,
         ip: Ipv4Addr,
         client_public_key: Option<[u8; 32]>,
     ) -> Result<(PeerView, PeerSecrets)> {
-        let user = nsp_db::UsersRepo::new(&self.inner.db)
-            .get(user_id)
-            .await?
-            .ok_or_else(|| WgError::NotFound(user_id.to_owned()))?;
-        let (public_key_bytes, client_private) = resolve_client_keypair(client_public_key)?;
+        let user = match nsp_db::UsersRepo::new(&self.inner.db).get(user_id).await {
+            Ok(Some(user)) => user,
+            Ok(None) => {
+                self.release_ip_locked(ip).await;
+                return Err(WgError::NotFound(user_id.to_owned()));
+            }
+            Err(err) => {
+                self.release_ip_locked(ip).await;
+                return Err(err.into());
+            }
+        };
+        let (public_key_bytes, client_private) = match resolve_client_keypair(client_public_key) {
+            Ok(keypair) => keypair,
+            Err(err) => {
+                self.release_ip_locked(ip).await;
+                return Err(err);
+            }
+        };
 
         let mut preshared_bytes = [0u8; 32];
         rand::thread_rng().fill_bytes(&mut preshared_bytes);
 
         let key = self.data_key();
-        let preshared_key_enc = Some(key.seal(&preshared_bytes)?);
+        let preshared_key_enc = match key.seal(&preshared_bytes) {
+            Ok(sealed) => Some(sealed),
+            Err(err) => {
+                self.release_ip_locked(ip).await;
+                return Err(err.into());
+            }
+        };
 
         let insert = WgPeerInsert {
             id: Uuid::now_v7().to_string(),
@@ -839,13 +900,62 @@ impl WgDriver {
             endpoint: None,
             keepalive: None,
         };
-        let row = WgRepo::new(&self.inner.db)
-            .enable_user(user_id, insert)
-            .await?;
 
+        let mut live_installed = false;
         if *self.inner.started.read().await {
+            let peer = BackendPeer {
+                public_key: public_key_bytes,
+                allowed_ip: ip,
+                endpoint: None,
+                keepalive: None,
+                preshared_key: Some(preshared_bytes),
+            };
+            if let Err(err) = self.inner.backend.add_or_update_peer(peer).await {
+                self.release_ip_locked(ip).await;
+                return Err(err);
+            }
+            live_installed = true;
+        }
+
+        let row = match WgRepo::new(&self.inner.db)
+            .enable_user(user_id, insert)
+            .await
+        {
+            Ok(row) => row,
+            Err(err) => {
+                if live_installed {
+                    match self.inner.backend.remove_peer(&public_key_bytes).await {
+                        Ok(()) => self.release_ip_locked(ip).await,
+                        Err(remove_err) => {
+                            tracing::warn!(
+                                target: "nsp::wg",
+                                %remove_err,
+                                "enable_user_wg: rollback live peer remove failed; keeping IPAM reservation"
+                            );
+                        }
+                    }
+                } else {
+                    self.release_ip_locked(ip).await;
+                }
+                return Err(err.into());
+            }
+        };
+
+        if !live_installed && *self.inner.started.read().await {
             let peer = peer_row_to_backend(&row, self.data_key())?;
-            self.inner.backend.add_or_update_peer(peer).await?;
+            if let Err(err) = self.inner.backend.add_or_update_peer(peer).await {
+                match WgRepo::new(&self.inner.db).disable_user(user_id).await {
+                    Ok(_) => self.release_ip_locked(ip).await,
+                    Err(disable_err) => {
+                        tracing::warn!(
+                            target: "nsp::wg",
+                            %disable_err,
+                            "enable_user_wg: rollback DB peer delete failed; keeping IPAM reservation"
+                        );
+                    }
+                }
+                return Err(err);
+            }
         }
 
         let stats = self.peer_stats_map().await;
@@ -860,79 +970,50 @@ impl WgDriver {
         ))
     }
 
-    /// Release a batch of previously-allocated IPv4 addresses back to
-    /// the in-memory IPAM allocator.
-    ///
-    /// Used by the periodic user-expiry sweeper after it deletes the
-    /// matching `wg_peers` rows in bulk: that DELETE only drops the
-    /// database row, not the IPAM bookkeeping that
-    /// [`WgDriver::disable_user_wg`] would normally take care of
-    /// per-user. Without this hand-off the allocator would double-book
-    /// the freed IPs on the next enable until process restart.
-    ///
-    /// Inputs come straight from `wg_peers.allowed_ip` text (epoch
-    /// shape: bare dotted-quad like `10.0.0.42`), so unparseable
-    /// strings and addresses outside the configured subnet are
-    /// silently skipped, mirroring `disable_user_wg`'s tolerance.
-    /// Returns the number of IPs the allocator actually released.
-    #[tracing::instrument(skip(self, ips), fields(count = ips.len()))]
-    pub async fn release_ips_for_users(&self, ips: &[String]) -> usize {
-        let mut ipam_lock = self.inner.ipam.lock().await;
-        let Some(ipam) = ipam_lock.as_mut() else {
-            return 0;
-        };
-        let mut released = 0usize;
-        for raw in ips {
-            let Ok(ip) = raw.parse::<Ipv4Addr>() else {
-                tracing::debug!(target: "nsp::wg", %raw, "release_ips_for_users: unparseable address, skipping");
-                continue;
-            };
-            if ipam.release(ip).is_ok() {
-                released += 1;
-            }
+    async fn remove_peer_and_release_ip_locked<F, Fut>(
+        &self,
+        row: &WgPeerRow,
+        remove_db: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = nsp_db::Result<bool>>,
+    {
+        if *self.inner.started.read().await {
+            self.inner.backend.remove_peer(&row.public_key).await?;
         }
-        released
+        if !remove_db().await? {
+            return Err(WgError::NotFound(row.id.clone()));
+        }
+        self.release_peer_ip_locked(&row.allowed_ip).await;
+        Ok(())
     }
 
-    /// Pull a batch of peers off the live WireGuard backend by their
-    /// public keys without touching `wg_peers` or IPAM. Returns the
-    /// number of `backend.remove_peer` calls that succeeded.
-    ///
-    /// Used by the periodic user-expiry sweeper as a pre-flight step
-    /// BEFORE it commits the chunk's SQL DELETE / IPAM release: the
-    /// DB layer hands us the public keys that will be deleted, we
-    /// drop the matching live peers first, and only then is it safe
-    /// to free the IP back to the allocator. Without this hand-off
-    /// (NSP-009) the freed IP could be reallocated by a concurrent
-    /// `enable_user_wg` while its peer is still installed on the
-    /// backend at the same `allowed_ip`, causing the new peer's
-    /// install to fail or — worse on the userspace backend — produce
-    /// two peers racing for the same IP.
-    ///
-    /// Tolerances mirror [`WgDriver::disable_user_wg`]: when the
-    /// device is not yet started this is a no-op (the next
-    /// `spawn_real` rebuilds from `wg_peers`); per-key remove errors
-    /// are logged and skipped rather than aborting the batch so a
-    /// transient netlink hiccup on one key doesn't block IPAM
-    /// release for the others.
-    #[tracing::instrument(skip(self, public_keys), fields(count = public_keys.len()))]
-    pub async fn remove_peers_blocking(&self, public_keys: &[[u8; 32]]) -> usize {
-        if public_keys.is_empty() {
-            return 0;
-        }
-        if !*self.inner.started.read().await {
-            return 0;
-        }
-        let mut removed = 0usize;
-        for pk in public_keys {
-            match self.inner.backend.remove_peer(pk).await {
-                Ok(()) => removed += 1,
-                Err(err) => {
-                    tracing::warn!(target: "nsp::wg", %err, "remove_peers_blocking: backend remove failed");
-                }
+    async fn remove_live_peer_and_release_ip_locked(
+        &self,
+        public_key: &[u8; 32],
+        allowed_ip: Ipv4Addr,
+    ) -> Result<()> {
+        self.inner.backend.remove_peer(public_key).await?;
+        self.release_ip_locked(allowed_ip).await;
+        Ok(())
+    }
+
+    async fn release_peer_ip_locked(&self, raw: &str) {
+        let Ok(ip) = raw.parse::<Ipv4Addr>() else {
+            tracing::debug!(target: "nsp::wg", %raw, "skip IPAM release for unparseable peer IP");
+            return;
+        };
+        self.release_ip_locked(ip).await;
+    }
+
+    async fn release_ip_locked(&self, ip: Ipv4Addr) {
+        let mut ipam = self.inner.ipam.lock().await;
+        if let Some(ipam) = ipam.as_mut() {
+            if let Err(err) = ipam.release(ip) {
+                tracing::debug!(target: "nsp::wg", %ip, %err, "skip IPAM release");
             }
         }
-        removed
     }
 
     /// Disable WG for `user_id`: remove the peer row (if any), pull it
@@ -940,21 +1021,14 @@ impl WgDriver {
     /// `users.wg_enabled`. Idempotent when no peer is attached.
     #[tracing::instrument(skip(self))]
     pub async fn disable_user_wg(&self, user_id: &str) -> Result<()> {
+        let _guard = self.inner.peer_state.lock().await;
         let repo = WgRepo::new(&self.inner.db);
         let existing = repo.get_by_user(user_id).await?;
-        if let Some(row) = existing.as_ref() {
-            if *self.inner.started.read().await {
-                let _ = self.inner.backend.remove_peer(&row.public_key).await;
-            }
-        }
-        repo.disable_user(user_id).await?;
         if let Some(row) = existing {
-            if let Ok(ip) = row.allowed_ip.parse::<Ipv4Addr>() {
-                let mut ipam = self.inner.ipam.lock().await;
-                if let Some(ipam) = ipam.as_mut() {
-                    let _ = ipam.release(ip);
-                }
-            }
+            self.remove_peer_and_release_ip_locked(&row, || repo.disable_user(user_id))
+                .await?;
+        } else {
+            repo.disable_user(user_id).await?;
         }
         Ok(())
     }
@@ -965,6 +1039,7 @@ impl WgDriver {
     /// builds from DB directly.
     #[tracing::instrument(skip(self))]
     pub async fn sync_from_db(&self) -> Result<()> {
+        let _guard = self.inner.peer_state.lock().await;
         if !*self.inner.started.read().await {
             return Ok(());
         }
@@ -972,38 +1047,71 @@ impl WgDriver {
         let rows = WgRepo::new(&self.inner.db).list().await?;
         let desired: std::collections::HashMap<[u8; 32], WgPeerRow> =
             rows.into_iter().map(|r| (r.public_key, r)).collect();
-
-        let live_keys: Vec<[u8; 32]> = self
-            .inner
-            .backend
-            .list_peer_stats()
-            .await?
-            .into_iter()
-            .map(|s| s.public_key)
+        let desired_ips: std::collections::HashSet<Ipv4Addr> = desired
+            .values()
+            .filter_map(|row| row.allowed_ip.parse::<Ipv4Addr>().ok())
             .collect();
 
-        for pk_bytes in &live_keys {
-            if !desired.contains_key(pk_bytes) {
-                if let Err(err) = self.inner.backend.remove_peer(pk_bytes).await {
-                    tracing::warn!(target: "nsp::wg", %err, "reconcile: remove orphan peer");
-                }
+        let live_stats = self.inner.backend.list_peer_stats().await?;
+        let mut live_keys: std::collections::HashSet<[u8; 32]> =
+            live_stats.iter().map(|s| s.public_key).collect();
+        let mut first_error: Option<WgError> = None;
+
+        for stat in &live_stats {
+            let exact_match = desired
+                .get(&stat.public_key)
+                .and_then(|row| row.allowed_ip.parse::<Ipv4Addr>().ok())
+                .is_some_and(|ip| stat.allowed_ip == Some(ip));
+            if exact_match {
+                continue;
             }
+            let Some(ip) = stat.allowed_ip else {
+                let err = WgError::Invalid("live peer missing allowed_ip in backend stats".into());
+                tracing::warn!(target: "nsp::wg", public_key = %B64.encode(stat.public_key), %err, "reconcile: cannot remove orphan peer");
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                continue;
+            };
+            let result = if desired_ips.contains(&ip) {
+                self.inner.backend.remove_peer(&stat.public_key).await
+            } else {
+                self.remove_live_peer_and_release_ip_locked(&stat.public_key, ip)
+                    .await
+            };
+            if let Err(err) = result {
+                tracing::warn!(target: "nsp::wg", %err, "reconcile: remove orphan peer");
+                if first_error.is_none() {
+                    first_error = Some(err);
+                }
+                continue;
+            }
+            live_keys.remove(&stat.public_key);
         }
 
         for (pk_bytes, row) in &desired {
-            if live_keys.iter().any(|b| b == pk_bytes) {
+            if live_keys.contains(pk_bytes) {
                 continue;
             }
             match peer_row_to_backend(row, self.data_key()) {
                 Ok(peer) => {
                     if let Err(err) = self.inner.backend.add_or_update_peer(peer).await {
                         tracing::warn!(target: "nsp::wg", peer_id = %row.id, %err, "reconcile: install peer");
+                        if first_error.is_none() {
+                            first_error = Some(err);
+                        }
                     }
                 }
                 Err(err) => {
                     tracing::warn!(target: "nsp::wg", peer_id = %row.id, %err, "reconcile: decode peer row");
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
                 }
             }
+        }
+        if let Some(err) = first_error {
+            return Err(err);
         }
         Ok(())
     }
@@ -1011,25 +1119,13 @@ impl WgDriver {
     /// Remove a peer by id. Releases its IP back to IPAM.
     #[tracing::instrument(skip(self))]
     pub async fn remove_peer(&self, id: &str) -> Result<()> {
+        let _guard = self.inner.peer_state.lock().await;
         let repo = WgRepo::new(&self.inner.db);
         let Some(row) = repo.get(id).await? else {
             return Err(WgError::NotFound(id.to_owned()));
         };
-
-        if *self.inner.started.read().await {
-            self.inner.backend.remove_peer(&row.public_key).await?;
-        }
-
-        if !repo.delete(id).await? {
-            return Err(WgError::NotFound(id.to_owned()));
-        }
-
-        if let Ok(ip) = row.allowed_ip.parse::<Ipv4Addr>() {
-            let mut ipam = self.inner.ipam.lock().await;
-            if let Some(ipam) = ipam.as_mut() {
-                let _ = ipam.release(ip);
-            }
-        }
+        self.remove_peer_and_release_ip_locked(&row, || repo.delete(id))
+            .await?;
         Ok(())
     }
 
@@ -1042,6 +1138,7 @@ impl WgDriver {
         user_id: &str,
         client_public_key: Option<[u8; 32]>,
     ) -> Result<(PeerView, PeerSecrets)> {
+        let _guard = self.inner.peer_state.lock().await;
         let repo = WgRepo::new(&self.inner.db);
         let Some(old) = repo.get_by_user(user_id).await? else {
             return Err(WgError::NotFound(user_id.to_owned()));
@@ -1207,20 +1304,9 @@ impl Driver for WgDriver {
     }
 
     async fn shutdown(&self) -> nsp_core::Result<()> {
-        let was_started = {
-            let mut guard = self.inner.started.write().await;
-            let prev = *guard;
-            *guard = false;
-            prev
-        };
-        if was_started {
-            self.inner
-                .backend
-                .down()
-                .await
-                .map_err(|e| nsp_core::CoreError::Internal(format!("wg down: {e}")))?;
-        }
-        Ok(())
+        self.stop()
+            .await
+            .map_err(|e| nsp_core::CoreError::Internal(format!("wg down: {e}")))
     }
 }
 
@@ -1821,6 +1907,7 @@ mod tests {
         backend
             .set_stats(vec![BackendPeerStats {
                 public_key: caller_pub,
+                allowed_ip: Some(view.allowed_ip),
                 rx_bytes: 1_500,
                 tx_bytes: 2_500,
                 last_handshake: Some(std::time::Duration::from_secs(30)),
@@ -1847,6 +1934,7 @@ mod tests {
         backend
             .set_stats(vec![BackendPeerStats {
                 public_key: caller_pub,
+                allowed_ip: Some(view.allowed_ip),
                 rx_bytes: 4_000,
                 tx_bytes: 5_000,
                 last_handshake: None,

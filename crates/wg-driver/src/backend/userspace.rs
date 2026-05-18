@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use gotatun::device::Device;
 use gotatun::udp::socket::UdpSocketFactory;
+use ipnetwork::IpNetwork;
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -421,6 +422,10 @@ fn snapshot_peers(peers: Vec<gotatun::device::configure::PeerStats>) -> Vec<Back
         .into_iter()
         .map(|ps| BackendPeerStats {
             public_key: ps.peer.public_key.to_bytes(),
+            allowed_ip: ps.peer.allowed_ips.iter().find_map(|ip| match ip {
+                IpNetwork::V4(v4) => Some(v4.ip()),
+                IpNetwork::V6(_) => None,
+            }),
             rx_bytes: ps.stats.rx_bytes as u64,
             tx_bytes: ps.stats.tx_bytes as u64,
             last_handshake: ps.stats.last_handshake,

@@ -13,9 +13,9 @@
 //      allocated `allowed_ip`) and a *fresh* proxy `username` /
 //      `password`. That confirms two things the pre-NSP-005 endpoint
 //      404s could not: the wg_peers / proxy_credentials rows really were
-//      deleted (not soft-flagged + reused), and NSP-007's IPAM
-//      hand-off returned the old IP so the allocator did not double-book
-//      it.
+//      deleted (not soft-flagged + reused), and PLAN-007's driver-owned
+//      IPAM hand-off releases the old IP only after the live WG peer is
+//      removed so the allocator does not double-book it.
 //   3. Orphan-reach (NSP-007): a user whose enable flags are *already*
 //      zero but whose wg_peers / proxy_credentials rows are still
 //      attached — exactly the leftover state USR-001 (`3cdf370`) left
@@ -125,9 +125,10 @@ describe("phase 22 — user expiry", () => {
     //      every flag AND drops the WG peer + proxy credential row
     //      so the drivers — which scan wg_peers / proxy_credentials
     //      directly without joining users.*_enabled — actually cut
-    //      the user off. Per NSP-007 the freed IPv4 also gets returned
-    //      to the in-memory IPAM, so re-enabling WG immediately after
-    //      the sweep does not double-book the address.
+    //      the user off. Per PLAN-007 the freed IPv4 returns to the
+    //      in-memory IPAM only after the WG driver reconciler removes
+    //      the live peer, so re-enabling WG after convergence does not
+    //      double-book the address.
     const user = await createWithExpiry(`expiry-soft-${suffix}`, null);
     const wgBefore = await enableWg(user.id);
     const proxyBefore = await enableProxy(user.id);
@@ -188,9 +189,9 @@ describe("phase 22 — user expiry", () => {
     //   - new wg allowed_ip is allowed to differ but must be a real
     //     freshly-allocated address — at the very least the IPAM
     //     must accept the request without complaining about the IP
-    //     it freed during expiry being double-booked. NSP-007's
-    //     `release_ips_for_users` is what makes this work without a
-    //     process restart;
+    //     it freed after the driver reconciler removed the expired
+    //     live peer. PLAN-007 makes the WG driver the IPAM owner;
+    //     expiry only deletes the row and notifies reconcile.
     //   - new proxy username + password.
     const future = Math.floor(Date.now() / 1000) + 3_600;
     await patchExpiry(user.id, { expires_at: future });
@@ -295,16 +296,14 @@ describe("phase 22 — user expiry", () => {
     expect(afterIdle.length).toBe(1);
   });
 
-  test("expiry tick pre-removes live WG peer so a concurrent enable on the freed IP succeeds", async () => {
-    // NSP-009 regression guard. The pre-NSP-009 sweep released the
-    // expired peer's IP back to IPAM BEFORE the WG backend forgot
-    // about that peer; a fresh `enable_user_wg` racing the
-    // reconciler could grab the IP from IPAM and then crash the
-    // backend install with a duplicate-`allowed_ip` conflict. We
-    // shrink the wg_subnet to a `/30` so the freed IP is the ONLY
-    // option for the next enable — without the live-remove the
-    // backend install would 5xx; with it, the second enable returns
-    // 2xx at exactly the recycled IP.
+  test("expiry notifies WG reconcile before the freed IP can be reused", async () => {
+    // PLAN-007 regression guard. Expiry now only deletes the wg_peers
+    // row and notifies reconcile; the WG driver removes the orphan
+    // live peer and releases IPAM in one critical section. We shrink
+    // the wg_subnet to a `/30` so the freed IP is the ONLY option for
+    // the next enable. A premature IPAM release would surface as a
+    // duplicate-`allowed_ip` backend failure; a missing release would
+    // leave the enable exhausted until the test times out.
     const settings = await client.ok<Settings>("GET", "/api/settings");
     const originalSubnet = settings.wg_subnet;
 
@@ -343,9 +342,9 @@ describe("phase 22 — user expiry", () => {
       expect(blocked.status).toBeGreaterThanOrEqual(400);
 
       // Expire userA. The sweeper (NSP_EXPIRY_INTERVAL_SECS=1) runs
-      // every second and per NSP-009 must (a) pull A's peer off the
-      // live backend, (b) DELETE the wg_peers row, (c) return A's IP
-      // to IPAM — strictly in that order.
+      // every second, deletes A's wg_peers row, and wakes the driver
+      // reconciler. Reconcile then removes A's live peer and releases
+      // the IPAM slot.
       const past = Math.floor(Date.now() / 1000) - 1;
       await patchExpiry(userA.id, { expires_at: past });
       await waitUntil(
@@ -357,11 +356,24 @@ describe("phase 22 — user expiry", () => {
         { intervalMs: 250, label: "userA wg_enabled cleared by expiry sweeper" },
       );
 
-      // The post-sweep enable for userB must (i) succeed and (ii)
-      // hand back exactly the IP userA just lost. A 5xx here is the
-      // pre-NSP-009 regression signature: backend rejected the
-      // install because A's peer was still installed at .2.
-      const wgB = await enableWg(userB.id);
+      // The post-sweep enable for userB must eventually (i) succeed
+      // and (ii) hand back exactly the IP userA just lost. Retrying
+      // here is intentional: there is a valid short interval after
+      // expiry commits but before the notified reconcile tick has
+      // released IPAM, and that interval must fail closed with IPAM
+      // exhaustion rather than handing out a live backend IP.
+      const wgB = await waitUntil(
+        10_000,
+        async () => {
+          const res = await client.status<WgEnableResponse>(
+            "POST",
+            `/api/users/${encodeURIComponent(userB.id)}/wg`,
+            {},
+          );
+          return res.status >= 200 && res.status < 300 ? res.body : false;
+        },
+        { intervalMs: 250, label: "userB WG enable after reconcile releases IPAM" },
+      );
       expect(wgB.peer.allowed_ip).toBe(aIp);
       expect(wgB.peer.public_key).not.toBe(wgA.peer.public_key);
     } finally {

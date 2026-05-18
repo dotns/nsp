@@ -182,6 +182,7 @@ impl WgBackend for KernelBackend {
             .into_values()
             .map(|p| BackendPeerStats {
                 public_key: p.public_key.as_array(),
+                allowed_ip: p.allowed_ips.iter().find_map(mask_to_ipv4_addr),
                 rx_bytes: p.rx_bytes,
                 tx_bytes: p.tx_bytes,
                 last_handshake: p
@@ -207,6 +208,10 @@ impl WgBackend for KernelBackend {
             Some(false) => BackendAvailability::missing("CAP_NET_ADMIN missing"),
         }
     }
+}
+
+fn mask_to_ipv4_addr(mask: &IpAddrMask) -> Option<std::net::Ipv4Addr> {
+    mask.to_string().split('/').next()?.parse().ok()
 }
 
 impl KernelBackend {

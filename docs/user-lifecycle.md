@@ -23,9 +23,9 @@ the value every pre-existing row keeps after migration `0006`.
 When a tick of the periodic expiry reconciler
 (`crates/nsp/src/expiry.rs`, configurable via `NSP_EXPIRY` /
 `NSP_EXPIRY_INTERVAL_SECS`, default 60 s) observes a row whose
-`expires_at` has elapsed and at least one of
-`ss_enabled` / `wg_enabled` / `proxy_enabled` is still set, in a
-single SQLite transaction it:
+`expires_at` has elapsed and at least one protocol flag or leftover
+`wg_peers` / `proxy_credentials` row is still present, in a per-chunk
+SQLite transaction it:
 
 1. Clears every protocol enable flag with one `UPDATE users`.
 2. Deletes the user's row from `wg_peers` and `proxy_credentials`.
@@ -38,12 +38,12 @@ single SQLite transaction it:
 3. Appends one `audit_log` row per affected user
    (`actor='system'`, `action='user.expired'`, `target=<user.id>`).
 
-After the commit the sweeper pokes the reconciler so the WG and
-proxy drivers re-read DB state in the same loop iteration and tear
-down the in-process data plane (peer removal, credential map flush)
-without waiting for their next periodic tick. The expiry path itself
-never dispatches into a driver, so a slow driver swap cannot block
-subsequent ticks.
+After the sweep the reconciler is notified once. The proxy driver
+re-reads `proxy_credentials` and flushes its credential map. The WG
+driver removes any live peer whose `allowed_ip` no longer appears in
+`wg_peers`, then releases that IPAM slot in the same driver critical
+section. The expiry path itself never dispatches into a driver, so a
+slow driver swap cannot block subsequent chunks.
 
 The action is idempotent: rows whose flags are already all zero
 are skipped, so an expired user accumulates exactly one audit row
@@ -66,11 +66,14 @@ username + password. The old material is not recoverable. This
 matches the behavior of admin-driven disable-then-enable cycles,
 which already rotate credentials for every protocol; soft-delete
 columns that would preserve keys across an expiry/re-enable cycle
-are deferred to a future change. The admin UI surfaces both the
-expiry controls and the per-protocol enable toggles on the
-user-detail page; the expiry field is rendered read-only for
-`source = control` rows because the control center is the
-authoritative writer there.
+are deferred to a future change. Immediately after expiry, WG
+re-enable may wait for the notified reconciler to remove the old live
+peer and release IPAM; until then the allocator fails closed rather
+than handing out an address still present on the backend. The admin
+UI surfaces both the expiry controls and the per-protocol enable
+toggles on the user-detail page; the expiry field is rendered
+read-only for `source = control` rows because the control center is
+the authoritative writer there.
 
 ### What expiry drops, what it keeps
 
