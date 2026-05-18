@@ -173,7 +173,7 @@ struct WgDriverInner {
     ///
     /// Lock ordering is `peer_state` first, then `ipam` when needed.
     /// No path may acquire `ipam` and then wait on `peer_state`.
-    peer_state: Mutex<()>,
+    peer_state: Arc<Mutex<()>>,
     ipam: Mutex<Option<Ipam>>,
     availability_cache: RwLock<Option<(Instant, Availability)>>,
     /// When set, baseline MASQUERADE / FORWARD rules are registered through
@@ -225,10 +225,14 @@ impl WgDriver {
     /// even with hundreds of thousands of registered users — only the
     /// actively-handshaking subset stays resident on the device.
     pub fn new(cfg: WgConfig, db: Pool, master_key: Arc<MasterKey>) -> Self {
-        let resolver: Arc<dyn PeerResolver> =
-            Arc::new(DbPeerResolver::new(db.clone(), Arc::clone(&master_key)));
+        let peer_state = Arc::new(Mutex::new(()));
+        let resolver: Arc<dyn PeerResolver> = Arc::new(DbPeerResolver::new(
+            db.clone(),
+            Arc::clone(&master_key),
+            Arc::clone(&peer_state),
+        ));
         let (backend, picked) = backend::build(cfg.backend, Some(resolver));
-        Self::with_backend(cfg, db, master_key, backend, picked)
+        Self::with_backend_and_peer_state(cfg, db, master_key, backend, picked, peer_state)
     }
 
     /// Construct with an explicit backend instance. Mostly useful in tests
@@ -239,6 +243,24 @@ impl WgDriver {
         master_key: Arc<MasterKey>,
         backend: Arc<dyn WgBackend>,
         resolved: ResolvedBackend,
+    ) -> Self {
+        Self::with_backend_and_peer_state(
+            cfg,
+            db,
+            master_key,
+            backend,
+            resolved,
+            Arc::new(Mutex::new(())),
+        )
+    }
+
+    fn with_backend_and_peer_state(
+        cfg: WgConfig,
+        db: Pool,
+        master_key: Arc<MasterKey>,
+        backend: Arc<dyn WgBackend>,
+        resolved: ResolvedBackend,
+        peer_state: Arc<Mutex<()>>,
     ) -> Self {
         let subnet = cfg.subnet;
         let endpoint_host = cfg.endpoint_host.clone();
@@ -252,7 +274,7 @@ impl WgDriver {
                 started: RwLock::new(false),
                 subnet: RwLock::new(subnet),
                 endpoint_host: RwLock::new(endpoint_host),
-                peer_state: Mutex::new(()),
+                peer_state,
                 ipam: Mutex::new(None),
                 availability_cache: RwLock::new(None),
                 iptables: RwLock::new(None),
@@ -260,6 +282,11 @@ impl WgDriver {
                 traffic_sampler: Mutex::new(None),
             }),
         }
+    }
+
+    #[doc(hidden)]
+    pub fn peer_state_lock_for_test(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.inner.peer_state)
     }
 
     /// Current live subnet, if set.
@@ -1406,11 +1433,16 @@ fn row_into_view(
 struct DbPeerResolver {
     pool: Pool,
     master_key: Arc<MasterKey>,
+    install_guard: Arc<Mutex<()>>,
 }
 
 impl DbPeerResolver {
-    fn new(pool: Pool, master_key: Arc<MasterKey>) -> Self {
-        Self { pool, master_key }
+    fn new(pool: Pool, master_key: Arc<MasterKey>, install_guard: Arc<Mutex<()>>) -> Self {
+        Self {
+            pool,
+            master_key,
+            install_guard,
+        }
     }
 }
 
@@ -1432,6 +1464,10 @@ impl PeerResolver for DbPeerResolver {
             .find_by_public_key(&peer.public_key)
             .await?;
         Ok(row.is_some_and(|row| row.allowed_ip == allowed_ip))
+    }
+
+    fn install_guard(&self) -> Option<Arc<Mutex<()>>> {
+        Some(Arc::clone(&self.install_guard))
     }
 }
 
@@ -2030,7 +2066,7 @@ mod tests {
             .await
             .unwrap();
 
-        let resolver = DbPeerResolver::new(pool.clone(), mk);
+        let resolver = DbPeerResolver::new(pool.clone(), mk, Arc::new(Mutex::new(())));
         let hit = resolver.resolve(caller_pub).await.unwrap();
         let peer = hit.expect("resolver must surface the persisted peer");
         assert_eq!(peer.public_key, caller_pub);

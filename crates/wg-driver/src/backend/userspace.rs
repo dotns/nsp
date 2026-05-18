@@ -458,6 +458,17 @@ impl AddPeerCallback for DeviceInstaller {
             .await
             .map_err(|e| WgError::Gotatun(format!("lazy add_peer: {e}")))
     }
+
+    async fn remove(&self, public_key: [u8; 32]) -> Result<()> {
+        let Some(device) = self.device.upgrade() else {
+            return Err(WgError::NotStarted);
+        };
+        device
+            .remove_peer(&PublicKey::from(public_key))
+            .await
+            .map(|_| ())
+            .map_err(|e| WgError::Gotatun(format!("lazy remove_peer: {e}")))
+    }
 }
 
 /// Open a TUN device by name, retrying for [`TUN_OPEN_RETRY_TOTAL`] on

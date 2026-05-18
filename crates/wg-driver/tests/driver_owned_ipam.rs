@@ -34,7 +34,7 @@ use nsp_wg_driver::{
     Result as WgResult, WgBackend, WgConfig, WgDriver, WgError,
 };
 use tempfile::TempDir;
-use tokio::sync::{Mutex, Notify};
+use tokio::sync::{oneshot, Mutex, Notify};
 use x25519_dalek::StaticSecret;
 
 #[derive(Debug, Default)]
@@ -236,11 +236,27 @@ async fn delete_a_wg_peer_row_directly(pool: &nsp_db::Pool) {
     assert_eq!(result.rows_affected(), 1);
 }
 
+async fn backend_peer_for_a(pool: &nsp_db::Pool) -> BackendPeer {
+    let row = WgRepo::new(pool)
+        .get_by_user("u-a")
+        .await
+        .unwrap()
+        .expect("peer row");
+    BackendPeer {
+        public_key: row.public_key,
+        allowed_ip: row.allowed_ip.parse().unwrap(),
+        endpoint: None,
+        keepalive: None,
+        preshared_key: None,
+    }
+}
+
 struct BlockingCurrentResolver {
     pool: nsp_db::Pool,
     peer: BackendPeer,
     resolve_started: Arc<Notify>,
     release_resolve: Arc<Notify>,
+    install_guard: Option<Arc<Mutex<()>>>,
 }
 
 impl std::fmt::Debug for BlockingCurrentResolver {
@@ -269,6 +285,10 @@ impl PeerResolver for BlockingCurrentResolver {
             .find_by_public_key(&peer.public_key)
             .await?;
         Ok(row.is_some_and(|row| row.allowed_ip == allowed_ip))
+    }
+
+    fn install_guard(&self) -> Option<Arc<Mutex<()>>> {
+        self.install_guard.clone()
     }
 }
 
@@ -327,18 +347,7 @@ async fn driver_owned_ipam_interleavings_preserve_backend_db_pool_invariant() {
 #[tokio::test]
 async fn lazy_handshake_rechecks_wg_peer_row_before_install() {
     let fx = fixture().await;
-    let row = WgRepo::new(&fx.pool)
-        .get_by_user("u-a")
-        .await
-        .unwrap()
-        .expect("peer row");
-    let peer = BackendPeer {
-        public_key: row.public_key,
-        allowed_ip: row.allowed_ip.parse().unwrap(),
-        endpoint: None,
-        keepalive: None,
-        preshared_key: None,
-    };
+    let peer = backend_peer_for_a(&fx.pool).await;
     fx.backend.remove_peer(&peer.public_key).await.unwrap();
 
     let resolve_started = Arc::new(Notify::new());
@@ -348,17 +357,23 @@ async fn lazy_handshake_rechecks_wg_peer_row_before_install() {
         peer: peer.clone(),
         resolve_started: Arc::clone(&resolve_started),
         release_resolve: Arc::clone(&release_resolve),
+        install_guard: None,
     });
     let ctx = LazyContext::new(StaticSecret::random(), resolver);
     let install_backend = Arc::clone(&fx.backend);
+    let remove_backend = Arc::clone(&fx.backend);
     let public_key = peer.public_key;
     let install = tokio::spawn({
         let ctx = Arc::clone(&ctx);
         async move {
-            ctx.resolve_and_install_for_test(public_key, move |peer| {
-                let install_backend = Arc::clone(&install_backend);
-                async move { install_backend.add_or_update_peer(peer).await }
-            })
+            ctx.resolve_and_install_for_test(
+                public_key,
+                move |peer| {
+                    let install_backend = Arc::clone(&install_backend);
+                    async move { install_backend.add_or_update_peer(peer).await }
+                },
+                move |public_key| async move { remove_backend.remove_peer(&public_key).await },
+            )
             .await
         }
     });
@@ -373,4 +388,81 @@ async fn lazy_handshake_rechecks_wg_peer_row_before_install() {
         !fx.backend.snapshot().await.contains_key(&public_key),
         "expired peer must stay absent from the live backend"
     );
+}
+
+#[tokio::test]
+async fn lazy_handshake_rollback_blocks_ipam_release_during_install() {
+    let fx = fixture().await;
+    let peer = backend_peer_for_a(&fx.pool).await;
+    fx.backend.remove_peer(&peer.public_key).await.unwrap();
+
+    let resolver = Arc::new(BlockingCurrentResolver {
+        pool: fx.pool.clone(),
+        peer: peer.clone(),
+        resolve_started: Arc::new(Notify::new()),
+        release_resolve: Arc::new(Notify::new()),
+        install_guard: Some(fx.driver.peer_state_lock_for_test()),
+    });
+    resolver.release_resolve.notify_one();
+    let ctx = LazyContext::new(StaticSecret::random(), resolver);
+
+    let install_started = Arc::new(Notify::new());
+    let (resume_install, wait_install) = oneshot::channel();
+    let install_backend = Arc::clone(&fx.backend);
+    let remove_backend = Arc::clone(&fx.backend);
+    let public_key = peer.public_key;
+    let install = tokio::spawn({
+        let ctx = Arc::clone(&ctx);
+        let install_started = Arc::clone(&install_started);
+        async move {
+            ctx.resolve_and_install_for_test(
+                public_key,
+                move |peer| {
+                    let install_backend = Arc::clone(&install_backend);
+                    async move {
+                        install_started.notify_one();
+                        wait_install
+                            .await
+                            .map_err(|_| WgError::Invalid("install gate dropped".into()))?;
+                        install_backend.add_or_update_peer(peer).await
+                    }
+                },
+                move |public_key| async move { remove_backend.remove_peer(&public_key).await },
+            )
+            .await
+        }
+    });
+
+    install_started.notified().await;
+
+    let delete_committed = Arc::new(Notify::new());
+    let expiry = tokio::spawn({
+        let pool = fx.pool.clone();
+        let driver = fx.driver.clone();
+        let delete_committed = Arc::clone(&delete_committed);
+        async move {
+            mark_a_expired(&pool).await;
+            assert_eq!(expire_due(&pool).await, 1);
+            delete_committed.notify_one();
+            driver.sync_from_db().await.unwrap();
+        }
+    });
+
+    delete_committed.notified().await;
+    assert!(
+        !fx.backend.snapshot().await.contains_key(&public_key),
+        "peer must not be live while expiry waits for peer_state"
+    );
+
+    resume_install.send(()).unwrap();
+    let installed = install.await.unwrap().unwrap();
+    assert!(!installed, "stale install must roll back to no-op");
+    expiry.await.unwrap();
+
+    assert!(
+        !fx.backend.snapshot().await.contains_key(&public_key),
+        "expired peer must stay absent after expiry reconcile"
+    );
+    enable_b_at_released_ip(&fx.driver, fx.a_ip).await;
+    assert_backend_matches_db(&fx.pool, &fx.backend).await;
 }

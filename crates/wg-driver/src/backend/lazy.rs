@@ -48,7 +48,7 @@ use gotatun::noise::handshake::parse_handshake_anon;
 use gotatun::packet::{Packet, PacketBufPool, WgHandshakeInit, WgPacketType};
 use gotatun::udp::{UdpRecv, UdpTransportFactory, UdpTransportFactoryParams};
 use ipnetwork::IpNetwork;
-use tokio::sync::OnceCell;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zerocopy::FromBytes;
 
@@ -81,6 +81,14 @@ pub trait PeerResolver: Send + Sync + std::fmt::Debug {
         let _ = peer;
         Ok(true)
     }
+
+    /// Optional guard held across current-check, install, and stale
+    /// rollback. The production DB resolver returns WgDriver's
+    /// `peer_state` lock so lazy install cannot race `sync_from_db`
+    /// IPAM release.
+    fn install_guard(&self) -> Option<Arc<AsyncMutex<()>>> {
+        None
+    }
 }
 
 /// Type-erased shim that lets [`LazyContext`] call
@@ -89,6 +97,7 @@ pub trait PeerResolver: Send + Sync + std::fmt::Debug {
 #[async_trait]
 pub(crate) trait AddPeerCallback: Send + Sync {
     async fn add(&self, peer: BackendPeer) -> Result<()>;
+    async fn remove(&self, public_key: [u8; 32]) -> Result<()>;
 }
 
 /// Shared state between the wrapped UDP recv tasks and the rest of
@@ -111,6 +120,10 @@ pub struct LazyContext {
     /// Until populated, the wrapper drops handshake inits silently
     /// (the WG client will retry).
     add_peer: OnceCell<Arc<dyn AddPeerCallback>>,
+    /// Optional driver peer-state lock. Production lazy installs use
+    /// the same guard as `WgDriver::sync_from_db` so recheck, install,
+    /// and stale-install rollback cannot race IPAM release.
+    install_guard: Option<Arc<AsyncMutex<()>>>,
     negative_ttl: Duration,
 }
 
@@ -129,6 +142,7 @@ impl std::fmt::Debug for LazyContext {
 impl LazyContext {
     pub fn new(server_private: StaticSecret, resolver: Arc<dyn PeerResolver>) -> Arc<Self> {
         let server_public = PublicKey::from(&server_private);
+        let install_guard = resolver.install_guard();
         Arc::new(Self {
             server_private,
             server_public,
@@ -137,6 +151,7 @@ impl LazyContext {
             negative: StdMutex::new(HashMap::new()),
             in_flight: StdMutex::new(HashSet::new()),
             add_peer: OnceCell::new(),
+            install_guard,
             negative_ttl: NEGATIVE_TTL,
         })
     }
@@ -243,10 +258,15 @@ impl LazyContext {
     async fn resolve_and_install(self: Arc<Self>, pubkey: [u8; 32]) {
         let result = if let Some(cb) = self.add_peer.get() {
             let cb = Arc::clone(cb);
-            self.resolve_and_install_with(pubkey, move |peer| {
-                let cb = Arc::clone(&cb);
-                async move { cb.add(peer).await }
-            })
+            let remove_cb = Arc::clone(&cb);
+            self.resolve_and_install_with(
+                pubkey,
+                move |peer| {
+                    let cb = Arc::clone(&cb);
+                    async move { cb.add(peer).await }
+                },
+                move |public_key| async move { remove_cb.remove(public_key).await },
+            )
             .await
         } else {
             Ok(false)
@@ -265,22 +285,32 @@ impl LazyContext {
     }
 
     #[doc(hidden)]
-    pub async fn resolve_and_install_for_test<F, Fut>(
+    pub async fn resolve_and_install_for_test<F, Fut, R, RFut>(
         &self,
         pubkey: [u8; 32],
         install: F,
+        remove: R,
     ) -> Result<bool>
     where
         F: FnOnce(BackendPeer) -> Fut + Send,
         Fut: Future<Output = Result<()>> + Send,
+        R: FnOnce([u8; 32]) -> RFut + Send,
+        RFut: Future<Output = Result<()>> + Send,
     {
-        self.resolve_and_install_with(pubkey, install).await
+        self.resolve_and_install_with(pubkey, install, remove).await
     }
 
-    async fn resolve_and_install_with<F, Fut>(&self, pubkey: [u8; 32], install: F) -> Result<bool>
+    async fn resolve_and_install_with<F, Fut, R, RFut>(
+        &self,
+        pubkey: [u8; 32],
+        install: F,
+        remove: R,
+    ) -> Result<bool>
     where
         F: FnOnce(BackendPeer) -> Fut + Send,
         Fut: Future<Output = Result<()>> + Send,
+        R: FnOnce([u8; 32]) -> RFut + Send,
+        RFut: Future<Output = Result<()>> + Send,
     {
         let Some(peer) = self.resolver.resolve(pubkey).await? else {
             if let Ok(mut neg) = self.negative.lock() {
@@ -294,6 +324,10 @@ impl LazyContext {
             return Ok(false);
         };
 
+        let _install_guard = match &self.install_guard {
+            Some(guard) => Some(guard.lock().await),
+            None => None,
+        };
         if !self.resolver.is_current(&peer).await? {
             tracing::debug!(
                 target: "nsp::wg::lazy",
@@ -303,8 +337,25 @@ impl LazyContext {
             return Ok(false);
         }
 
-        match install(peer).await {
+        match install(peer.clone()).await {
             Ok(()) => {
+                if !self.resolver.is_current(&peer).await? {
+                    if let Err(err) = remove(pubkey).await {
+                        tracing::warn!(
+                            target: "nsp::wg::lazy",
+                            %err,
+                            pubkey = %hex_short(&pubkey),
+                            "lazy stale-install rollback failed",
+                        );
+                        return Err(err);
+                    }
+                    tracing::debug!(
+                        target: "nsp::wg::lazy",
+                        pubkey = %hex_short(&pubkey),
+                        "lazy resolve: peer row disappeared during install",
+                    );
+                    return Ok(false);
+                }
                 if let Ok(mut s) = self.installed.write() {
                     s.insert(pubkey);
                 }
@@ -496,6 +547,14 @@ mod tests {
     impl AddPeerCallback for Recorder {
         async fn add(&self, peer: BackendPeer) -> Result<()> {
             self.peers.lock().await.push(peer);
+            Ok(())
+        }
+
+        async fn remove(&self, public_key: [u8; 32]) -> Result<()> {
+            self.peers
+                .lock()
+                .await
+                .retain(|peer| peer.public_key != public_key);
             Ok(())
         }
     }
