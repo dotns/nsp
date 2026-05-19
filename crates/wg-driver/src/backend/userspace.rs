@@ -14,6 +14,7 @@
 //!   that installs the peer on the fly. See [`super::lazy`] for the
 //!   wrapper that drives this.
 
+use std::net::Ipv4Addr;
 use std::path::Path;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
@@ -243,6 +244,13 @@ impl WgBackend for UserspaceBackend {
             }
         }
         Ok(())
+    }
+
+    async fn add_secondary_address(&self, addr: Ipv4Addr, _prefix: u8) -> Result<()> {
+        Err(WgError::Unsupported(format!(
+            "userspace WireGuard backend cannot add secondary address {addr}; \
+             set [dns] primary_bind / secondary_bind explicitly in nsp.toml"
+        )))
     }
 
     async fn list_peer_stats(&self) -> Result<Vec<BackendPeerStats>> {

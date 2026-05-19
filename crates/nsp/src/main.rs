@@ -19,8 +19,10 @@ use std::sync::Arc;
 
 use anyhow::{anyhow, Context};
 use clap::Parser as _;
+use dns_driver::DnsDriver;
 use nsp_core::{
     auth,
+    config::{DnsConfig, DnsUpstream},
     crypto::MasterKey,
     driver::Driver,
     reconciler::{ReconcileTarget, ReconcilerConfig},
@@ -145,6 +147,56 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         None
     };
 
+    // DNS forwarder. The `dns_settings` row is the runtime source of
+    // truth — the toml [dns] block is documentation / initial seed
+    // only. The P7 migration seeds the row with DnsConfig::default() so
+    // first-boot behaviour is unchanged; any operator change made via
+    // PUT /api/dns is authoritative on every subsequent start. WG is
+    // borrowed for subnet-derived bind defaults and to reserve the
+    // secondary bind in IPAM. Failures here are non-fatal — the rest
+    // of the data plane keeps running.
+    let mut dns_cfg = nsp_db::dns::load_dns_settings(&pool)
+        .await
+        .context("load dns_settings")?;
+    if should_seed_dns_settings_from_toml(&dns_cfg, &config.dns) {
+        nsp_db::dns::save_dns_settings(&pool, &config.dns)
+            .await
+            .context("seed dns_settings from nsp.toml")?;
+        dns_cfg = nsp_db::dns::load_dns_settings(&pool)
+            .await
+            .context("reload dns_settings after nsp.toml seed")?;
+        tracing::info!("seeded dns_settings from nsp.toml [dns] block (first init)");
+    }
+    // Always construct the driver — even when DNS is disabled at boot —
+    // so PUT /api/dns can bring listeners up without a process restart.
+    // `DnsDriver::spawn` with `enabled = false` returns an Arc with no
+    // listeners; `apply()` later promotes it to an active configuration.
+    //
+    // P2.8: if spawn fails (e.g. WG IPAM reservation rejected, bind
+    // conflict on the configured ports) we install a `DnsDriver::disabled`
+    // placeholder instead of `None`. The persisted `dns_cfg` is dropped
+    // for this run, but the operator can `PUT /api/dns` with a corrected
+    // configuration and `apply()` will spawn listeners from the disabled
+    // state. Without this fallback, the API would return 503 on every
+    // PUT and the only recovery would be a process restart.
+    let dns_driver: Option<Arc<DnsDriver>> = match DnsDriver::spawn(&dns_cfg, wg.as_ref()).await {
+        Ok(d) => {
+            if dns_cfg.enabled {
+                tracing::info!("dns forwarder started");
+            } else {
+                tracing::info!("dns forwarder registered (disabled by config)");
+            }
+            Some(d)
+        }
+        Err(err) => {
+            tracing::warn!(
+                %err,
+                "dns forwarder spawn failed; installing disabled placeholder so PUT /api/dns can recover without process restart"
+            );
+            Some(DnsDriver::disabled(wg.as_ref()))
+        }
+    };
+
     // The api lockdown switch and the control-center poller are
     // **independent**. Log both up front so an operator can
     // immediately see which combination is in effect without
@@ -169,6 +221,9 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     }
     if let Some(mgr) = iptables.clone() {
         app_state = app_state.with_iptables(mgr);
+    }
+    if let Some(dns) = dns_driver.clone() {
+        app_state = app_state.with_dns_driver(dns);
     }
 
     let ss_driver: Option<SsDriver> = if config.shadowsocks.enabled {
@@ -366,6 +421,9 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         server::wait_for_shutdown_signal(pool, ss_driver, wg, proxy_driver).await
     };
 
+    if let Some(d) = dns_driver {
+        d.abort().await;
+    }
     if let Some(t) = backup_task {
         t.abort();
     }
@@ -404,6 +462,36 @@ async fn probe_iptables(pool: &nsp_db::Pool) -> anyhow::Result<Arc<dyn IptablesM
         Err(err) => tracing::warn!(%err, "iptables reconcile failed on boot"),
     }
     Ok(mgr)
+}
+
+fn should_seed_dns_settings_from_toml(stored: &DnsConfig, toml: &DnsConfig) -> bool {
+    is_dns_settings_at_defaults(stored) && !dns_configs_equal(toml, &DnsConfig::default())
+}
+
+fn is_dns_settings_at_defaults(row: &DnsConfig) -> bool {
+    // DnsConfig and DnsUpstream do not derive PartialEq yet, and core config
+    // types are outside the DNS-001 review-fix whitelist. Keep this comparison
+    // local to the one-time seed path and compare only persisted DNS fields.
+    dns_configs_equal(row, &DnsConfig::default())
+}
+
+fn dns_configs_equal(left: &DnsConfig, right: &DnsConfig) -> bool {
+    left.enabled == right.enabled
+        && left.port == right.port
+        && left.primary_bind == right.primary_bind
+        && left.secondary_bind == right.secondary_bind
+        && left.query_timeout_ms == right.query_timeout_ms
+        && dns_upstreams_equal(&left.primary_upstreams, &right.primary_upstreams)
+        && dns_upstreams_equal(&left.secondary_upstreams, &right.secondary_upstreams)
+}
+
+fn dns_upstreams_equal(left: &[DnsUpstream], right: &[DnsUpstream]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right.iter()).all(|(left, right)| {
+            left.url == right.url
+                && left.tls_insecure == right.tls_insecure
+                && left.tls_server_name == right.tls_server_name
+        })
 }
 
 /// Overlay persisted settings onto `config`. Any field the user has set in
@@ -484,4 +572,35 @@ async fn bootstrap_admin(
         .await?;
     tracing::info!("admin bootstrap password installed");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_seed_dns_settings_from_toml_only_for_default_row() {
+        let defaults = DnsConfig::default();
+        assert!(is_dns_settings_at_defaults(&defaults));
+        assert!(!should_seed_dns_settings_from_toml(&defaults, &defaults));
+
+        let toml = DnsConfig {
+            enabled: true,
+            port: Some(5353),
+            primary_upstreams: vec![DnsUpstream {
+                url: "udp://1.1.1.1:53".into(),
+                tls_insecure: false,
+                tls_server_name: None,
+            }],
+            ..DnsConfig::default()
+        };
+        assert!(should_seed_dns_settings_from_toml(&defaults, &toml));
+
+        let stored = DnsConfig {
+            port: Some(53),
+            ..DnsConfig::default()
+        };
+        assert!(!is_dns_settings_at_defaults(&stored));
+        assert!(!should_seed_dns_settings_from_toml(&stored, &toml));
+    }
 }

@@ -1,0 +1,30 @@
+[package]
+name = "dns-driver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "dns_driver"
+path = "src/lib.rs"
+
+[dependencies]
+nsp-core = { path = "../core" }
+nsp-wg-driver = { path = "../wg-driver" }
+
+arc-swap = "1.9"
+hickory-proto = { workspace = true }
+ipnetwork = { workspace = true }
+rustls = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-rustls = { workspace = true }
+tracing = { workspace = true }
+webpki-roots = { workspace = true }
+
+[dev-dependencies]
+rcgen = { workspace = true }

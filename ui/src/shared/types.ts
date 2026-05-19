@@ -212,6 +212,37 @@ export interface WgSubnetConflictBody {
   conflicts: string[];
 }
 
+// ---- DNS forwarder ----
+
+/**
+ * One upstream resolver entry. `url` is parsed server-side by
+ * `dns_driver::upstream::url::parse`; supported schemes today are
+ * `udp://host[:port]`, `tcp://host[:port]`, and `tls://host[:port]`.
+ * Bare hosts (no scheme) are treated as `udp://`.
+ */
+export interface DnsUpstream {
+  url: string;
+  tls_insecure?: boolean;
+  tls_server_name?: string | null;
+}
+
+/**
+ * Mirrors `nsp_core::config::DnsConfig`. Numeric fields are optional —
+ * the server fills `port` with 53 and `query_timeout_ms` with 2500 when
+ * absent. Binds are optional and derived from the WireGuard subnet
+ * (`.1` / `.2`) when unset; both must be IPv4 or IPv6 addresses, never
+ * wildcards (`0.0.0.0` / `::`).
+ */
+export interface DnsConfig {
+  enabled: boolean;
+  port?: number | null;
+  primary_bind?: string | null;
+  secondary_bind?: string | null;
+  query_timeout_ms?: number | null;
+  primary_upstreams: DnsUpstream[];
+  secondary_upstreams: DnsUpstream[];
+}
+
 // ---- Iptables ----
 
 export type IptablesSource = 'user' | 'wg-driver';

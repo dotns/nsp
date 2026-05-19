@@ -26,6 +26,9 @@ pub enum WgError {
     #[error("invalid config: {0}")]
     Invalid(String),
 
+    #[error("unsupported operation: {0}")]
+    Unsupported(String),
+
     #[error("driver not started")]
     NotStarted,
 }

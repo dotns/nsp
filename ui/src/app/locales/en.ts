@@ -40,6 +40,7 @@ export const en = {
       settings: 'Settings',
       services: 'Services',
       iptables: 'Firewall',
+      dns: 'DNS',
     },
     protocolStrip: {
       shadowsocks: 'Shadowsocks',
@@ -415,6 +416,51 @@ export const en = {
       users: 'Active users',
       reloads: 'Reloads',
       lastSwap: 'Last reload',
+    },
+  },
+
+  dns: {
+    heading: 'DNS forwarder',
+    subtitle:
+      'Recursive DNS forwarder for the WireGuard subnet. Saving hot-reloads the live driver — bind tuples that changed rebind, upstream tables swap atomically without dropping in-flight queries.',
+    enabled: 'Enabled',
+    save: 'Save & hot-reload',
+    savingProgress: 'Saving…',
+    confirmAction: 'Save & hot-reload',
+    runtime: {
+      title: 'Runtime',
+      subtitle: 'Listener and per-query timeout. Disabled here means no DNS sockets are bound.',
+    },
+    port: 'Listen port',
+    portHelp: 'Defaults to 53 when blank. Applied to both bind tuples.',
+    queryTimeoutMs: 'Query timeout (ms)',
+    queryTimeoutMsHelp: 'Defaults to 2500 ms. Applied per upstream attempt.',
+    primaryBind: 'Primary bind IP',
+    secondaryBind: 'Secondary bind IP',
+    bindHelp: 'Leave blank to derive from the WireGuard subnet (.1 / .2).',
+    primaryUpstreams: 'Primary upstreams',
+    primaryUpstreamsHelp:
+      'Tried first. Failover falls through to the secondary group when every primary attempt fails or times out.',
+    secondaryUpstreams: 'Secondary upstreams',
+    secondaryUpstreamsHelp:
+      'Used after the primary group fails. Leave empty if you only want a single upstream pool.',
+    upstreamsEmpty: 'No upstreams configured.',
+    upstreamUrl: 'Upstream URL',
+    tlsInsecure: 'Skip TLS verification',
+    tlsServerName: 'TLS server name (SNI)',
+    tlsServerNameDisabled: 'Only used for tls:// upstreams',
+    addUpstream: 'Add upstream',
+    removeUpstream: 'Remove upstream',
+    confirmTitle: 'Hot-reload DNS resolver?',
+    confirmBody:
+      'Saving swaps upstream tables atomically and rebinds listeners whose bind tuple changed. In-flight queries keep their snapshot; queries arriving after the swap see the new upstreams.',
+    errorEnabledNoUpstreams:
+      'Enable requires at least one upstream in either the primary or the secondary group.',
+    errorWildcardBind:
+      'Wildcard binds (0.0.0.0 / ::) are not allowed. Use an explicit internal IP or leave blank to derive from the WireGuard subnet.',
+    toasts: {
+      saved: 'DNS configuration hot-reloaded',
+      saveFailed: 'Save DNS failed',
     },
   },
 

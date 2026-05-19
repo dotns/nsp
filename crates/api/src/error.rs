@@ -5,6 +5,7 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
+use dns_driver::DnsError;
 use nsp_core::CoreError;
 use nsp_db::DbError;
 use nsp_netctl::NetctlError;
@@ -66,6 +67,27 @@ pub enum ApiError {
 
     #[error(transparent)]
     Proxy(#[from] ProxyError),
+
+    #[error(transparent)]
+    Dns(DnsError),
+}
+
+impl From<DnsError> for ApiError {
+    fn from(err: DnsError) -> Self {
+        match err {
+            // `InvalidUrl` is the driver's catch-all for configuration
+            // problems an operator can fix (empty upstreams, wildcard
+            // binds, unparseable upstream URLs, IPAM reservation
+            // failures). Surface as 400 so the API echoes the message
+            // back to the UI instead of swallowing it in a 500.
+            DnsError::InvalidUrl(msg) | DnsError::UnsupportedScheme(msg) => Self::BadRequest(msg),
+            DnsError::Unsupported(msg) => Self::BadRequest(msg.to_owned()),
+            other => {
+                tracing::error!(error = %other, "dns driver error");
+                Self::Dns(other)
+            }
+        }
+    }
 }
 
 impl From<DbError> for ApiError {
@@ -137,7 +159,9 @@ impl ApiError {
             Self::RateLimited => StatusCode::TOO_MANY_REQUESTS,
             Self::Ss(err) => ss_status(err),
             Self::Proxy(err) => proxy_status(err),
-            Self::Internal | Self::Core(_) | Self::Db(_) => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::Dns(_) | Self::Internal | Self::Core(_) | Self::Db(_) => {
+                StatusCode::INTERNAL_SERVER_ERROR
+            }
         }
     }
 
@@ -308,28 +332,28 @@ impl IntoResponse for ApiError {
             status: status.as_u16(),
             detail: self.to_string(),
         };
-        if matches!(self, Self::Internal | Self::Core(_) | Self::Db(_))
-            || matches!(
-                self,
-                Self::Ss(
-                    SsError::Config(_)
-                        | SsError::Task(_)
-                        | SsError::Core(_)
-                        | SsError::Db(_)
-                        | SsError::Io(_)
-                )
+        if matches!(
+            self,
+            Self::Internal | Self::Core(_) | Self::Db(_) | Self::Dns(_)
+        ) || matches!(
+            self,
+            Self::Ss(
+                SsError::Config(_)
+                    | SsError::Task(_)
+                    | SsError::Core(_)
+                    | SsError::Db(_)
+                    | SsError::Io(_)
             )
-            || matches!(
-                self,
-                Self::Proxy(
-                    ProxyError::Config(_)
-                        | ProxyError::Task(_)
-                        | ProxyError::Core(_)
-                        | ProxyError::Db(_)
-                        | ProxyError::Io(_)
-                )
+        ) || matches!(
+            self,
+            Self::Proxy(
+                ProxyError::Config(_)
+                    | ProxyError::Task(_)
+                    | ProxyError::Core(_)
+                    | ProxyError::Db(_)
+                    | ProxyError::Io(_)
             )
-        {
+        ) {
             tracing::error!(error = %self, "internal api error");
         }
         let retry_after = self.retry_after_secs();

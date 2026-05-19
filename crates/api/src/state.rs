@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use dns_driver::DnsDriver;
 use nsp_core::config::ApiMode;
 use nsp_core::crypto::{JwtKey, MasterKey};
 use nsp_core::ReconcilerHandle;
@@ -26,6 +27,11 @@ pub struct AppState {
     /// Optional SOCKS5 + HTTP CONNECT proxy driver. `None` when the
     /// proxy is disabled by config.
     pub proxy: Option<ProxyDriver>,
+    /// DNS forwarder driver handle. Populated for the lifetime of the
+    /// process even when the config has `enabled = false`, so PUT
+    /// /api/dns can bring listeners up without a restart.
+    /// `None` only during tests / bootstrap that skip the DNS wiring.
+    pub dns_driver: Option<Arc<DnsDriver>>,
     /// Unified iptables manager. `None` when the host lacks the `iptables`
     /// binary or the necessary capabilities; the `/api/iptables/*` routes
     /// return 503 in that case.
@@ -37,6 +43,13 @@ pub struct AppState {
     /// Lockdown stance for the `/api/*` surface. Applied at the
     /// router level via the `enforce_api_mode` middleware.
     pub api_mode: ApiMode,
+    /// Serializes the `PUT /api/dns` flow (load → save → apply →
+    /// rollback) so two concurrent writers cannot interleave their
+    /// rollbacks. Without this lock, A's rollback can overwrite B's
+    /// successful apply when both observe the same prior snapshot.
+    /// Held ONLY for the duration of one PUT request; reads and every
+    /// other handler are unaffected.
+    pub dns_put_lock: tokio::sync::Mutex<()>,
 }
 
 impl AppState {
@@ -56,9 +69,11 @@ impl AppState {
             ss_driver: None,
             wg: None,
             proxy: None,
+            dns_driver: None,
             iptables: None,
             reconciler: None,
             api_mode: ApiMode::default(),
+            dns_put_lock: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -79,6 +94,11 @@ impl AppState {
 
     pub fn with_proxy(mut self, proxy: ProxyDriver) -> Self {
         self.proxy = Some(proxy);
+        self
+    }
+
+    pub fn with_dns_driver(mut self, dns: Arc<DnsDriver>) -> Self {
+        self.dns_driver = Some(dns);
         self
     }
 

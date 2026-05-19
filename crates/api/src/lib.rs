@@ -17,6 +17,7 @@ use axum::{
 use nsp_core::config::ApiMode;
 
 pub mod audit;
+pub mod dns;
 pub mod error;
 pub mod iptables;
 pub mod proxy;
@@ -49,6 +50,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(routes::public_router())
         .merge(routes::api_router(state.clone()))
         .merge(audit::protected_router(state.clone()))
+        .merge(dns::protected_router(state.clone()))
         .merge(settings::protected_router(state.clone()))
         .nest("/api/protocol/ss", ss::protected_router(state.clone()))
         .nest("/api/protocol/wg", wg::protected_router(state.clone()))

@@ -12,6 +12,7 @@ export const queryKeys = {
   wgStatus: ['protocol', 'wg', 'status'] as const,
   proxyStatus: ['protocol', 'proxy', 'status'] as const,
   settings: ['settings'] as const,
+  dns: ['dns'] as const,
   audit: ['audit'] as const,
   iptables: (source?: IptablesSource) =>
     source ? (['iptables', source] as const) : (['iptables'] as const),

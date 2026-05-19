@@ -294,6 +294,16 @@ impl WgDriver {
         *self.inner.subnet.read().await
     }
 
+    /// Current DNS secondary address reserved in IPAM, if any.
+    pub async fn current_dns_secondary(&self) -> Option<Ipv4Addr> {
+        self.inner
+            .ipam
+            .lock()
+            .await
+            .as_ref()
+            .and_then(Ipam::dns_secondary)
+    }
+
     /// Current public endpoint host used in client config exports.
     pub async fn endpoint_host(&self) -> Option<String> {
         self.inner.endpoint_host.read().await.clone()
@@ -313,12 +323,45 @@ impl WgDriver {
     /// applies the change unconditionally.
     pub async fn set_subnet(&self, subnet: Option<Ipv4Network>) -> Result<()> {
         let _guard = self.inner.peer_state.lock().await;
+        let prior_dns_secondary = self
+            .inner
+            .ipam
+            .lock()
+            .await
+            .as_ref()
+            .and_then(Ipam::dns_secondary);
         *self.inner.subnet.write().await = subnet;
         // Rebuild IPAM from DB peers so pre-existing in-subnet leases
         // stay marked. Peers whose allowed_ip is outside the new range
         // (callers should have rejected this already) are dropped from
         // the allocator with a warning.
         self.seed_ipam().await?;
+        if let Some(addr) = prior_dns_secondary {
+            if let Some(new_subnet) = subnet {
+                if new_subnet.contains(addr) {
+                    let mut ipam_guard = self.inner.ipam.lock().await;
+                    let ipam = ipam_guard.as_mut().ok_or_else(|| {
+                        WgError::Invalid(
+                            "wg_subnet is unset; cannot reserve DNS secondary address".into(),
+                        )
+                    })?;
+                    ipam.reserve_dns_secondary(addr)?;
+                } else {
+                    tracing::warn!(
+                        target: "nsp::wg",
+                        dns_secondary = %addr,
+                        subnet = %new_subnet,
+                        "dropping DNS secondary reservation outside new subnet"
+                    );
+                }
+            } else {
+                tracing::warn!(
+                    target: "nsp::wg",
+                    dns_secondary = %addr,
+                    "dropping DNS secondary reservation because wg_subnet is unset"
+                );
+            }
+        }
         // Refresh baseline iptables so the MASQUERADE source network
         // matches the new subnet. Best-effort: failures are logged but
         // do not abort the reload.
@@ -390,6 +433,38 @@ impl WgDriver {
         if let Some(n) = self.inner.reconcile_notify.read().await.as_ref() {
             n.notify_one();
         }
+    }
+
+    /// Reserve `addr` in IPAM and, when supported by the backend, add it as a
+    /// secondary address to the WireGuard interface. Idempotent for the same
+    /// address.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `addr` is outside the current subnet, is the
+    /// server gateway, is currently leased to a peer, differs from a previously
+    /// reserved DNS secondary, the backend does not support secondary
+    /// addresses, or the backend address-add operation fails.
+    pub async fn reserve_dns_secondary(&self, addr: Ipv4Addr) -> Result<()> {
+        let _guard = self.inner.peer_state.lock().await;
+        let prefix = {
+            let mut ipam_guard = self.inner.ipam.lock().await;
+            let ipam = ipam_guard.as_mut().ok_or_else(|| {
+                WgError::Invalid("wg_subnet is unset; cannot reserve DNS secondary address".into())
+            })?;
+            ipam.reserve_dns_secondary(addr)?;
+            ipam.subnet().prefix()
+        };
+
+        // Do not roll back the IPAM reservation if the backend side effect
+        // fails. Keeping the address excluded from peer allocation makes a
+        // retry with the same address idempotent and prevents a peer from
+        // racing into the DNS bind address while operators retry.
+        self.inner
+            .backend
+            .add_secondary_address(addr, prefix)
+            .await?;
+        Ok(())
     }
 
     /// Load/generate the server keypair and bring up the device. Idempotent
@@ -1892,6 +1967,29 @@ mod tests {
         assert_eq!(driver.subnet().await, None);
         let err = driver.add_peer(PeerCreate::default()).await.unwrap_err();
         assert!(matches!(err, WgError::Invalid(_)));
+    }
+
+    #[tokio::test]
+    async fn set_subnet_re_reserves_dns_secondary_when_still_in_subnet() {
+        let pool = pool().await;
+        let mk = master_key();
+        let driver = WgDriver::new(cfg(), pool, mk);
+        driver.prepare().await.unwrap();
+
+        let dns_secondary: Ipv4Addr = "10.66.66.2".parse().unwrap();
+        {
+            let mut ipam_guard = driver.inner.ipam.lock().await;
+            let ipam = ipam_guard.as_mut().expect("ipam seeded");
+            ipam.reserve_dns_secondary(dns_secondary).unwrap();
+        }
+        assert_eq!(driver.current_dns_secondary().await, Some(dns_secondary));
+
+        let wider_subnet: Ipv4Network = "10.0.0.0/8".parse().unwrap();
+        driver.set_subnet(Some(wider_subnet)).await.unwrap();
+
+        assert_eq!(driver.current_dns_secondary().await, Some(dns_secondary));
+        let (peer, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
+        assert_ne!(peer.allowed_ip, dns_secondary);
     }
 
     #[tokio::test]

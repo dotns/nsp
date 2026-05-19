@@ -27,6 +27,17 @@ pub enum IpamError {
     #[error("address `{0}` is reserved for the server")]
     Reserved(Ipv4Addr),
 
+    #[error("address `{0}` is already leased to a peer")]
+    AlreadyLeasedToPeer(Ipv4Addr),
+
+    #[error(
+        "dns secondary address is already reserved as `{current}`; cannot reserve `{requested}`"
+    )]
+    DnsSecondaryAlreadySet {
+        current: Ipv4Addr,
+        requested: Ipv4Addr,
+    },
+
     #[error("address `{0}` is the subnet network address")]
     NetworkAddress(Ipv4Addr),
 
@@ -40,6 +51,10 @@ pub struct Ipam {
     subnet: Ipv4Network,
     /// Subnet `.1` — the WG server address.
     server: Ipv4Addr,
+    /// Optional second reserved host address (DNS forwarder secondary bind).
+    /// When `Some`, [`Ipam::allocate`] never returns this address, and
+    /// [`Ipam::release`] of it returns [`IpamError::Reserved`].
+    dns_secondary: Option<Ipv4Addr>,
     used: BTreeSet<u32>,
 }
 
@@ -57,6 +72,7 @@ impl Ipam {
         Ok(Self {
             subnet,
             server: first,
+            dns_secondary: None,
             used: BTreeSet::new(),
         })
     }
@@ -64,11 +80,16 @@ impl Ipam {
     /// Pre-mark an IP as used. Idempotent.
     pub fn mark_used(&mut self, ip: Ipv4Addr) -> Result<(), IpamError> {
         self.check_in_range(ip)?;
+        if Some(ip) == self.dns_secondary {
+            return Err(IpamError::Reserved(ip));
+        }
         self.used.insert(u32::from(ip));
         Ok(())
     }
 
-    /// Seed from an existing collection of leased peer IPs.
+    /// Seed from an existing collection of leased peer IPs. If a DNS
+    /// secondary is reserved later, collisions with this seed are rejected
+    /// by [`Ipam::reserve_dns_secondary`].
     pub fn with_used(mut self, ips: impl IntoIterator<Item = Ipv4Addr>) -> Result<Self, IpamError> {
         for ip in ips {
             self.mark_used(ip)?;
@@ -86,18 +107,51 @@ impl Ipam {
         self.subnet
     }
 
+    /// Reserve `addr` as the DNS forwarder's secondary bind. Idempotent
+    /// when the same address is already reserved; errors when a different
+    /// address is already reserved.
+    pub fn reserve_dns_secondary(&mut self, addr: Ipv4Addr) -> Result<(), IpamError> {
+        self.check_in_range(addr)?;
+        if addr == self.server {
+            return Err(IpamError::Reserved(addr));
+        }
+        if self.used.contains(&u32::from(addr)) {
+            return Err(IpamError::AlreadyLeasedToPeer(addr));
+        }
+        if self.dns_secondary == Some(addr) {
+            return Ok(());
+        }
+        if let Some(current) = self.dns_secondary {
+            return Err(IpamError::DnsSecondaryAlreadySet {
+                current,
+                requested: addr,
+            });
+        }
+        self.dns_secondary = Some(addr);
+        Ok(())
+    }
+
+    /// Returns the currently reserved DNS secondary address, if any.
+    pub fn dns_secondary(&self) -> Option<Ipv4Addr> {
+        self.dns_secondary
+    }
+
     /// Take the next free host address. Returns [`IpamError::Exhausted`] when
     /// every usable address in the subnet is already taken.
     pub fn allocate(&mut self) -> Result<Ipv4Addr, IpamError> {
         let (first, last) =
             host_range(self.subnet).ok_or(IpamError::SubnetTooSmall(self.subnet))?;
         let server_u = u32::from(self.server);
+        let dns_secondary_u = self.dns_secondary.map(u32::from);
         let first_u = u32::from(first);
         let last_u = u32::from(last);
 
         let mut candidate = first_u;
         while candidate <= last_u {
-            if candidate == server_u || self.used.contains(&candidate) {
+            if candidate == server_u
+                || dns_secondary_u == Some(candidate)
+                || self.used.contains(&candidate)
+            {
                 candidate += 1;
                 continue;
             }
@@ -111,7 +165,7 @@ impl Ipam {
     /// that was never allocated is a no-op.
     pub fn release(&mut self, ip: Ipv4Addr) -> Result<(), IpamError> {
         self.check_in_range(ip)?;
-        if ip == self.server {
+        if ip == self.server || Some(ip) == self.dns_secondary {
             return Err(IpamError::Reserved(ip));
         }
         self.used.remove(&u32::from(ip));
@@ -270,5 +324,88 @@ mod tests {
         assert!(matches!(err, IpamError::NetworkAddress(_)));
         let err = ipam.mark_used(ip("10.66.66.255")).unwrap_err();
         assert!(matches!(err, IpamError::BroadcastAddress(_)));
+    }
+
+    #[test]
+    fn reserve_dns_secondary_idempotent() {
+        let mut ipam = Ipam::new(net("10.66.66.0/24")).unwrap();
+        let dns = ip("10.66.66.2");
+
+        ipam.reserve_dns_secondary(dns).unwrap();
+        ipam.reserve_dns_secondary(dns).unwrap();
+
+        assert_eq!(ipam.dns_secondary(), Some(dns));
+    }
+
+    #[test]
+    fn reserve_dns_secondary_blocks_allocate() {
+        let mut ipam = Ipam::new(net("10.0.0.0/29")).unwrap();
+        let dns = ip("10.0.0.2");
+        ipam.reserve_dns_secondary(dns).unwrap();
+
+        let mut allocations = Vec::new();
+        loop {
+            match ipam.allocate() {
+                Ok(ip) => allocations.push(ip),
+                Err(IpamError::Exhausted) => break,
+                Err(err) => panic!("unexpected allocate error: {err}"),
+            }
+        }
+
+        assert!(!allocations.contains(&dns));
+    }
+
+    #[test]
+    fn reserve_dns_secondary_blocks_release_of_it() {
+        let mut ipam = Ipam::new(net("10.66.66.0/24")).unwrap();
+        let dns = ip("10.66.66.2");
+        ipam.reserve_dns_secondary(dns).unwrap();
+
+        let err = ipam.release(dns).unwrap_err();
+
+        assert!(matches!(err, IpamError::Reserved(addr) if addr == dns));
+    }
+
+    #[test]
+    fn reserve_dns_secondary_rejects_already_leased() {
+        let mut ipam = Ipam::new(net("10.66.66.0/24")).unwrap();
+        let leased = ipam.allocate().unwrap();
+
+        let err = ipam.reserve_dns_secondary(leased).unwrap_err();
+
+        assert!(matches!(err, IpamError::AlreadyLeasedToPeer(addr) if addr == leased));
+    }
+
+    #[test]
+    fn reserve_dns_secondary_rejects_server() {
+        let mut ipam = Ipam::new(net("10.66.66.0/24")).unwrap();
+        let server = ipam.server_addr();
+
+        let err = ipam.reserve_dns_secondary(server).unwrap_err();
+
+        assert!(matches!(err, IpamError::Reserved(addr) if addr == server));
+    }
+
+    #[test]
+    fn reserve_dns_secondary_rejects_out_of_subnet() {
+        let mut ipam = Ipam::new(net("10.66.66.0/24")).unwrap();
+
+        let err = ipam.reserve_dns_secondary(ip("10.77.0.2")).unwrap_err();
+
+        assert!(matches!(err, IpamError::OutOfSubnet(_, _)));
+    }
+
+    #[test]
+    fn reserve_dns_secondary_rejects_different_when_set() {
+        let mut ipam = Ipam::new(net("10.66.66.0/24")).unwrap();
+        let current = ip("10.66.66.2");
+        let requested = ip("10.66.66.3");
+        ipam.reserve_dns_secondary(current).unwrap();
+
+        let err = ipam.reserve_dns_secondary(requested).unwrap_err();
+
+        assert!(
+            matches!(err, IpamError::DnsSecondaryAlreadySet { current: c, requested: r } if c == current && r == requested)
+        );
     }
 }

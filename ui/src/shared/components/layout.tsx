@@ -3,6 +3,7 @@ import { Link, Outlet, useNavigate } from '@tanstack/react-router';
 import {
   FileClock,
   Github,
+  Globe2,
   LogOut,
   Server,
   Settings,
@@ -50,6 +51,11 @@ export function Layout() {
               to="/iptables"
               icon={<ShieldAlert className="h-4 w-4" />}
               label={t('common.nav.iptables')}
+            />
+            <NavTab
+              to="/dns"
+              icon={<Globe2 className="h-4 w-4" />}
+              label={t('common.nav.dns')}
             />
             <NavTab
               to="/audit"
@@ -101,7 +107,7 @@ export function Layout() {
 }
 
 interface NavTabProps {
-  to: '/users' | '/services' | '/iptables' | '/audit' | '/settings';
+  to: '/users' | '/services' | '/iptables' | '/dns' | '/audit' | '/settings';
   icon: ReactNode;
   label: string;
 }

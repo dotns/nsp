@@ -32,6 +32,9 @@ pub struct ProxyConfig {
     /// WireGuard data plane (stub in M1).
     #[serde(default)]
     pub wireguard: WireguardConfig,
+    /// DNS forwarder data plane.
+    #[serde(default)]
+    pub dns: DnsConfig,
     /// SOCKS5 + HTTP CONNECT proxy data plane.
     #[serde(default)]
     pub proxy: ProxyServerConfig,
@@ -584,6 +587,35 @@ fn default_control_timeout_secs() -> u64 {
 
 fn default_control_status_interval_secs() -> u64 {
     60
+}
+
+/// DNS forwarder data plane. Wired into [`ProxyConfig`] in a later
+/// iteration (P6/P7) — defined here so the driver crate can consume
+/// the same types without a forward dependency on the binary.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DnsConfig {
+    pub enabled: bool,
+    /// Listening port. Defaults to 53 when `None`.
+    pub port: Option<u16>,
+    pub primary_bind: Option<IpAddr>,
+    pub secondary_bind: Option<IpAddr>,
+    /// Per-query upstream timeout. Defaults to 2500 ms when `None`.
+    pub query_timeout_ms: Option<u64>,
+    pub primary_upstreams: Vec<DnsUpstream>,
+    pub secondary_upstreams: Vec<DnsUpstream>,
+}
+
+/// One upstream resolver entry. The `url` is parsed at driver
+/// startup; see `dns-driver::upstream::url::parse`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DnsUpstream {
+    pub url: String,
+    #[serde(default)]
+    pub tls_insecure: bool,
+    #[serde(default)]
+    pub tls_server_name: Option<String>,
 }
 
 #[cfg(test)]

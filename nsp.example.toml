@@ -116,3 +116,51 @@ status_interval_secs = 60
 # The server can always force hard alignment via mode:"replace" in a
 # single response, regardless of this setting.
 conflict_policy = "keep"
+
+# Built-in DNS forwarder. Two listen IPs route to two independent upstream
+# groups so peers can pick a primary/secondary resolver pair. See
+# docs/operations/dns.md for the full story.
+[dns]
+# Master switch. When disabled, peers should point at an external resolver.
+enabled = false
+
+# UDP+TCP listen port. Defaults to 53 when omitted. Binding 53 requires
+# CAP_NET_BIND_SERVICE (the Docker image already runs as root).
+# port = 53
+
+# Two listen IPs, each routed to a distinct upstream group. When omitted,
+# default to the first and second usable host addresses of the WireGuard
+# subnet (subnet[1] = wg gateway, subnet[2] = reserved by the wg driver).
+# Explicit values override and are required when WireGuard is disabled.
+# primary_bind   = "10.7.0.1"
+# secondary_bind = "10.7.0.2"
+
+# Whole-query budget across all upstream attempts. Defaults to 2500 ms.
+# query_timeout_ms = 2500
+
+# Upstream group A — queries arriving on `primary_bind` go here.
+# Each `url` accepts udp:// (default), tcp://, or tls:// (DoT, port 853).
+# A bare host/IP is treated as `udp://host:53`. Bracketed IPv6 works in
+# both forms: `[::1]`, `tls://[2606:4700:4700::1111]`.
+[[dns.primary_upstreams]]
+url = "1.1.1.1"
+
+[[dns.primary_upstreams]]
+url = "tls://1.1.1.1"
+# SNI / verification name. Required when the URL host is an IP literal
+# (bare IPs cannot appear in DoT cert SANs); for hostname URLs it
+# defaults to the URL host and the override is optional.
+tls_server_name = "cloudflare-dns.com"
+# Skip cert chain + hostname verification on this DoT upstream. Logs a warn
+# line on driver start naming the upstream. Use only when you control the
+# upstream. When `tls_insecure = true` the IP-literal SNI rule above is
+# also bypassed.
+# tls_insecure = false
+
+# Upstream group B — queries arriving on `secondary_bind` go here.
+[[dns.secondary_upstreams]]
+url = "8.8.8.8"
+
+[[dns.secondary_upstreams]]
+url = "tls://8.8.8.8"
+tls_server_name = "dns.google"

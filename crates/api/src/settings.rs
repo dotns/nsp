@@ -172,6 +172,7 @@ async fn apply_runtime(
     after: &SettingsRow,
 ) -> Result<(), ApiError> {
     let force = before.is_none();
+    let mut should_reapply_dns = false;
     let domain_changed = before.map(|b| b.domain != after.domain).unwrap_or(true);
     if let Some(ss) = state.ss_driver.as_ref() {
         let port_changed = before
@@ -196,6 +197,7 @@ async fn apply_runtime(
                 .as_deref()
                 .and_then(|s| s.parse::<Ipv4Network>().ok());
             wg.set_subnet(target).await.map_err(ApiError::from)?;
+            should_reapply_dns = true;
         }
         if domain_changed || force {
             wg.set_endpoint_host(after.domain.clone()).await;
@@ -203,5 +205,37 @@ async fn apply_runtime(
     }
 
     state.notify_reconciler();
+    if should_reapply_dns {
+        // DNS reapply runs LAST; if it fails, log + continue. Operator can
+        // re-PUT /api/dns to recover.
+        reapply_dns_settings(state).await;
+    }
     Ok(())
+}
+
+async fn reapply_dns_settings(state: &Arc<AppState>) {
+    let Some(dns_driver) = state.dns_driver.as_ref() else {
+        return;
+    };
+    // Serialize with PUT /api/dns so this best-effort reapply cannot overtake
+    // a concurrent save/apply/rollback and leave runtime older than the DB.
+    let _dns_guard = state.dns_put_lock.lock().await;
+    let cfg = match nsp_db::dns::load_dns_settings(&state.db).await {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            tracing::warn!(
+                target: "nsp_api::settings",
+                %err,
+                "failed to load dns_settings after wg subnet change; DNS reapply skipped"
+            );
+            return;
+        }
+    };
+    if let Err(err) = dns_driver.apply(&cfg).await {
+        tracing::warn!(
+            target: "nsp_api::settings",
+            %err,
+            "DNS reapply after wg subnet change failed"
+        );
+    }
 }

@@ -1,9 +1,9 @@
 //! In-kernel WireGuard backend.
 //!
-//! Drives the upstream `wireguard` Linux kernel module **directly via
-//! netlink** (genetlink for WireGuard config + rtnetlink for interface
-//! lifecycle and addresses). No `wg`, no `ip`, no shelling out — every
-//! operation is one or more `AF_NETLINK` round trips.
+//! Drives the upstream `wireguard` Linux kernel module primarily via
+//! netlink (genetlink for WireGuard config + rtnetlink for interface
+//! lifecycle and primary addresses). Secondary DNS bind addresses use
+//! the system `ip` tool until the netlink backend grows that primitive.
 //!
 //! The heavy lifting is delegated to
 //! [`defguard_wireguard_rs::WGApi<Kernel>`], which packages the
@@ -14,7 +14,9 @@
 //! onto a dedicated blocking thread via `tokio::task::spawn_blocking`
 //! so the async runtime stays unblocked.
 
+use std::net::Ipv4Addr;
 use std::path::Path;
+use std::process::Command;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -165,6 +167,17 @@ impl WgBackend for KernelBackend {
         .map_err(|e| WgError::Invalid(format!("remove peer: {e}")))
     }
 
+    async fn add_secondary_address(&self, addr: Ipv4Addr, prefix: u8) -> Result<()> {
+        let interface = {
+            let guard = self.state.lock().await;
+            if guard.api.is_none() {
+                return Err(WgError::NotStarted);
+            }
+            guard.interface.clone().ok_or(WgError::NotStarted)?
+        };
+        ip_addr_add(interface, addr, prefix).await
+    }
+
     async fn list_peer_stats(&self) -> Result<Vec<BackendPeerStats>> {
         let Some(api) = self.try_api().await else {
             return Ok(Vec::new());
@@ -291,6 +304,42 @@ fn peer_to_defguard(peer: &BackendPeer) -> Result<DfPeer> {
 fn new_api(ifname: String) -> Result<WGApi<Kernel>> {
     WGApi::<Kernel>::new(ifname)
         .map_err(|e| WgError::Invalid(format!("init wireguard kernel api: {e}")))
+}
+
+async fn ip_addr_add(interface: String, addr: Ipv4Addr, prefix: u8) -> Result<()> {
+    let cidr = format!("{addr}/{prefix}");
+    let cmd_cidr = cidr.clone();
+    let cmd_interface = interface.clone();
+    let output = blocking(move || {
+        Command::new("ip")
+            .arg("addr")
+            .arg("add")
+            .arg(&cmd_cidr)
+            .arg("dev")
+            .arg(&cmd_interface)
+            .output()
+    })
+    .await
+    .map_err(|e| WgError::Invalid(format!("run `ip addr add {cidr} dev {interface}`: {e}")))?;
+
+    if output.status.success() {
+        return Ok(());
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("File exists") || stderr.contains("RTNETLINK answers: File exists") {
+        return Ok(());
+    }
+
+    let stderr = stderr.trim();
+    let detail = if stderr.is_empty() {
+        output.status.to_string()
+    } else {
+        format!("{}: {stderr}", output.status)
+    };
+    Err(WgError::Invalid(format!(
+        "`ip addr add {cidr} dev {interface}` failed: {detail}"
+    )))
 }
 
 async fn blocking<F, T, E>(work: F) -> std::result::Result<T, E>

@@ -156,6 +156,21 @@ pub trait WgBackend: Send + Sync + std::fmt::Debug {
 
     async fn remove_peer(&self, public_key: &[u8; 32]) -> Result<()>;
 
+    /// Add `addr/prefix` as a secondary IPv4 address on the WireGuard
+    /// interface. Used by the DNS forwarder to bind on a second IP without
+    /// stealing the gateway address. Kernel backend implements via `ip addr
+    /// add`; userspace backend returns Unsupported (set `[dns] primary_bind`
+    /// / `secondary_bind` explicitly when running userspace).
+    ///
+    /// Idempotent on the underlying `ip addr add` call: errors with EEXIST
+    /// (or equivalent) are mapped to Ok.
+    async fn add_secondary_address(&self, addr: Ipv4Addr, _prefix: u8) -> Result<()> {
+        Err(crate::error::WgError::Unsupported(format!(
+            "{} WireGuard backend cannot add secondary address {addr}",
+            self.kind().label()
+        )))
+    }
+
     /// Snapshot of every live peer's traffic counters. Backends
     /// return an empty list when no peer is installed.
     async fn list_peer_stats(&self) -> Result<Vec<BackendPeerStats>>;

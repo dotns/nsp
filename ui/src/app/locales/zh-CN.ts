@@ -42,6 +42,7 @@ export const zhCN: EnResources = {
       settings: '设置',
       services: '服务',
       iptables: '防火墙',
+      dns: 'DNS',
     },
     protocolStrip: {
       shadowsocks: 'Shadowsocks',
@@ -408,6 +409,50 @@ export const zhCN: EnResources = {
       users: '活跃用户',
       reloads: '重载次数',
       lastSwap: '最近重载',
+    },
+  },
+
+  dns: {
+    heading: 'DNS 转发器',
+    subtitle:
+      '为 WireGuard 子网提供递归 DNS 转发。保存时会热加载驱动:监听元组变化的端口会重新绑定;上游表会原子替换,已发起的查询不会被打断。',
+    enabled: '启用',
+    save: '保存并热加载',
+    savingProgress: '保存中…',
+    confirmAction: '保存并热加载',
+    runtime: {
+      title: '运行配置',
+      subtitle: '监听器与单次查询超时。关闭后将不绑定任何 DNS 套接字。',
+    },
+    port: '监听端口',
+    portHelp: '留空默认 53,主、次监听共用同一端口。',
+    queryTimeoutMs: '查询超时(毫秒)',
+    queryTimeoutMsHelp: '留空默认 2500 ms,按单次上游请求计算。',
+    primaryBind: '主监听地址',
+    secondaryBind: '次监听地址',
+    bindHelp: '留空时从 WireGuard 子网取(.1 / .2)。',
+    primaryUpstreams: '主上游',
+    primaryUpstreamsHelp:
+      '优先尝试。主上游全部失败或超时后自动回落到次上游组。',
+    secondaryUpstreams: '次上游',
+    secondaryUpstreamsHelp:
+      '主上游失败后使用。如果只需要一组上游,留空即可。',
+    upstreamsEmpty: '尚未配置上游。',
+    upstreamUrl: '上游 URL',
+    tlsInsecure: '跳过 TLS 校验',
+    tlsServerName: 'TLS 服务器名(SNI)',
+    tlsServerNameDisabled: '仅对 tls:// 上游生效',
+    addUpstream: '添加上游',
+    removeUpstream: '移除上游',
+    confirmTitle: '热加载 DNS 解析器?',
+    confirmBody:
+      '保存会原子替换上游表,并对监听元组变化的端口重新绑定。已发起的查询保留旧快照;之后的新查询使用新上游。',
+    errorEnabledNoUpstreams: '启用 DNS 时,主、次上游至少要配置一条。',
+    errorWildcardBind:
+      '禁止使用通配地址(0.0.0.0 / ::),请填具体内部 IP 或留空以从 WireGuard 子网推导。',
+    toasts: {
+      saved: 'DNS 配置已热加载',
+      saveFailed: '保存 DNS 配置失败',
     },
   },
 

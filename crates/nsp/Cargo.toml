@@ -20,6 +20,7 @@ nsp-netctl = { path = "../netctl" }
 nsp-proxy-driver = { path = "../proxy-driver" }
 nsp-ss-driver = { path = "../ss-driver" }
 nsp-wg-driver = { path = "../wg-driver" }
+dns-driver = { path = "../dns-driver" }
 
 anyhow = { workspace = true }
 async-trait = { workspace = true }

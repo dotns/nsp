@@ -10,6 +10,7 @@ use sqlx::{
 };
 use thiserror::Error;
 
+pub mod dns;
 pub mod iptables;
 pub mod repo;
 pub mod settings;

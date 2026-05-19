@@ -14,6 +14,7 @@ import { Route as AuthRouteImport } from './routes/_auth'
 import { Route as AuthIndexRouteImport } from './routes/_auth.index'
 import { Route as AuthSettingsRouteImport } from './routes/_auth.settings'
 import { Route as AuthIptablesRouteImport } from './routes/_auth.iptables'
+import { Route as AuthDnsRouteImport } from './routes/_auth.dns'
 import { Route as AuthAuditRouteImport } from './routes/_auth.audit'
 import { Route as AuthUsersIndexRouteImport } from './routes/_auth.users.index'
 import { Route as AuthServicesIndexRouteImport } from './routes/_auth.services.index'
@@ -42,6 +43,11 @@ const AuthSettingsRoute = AuthSettingsRouteImport.update({
 const AuthIptablesRoute = AuthIptablesRouteImport.update({
   id: '/iptables',
   path: '/iptables',
+  getParentRoute: () => AuthRoute,
+} as any)
+const AuthDnsRoute = AuthDnsRouteImport.update({
+  id: '/dns',
+  path: '/dns',
   getParentRoute: () => AuthRoute,
 } as any)
 const AuthAuditRoute = AuthAuditRouteImport.update({
@@ -74,6 +80,7 @@ export interface FileRoutesByFullPath {
   '/': typeof AuthIndexRoute
   '/login': typeof LoginRoute
   '/audit': typeof AuthAuditRoute
+  '/dns': typeof AuthDnsRoute
   '/iptables': typeof AuthIptablesRoute
   '/settings': typeof AuthSettingsRoute
   '/services/$id': typeof AuthServicesIdRoute
@@ -84,6 +91,7 @@ export interface FileRoutesByFullPath {
 export interface FileRoutesByTo {
   '/login': typeof LoginRoute
   '/audit': typeof AuthAuditRoute
+  '/dns': typeof AuthDnsRoute
   '/iptables': typeof AuthIptablesRoute
   '/settings': typeof AuthSettingsRoute
   '/': typeof AuthIndexRoute
@@ -97,6 +105,7 @@ export interface FileRoutesById {
   '/_auth': typeof AuthRouteWithChildren
   '/login': typeof LoginRoute
   '/_auth/audit': typeof AuthAuditRoute
+  '/_auth/dns': typeof AuthDnsRoute
   '/_auth/iptables': typeof AuthIptablesRoute
   '/_auth/settings': typeof AuthSettingsRoute
   '/_auth/': typeof AuthIndexRoute
@@ -111,6 +120,7 @@ export interface FileRouteTypes {
     | '/'
     | '/login'
     | '/audit'
+    | '/dns'
     | '/iptables'
     | '/settings'
     | '/services/$id'
@@ -121,6 +131,7 @@ export interface FileRouteTypes {
   to:
     | '/login'
     | '/audit'
+    | '/dns'
     | '/iptables'
     | '/settings'
     | '/'
@@ -133,6 +144,7 @@ export interface FileRouteTypes {
     | '/_auth'
     | '/login'
     | '/_auth/audit'
+    | '/_auth/dns'
     | '/_auth/iptables'
     | '/_auth/settings'
     | '/_auth/'
@@ -184,6 +196,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof AuthIptablesRouteImport
       parentRoute: typeof AuthRoute
     }
+    '/_auth/dns': {
+      id: '/_auth/dns'
+      path: '/dns'
+      fullPath: '/dns'
+      preLoaderRoute: typeof AuthDnsRouteImport
+      parentRoute: typeof AuthRoute
+    }
     '/_auth/audit': {
       id: '/_auth/audit'
       path: '/audit'
@@ -224,6 +243,7 @@ declare module '@tanstack/react-router' {
 
 interface AuthRouteChildren {
   AuthAuditRoute: typeof AuthAuditRoute
+  AuthDnsRoute: typeof AuthDnsRoute
   AuthIptablesRoute: typeof AuthIptablesRoute
   AuthSettingsRoute: typeof AuthSettingsRoute
   AuthIndexRoute: typeof AuthIndexRoute
@@ -235,6 +255,7 @@ interface AuthRouteChildren {
 
 const AuthRouteChildren: AuthRouteChildren = {
   AuthAuditRoute: AuthAuditRoute,
+  AuthDnsRoute: AuthDnsRoute,
   AuthIptablesRoute: AuthIptablesRoute,
   AuthSettingsRoute: AuthSettingsRoute,
   AuthIndexRoute: AuthIndexRoute,

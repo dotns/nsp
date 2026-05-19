@@ -1,0 +1,233 @@
+//! `dns_settings` singleton row: editable DNS forwarder runtime
+//! configuration decoupled from driver runtime state.
+//!
+//! Persistence shape mirrors [`crate::settings`] — a single row pinned
+//! to `id = 1` via a `CHECK` constraint, seeded by the migration.
+//! Scalar columns hold the simple knobs (enable flag / port / bind
+//! addresses / per-query timeout); the two upstream resolver arrays
+//! are stored as JSON-encoded `TEXT` columns so the resolver list can
+//! grow without a schema migration or a join.
+//!
+//! Invalid bind address strings degrade to `None` on load with a
+//! `tracing::warn!`. Real validation lands when the driver wires up
+//! in P6 — at that point a bad bind should surface as a config error
+//! rather than silently disable the listener.
+
+use std::net::IpAddr;
+
+use nsp_core::config::{DnsConfig, DnsUpstream};
+
+use crate::Pool;
+
+type DnsRowTuple = (
+    i64,            // enabled (0/1)
+    Option<i64>,    // port
+    Option<String>, // primary_bind
+    Option<String>, // secondary_bind
+    Option<i64>,    // query_timeout_ms
+    String,         // primary_upstreams JSON
+    String,         // secondary_upstreams JSON
+);
+
+/// Load the singleton DNS config row.
+///
+/// The migration seeds `id = 1`, so this normally finds a row. If the
+/// row is missing — indicating a broken install — we fall back to
+/// [`DnsConfig::default()`] with a warn rather than failing boot.
+pub async fn load_dns_settings(pool: &Pool) -> crate::Result<DnsConfig> {
+    let row: Option<DnsRowTuple> = sqlx::query_as(
+        "SELECT enabled, port, primary_bind, secondary_bind,
+                query_timeout_ms, primary_upstreams, secondary_upstreams
+           FROM dns_settings WHERE id = 1",
+    )
+    .fetch_optional(pool)
+    .await?;
+
+    let Some(row) = row else {
+        tracing::warn!("dns_settings row missing; returning default config");
+        return Ok(DnsConfig::default());
+    };
+
+    let primary_bind = parse_bind("primary_bind", row.2.as_deref());
+    let secondary_bind = parse_bind("secondary_bind", row.3.as_deref());
+
+    let primary_upstreams: Vec<DnsUpstream> = serde_json::from_str(&row.5)
+        .map_err(|e| crate::DbError::Invalid(format!("primary_upstreams JSON: {e}")))?;
+    let secondary_upstreams: Vec<DnsUpstream> = serde_json::from_str(&row.6)
+        .map_err(|e| crate::DbError::Invalid(format!("secondary_upstreams JSON: {e}")))?;
+
+    Ok(DnsConfig {
+        enabled: row.0 != 0,
+        port: row.1.and_then(|p| u16::try_from(p).ok()),
+        primary_bind,
+        secondary_bind,
+        query_timeout_ms: row.4.and_then(|t| u64::try_from(t).ok()),
+        primary_upstreams,
+        secondary_upstreams,
+    })
+}
+
+/// Persist `cfg` over the singleton DNS config row.
+pub async fn save_dns_settings(pool: &Pool, cfg: &DnsConfig) -> crate::Result<()> {
+    let primary = serde_json::to_string(&cfg.primary_upstreams)
+        .map_err(|e| crate::DbError::Invalid(format!("primary_upstreams JSON: {e}")))?;
+    let secondary = serde_json::to_string(&cfg.secondary_upstreams)
+        .map_err(|e| crate::DbError::Invalid(format!("secondary_upstreams JSON: {e}")))?;
+    let timeout: Option<i64> = cfg
+        .query_timeout_ms
+        .map(|t| i64::try_from(t).unwrap_or(i64::MAX));
+
+    let result = sqlx::query(
+        "UPDATE dns_settings
+            SET enabled = ?,
+                port = ?,
+                primary_bind = ?,
+                secondary_bind = ?,
+                query_timeout_ms = ?,
+                primary_upstreams = ?,
+                secondary_upstreams = ?,
+                updated_at = strftime('%s','now')
+          WHERE id = 1",
+    )
+    .bind(i64::from(cfg.enabled))
+    .bind(cfg.port.map(i64::from))
+    .bind(cfg.primary_bind.map(|ip| ip.to_string()))
+    .bind(cfg.secondary_bind.map(|ip| ip.to_string()))
+    .bind(timeout)
+    .bind(primary)
+    .bind(secondary)
+    .execute(pool)
+    .await?;
+
+    if result.rows_affected() != 1 {
+        return Err(crate::DbError::Invalid(format!(
+            "dns_settings update affected {} rows (expected 1)",
+            result.rows_affected()
+        )));
+    }
+    Ok(())
+}
+
+fn parse_bind(field: &str, raw: Option<&str>) -> Option<IpAddr> {
+    let raw = raw?;
+    match raw.parse::<IpAddr>() {
+        Ok(ip) => Some(ip),
+        Err(err) => {
+            tracing::warn!(
+                target: "nsp_db::dns",
+                field = field,
+                value = raw,
+                error = %err,
+                "invalid dns_settings bind address; falling back to None"
+            );
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::open;
+    use std::net::Ipv4Addr;
+
+    async fn test_pool() -> Pool {
+        let dir = std::env::temp_dir().join(format!(
+            "nsp-dns-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        open(&dir.join("t.db")).await.expect("open db")
+    }
+
+    fn assert_upstream_eq(a: &DnsUpstream, b: &DnsUpstream) {
+        assert_eq!(a.url, b.url);
+        assert_eq!(a.tls_insecure, b.tls_insecure);
+        assert_eq!(a.tls_server_name, b.tls_server_name);
+    }
+
+    fn assert_config_eq(a: &DnsConfig, b: &DnsConfig) {
+        assert_eq!(a.enabled, b.enabled);
+        assert_eq!(a.port, b.port);
+        assert_eq!(a.primary_bind, b.primary_bind);
+        assert_eq!(a.secondary_bind, b.secondary_bind);
+        assert_eq!(a.query_timeout_ms, b.query_timeout_ms);
+        assert_eq!(a.primary_upstreams.len(), b.primary_upstreams.len());
+        for (l, r) in a.primary_upstreams.iter().zip(b.primary_upstreams.iter()) {
+            assert_upstream_eq(l, r);
+        }
+        assert_eq!(a.secondary_upstreams.len(), b.secondary_upstreams.len());
+        for (l, r) in a
+            .secondary_upstreams
+            .iter()
+            .zip(b.secondary_upstreams.iter())
+        {
+            assert_upstream_eq(l, r);
+        }
+    }
+
+    #[tokio::test]
+    async fn round_trip_default() {
+        let pool = test_pool().await;
+        let cfg = load_dns_settings(&pool).await.expect("load");
+        assert_config_eq(&cfg, &DnsConfig::default());
+        assert!(!cfg.enabled);
+        assert!(cfg.port.is_none());
+        assert!(cfg.primary_bind.is_none());
+        assert!(cfg.secondary_bind.is_none());
+        assert!(cfg.query_timeout_ms.is_none());
+        assert!(cfg.primary_upstreams.is_empty());
+        assert!(cfg.secondary_upstreams.is_empty());
+    }
+
+    #[tokio::test]
+    async fn round_trip_save_then_load() {
+        let pool = test_pool().await;
+
+        let saved = DnsConfig {
+            enabled: true,
+            port: Some(5353),
+            primary_bind: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 53))),
+            secondary_bind: Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 54))),
+            query_timeout_ms: Some(1500),
+            primary_upstreams: vec![
+                DnsUpstream {
+                    url: "udp://1.1.1.1:53".into(),
+                    tls_insecure: false,
+                    tls_server_name: None,
+                },
+                DnsUpstream {
+                    url: "tls://1.0.0.1:853".into(),
+                    tls_insecure: true,
+                    tls_server_name: Some("one.one.one.one".into()),
+                },
+            ],
+            secondary_upstreams: vec![DnsUpstream {
+                url: "udp://8.8.8.8:53".into(),
+                tls_insecure: false,
+                tls_server_name: None,
+            }],
+        };
+
+        save_dns_settings(&pool, &saved).await.expect("save");
+        let loaded = load_dns_settings(&pool).await.expect("load");
+        assert_config_eq(&loaded, &saved);
+    }
+
+    #[tokio::test]
+    async fn invalid_bind_string_falls_back_to_none() {
+        let pool = test_pool().await;
+
+        sqlx::query("UPDATE dns_settings SET primary_bind = ?, secondary_bind = ? WHERE id = 1")
+            .bind("not-an-ip")
+            .bind("also-bad")
+            .execute(&pool)
+            .await
+            .expect("manual update");
+
+        let loaded = load_dns_settings(&pool).await.expect("load");
+        assert!(loaded.primary_bind.is_none());
+        assert!(loaded.secondary_bind.is_none());
+    }
+}
