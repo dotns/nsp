@@ -156,6 +156,13 @@ pub trait WgBackend: Send + Sync + std::fmt::Debug {
 
     async fn remove_peer(&self, public_key: &[u8; 32]) -> Result<()>;
 
+    /// Whether this backend can ever add a secondary IPv4 address on the
+    /// WireGuard interface. Used before deferring a stopped-driver DNS
+    /// secondary reservation for restoration on the next start.
+    fn supports_secondary_address(&self) -> bool {
+        false
+    }
+
     /// Add `addr/prefix` as a secondary IPv4 address on the WireGuard
     /// interface. Used by the DNS forwarder to bind on a second IP without
     /// stealing the gateway address. Kernel backend implements via `ip addr

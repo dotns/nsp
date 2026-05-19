@@ -155,18 +155,19 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     // borrowed for subnet-derived bind defaults and to reserve the
     // secondary bind in IPAM. Failures here are non-fatal — the rest
     // of the data plane keeps running.
-    let mut dns_cfg = nsp_db::dns::load_dns_settings(&pool)
+    let mut dns_settings = nsp_db::dns::load_dns_settings_with_state(&pool)
         .await
         .context("load dns_settings")?;
-    if should_seed_dns_settings_from_toml(&dns_cfg, &config.dns) {
-        nsp_db::dns::save_dns_settings(&pool, &config.dns)
+    if should_seed_dns_settings_from_toml(&dns_settings, &config.dns) {
+        nsp_db::dns::save_dns_settings_with_state(&pool, &config.dns, true)
             .await
             .context("seed dns_settings from nsp.toml")?;
-        dns_cfg = nsp_db::dns::load_dns_settings(&pool)
+        dns_settings = nsp_db::dns::load_dns_settings_with_state(&pool)
             .await
             .context("reload dns_settings after nsp.toml seed")?;
         tracing::info!("seeded dns_settings from nsp.toml [dns] block (first init)");
     }
+    let dns_cfg = dns_settings.config;
     // Always construct the driver — even when DNS is disabled at boot —
     // so PUT /api/dns can bring listeners up without a process restart.
     // `DnsDriver::spawn` with `enabled = false` returns an Arc with no
@@ -464,15 +465,10 @@ async fn probe_iptables(pool: &nsp_db::Pool) -> anyhow::Result<Arc<dyn IptablesM
     Ok(mgr)
 }
 
-fn should_seed_dns_settings_from_toml(stored: &DnsConfig, toml: &DnsConfig) -> bool {
-    is_dns_settings_at_defaults(stored) && !dns_configs_equal(toml, &DnsConfig::default())
-}
-
-fn is_dns_settings_at_defaults(row: &DnsConfig) -> bool {
-    // DnsConfig and DnsUpstream do not derive PartialEq yet, and core config
-    // types are outside the DNS-001 review-fix whitelist. Keep this comparison
-    // local to the one-time seed path and compare only persisted DNS fields.
-    dns_configs_equal(row, &DnsConfig::default())
+fn should_seed_dns_settings_from_toml(stored: &nsp_db::dns::DnsSettings, toml: &DnsConfig) -> bool {
+    !stored.initialized
+        && dns_configs_equal(&stored.config, &DnsConfig::default())
+        && !dns_configs_equal(toml, &DnsConfig::default())
 }
 
 fn dns_configs_equal(left: &DnsConfig, right: &DnsConfig) -> bool {
@@ -579,10 +575,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn should_seed_dns_settings_from_toml_only_for_default_row() {
+    fn should_seed_dns_settings_from_toml_only_when_uninitialized_and_toml_non_default() {
         let defaults = DnsConfig::default();
-        assert!(is_dns_settings_at_defaults(&defaults));
-        assert!(!should_seed_dns_settings_from_toml(&defaults, &defaults));
+        let uninitialized = nsp_db::dns::DnsSettings {
+            config: defaults.clone(),
+            initialized: false,
+        };
+        assert!(!should_seed_dns_settings_from_toml(
+            &uninitialized,
+            &defaults
+        ));
 
         let toml = DnsConfig {
             enabled: true,
@@ -594,13 +596,69 @@ mod tests {
             }],
             ..DnsConfig::default()
         };
-        assert!(should_seed_dns_settings_from_toml(&defaults, &toml));
+        assert!(should_seed_dns_settings_from_toml(&uninitialized, &toml));
 
-        let stored = DnsConfig {
+        let stored_non_default = nsp_db::dns::DnsSettings {
+            config: DnsConfig {
+                port: Some(53),
+                ..DnsConfig::default()
+            },
+            initialized: false,
+        };
+        assert!(!should_seed_dns_settings_from_toml(
+            &stored_non_default,
+            &toml
+        ));
+
+        let initialized = nsp_db::dns::DnsSettings {
+            config: DnsConfig {
+                port: Some(53),
+                ..DnsConfig::default()
+            },
+            initialized: true,
+        };
+        assert!(!should_seed_dns_settings_from_toml(&initialized, &toml));
+    }
+
+    #[test]
+    fn existing_non_default_dns_settings_block_toml_seed_after_upgrade() {
+        let stored = nsp_db::dns::DnsSettings {
+            config: DnsConfig {
+                enabled: true,
+                port: Some(5300),
+                primary_bind: Some("127.0.0.1".parse().unwrap()),
+                primary_upstreams: vec![DnsUpstream {
+                    url: "udp://9.9.9.9:53".into(),
+                    tls_insecure: false,
+                    tls_server_name: None,
+                }],
+                ..DnsConfig::default()
+            },
+            initialized: false,
+        };
+        let toml = DnsConfig {
+            enabled: true,
+            port: Some(5353),
+            primary_upstreams: vec![DnsUpstream {
+                url: "udp://1.1.1.1:53".into(),
+                tls_insecure: false,
+                tls_server_name: None,
+            }],
+            ..DnsConfig::default()
+        };
+
+        assert!(!should_seed_dns_settings_from_toml(&stored, &toml));
+    }
+
+    #[test]
+    fn dns_config_equality_covers_persisted_seed_fields() {
+        let defaults = DnsConfig::default();
+        assert!(dns_configs_equal(&defaults, &DnsConfig::default()));
+
+        let changed = DnsConfig {
             port: Some(53),
             ..DnsConfig::default()
         };
-        assert!(!is_dns_settings_at_defaults(&stored));
-        assert!(!should_seed_dns_settings_from_toml(&stored, &toml));
+        assert!(!dns_configs_equal(&changed, &defaults));
     }
 }

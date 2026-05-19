@@ -53,7 +53,7 @@ pub(crate) mod serde_base64_pubkey_opt {
 }
 
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -175,6 +175,11 @@ struct WgDriverInner {
     /// No path may acquire `ipam` and then wait on `peer_state`.
     peer_state: Arc<Mutex<()>>,
     ipam: Mutex<Option<Ipam>>,
+    /// DNS secondary address that should be restored on the next backend
+    /// start. It is set after a successful live backend add, or after a
+    /// stopped-driver reservation that intentionally defers the backend add.
+    /// Failed live backend adds do not update this marker.
+    restorable_dns_secondary: StdMutex<Option<Ipv4Addr>>,
     availability_cache: RwLock<Option<(Instant, Availability)>>,
     /// When set, baseline MASQUERADE / FORWARD rules are registered through
     /// the manager on `spawn_real` and removed on `stop`. `None` in tests or
@@ -276,6 +281,7 @@ impl WgDriver {
                 endpoint_host: RwLock::new(endpoint_host),
                 peer_state,
                 ipam: Mutex::new(None),
+                restorable_dns_secondary: StdMutex::new(None),
                 availability_cache: RwLock::new(None),
                 iptables: RwLock::new(None),
                 reconcile_notify: RwLock::new(None),
@@ -304,6 +310,24 @@ impl WgDriver {
             .and_then(Ipam::dns_secondary)
     }
 
+    fn restorable_dns_secondary(&self) -> Option<Ipv4Addr> {
+        let guard = self
+            .inner
+            .restorable_dns_secondary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard
+    }
+
+    fn set_restorable_dns_secondary(&self, addr: Option<Ipv4Addr>) {
+        let mut guard = self
+            .inner
+            .restorable_dns_secondary
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard = addr;
+    }
+
     /// Current public endpoint host used in client config exports.
     pub async fn endpoint_host(&self) -> Option<String> {
         self.inner.endpoint_host.read().await.clone()
@@ -323,19 +347,14 @@ impl WgDriver {
     /// applies the change unconditionally.
     pub async fn set_subnet(&self, subnet: Option<Ipv4Network>) -> Result<()> {
         let _guard = self.inner.peer_state.lock().await;
-        let prior_dns_secondary = self
-            .inner
-            .ipam
-            .lock()
-            .await
-            .as_ref()
-            .and_then(Ipam::dns_secondary);
+        let prior_dns_secondary = self.restorable_dns_secondary();
         *self.inner.subnet.write().await = subnet;
         // Rebuild IPAM from DB peers so pre-existing in-subnet leases
         // stay marked. Peers whose allowed_ip is outside the new range
         // (callers should have rejected this already) are dropped from
         // the allocator with a warning.
         self.seed_ipam().await?;
+        let mut retained_dns_secondary = None;
         if let Some(addr) = prior_dns_secondary {
             if let Some(new_subnet) = subnet {
                 if new_subnet.contains(addr) {
@@ -346,6 +365,7 @@ impl WgDriver {
                         )
                     })?;
                     ipam.reserve_dns_secondary(addr)?;
+                    retained_dns_secondary = Some(addr);
                 } else {
                     tracing::warn!(
                         target: "nsp::wg",
@@ -362,6 +382,7 @@ impl WgDriver {
                 );
             }
         }
+        self.set_restorable_dns_secondary(retained_dns_secondary);
         // Refresh baseline iptables so the MASQUERADE source network
         // matches the new subnet. Best-effort: failures are logged but
         // do not abort the reload.
@@ -435,18 +456,26 @@ impl WgDriver {
         }
     }
 
-    /// Reserve `addr` in IPAM and, when supported by the backend, add it as a
-    /// secondary address to the WireGuard interface. Idempotent for the same
-    /// address.
+    /// Reserve `addr` in IPAM and, when the data plane is running and
+    /// supported by the backend, add it as a secondary address to the
+    /// WireGuard interface. Idempotent for the same address.
     ///
     /// # Errors
     ///
     /// Returns an error when `addr` is outside the current subnet, is the
     /// server gateway, is currently leased to a peer, differs from a previously
     /// reserved DNS secondary, the backend does not support secondary
-    /// addresses, or the backend address-add operation fails.
+    /// addresses, or the backend address-add operation fails while the data
+    /// plane is running.
     pub async fn reserve_dns_secondary(&self, addr: Ipv4Addr) -> Result<()> {
         let _guard = self.inner.peer_state.lock().await;
+        let started = *self.inner.started.read().await;
+        if !started && !self.inner.backend.supports_secondary_address() {
+            return Err(WgError::Unsupported(format!(
+                "{} WireGuard backend cannot add secondary address {addr}",
+                self.backend_kind().label()
+            )));
+        }
         let prefix = {
             let mut ipam_guard = self.inner.ipam.lock().await;
             let ipam = ipam_guard.as_mut().ok_or_else(|| {
@@ -456,14 +485,23 @@ impl WgDriver {
             ipam.subnet().prefix()
         };
 
+        if !started {
+            self.set_restorable_dns_secondary(Some(addr));
+            return Ok(());
+        }
+
         // Do not roll back the IPAM reservation if the backend side effect
         // fails. Keeping the address excluded from peer allocation makes a
         // retry with the same address idempotent and prevents a peer from
-        // racing into the DNS bind address while operators retry.
+        // racing into the DNS bind address while operators retry. Lifecycle
+        // restore is driven by `restorable_dns_secondary`, which is updated
+        // only after the backend accepts a live add, or when the data plane is
+        // intentionally stopped and the backend add is deferred.
         self.inner
             .backend
             .add_secondary_address(addr, prefix)
             .await?;
+        self.set_restorable_dns_secondary(Some(addr));
         Ok(())
     }
 
@@ -475,12 +513,16 @@ impl WgDriver {
         if *self.inner.started.read().await {
             return Ok(());
         }
+        let prior_dns_secondary = self.restorable_dns_secondary();
 
         let (private_key_bytes, _public_key) = self.load_or_generate_server_keys().await?;
 
         // Initialise IPAM from persisted peers before touching the device:
         // if the device build fails we still have a consistent in-memory view.
         self.seed_ipam().await?;
+        let dns_secondary = self
+            .restore_dns_secondary_in_ipam(prior_dns_secondary)
+            .await?;
 
         // Lazy backends pull peers on demand; skip the up-front DB
         // scan + Vec build entirely so the driver doesn't churn 100k+
@@ -507,6 +549,21 @@ impl WgDriver {
             initial_peers,
         };
         self.inner.backend.up(bringup).await?;
+        if let Some((addr, prefix)) = dns_secondary {
+            if let Err(err) = self.inner.backend.add_secondary_address(addr, prefix).await {
+                if let Err(down_err) = self.inner.backend.down().await {
+                    tracing::warn!(
+                        target: "nsp::wg",
+                        %down_err,
+                        "failed to tear down WireGuard backend after DNS secondary restore failed"
+                    );
+                }
+                return Err(err);
+            }
+            self.set_restorable_dns_secondary(Some(addr));
+        } else {
+            self.set_restorable_dns_secondary(None);
+        }
 
         *self.inner.started.write().await = true;
 
@@ -1372,6 +1429,35 @@ impl WgDriver {
         Ok(())
     }
 
+    async fn restore_dns_secondary_in_ipam(
+        &self,
+        addr: Option<Ipv4Addr>,
+    ) -> Result<Option<(Ipv4Addr, u8)>> {
+        let Some(addr) = addr else {
+            return Ok(None);
+        };
+        let mut ipam_guard = self.inner.ipam.lock().await;
+        let Some(ipam) = ipam_guard.as_mut() else {
+            tracing::warn!(
+                target: "nsp::wg",
+                dns_secondary = %addr,
+                "dropping DNS secondary reservation because wg_subnet is unset"
+            );
+            return Ok(None);
+        };
+        if !ipam.subnet().contains(addr) {
+            tracing::warn!(
+                target: "nsp::wg",
+                dns_secondary = %addr,
+                subnet = %ipam.subnet(),
+                "dropping DNS secondary reservation outside current subnet"
+            );
+            return Ok(None);
+        }
+        ipam.reserve_dns_secondary(addr)?;
+        Ok(Some((addr, ipam.subnet().prefix())))
+    }
+
     async fn peer_stats_map(&self) -> std::collections::HashMap<[u8; 32], BackendPeerStats> {
         if !*self.inner.started.read().await {
             return Default::default();
@@ -1982,6 +2068,7 @@ mod tests {
             let ipam = ipam_guard.as_mut().expect("ipam seeded");
             ipam.reserve_dns_secondary(dns_secondary).unwrap();
         }
+        driver.set_restorable_dns_secondary(Some(dns_secondary));
         assert_eq!(driver.current_dns_secondary().await, Some(dns_secondary));
 
         let wider_subnet: Ipv4Network = "10.0.0.0/8".parse().unwrap();
@@ -2041,17 +2128,37 @@ mod tests {
     #[derive(Debug)]
     struct CannedBackend {
         stats: tokio::sync::RwLock<Vec<BackendPeerStats>>,
+        secondary_addresses: tokio::sync::Mutex<Vec<(Ipv4Addr, u8)>>,
+        fail_secondary_add: std::sync::atomic::AtomicBool,
+        supports_secondary_add: std::sync::atomic::AtomicBool,
     }
 
     impl CannedBackend {
         fn new() -> Self {
             Self {
                 stats: tokio::sync::RwLock::new(Vec::new()),
+                secondary_addresses: tokio::sync::Mutex::new(Vec::new()),
+                fail_secondary_add: std::sync::atomic::AtomicBool::new(false),
+                supports_secondary_add: std::sync::atomic::AtomicBool::new(true),
             }
         }
 
         async fn set_stats(&self, stats: Vec<BackendPeerStats>) {
             *self.stats.write().await = stats;
+        }
+
+        async fn secondary_addresses(&self) -> Vec<(Ipv4Addr, u8)> {
+            self.secondary_addresses.lock().await.clone()
+        }
+
+        fn set_fail_secondary_add(&self, fail: bool) {
+            self.fail_secondary_add
+                .store(fail, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        fn set_supports_secondary_add(&self, supports: bool) {
+            self.supports_secondary_add
+                .store(supports, std::sync::atomic::Ordering::SeqCst);
         }
     }
 
@@ -2075,12 +2182,181 @@ mod tests {
         async fn remove_peer(&self, _public_key: &[u8; 32]) -> Result<()> {
             Ok(())
         }
+        fn supports_secondary_address(&self) -> bool {
+            self.supports_secondary_add
+                .load(std::sync::atomic::Ordering::SeqCst)
+        }
+        async fn add_secondary_address(&self, addr: Ipv4Addr, prefix: u8) -> Result<()> {
+            if self
+                .fail_secondary_add
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(WgError::Invalid("secondary address add failed".into()));
+            }
+            self.secondary_addresses.lock().await.push((addr, prefix));
+            Ok(())
+        }
         async fn list_peer_stats(&self) -> Result<Vec<BackendPeerStats>> {
             Ok(self.stats.read().await.clone())
         }
         fn availability(&self) -> backend::BackendAvailability {
             backend::BackendAvailability::ok()
         }
+    }
+
+    #[tokio::test]
+    async fn spawn_real_restores_reserved_dns_secondary_after_stop() {
+        let pool = pool().await;
+        let mk = master_key();
+        let backend = Arc::new(CannedBackend::new());
+        let resolved = ResolvedBackend {
+            requested: BackendKind::Userspace,
+            effective: BackendKind::Userspace,
+        };
+        let driver = WgDriver::with_backend(
+            cfg(),
+            pool,
+            mk,
+            backend.clone() as Arc<dyn WgBackend>,
+            resolved,
+        );
+        driver.spawn_real().await.expect("initial spawn");
+
+        let dns_secondary: Ipv4Addr = "10.66.66.2".parse().unwrap();
+        driver
+            .reserve_dns_secondary(dns_secondary)
+            .await
+            .expect("reserve dns secondary");
+        assert_eq!(
+            backend.secondary_addresses().await,
+            vec![(dns_secondary, 24)]
+        );
+
+        driver.stop().await.expect("stop");
+        driver.spawn_real().await.expect("restart");
+
+        assert_eq!(driver.current_dns_secondary().await, Some(dns_secondary));
+        assert_eq!(
+            backend.secondary_addresses().await,
+            vec![(dns_secondary, 24), (dns_secondary, 24)]
+        );
+
+        let (peer, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
+        assert_ne!(peer.allowed_ip, dns_secondary);
+    }
+
+    #[tokio::test]
+    async fn stopped_dns_secondary_reservation_is_restored_on_spawn() {
+        let pool = pool().await;
+        let mk = master_key();
+        let backend = Arc::new(CannedBackend::new());
+        let resolved = ResolvedBackend {
+            requested: BackendKind::Userspace,
+            effective: BackendKind::Userspace,
+        };
+        let driver = WgDriver::with_backend(
+            cfg(),
+            pool,
+            mk,
+            backend.clone() as Arc<dyn WgBackend>,
+            resolved,
+        );
+        driver.spawn_real().await.expect("initial spawn");
+        driver.stop().await.expect("stop");
+
+        let dns_secondary: Ipv4Addr = "10.66.66.2".parse().unwrap();
+        backend.set_fail_secondary_add(true);
+        driver
+            .reserve_dns_secondary(dns_secondary)
+            .await
+            .expect("stopped reserve must defer backend add");
+        assert_eq!(driver.current_dns_secondary().await, Some(dns_secondary));
+        assert!(backend.secondary_addresses().await.is_empty());
+
+        backend.set_fail_secondary_add(false);
+        driver.spawn_real().await.expect("restart");
+
+        assert_eq!(driver.current_dns_secondary().await, Some(dns_secondary));
+        assert_eq!(
+            backend.secondary_addresses().await,
+            vec![(dns_secondary, 24)]
+        );
+    }
+
+    #[tokio::test]
+    async fn stopped_unsupported_dns_secondary_reservation_is_rejected_without_ipam_poison() {
+        let pool = pool().await;
+        let mk = master_key();
+        let backend = Arc::new(CannedBackend::new());
+        backend.set_supports_secondary_add(false);
+        let resolved = ResolvedBackend {
+            requested: BackendKind::Userspace,
+            effective: BackendKind::Userspace,
+        };
+        let driver = WgDriver::with_backend(
+            cfg(),
+            pool,
+            mk,
+            backend.clone() as Arc<dyn WgBackend>,
+            resolved,
+        );
+        driver.prepare().await.expect("prepare");
+
+        let dns_secondary: Ipv4Addr = "10.66.66.2".parse().unwrap();
+        let err = driver
+            .reserve_dns_secondary(dns_secondary)
+            .await
+            .expect_err("unsupported stopped reserve must fail");
+        assert!(matches!(err, WgError::Unsupported(_)));
+        assert_eq!(driver.current_dns_secondary().await, None);
+
+        driver
+            .spawn_real()
+            .await
+            .expect("start must not replay rejected secondary");
+        assert!(backend.secondary_addresses().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn failed_dns_secondary_add_is_not_restored_after_restart() {
+        let pool = pool().await;
+        let mk = master_key();
+        let backend = Arc::new(CannedBackend::new());
+        let resolved = ResolvedBackend {
+            requested: BackendKind::Userspace,
+            effective: BackendKind::Userspace,
+        };
+        let driver = WgDriver::with_backend(
+            cfg(),
+            pool,
+            mk,
+            backend.clone() as Arc<dyn WgBackend>,
+            resolved,
+        );
+        driver.spawn_real().await.expect("initial spawn");
+
+        let dns_secondary: Ipv4Addr = "10.66.66.2".parse().unwrap();
+        backend.set_fail_secondary_add(true);
+        let err = driver
+            .reserve_dns_secondary(dns_secondary)
+            .await
+            .expect_err("backend add failure must reject reservation");
+        assert!(matches!(err, WgError::Invalid(_)));
+        assert_eq!(
+            driver.current_dns_secondary().await,
+            Some(dns_secondary),
+            "failed reservation remains excluded from peer allocation until IPAM reseed"
+        );
+        assert!(backend.secondary_addresses().await.is_empty());
+
+        driver.stop().await.expect("stop");
+        driver
+            .spawn_real()
+            .await
+            .expect("restart must not replay failed DNS secondary");
+
+        assert_eq!(driver.current_dns_secondary().await, None);
+        assert!(backend.secondary_addresses().await.is_empty());
     }
 
     #[tokio::test]

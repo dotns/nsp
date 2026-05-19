@@ -458,6 +458,12 @@ export const en = {
       'Enable requires at least one upstream in either the primary or the secondary group.',
     errorWildcardBind:
       'Wildcard binds (0.0.0.0 / ::) are not allowed. Use an explicit internal IP or leave blank to derive from the WireGuard subnet.',
+    loadingTitle: 'Loading DNS configuration…',
+    errorTitle: 'DNS configuration unavailable',
+    errorBody:
+      'Could not load DNS settings from the server: {{message}}. Retry once the API is reachable.',
+    staleWarning:
+      'Could not refresh DNS settings: {{message}}. Edits below still reflect the last saved snapshot.',
     toasts: {
       saved: 'DNS configuration hot-reloaded',
       saveFailed: 'Save DNS failed',

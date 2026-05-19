@@ -1086,9 +1086,11 @@ name = "dns-driver"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
+ "async-trait",
  "hickory-proto",
  "ipnetwork",
  "nsp-core",
+ "nsp-db",
  "nsp-wg-driver",
  "rcgen",
  "rustls",

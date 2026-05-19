@@ -450,6 +450,10 @@ export const zhCN: EnResources = {
     errorEnabledNoUpstreams: '启用 DNS 时,主、次上游至少要配置一条。',
     errorWildcardBind:
       '禁止使用通配地址(0.0.0.0 / ::),请填具体内部 IP 或留空以从 WireGuard 子网推导。',
+    loadingTitle: '正在加载 DNS 配置…',
+    errorTitle: 'DNS 配置不可用',
+    errorBody: '无法从服务器加载 DNS 配置:{{message}}。请在 API 可达后重试。',
+    staleWarning: '刷新 DNS 配置失败:{{message}}。下方表单仍显示上次成功保存的快照。',
     toasts: {
       saved: 'DNS 配置已热加载',
       saveFailed: '保存 DNS 配置失败',

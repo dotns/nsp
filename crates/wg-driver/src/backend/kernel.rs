@@ -167,6 +167,10 @@ impl WgBackend for KernelBackend {
         .map_err(|e| WgError::Invalid(format!("remove peer: {e}")))
     }
 
+    fn supports_secondary_address(&self) -> bool {
+        true
+    }
+
     async fn add_secondary_address(&self, addr: Ipv4Addr, prefix: u8) -> Result<()> {
         let interface = {
             let guard = self.state.lock().await;

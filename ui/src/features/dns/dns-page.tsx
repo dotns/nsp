@@ -7,10 +7,11 @@
 
 import type { ApiError } from '@/shared/lib/http';
 import type { DnsConfig, DnsUpstream } from '@/shared/types';
-import { AlertTriangle, Globe2, Plus, Save, Trash2 } from 'lucide-react';
+import { AlertTriangle, Globe2, Loader2, Plus, RefreshCw, Save, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useDnsQuery, useUpdateDnsMutation } from '@/features/dns/api';
+import { EmptyState } from '@/shared/components/empty-state';
 import { Button } from '@/shared/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/shared/components/ui/card';
 import {
@@ -142,10 +143,22 @@ export function DnsPage() {
   const enabledWithoutUpstreams
     = form.enabled && filledPrimary.length === 0 && filledSecondary.length === 0;
 
+  // Wildcard checks only matter when the listener will actually bind:
+  // DNS must be enabled, and the matching upstream group must have at
+  // least one filled URL. A wildcard leftover in a disabled or inactive
+  // group is harmless — the server skips bind validation in those cases
+  // and the local check must agree, otherwise a server-valid config
+  // becomes unsaveable.
   const primaryBindWildcard
-    = form.primaryBind.trim() !== '' && isWildcardBind(form.primaryBind);
+    = form.enabled
+      && form.primaryBind.trim() !== ''
+      && isWildcardBind(form.primaryBind)
+      && filledPrimary.length > 0;
   const secondaryBindWildcard
-    = form.secondaryBind.trim() !== '' && isWildcardBind(form.secondaryBind);
+    = form.enabled
+      && form.secondaryBind.trim() !== ''
+      && isWildcardBind(form.secondaryBind)
+      && filledSecondary.length > 0;
 
   const dirty = useMemo(() => {
     if (!lastServerCfgRef.current)
@@ -206,14 +219,83 @@ export function DnsPage() {
     });
   };
 
+  const heading = (
+    <div className="flex items-start justify-between gap-4">
+      <div>
+        <h1 className="text-xl font-semibold tracking-tight">{t('dns.heading')}</h1>
+        <p className="text-sm text-muted-foreground">{t('dns.subtitle')}</p>
+      </div>
+    </div>
+  );
+
+  // Initial loading and error states: no server snapshot is available
+  // yet, so the editable form is suppressed. Once a snapshot lands a
+  // later refetch failure keeps the form mounted and downgrades to the
+  // inline stale-data warning below.
+  if (!dns.data) {
+    if (dns.error) {
+      return (
+        <div className="grid gap-4">
+          {heading}
+          <Card>
+            <CardHeader>
+              <CardTitle className="flex items-center gap-2 text-base">
+                <AlertTriangle className="h-4 w-4 text-destructive" />
+                {t('dns.errorTitle')}
+              </CardTitle>
+              <CardDescription>
+                {t('dns.errorBody', { message: dns.error.message })}
+              </CardDescription>
+            </CardHeader>
+            <CardContent>
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() => dns.refetch()}
+                disabled={dns.isFetching}
+              >
+                <RefreshCw
+                  className={`mr-2 h-4 w-4 ${dns.isFetching ? 'animate-spin' : ''}`}
+                />
+                {t('common.retry')}
+              </Button>
+            </CardContent>
+          </Card>
+        </div>
+      );
+    }
+    return (
+      <div className="grid gap-4">
+        {heading}
+        <Card>
+          <CardContent className="p-0">
+            <EmptyState
+              icon={<Loader2 className="h-8 w-8 animate-spin" />}
+              title={t('dns.loadingTitle')}
+            />
+          </CardContent>
+        </Card>
+      </div>
+    );
+  }
+
+  const staleRefreshError = dns.error;
+
   return (
     <div className="grid gap-4">
-      <div className="flex items-start justify-between gap-4">
-        <div>
-          <h1 className="text-xl font-semibold tracking-tight">{t('dns.heading')}</h1>
-          <p className="text-sm text-muted-foreground">{t('dns.subtitle')}</p>
-        </div>
-      </div>
+      {heading}
+
+      {staleRefreshError
+        ? (
+            <div
+              role="status"
+              className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200"
+            >
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <span>{t('dns.staleWarning', { message: staleRefreshError.message })}</span>
+            </div>
+          )
+        : null}
 
       {enabledWithoutUpstreams
         ? (

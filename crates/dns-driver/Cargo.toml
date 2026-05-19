@@ -27,4 +27,6 @@ tracing = { workspace = true }
 webpki-roots = { workspace = true }
 
 [dev-dependencies]
+async-trait = { workspace = true }
+nsp-db = { path = "../db" }
 rcgen = { workspace = true }

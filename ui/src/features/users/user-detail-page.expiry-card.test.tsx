@@ -50,7 +50,7 @@ function renderCard(expiresAt: number | null) {
   );
 }
 
-describe('ExpiryCard', () => {
+describe('expiryCard', () => {
   it('renders "no expiry" only when the deadline is null', () => {
     renderCard(null);
     expect(screen.getByText(en.userDetail.expiry.none)).toBeInTheDocument();

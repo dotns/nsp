@@ -5,10 +5,10 @@
 
 import type { DnsConfig } from '@/shared/types';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import i18next from 'i18next';
 import { I18nextProvider, initReactI18next } from 'react-i18next';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { en } from '@/app/locales/en';
 import { zhCN } from '@/app/locales/zh-CN';
 import { DnsPage } from '@/features/dns/dns-page';
@@ -34,11 +34,7 @@ beforeAll(async () => {
   }
 });
 
-function renderPage(seed: DnsConfig) {
-  const queryClient = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  });
-  queryClient.setQueryData(queryKeys.dns, seed);
+function renderWithClient(queryClient: QueryClient) {
   return render(
     <I18nextProvider i18n={i18next}>
       <QueryClientProvider client={queryClient}>
@@ -51,6 +47,26 @@ function renderPage(seed: DnsConfig) {
     </I18nextProvider>,
   );
 }
+
+function renderPage(seed: DnsConfig) {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  queryClient.setQueryData(queryKeys.dns, seed);
+  return renderWithClient(queryClient);
+}
+
+function renderWithoutSeed() {
+  const queryClient = new QueryClient({
+    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+  });
+  return { queryClient, view: renderWithClient(queryClient) };
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 function findSaveButton(): HTMLButtonElement {
   // There are two buttons that share the "Save & hot-reload" label —
@@ -111,5 +127,155 @@ describe('dnsPage gating', () => {
     const url = screen.getByLabelText(en.dns.upstreamUrl) as HTMLInputElement;
     fireEvent.change(url, { target: { value: 'udp://1.1.1.1:53' } });
     expect(findSaveButton().disabled).toBe(false);
+  });
+
+  it('does not block a wildcard primary bind when the primary group is empty (secondary-only config)', () => {
+    renderPage({
+      enabled: true,
+      port: null,
+      primary_bind: null,
+      secondary_bind: null,
+      query_timeout_ms: null,
+      primary_upstreams: [],
+      secondary_upstreams: [{ url: 'udp://1.1.1.1:53', tls_insecure: false, tls_server_name: null }],
+    });
+    const bind = screen.getByLabelText(en.dns.primaryBind) as HTMLInputElement;
+    fireEvent.change(bind, { target: { value: '0.0.0.0' } });
+    // Server accepts a wildcard bind on the inactive primary group, so
+    // the UI must not surface the wildcard error or block Save.
+    expect(screen.queryByText(en.dns.errorWildcardBind)).toBeNull();
+    expect(findSaveButton().disabled).toBe(false);
+  });
+
+  it('does not block a wildcard secondary bind when the secondary group is empty (primary-only config)', () => {
+    renderPage({
+      enabled: true,
+      port: null,
+      primary_bind: null,
+      secondary_bind: null,
+      query_timeout_ms: null,
+      primary_upstreams: [{ url: 'udp://1.1.1.1:53', tls_insecure: false, tls_server_name: null }],
+      secondary_upstreams: [],
+    });
+    const bind = screen.getByLabelText(en.dns.secondaryBind) as HTMLInputElement;
+    fireEvent.change(bind, { target: { value: '::' } });
+    expect(screen.queryByText(en.dns.errorWildcardBind)).toBeNull();
+    expect(findSaveButton().disabled).toBe(false);
+  });
+
+  it('blocks a wildcard secondary bind once the secondary group becomes active', () => {
+    renderPage({
+      enabled: true,
+      port: null,
+      primary_bind: null,
+      secondary_bind: null,
+      query_timeout_ms: null,
+      primary_upstreams: [{ url: 'udp://1.1.1.1:53', tls_insecure: false, tls_server_name: null }],
+      secondary_upstreams: [{ url: 'udp://8.8.8.8:53', tls_insecure: false, tls_server_name: null }],
+    });
+    const bind = screen.getByLabelText(en.dns.secondaryBind) as HTMLInputElement;
+    fireEvent.change(bind, { target: { value: '0.0.0.0' } });
+    expect(screen.getByText(en.dns.errorWildcardBind)).toBeInTheDocument();
+    expect(findSaveButton().disabled).toBe(true);
+  });
+
+  it('does not block a wildcard primary bind when DNS is disabled, even with filled primary upstreams', () => {
+    renderPage({
+      enabled: false,
+      port: null,
+      primary_bind: null,
+      secondary_bind: null,
+      query_timeout_ms: null,
+      primary_upstreams: [{ url: 'udp://1.1.1.1:53', tls_insecure: false, tls_server_name: null }],
+      secondary_upstreams: [],
+    });
+    const bind = screen.getByLabelText(en.dns.primaryBind) as HTMLInputElement;
+    fireEvent.change(bind, { target: { value: '0.0.0.0' } });
+    // Server skips bind validation when cfg.enabled is false, so the
+    // UI must not surface the wildcard error or block Save.
+    expect(screen.queryByText(en.dns.errorWildcardBind)).toBeNull();
+    expect(findSaveButton().disabled).toBe(false);
+  });
+
+  it('does not block a wildcard secondary bind when DNS is disabled, even with filled secondary upstreams', () => {
+    renderPage({
+      enabled: false,
+      port: null,
+      primary_bind: null,
+      secondary_bind: null,
+      query_timeout_ms: null,
+      primary_upstreams: [],
+      secondary_upstreams: [{ url: 'udp://1.1.1.1:53', tls_insecure: false, tls_server_name: null }],
+    });
+    const bind = screen.getByLabelText(en.dns.secondaryBind) as HTMLInputElement;
+    fireEvent.change(bind, { target: { value: '::' } });
+    expect(screen.queryByText(en.dns.errorWildcardBind)).toBeNull();
+    expect(findSaveButton().disabled).toBe(false);
+  });
+});
+
+describe('dnsPage initial loading and error states', () => {
+  it('shows a loading state and hides editable controls while the initial query is pending', () => {
+    // A fetch that never resolves keeps isPending=true and dns.data=undefined
+    // so the page must render its loading surface and suppress the form.
+    vi.stubGlobal('fetch', vi.fn(() => new Promise<Response>(() => {})));
+    renderWithoutSeed();
+
+    expect(screen.getByText(en.dns.loadingTitle)).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: en.dns.save })).toBeNull();
+    expect(screen.queryByRole('button', { name: en.dns.addUpstream })).toBeNull();
+  });
+
+  it('shows an error alert with a retry action when the initial query fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(JSON.stringify({ error: 'driver-unavailable' }), {
+          status: 503,
+          headers: { 'Content-Type': 'application/json' },
+        })),
+    );
+    renderWithoutSeed();
+
+    await waitFor(() =>
+      expect(screen.getByText(en.dns.errorTitle)).toBeInTheDocument());
+    // Body includes the ApiError.message which is shaped as `HTTP <status>: <code>`.
+    expect(screen.getByText(/driver-unavailable/)).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: en.common.retry })).toBeInTheDocument();
+    // Editable controls must stay out of the DOM until a server snapshot lands.
+    expect(screen.queryByRole('button', { name: en.dns.save })).toBeNull();
+    expect(screen.queryByRole('button', { name: en.dns.addUpstream })).toBeNull();
+  });
+
+  it('renders the form once data lands after retrying from the error state', async () => {
+    const fetchMock = vi.fn(async () =>
+      new Response(JSON.stringify({ error: 'driver-unavailable' }), {
+        status: 503,
+        headers: { 'Content-Type': 'application/json' },
+      }));
+    vi.stubGlobal('fetch', fetchMock);
+    renderWithoutSeed();
+
+    const retry = await screen.findByRole('button', { name: en.common.retry });
+
+    const success: DnsConfig = {
+      enabled: false,
+      port: null,
+      primary_bind: null,
+      secondary_bind: null,
+      query_timeout_ms: null,
+      primary_upstreams: [],
+      secondary_upstreams: [],
+    };
+    fetchMock.mockImplementationOnce(async () =>
+      new Response(JSON.stringify(success), {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }));
+
+    fireEvent.click(retry);
+    await waitFor(() =>
+      expect(screen.queryByText(en.dns.errorTitle)).toBeNull());
+    expect(screen.getByRole('button', { name: en.dns.save })).toBeDisabled();
   });
 });

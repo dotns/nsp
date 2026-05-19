@@ -8,7 +8,9 @@ pub mod server;
 pub mod upstream;
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -40,6 +42,22 @@ impl Listener {
     }
 }
 
+type ListenerSpawnFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(JoinHandle<()>, JoinHandle<()>), DnsError>> + Send + 'a>>;
+
+trait ListenerSpawner: Send + Sync + std::fmt::Debug {
+    fn spawn<'a>(&'a self, listener: ServerListener) -> ListenerSpawnFuture<'a>;
+}
+
+#[derive(Debug)]
+struct RealListenerSpawner;
+
+impl ListenerSpawner for RealListenerSpawner {
+    fn spawn<'a>(&'a self, listener: ServerListener) -> ListenerSpawnFuture<'a> {
+        Box::pin(listener.spawn())
+    }
+}
+
 /// Snapshot of the driver's live state. Held behind a single
 /// [`tokio::sync::Mutex`] so [`DnsDriver::apply`] is a serialised
 /// writer (per-query paths never take this lock).
@@ -60,6 +78,7 @@ struct Inner {
 pub struct DnsDriver {
     inner: Mutex<Inner>,
     wg: Option<WgDriver>,
+    listener_spawner: Arc<dyn ListenerSpawner>,
 }
 
 impl std::fmt::Debug for DnsDriver {
@@ -85,8 +104,8 @@ impl std::fmt::Debug for DnsDriver {
 /// # Errors
 ///
 /// - [`DnsError::InvalidUrl`] when `enabled = true` but both upstream
-///   groups are empty, or any explicit bind is a wildcard address
-///   (`0.0.0.0` / `::`), or any upstream URL fails to parse.
+///   groups are empty, or any explicit bind for a spawned listener is a
+///   wildcard address (`0.0.0.0` / `::`), or any upstream URL fails to parse.
 /// - [`DnsError::UnsupportedScheme`] when an upstream URL uses a scheme
 ///   the driver does not support (e.g. `doh://`).
 pub fn validate(cfg: &DnsConfig) -> Result<(), DnsError> {
@@ -101,11 +120,15 @@ pub fn validate(cfg: &DnsConfig) -> Result<(), DnsError> {
             "dns enabled but no upstreams configured".into(),
         ));
     }
-    if let Some(ip) = cfg.primary_bind {
-        reject_wildcard("primary_bind", ip)?;
+    if !cfg.primary_upstreams.is_empty() {
+        if let Some(ip) = cfg.primary_bind {
+            reject_wildcard("primary_bind", ip)?;
+        }
     }
-    if let Some(ip) = cfg.secondary_bind {
-        reject_wildcard("secondary_bind", ip)?;
+    if !cfg.secondary_upstreams.is_empty() {
+        if let Some(ip) = cfg.secondary_bind {
+            reject_wildcard("secondary_bind", ip)?;
+        }
     }
     // Parse every upstream URL up-front so the API can reject configs
     // the driver would refuse at apply time. `from_upstream` is pure —
@@ -153,12 +176,21 @@ impl DnsDriver {
     ///   operator's workaround is to pick explicit `primary_bind` /
     ///   `secondary_bind` addresses outside the WG subnet.
     pub async fn spawn(config: &DnsConfig, wg: Option<&WgDriver>) -> Result<Arc<Self>, DnsError> {
+        Self::spawn_with_spawner(config, wg, Arc::new(RealListenerSpawner)).await
+    }
+
+    async fn spawn_with_spawner(
+        config: &DnsConfig,
+        wg: Option<&WgDriver>,
+        listener_spawner: Arc<dyn ListenerSpawner>,
+    ) -> Result<Arc<Self>, DnsError> {
         let driver = Arc::new(Self {
             inner: Mutex::new(Inner {
                 config: DnsConfig::default(),
                 listeners: Vec::new(),
             }),
             wg: wg.cloned(),
+            listener_spawner,
         });
         driver.apply(config).await?;
         Ok(driver)
@@ -179,6 +211,7 @@ impl DnsDriver {
                 listeners: Vec::new(),
             }),
             wg: wg.cloned(),
+            listener_spawner: Arc::new(RealListenerSpawner),
         })
     }
 
@@ -232,9 +265,41 @@ impl DnsDriver {
         // into each kept listener's slot during phase 2. `fresh` holds
         // newly-bound listeners (UDP+TCP sockets already up) that will
         // be appended to `guard.listeners` in phase 2.
+        //
+        // WG-owned secondary binds are reserved immediately before staging
+        // that listener: kernel WG cannot bind the derived secondary address
+        // until it exists on the interface. If that add succeeds but a later
+        // DNS bind still fails, there is no release path yet; the runtime
+        // reservation/address is intentionally retained so retrying the same
+        // DNS config is idempotent and peer allocation cannot race into it.
         let mut new_upstreams_for_kept: HashMap<SocketAddr, UpstreamSet> = HashMap::new();
         let mut fresh: Vec<Listener> = Vec::with_capacity(desired.len());
+        let mut wg_secondary_reserved = false;
         for spec in desired {
+            if !wg_secondary_reserved
+                && matches!(
+                    (wg_secondary_reserve, spec.bind.ip()),
+                    (Some(v4), IpAddr::V4(bind)) if bind == v4
+                )
+            {
+                if let (Some(v4), Some(wg)) = (wg_secondary_reserve, self.wg.as_ref()) {
+                    if let Err(e) = wg.reserve_dns_secondary(v4).await {
+                        tracing::error!(
+                            target: "dns_driver",
+                            addr = %v4,
+                            error = %e,
+                            "wg reserve_dns_secondary failed; aborting fresh listeners",
+                        );
+                        for l in fresh {
+                            l.abort();
+                        }
+                        return Err(DnsError::InvalidUrl(format!(
+                            "reserve dns secondary {v4}: {e}"
+                        )));
+                    }
+                    wg_secondary_reserved = true;
+                }
+            }
             if existing_binds.contains(&spec.bind) {
                 new_upstreams_for_kept.insert(spec.bind, spec.upstreams);
             } else {
@@ -243,7 +308,7 @@ impl DnsDriver {
                     bind: spec.bind,
                     group: slot.clone(),
                 };
-                match listener.spawn().await {
+                match self.listener_spawner.spawn(listener).await {
                     Ok((udp_handle, tcp_handle)) => {
                         tracing::info!(
                             target: "dns_driver",
@@ -272,44 +337,6 @@ impl DnsDriver {
                         // with their pre-apply upstream sets.
                         return Err(e);
                     }
-                }
-            }
-        }
-
-        // P1.9: WG IPAM reservation is the LAST fallible step in phase 1,
-        // run only after every bind has succeeded. Doing it earlier (as the
-        // pre-P1.9 implementation did, inside `desired_listeners`) meant a
-        // later bind failure could leave an orphan reservation on the WG
-        // side because there was no rollback path back through netlink.
-        // We also skip the call when the resolved secondary IP is already
-        // what we previously had — the reservation is idempotent on the
-        // WG side, but skipping avoids an unnecessary netlink RPC on a
-        // no-op apply.
-        //
-        // NOTE: this is single-shot. If the operator later re-targets
-        // `secondary_bind` away from its current address, the prior
-        // reservation stays on the WG interface. PLAN-008 follow-up:
-        // add `WgDriver::release_dns_secondary` so apply() can un-reserve
-        // a stale address and re-target without restart.
-        if let (Some(v4), Some(wg)) = (wg_secondary_reserve, self.wg.as_ref()) {
-            let unchanged = matches!(
-                guard.config.secondary_bind,
-                Some(IpAddr::V4(prev)) if prev == v4
-            );
-            if !unchanged {
-                if let Err(e) = wg.reserve_dns_secondary(v4).await {
-                    tracing::error!(
-                        target: "dns_driver",
-                        addr = %v4,
-                        error = %e,
-                        "wg reserve_dns_secondary failed; aborting fresh listeners",
-                    );
-                    for l in fresh {
-                        l.abort();
-                    }
-                    return Err(DnsError::InvalidUrl(format!(
-                        "reserve dns secondary {v4}: {e}"
-                    )));
                 }
             }
         }
@@ -404,46 +431,51 @@ async fn desired_listeners(
         None => None,
     };
 
-    let primary_bind = resolve_bind("primary", cfg.primary_bind, wg_subnet, BindKind::Primary)?;
-    let secondary_bind = resolve_bind(
-        "secondary",
-        cfg.secondary_bind,
-        wg_subnet,
-        BindKind::Secondary,
-    )?;
-
-    reject_wildcard("primary_bind", primary_bind)?;
-    reject_wildcard("secondary_bind", secondary_bind)?;
-
-    // Identify (but do NOT perform) the WG IPAM reservation candidate.
-    // `DnsDriver::apply` runs the reservation as the last fallible step
-    // of phase 1, AFTER every socket bind has succeeded, so a partial
-    // failure cannot leave an orphan reservation on the WG side.
-    let wg_secondary_reserve = match (wg, wg_subnet, secondary_bind) {
-        (Some(_), Some(subnet), IpAddr::V4(v4)) if subnet.contains(v4) => Some(v4),
-        _ => None,
-    };
-
     let timeout = Duration::from_millis(cfg.query_timeout_ms.unwrap_or(2500));
     let primary_set = build_set(&cfg.primary_upstreams, timeout)?;
     let secondary_set = build_set(&cfg.secondary_upstreams, timeout)?;
 
+    let mut wg_secondary_reserve = None;
     let mut specs = Vec::with_capacity(2);
-    for (label, bind, set) in [
-        ("primary", primary_bind, primary_set),
-        ("secondary", secondary_bind, secondary_set),
-    ] {
-        if set.upstreams.is_empty() {
-            tracing::info!(
-                target: "dns_driver",
-                label,
-                "no upstreams configured for group; skipping listener"
-            );
-            continue;
-        }
+    if primary_set.upstreams.is_empty() {
+        tracing::info!(
+            target: "dns_driver",
+            label = "primary",
+            "no upstreams configured for group; skipping listener"
+        );
+    } else {
+        let bind = resolve_bind("primary", cfg.primary_bind, wg_subnet, BindKind::Primary)?;
+        reject_wildcard("primary_bind", bind)?;
         specs.push(ListenerSpec {
             bind: SocketAddr::new(bind, port),
-            upstreams: set,
+            upstreams: primary_set,
+        });
+    }
+    if secondary_set.upstreams.is_empty() {
+        tracing::info!(
+            target: "dns_driver",
+            label = "secondary",
+            "no upstreams configured for group; skipping listener"
+        );
+    } else {
+        let bind = resolve_bind(
+            "secondary",
+            cfg.secondary_bind,
+            wg_subnet,
+            BindKind::Secondary,
+        )?;
+        reject_wildcard("secondary_bind", bind)?;
+        // Identify (but do NOT perform) the WG IPAM reservation candidate.
+        // `DnsDriver::apply` runs this reservation immediately before
+        // binding this secondary listener, because kernel WG must add the
+        // secondary interface address before the socket can bind it.
+        wg_secondary_reserve = match (wg, wg_subnet, bind) {
+            (Some(_), Some(subnet), IpAddr::V4(v4)) if subnet.contains(v4) => Some(v4),
+            _ => None,
+        };
+        specs.push(ListenerSpec {
+            bind: SocketAddr::new(bind, port),
+            upstreams: secondary_set,
         });
     }
     Ok(DesiredState {
@@ -505,8 +537,16 @@ fn build_set(ups: &[DnsUpstream], timeout: Duration) -> Result<UpstreamSet, DnsE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use nsp_core::crypto::MasterKey;
+    use nsp_wg_driver::{
+        backend::BackendAvailability, BackendBringUp, BackendKind, BackendPeer, BackendPeerStats,
+        ResolvedBackend, Result as WgResult, WgBackend, WgConfig, WgDriver,
+    };
+    use std::collections::HashSet;
     use std::net::Ipv4Addr;
     use tokio::net::{TcpListener, UdpSocket};
+    use tokio::sync::Mutex as TokioMutex;
 
     fn upstream(url: &str) -> DnsUpstream {
         DnsUpstream {
@@ -529,13 +569,140 @@ mod tests {
 
     /// Pick two unused ports on the loopback by binding+dropping.
     async fn pick_two_ports() -> (u16, u16) {
-        let s1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let s2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let p1 = s1.local_addr().unwrap().port();
-        let p2 = s2.local_addr().unwrap().port();
-        drop(s1);
-        drop(s2);
-        (p1, p2)
+        let bind = Ipv4Addr::LOCALHOST;
+        let p1 = pick_listener_port(bind).await;
+        loop {
+            let p2 = pick_listener_port(bind).await;
+            if p1 != p2 {
+                return (p1, p2);
+            }
+        }
+    }
+
+    async fn pick_listener_port(bind: Ipv4Addr) -> u16 {
+        let tcp = TcpListener::bind(SocketAddr::new(IpAddr::V4(bind), 0))
+            .await
+            .expect("tcp bind");
+        let port = tcp.local_addr().expect("tcp local_addr").port();
+        let udp = UdpSocket::bind(SocketAddr::new(IpAddr::V4(bind), port))
+            .await
+            .expect("udp bind");
+        drop(udp);
+        drop(tcp);
+        port
+    }
+
+    async fn pool() -> nsp_db::Pool {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system time")
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("dns-driver-wg-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        nsp_db::open(&dir.join("test.db")).await.expect("open db")
+    }
+
+    #[derive(Debug)]
+    struct AddressApplyingBackend {
+        available: Arc<TokioMutex<HashSet<Ipv4Addr>>>,
+    }
+
+    #[async_trait]
+    impl WgBackend for AddressApplyingBackend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Kernel
+        }
+
+        async fn up(&self, _params: BackendBringUp) -> WgResult<()> {
+            Ok(())
+        }
+
+        async fn down(&self) -> WgResult<()> {
+            Ok(())
+        }
+
+        async fn is_running(&self) -> bool {
+            true
+        }
+
+        async fn add_or_update_peer(&self, _peer: BackendPeer) -> WgResult<()> {
+            Ok(())
+        }
+
+        async fn remove_peer(&self, _public_key: &[u8; 32]) -> WgResult<()> {
+            Ok(())
+        }
+
+        fn supports_secondary_address(&self) -> bool {
+            true
+        }
+
+        async fn add_secondary_address(&self, addr: Ipv4Addr, _prefix: u8) -> WgResult<()> {
+            self.available.lock().await.insert(addr);
+            Ok(())
+        }
+
+        async fn list_peer_stats(&self) -> WgResult<Vec<BackendPeerStats>> {
+            Ok(Vec::new())
+        }
+
+        fn availability(&self) -> BackendAvailability {
+            BackendAvailability::ok()
+        }
+    }
+
+    #[derive(Debug)]
+    struct AvailabilityCheckingSpawner {
+        available: Arc<TokioMutex<HashSet<Ipv4Addr>>>,
+        fail_after_available: bool,
+    }
+
+    impl ListenerSpawner for AvailabilityCheckingSpawner {
+        fn spawn<'a>(&'a self, listener: ServerListener) -> ListenerSpawnFuture<'a> {
+            Box::pin(async move {
+                if let IpAddr::V4(v4) = listener.bind.ip() {
+                    if !v4.is_loopback() && !self.available.lock().await.contains(&v4) {
+                        return Err(DnsError::Io(std::io::Error::from(
+                            std::io::ErrorKind::AddrNotAvailable,
+                        )));
+                    }
+                    if !v4.is_loopback() && self.fail_after_available {
+                        return Err(DnsError::Io(std::io::Error::from(
+                            std::io::ErrorKind::AddrInUse,
+                        )));
+                    }
+                }
+                let udp = tokio::spawn(std::future::pending::<()>());
+                let tcp = tokio::spawn(std::future::pending::<()>());
+                Ok((udp, tcp))
+            })
+        }
+    }
+
+    async fn wg_with_address_applying_backend(
+        available: Arc<TokioMutex<HashSet<Ipv4Addr>>>,
+    ) -> WgDriver {
+        let backend = Arc::new(AddressApplyingBackend { available });
+        let driver = WgDriver::with_backend(
+            WgConfig {
+                interface: "wg-dns-driver-test".into(),
+                listen_port: 0,
+                subnet: Some("10.66.66.0/24".parse().expect("test subnet")),
+                endpoint_host: Some("127.0.0.1".into()),
+                wan_interface: None,
+                backend: BackendKind::Kernel,
+            },
+            pool().await,
+            Arc::new(MasterKey::generate()),
+            backend as Arc<dyn WgBackend>,
+            ResolvedBackend {
+                requested: BackendKind::Kernel,
+                effective: BackendKind::Kernel,
+            },
+        );
+        driver.spawn_real().await.expect("start wg");
+        driver
     }
 
     #[tokio::test]
@@ -586,6 +753,134 @@ mod tests {
             Err(DnsError::InvalidUrl(msg)) => assert!(msg.contains("wg disabled")),
             other => panic!("expected wg-disabled error, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn primary_only_config_without_secondary_bind_spawns_one_listener() {
+        let bind = ephemeral_loopback().await;
+        let port = pick_listener_port(bind).await;
+        let cfg = DnsConfig {
+            enabled: true,
+            port: Some(port),
+            primary_bind: Some(IpAddr::V4(bind)),
+            secondary_bind: None,
+            primary_upstreams: vec![upstream("udp://1.1.1.1:53")],
+            secondary_upstreams: Vec::new(),
+            ..DnsConfig::default()
+        };
+
+        let driver = DnsDriver::spawn(&cfg, None)
+            .await
+            .expect("primary-only spawn");
+        assert_eq!(driver.listener_count().await, 1);
+        {
+            let inner = driver.inner.lock().await;
+            assert_eq!(
+                inner.listeners[0].bind,
+                SocketAddr::new(IpAddr::V4(bind), port)
+            );
+        }
+        driver.abort().await;
+    }
+
+    #[tokio::test]
+    async fn secondary_only_config_without_primary_bind_spawns_one_listener() {
+        let bind = ephemeral_loopback().await;
+        let port = pick_listener_port(bind).await;
+        let cfg = DnsConfig {
+            enabled: true,
+            port: Some(port),
+            primary_bind: None,
+            secondary_bind: Some(IpAddr::V4(bind)),
+            primary_upstreams: Vec::new(),
+            secondary_upstreams: vec![upstream("udp://9.9.9.9:53")],
+            ..DnsConfig::default()
+        };
+
+        let driver = DnsDriver::spawn(&cfg, None)
+            .await
+            .expect("secondary-only spawn");
+        assert_eq!(driver.listener_count().await, 1);
+        {
+            let inner = driver.inner.lock().await;
+            assert_eq!(
+                inner.listeners[0].bind,
+                SocketAddr::new(IpAddr::V4(bind), port)
+            );
+        }
+        driver.abort().await;
+    }
+
+    #[tokio::test]
+    async fn wg_derived_secondary_bind_is_reserved_before_listener_spawn() {
+        let available = Arc::new(TokioMutex::new(HashSet::new()));
+        let wg = wg_with_address_applying_backend(available.clone()).await;
+        let spawner = Arc::new(AvailabilityCheckingSpawner {
+            available: available.clone(),
+            fail_after_available: false,
+        });
+        let secondary_bind: Ipv4Addr = "10.66.66.2".parse().unwrap();
+        assert!(
+            !available.lock().await.contains(&secondary_bind),
+            "test must start with the derived secondary address unavailable"
+        );
+
+        let cfg = DnsConfig {
+            enabled: true,
+            port: Some(15353),
+            primary_bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            secondary_bind: None,
+            primary_upstreams: vec![upstream("udp://1.1.1.1:53")],
+            secondary_upstreams: vec![upstream("udp://9.9.9.9:53")],
+            ..DnsConfig::default()
+        };
+        let driver = DnsDriver::spawn_with_spawner(&cfg, Some(&wg), spawner)
+            .await
+            .expect("derived secondary must be reserved before listener spawn");
+
+        assert_eq!(driver.listener_count().await, 2);
+        assert_eq!(wg.current_dns_secondary().await, Some(secondary_bind));
+        assert!(
+            available.lock().await.contains(&secondary_bind),
+            "WG backend add must make the derived address available before bind"
+        );
+
+        driver.abort().await;
+    }
+
+    #[tokio::test]
+    async fn wg_secondary_reservation_is_retained_when_later_listener_bind_fails() {
+        let available = Arc::new(TokioMutex::new(HashSet::new()));
+        let wg = wg_with_address_applying_backend(available.clone()).await;
+        let spawner = Arc::new(AvailabilityCheckingSpawner {
+            available: available.clone(),
+            fail_after_available: true,
+        });
+        let secondary_bind: Ipv4Addr = "10.66.66.2".parse().unwrap();
+
+        let cfg = DnsConfig {
+            enabled: true,
+            port: Some(15354),
+            primary_bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
+            secondary_bind: None,
+            primary_upstreams: vec![upstream("udp://1.1.1.1:53")],
+            secondary_upstreams: vec![upstream("udp://9.9.9.9:53")],
+            ..DnsConfig::default()
+        };
+        let err = DnsDriver::spawn_with_spawner(&cfg, Some(&wg), spawner)
+            .await
+            .expect_err("secondary listener bind should fail after WG add");
+
+        assert!(matches!(err, DnsError::Io(_)), "got {err:?}");
+        assert_eq!(
+            wg.current_dns_secondary().await,
+            Some(secondary_bind),
+            "runtime WG reservation is intentionally retained without a release path"
+        );
+        assert!(
+            available.lock().await.contains(&secondary_bind),
+            "backend-applied address is retained for an idempotent retry"
+        );
     }
 
     #[test]
@@ -1022,14 +1317,17 @@ mod tests {
             Arc::as_ptr(&g.listeners[0].upstreams.load_full()) as usize
         };
 
-        // secondary_bind unset + wg=None → resolve_bind errors. This is a
-        // phase-1 failure on a WG-adjacent path; phase 2 must not run.
+        // secondary_upstreams non-empty + secondary_bind unset + wg=None
+        // means the secondary listener would spawn but cannot resolve a
+        // bind. This is a phase-1 failure on a WG-adjacent path; phase 2
+        // must not run.
         let cfg_bad = DnsConfig {
             enabled: true,
             port: Some(port_a),
             primary_bind: Some(IpAddr::V4(bind)),
             secondary_bind: None,
             primary_upstreams: vec![upstream("udp://9.9.9.9:53")],
+            secondary_upstreams: vec![upstream("udp://9.9.9.9:53")],
             ..DnsConfig::default()
         };
         let err = driver
