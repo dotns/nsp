@@ -8,7 +8,7 @@
 //! against the updated user set.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicU64, Ordering},
@@ -30,6 +30,7 @@ const AVAILABILITY_TTL: Duration = Duration::from_secs(10);
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use nsp_core::{
+    config::PortRange,
     crypto::MasterKey,
     driver::{Driver, DriverStatus, ProtocolKind},
     reconciler::ReconcileTarget,
@@ -40,13 +41,13 @@ use rand::{rngs::OsRng, RngCore};
 use shadowsocks_service::{
     config::{Config as SsServiceConfig, ConfigType, ServerInstanceConfig},
     net::FlowStat,
-    server::ServerBuilder,
     shadowsocks::{
         config::{ServerConfig, ServerUser, ServerUserManager},
         crypto::CipherKind,
-        net::AcceptOpts,
     },
 };
+#[cfg(not(test))]
+use shadowsocks_service::{server::ServerBuilder, shadowsocks::net::AcceptOpts};
 use tokio::{
     sync::{mpsc, oneshot, Mutex, Notify, RwLock},
     task::JoinHandle,
@@ -57,7 +58,7 @@ use uuid::Uuid;
 use crate::{
     error::SsError,
     url::{build_ss_qr_png, build_ss_url, ClientConfig},
-    METRIC_SS_RX_BYTES, METRIC_SS_TX_BYTES,
+    METRIC_SS_ACTIVE_USERS, METRIC_SS_RX_BYTES, METRIC_SS_TX_BYTES,
 };
 
 /// Default server PSK storage key in `server_config`.
@@ -80,6 +81,7 @@ const TRAFFIC_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 /// keepalive, so we mirror that default to keep the inbound socket
 /// behaviour byte-for-byte identical to the working `run_server`
 /// code path.
+#[cfg(not(test))]
 const SERVER_DEFAULT_KEEPALIVE: Duration = Duration::from_secs(15);
 
 /// Bounded retry budget for the post-cancel rebind in `do_swap`. The
@@ -98,7 +100,9 @@ const SERVER_DEFAULT_KEEPALIVE: Duration = Duration::from_secs(15);
 /// A tight retry loop is the surgical alternative: 12 × 100 ms covers
 /// the worst case we see in practice (~50 ms typical, ≤ 600 ms in CI
 /// under load) without prolonging a genuine port conflict.
+#[cfg(not(test))]
 const REBIND_RETRY_ATTEMPTS: u32 = 12;
+#[cfg(not(test))]
 const REBIND_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Static parameters the driver needs at construction time.
@@ -106,6 +110,7 @@ const REBIND_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 pub struct SsDriverConfig {
     pub bind: IpAddr,
     pub port: u16,
+    pub port_range: PortRange,
     pub public_host: String,
     pub method: CipherKind,
     pub debounce: Duration,
@@ -121,10 +126,16 @@ impl SsDriverConfig {
         Self {
             bind,
             port,
+            port_range: PortRange::default(),
             public_host,
             method,
             debounce: Duration::from_millis(debounce_ms),
         }
+    }
+
+    pub fn with_port_range(mut self, port_range: PortRange) -> Self {
+        self.port_range = port_range;
+        self
     }
 }
 
@@ -190,6 +201,7 @@ struct Inner {
     /// [`SsDriver::set_listen`] can rotate bind / port / public_host and
     /// trigger a hot swap without tearing down the driver handle.
     listen: RwLock<Listen>,
+    port_range: PortRange,
     method: CipherKind,
     debounce: Duration,
     state: RwLock<RunState>,
@@ -214,6 +226,7 @@ struct Inner {
 /// instead of returning 200 with stale runtime state.
 struct ApplyTick {
     done: Option<oneshot::Sender<Result<(), String>>>,
+    previous_listen: Option<Listen>,
 }
 
 struct ApplyChannel {
@@ -245,7 +258,7 @@ pub(crate) struct ActiveUser {
 /// PSK bytes are sensitive: same exposure as the running `Server`
 /// instance, which already holds them. Cleared on `stop()`.
 #[derive(Clone, PartialEq, Eq)]
-struct AppliedState {
+struct AppliedSlotState {
     bind: IpAddr,
     port: u16,
     server_psk: [u8; PSK_LEN],
@@ -255,30 +268,51 @@ struct AppliedState {
     users: Vec<(String, [u8; PSK_LEN])>,
 }
 
+#[derive(Clone)]
+struct SlotDesired {
+    port: u16,
+    bind: IpAddr,
+    server_psk: [u8; PSK_LEN],
+    users: Vec<(String, [u8; PSK_LEN])>,
+}
+
+type DesiredSlots = BTreeMap<u16, SlotDesired>;
+type ActiveUsersByPort = BTreeMap<u16, Vec<ActiveUser>>;
+
+impl SlotDesired {
+    fn applied(&self) -> AppliedSlotState {
+        AppliedSlotState {
+            bind: self.bind,
+            port: self.port,
+            server_psk: self.server_psk,
+            users: self.users.clone(),
+        }
+    }
+}
+
+struct ServerSlot {
+    port: u16,
+    task: JoinHandle<std::io::Result<()>>,
+    cancel: CancellationToken,
+    flow_stat: Arc<FlowStat>,
+    users: Vec<ActiveUser>,
+    applied: AppliedSlotState,
+    last_rx: u64,
+    last_tx: u64,
+}
+
 #[derive(Default)]
 struct RunState {
     server_psk: Option<[u8; PSK_LEN]>,
-    task: Option<JoinHandle<std::io::Result<()>>>,
-    cancel: Option<CancellationToken>,
+    slots: HashMap<u16, ServerSlot>,
     apply_task: Option<JoinHandle<()>>,
     traffic_task: Option<JoinHandle<()>>,
     running: bool,
     active_users: u64,
-    /// Per-user attribution context, refreshed by every `do_swap`.
-    /// Cleared on `stop` so a halted driver does not attribute
-    /// late-arriving samples to stale users.
-    user_set: Vec<ActiveUser>,
-    /// `FlowStat` handle of the currently running `Server`. Replaced
-    /// on every swap; `None` outside a running window.
-    flow_stat: Option<Arc<FlowStat>>,
     /// Last cumulative rx/tx observed off the live FlowStat. Reset
-    /// to zero on every swap (a new server has fresh counters).
+    /// to zero whenever the slot set changes or a slot is rebuilt.
     last_rx: u64,
     last_tx: u64,
-    /// Fingerprint of the state the running server currently
-    /// embodies. `do_swap` compares freshly-loaded DB state against
-    /// this and short-circuits when they match.
-    applied: Option<AppliedState>,
 }
 
 /// Embedded Shadowsocks 2022 driver.
@@ -308,6 +342,7 @@ impl SsDriver {
                 port: config.port,
                 public_host: config.public_host,
             }),
+            port_range: config.port_range,
             method: config.method,
             debounce: config.debounce,
             state: RwLock::new(RunState::default()),
@@ -324,6 +359,14 @@ impl SsDriver {
         self.inner.listen.read().await.port
     }
 
+    pub async fn listen_bind(&self) -> IpAddr {
+        self.inner.listen.read().await.bind
+    }
+
+    pub fn port_range(&self) -> PortRange {
+        self.inner.port_range
+    }
+
     pub async fn public_host(&self) -> String {
         self.inner.listen.read().await.public_host.clone()
     }
@@ -337,9 +380,20 @@ impl SsDriver {
         port: Option<u16>,
         public_host: Option<String>,
     ) -> Result<(), SsError> {
+        if let Some(p) = port {
+            if p < self.inner.port_range.low || p > self.inner.port_range.high {
+                return Err(SsError::Invalid(format!(
+                    "shadowsocks port {} is outside port_range {}",
+                    p, self.inner.port_range
+                )));
+            }
+        }
+
         let mut changed = false;
+        let mut previous_listen = None;
         {
             let mut l = self.inner.listen.write().await;
+            let before = l.clone();
             if let Some(b) = bind {
                 if l.bind != b {
                     l.bind = b;
@@ -358,6 +412,9 @@ impl SsDriver {
                     changed = true;
                 }
             }
+            if changed {
+                previous_listen = Some(before);
+            }
         }
         // Invalidate the cached availability probe so the next caller
         // re-checks the new port.
@@ -366,7 +423,8 @@ impl SsDriver {
         // only affects client URLs. An apply tick is cheap either way
         // and keeps the code path uniform.
         if changed && self.is_running().await {
-            self.apply_all_blocking().await?;
+            self.apply_all_blocking_with_previous_listen(previous_listen)
+                .await?;
         }
         Ok(())
     }
@@ -377,8 +435,11 @@ impl SsDriver {
     /// API whose client is about to use the new state).
     pub async fn apply_all(&self) -> Result<(), SsError> {
         let tx = { self.inner.apply_ch.read().await.tx.clone() };
-        tx.send(ApplyTick { done: None })
-            .map_err(|e| SsError::Task(format!("apply channel closed: {e}")))
+        tx.send(ApplyTick {
+            done: None,
+            previous_listen: None,
+        })
+        .map_err(|e| SsError::Task(format!("apply channel closed: {e}")))
     }
 
     /// Emit an apply tick and await its completion. Multiple
@@ -393,11 +454,19 @@ impl SsDriver {
     /// (driver stopped, apply loop exited mid-shutdown), the caller
     /// receives [`SsError::ApplyAborted`] rather than a false success.
     pub async fn apply_all_blocking(&self) -> Result<(), SsError> {
+        self.apply_all_blocking_with_previous_listen(None).await
+    }
+
+    async fn apply_all_blocking_with_previous_listen(
+        &self,
+        previous_listen: Option<Listen>,
+    ) -> Result<(), SsError> {
         let (done_tx, done_rx) = oneshot::channel();
         {
             let tx = self.inner.apply_ch.read().await.tx.clone();
             tx.send(ApplyTick {
                 done: Some(done_tx),
+                previous_listen,
             })
             .map_err(|e| SsError::Task(format!("apply channel closed: {e}")))?;
         }
@@ -456,6 +525,13 @@ impl SsDriver {
         self.apply_all_blocking().await
     }
 
+    /// Acquire the same per-user mutation lock used by enable, disable,
+    /// remove, and rotate operations.
+    pub async fn lock_user_mutation(&self, user_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let mutation_lock = self.user_mutation_lock(user_id).await;
+        mutation_lock.lock_owned().await
+    }
+
     /// Enable SS for an existing `user_id`. Generates a fresh 32-byte
     /// PSK, persists it under the user, and — if the driver is running
     /// — schedules an apply. The reconciler is woken in both cases so
@@ -467,7 +543,9 @@ impl SsDriver {
         let _mutation_guard = mutation_lock.lock().await;
 
         let users = nsp_db::UsersRepo::new(&self.inner.db);
-        let user = users.get(user_id).await?.ok_or(SsError::NotFound)?;
+        if users.get(user_id).await?.is_none() {
+            return Err(SsError::NotFound);
+        }
 
         let mut psk = [0u8; PSK_LEN];
         OsRng.fill_bytes(&mut psk);
@@ -476,6 +554,7 @@ impl SsDriver {
 
         let repo = SsRepo::new(&self.inner.db);
         repo.enable_user(user_id, &enc).await?;
+        let row = repo.get_user(user_id).await?.ok_or(SsError::NotFound)?;
 
         if self.is_running().await {
             self.apply_all_blocking().await?;
@@ -483,23 +562,9 @@ impl SsDriver {
         self.notify_reconciler().await;
 
         let server_psk = self.ensure_server_psk().await?;
-        let listen = self.inner.listen.read().await.clone();
-        let url = build_ss_url(&ClientConfig {
-            name: &user.name,
-            host: &listen.public_host,
-            port: listen.port,
-            method: self.inner.method,
-            server_psk: &server_psk,
-            user_psk: &psk,
-        })?;
+        let material = self.client_material_for_row(row, psk, server_psk).await?;
         tracing::info!(target: "nsp::ss", %user_id, "ss enable_user");
-        Ok(SsClientMaterial {
-            id: user.id,
-            name: user.name,
-            psk_hex: hex::encode(psk),
-            server_psk_hex: hex::encode(server_psk),
-            url,
-        })
+        Ok(material)
     }
 
     /// Disable SS for `user_id`. Removes the credential row, flips
@@ -653,23 +718,9 @@ impl SsDriver {
             self.apply_all_blocking().await?;
         }
         let server_psk = self.server_psk().await?;
-        let listen = self.inner.listen.read().await.clone();
-        let url = build_ss_url(&ClientConfig {
-            name: &row.name,
-            host: &listen.public_host,
-            port: listen.port,
-            method: self.inner.method,
-            server_psk: &server_psk,
-            user_psk: &psk,
-        })?;
+        let material = self.client_material_for_row(row, psk, server_psk).await?;
         tracing::info!(target: "nsp::ss", user_id = %id, "ss rotate_user");
-        Ok(SsClientMaterial {
-            id: row.id,
-            name: row.name,
-            psk_hex: hex::encode(psk),
-            server_psk_hex: hex::encode(server_psk),
-            url,
-        })
+        Ok(material)
     }
 
     pub async fn list_users(&self) -> Result<Vec<SsUserListing>, SsError> {
@@ -695,11 +746,22 @@ impl SsDriver {
         let plain = dk.open(&row.psk_enc)?;
         let user_psk = psk_array(&plain, "user_psk")?;
         let server_psk = self.server_psk().await?;
+        self.client_material_for_row(row, user_psk, server_psk)
+            .await
+    }
+
+    async fn client_material_for_row(
+        &self,
+        row: nsp_db::SsUserRow,
+        user_psk: [u8; PSK_LEN],
+        server_psk: [u8; PSK_LEN],
+    ) -> Result<SsClientMaterial, SsError> {
         let listen = self.inner.listen.read().await.clone();
+        let port = effective_user_port(&row, &listen);
         let url = build_ss_url(&ClientConfig {
             name: &row.name,
             host: &listen.public_host,
-            port: listen.port,
+            port,
             method: self.inner.method,
             server_psk: &server_psk,
             user_psk: &user_psk,
@@ -733,6 +795,26 @@ impl SsDriver {
             reload_count: self.inner.metrics.reload_count.load(Ordering::Relaxed),
             last_swap_ms: self.inner.metrics.last_swap_ms.load(Ordering::Relaxed),
         }
+    }
+
+    pub async fn slots_snapshot(&self) -> Vec<(u16, Vec<String>)> {
+        let mut slots = {
+            let s = self.inner.state.read().await;
+            s.slots
+                .iter()
+                .map(|(&port, slot)| {
+                    let mut users = slot
+                        .users
+                        .iter()
+                        .map(|user| user.user_name.to_string())
+                        .collect::<Vec<_>>();
+                    users.sort();
+                    (port, users)
+                })
+                .collect::<Vec<_>>()
+        };
+        slots.sort_by_key(|(port, _)| *port);
+        slots
     }
 
     /// Quick running check without allocating a full snapshot. The runtime
@@ -772,31 +854,28 @@ impl SsDriver {
     /// Cancel the running server task and drop the apply loop. Idempotent:
     /// repeated calls on an already-stopped driver are a no-op.
     pub async fn stop(&self) -> Result<(), SsError> {
-        let (cancel, task, apply_task, traffic_task) = {
+        let (slots, apply_task, traffic_task) = {
             let mut s = self.inner.state.write().await;
             s.running = false;
             s.active_users = 0;
-            s.user_set.clear();
-            s.flow_stat = None;
             s.last_rx = 0;
             s.last_tx = 0;
             // Drop the applied fingerprint so a subsequent `start()`
             // does a real swap (the server task is gone — no
             // short-circuit possible) regardless of whether the
             // desired state happens to match.
-            s.applied = None;
             (
-                s.cancel.take(),
-                s.task.take(),
+                s.slots.drain().map(|(_, slot)| slot).collect::<Vec<_>>(),
                 s.apply_task.take(),
                 s.traffic_task.take(),
             )
         };
-        if let Some(c) = cancel {
-            c.cancel();
+        for slot in &slots {
+            clear_active_user_gauge(slot.port);
+            slot.cancel.cancel();
         }
-        if let Some(t) = task {
-            let _ = t.await;
+        for slot in slots {
+            let _ = slot.task.await;
         }
         if let Some(t) = apply_task {
             t.abort();
@@ -819,7 +898,7 @@ impl SsDriver {
     /// attribute the delta to the single active user (when exactly one
     /// is enabled — see the wiring strategy at the top of
     /// `counting.rs`), and persist deltas to `ss_user_traffic_samples`.
-    /// The task exits when the driver stops (state.flow_stat cleared
+    /// The task exits when the driver stops (state.slots drained
     /// and the handle is aborted).
     async fn spawn_traffic_flusher(&self) -> Result<(), SsError> {
         let inner = self.inner.clone();
@@ -847,6 +926,7 @@ impl SsDriver {
             while let Some(first) = rx.recv().await {
                 let mut waiters: Vec<oneshot::Sender<Result<(), String>>> =
                     first.done.into_iter().collect();
+                let mut previous_listen = first.previous_listen;
                 // Debounce: absorb additional ticks until `deadline`,
                 // collecting their `done` senders so the single swap
                 // we run notifies every caller that contributed a
@@ -865,6 +945,9 @@ impl SsDriver {
                                     if let Some(tx) = tick.done {
                                         waiters.push(tx);
                                     }
+                                    if previous_listen.is_none() {
+                                        previous_listen = tick.previous_listen;
+                                    }
                                 }
                                 None => return,
                             }
@@ -877,7 +960,9 @@ impl SsDriver {
                 // reconciler call serialized through here cannot
                 // overwrite a fresh admin mutation: the latest DB
                 // read wins for every waiter in the batch.
-                let outcome = do_swap(&inner).await.map_err(|e| e.to_string());
+                let outcome = do_swap_with_previous_listen(&inner, previous_listen)
+                    .await
+                    .map_err(|e| e.to_string());
                 if let Err(err) = &outcome {
                     tracing::warn!(target: "nsp::ss", error = %err, "ss swap failed");
                 }
@@ -919,14 +1004,22 @@ impl SsDriver {
     }
 }
 
-/// Re-apply state: rebuild the `Config`, cancel the old task, await its
-/// drop, then spawn a fresh `Server::run()`. If the fresh bind fails
-/// after an existing task was cancelled, the previous listener is
-/// rebound before the error is returned. Successful swaps emit a
-/// `tracing::info` with the duration, update the `Metrics` counters,
-/// refresh the active-user attribution set used by the traffic flusher,
-/// and store the new `FlowStat` handle.
+/// Re-apply state: group users by resolved port, diff the desired slots
+/// against the running slots, then add, remove, or rebuild only the
+/// ports that changed. If a rebuild bind fails after an existing task
+/// was cancelled, the previous listener is rebound before the error is
+/// returned. Successful swaps emit a `tracing::info` with the duration,
+/// update the `Metrics` counters, refresh the active-user attribution
+/// set used by the traffic flusher, and store the new `FlowStat` handles.
+#[cfg(test)]
 async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
+    do_swap_with_previous_listen(inner, None).await
+}
+
+async fn do_swap_with_previous_listen(
+    inner: &Arc<Inner>,
+    previous_listen: Option<Listen>,
+) -> Result<(), SsError> {
     let started = Instant::now();
     let server_psk = {
         let s = inner.state.read().await;
@@ -934,152 +1027,161 @@ async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
     };
     let dk = inner.master_key.data_key();
     let repo = SsRepo::new(&inner.db);
-    let rows = repo.list_users().await?;
-    let mut users: Vec<(String, String, [u8; PSK_LEN])> = Vec::with_capacity(rows.len());
-    for row in rows {
-        let plain = dk.open(&row.psk_enc)?;
-        let psk = psk_array(&plain, &row.name)?;
-        users.push((row.id, row.name, psk));
-    }
-    let active_user_views: Vec<ActiveUser> = users
-        .iter()
-        .map(|(id, name, _)| ActiveUser {
-            user_id: id.clone(),
-            user_name: Arc::from(name.as_str()),
-        })
-        .collect();
-    let active_users = users.len() as u64;
+    let rows = repo.list_with_ports().await?;
     let listen = inner.listen.read().await.clone();
+    let (desired, desired_active_users) = build_desired_slots(rows, &dk, &listen, server_psk)?;
+    let desired_user_count = desired_active_users
+        .values()
+        .map(|users| users.len() as u64)
+        .sum::<u64>();
 
-    // Diff-skip: if the desired state is byte-for-byte identical to
-    // what the running server already embodies, do nothing. This
-    // turns the periodic reconciler tick (every 30 s) and the
-    // post-mutation reconciler nudge (from API handlers calling
-    // `notify_reconciler` after a synchronous `apply_all_blocking`)
-    // into no-ops, eliminating the brief listener-rebind window that
-    // would otherwise break clients connecting at that moment.
-    let mut desired_users: Vec<(String, [u8; PSK_LEN])> =
-        users.iter().map(|(_, n, p)| (n.clone(), *p)).collect();
-    desired_users.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    let desired = AppliedState {
-        bind: listen.bind,
-        port: listen.port,
-        server_psk,
-        users: desired_users,
-    };
-    {
-        let s = inner.state.read().await;
-        if s.applied.as_ref() == Some(&desired) && s.task.is_some() {
-            tracing::debug!(
-                target: "nsp::ss",
-                active_users,
-                "ss swap skipped: state unchanged"
-            );
-            return Ok(());
-        }
-    }
+    let mut state = inner.state.write().await;
+    let current_ports: BTreeSet<u16> = state.slots.keys().copied().collect();
+    let desired_ports: BTreeSet<u16> = desired.keys().copied().collect();
+    let mut changed = false;
+    let mut reset_traffic = false;
 
-    let config = build_service_config(
-        listen.bind,
-        listen.port,
-        inner.method,
-        &server_psk,
-        users.into_iter().map(|(_, n, p)| (n, p)).collect(),
-    )?;
-
-    let (prev_cancel, prev_task, prev_applied, prev_user_set, prev_active_users) = {
-        let mut s = inner.state.write().await;
-        (
-            s.cancel.take(),
-            s.task.take(),
-            s.applied.clone(),
-            s.user_set.clone(),
-            s.active_users,
-        )
-    };
-    if let Some(c) = prev_cancel {
-        c.cancel();
-    }
-    if let Some(t) = prev_task {
-        let _ = t.await;
-    }
-    // Awaiting the parent JoinHandle resolves the `tokio::select!` arm
-    // but does *not* await the TCP accept task that `Server::run`
-    // spawned and only `abort()`s in `ServerHandle::drop`. Yield once
-    // so that aborted child is scheduled and gets to drop its listener
-    // before we try to rebind on the same port. The retry loop below
-    // covers the residual race when the child needs more than a single
-    // poll to fully release the fd.
-    tokio::task::yield_now().await;
-
-    // Path B: build the single server through `ServerBuilder` so we
-    // can capture `FlowStat`. `inst.config` carries the
-    // `ServerUserManager` we set in `build_service_config` (we never
-    // touch it again), so EIH continues to work the same as under
-    // `run_server`.
-    let (flow_stat, server) = match build_single_server_with_retry(config).await {
-        Ok(pair) => pair,
-        Err(err) => {
-            if let Some(previous) = prev_applied {
+    for port in desired_ports.difference(&current_ports).copied() {
+        let desired_slot = desired.get(&port).expect("desired port exists");
+        let active_users = desired_active_users.get(&port).cloned().unwrap_or_default();
+        let slot = match spawn_slot(inner.method, desired_slot, active_users).await {
+            Ok(slot) => slot,
+            Err(err) => {
                 tracing::warn!(
                     target: "nsp::ss",
+                    port,
                     error = %err,
-                    "ss rebind failed; restoring previous listener"
+                    "ss slot add failed"
                 );
-                // The fallback restores EVENTUAL availability only. Between
-                // the cancel of the old listener above and a successful
-                // rebind (whether of the new config or this rollback to the
-                // previous config), any in-flight client connection attempt
-                // to the bound port will see connection-refused; existing
-                // sessions on the cancelled listener are torn down by the
-                // `tokio::select!` arm in the spawned task. A bind-new-first
-                // implementation (requires either the upstream
-                // `ServerBuilder` accepting a pre-bound `TcpListener`, or
-                // portable `SO_REUSEPORT`) is needed to close that
-                // cancel-to-rebind window.
-                // TODO(NSP-015): bind-new-first to eliminate the
-                // cancel-to-rebind connection-refused window.
-                if let Err(restore_err) = restore_previous_server(
-                    inner,
-                    previous,
-                    prev_user_set,
-                    prev_active_users,
-                    &listen,
-                )
-                .await
-                {
-                    return Err(SsError::Config(format!(
-                        "{err}; failed to restore previous ss listener: {restore_err}"
-                    )));
+                if port == listen.port {
+                    restore_listen_to_previous_listen(inner, previous_listen.as_ref(), &listen)
+                        .await;
                 }
+                let active_users = refresh_run_state_after_diff(&mut state, reset_traffic);
+                emit_active_user_gauges(&state, std::iter::empty());
+                drop(state);
+                inner
+                    .metrics
+                    .active_users
+                    .store(active_users, Ordering::Relaxed);
+                return Err(err);
             }
-            return Err(err);
-        }
-    };
-
-    let cancel = CancellationToken::new();
-    let child = cancel.clone();
-    let task = tokio::spawn(async move {
-        tokio::select! {
-            res = server.run() => res,
-            _ = child.cancelled() => Ok(()),
-        }
-    });
-
-    {
-        let mut s = inner.state.write().await;
-        s.cancel = Some(cancel);
-        s.task = Some(task);
-        s.running = true;
-        s.active_users = active_users;
-        s.user_set = active_user_views;
-        s.flow_stat = Some(flow_stat);
-        // Fresh server -> fresh counters; the next flusher tick
-        // observes deltas from zero, not against the prior server.
-        s.last_rx = 0;
-        s.last_tx = 0;
-        s.applied = Some(desired);
+        };
+        state.slots.insert(port, slot);
+        changed = true;
+        reset_traffic = true;
+        tracing::info!(target: "nsp::ss", port, "ss slot added");
     }
+
+    let removed_ports = current_ports
+        .difference(&desired_ports)
+        .copied()
+        .collect::<BTreeSet<_>>();
+    for &port in &removed_ports {
+        let Some(slot) = state.slots.remove(&port) else {
+            continue;
+        };
+        shutdown_slot(slot, "remove").await;
+        changed = true;
+        reset_traffic = true;
+        tracing::info!(target: "nsp::ss", port, "ss slot removed");
+    }
+
+    for &port in current_ports.intersection(&desired_ports) {
+        let desired_slot = desired.get(&port).expect("desired port exists");
+        let desired_applied = desired_slot.applied();
+        if state
+            .slots
+            .get(&port)
+            .is_some_and(|slot| slot.applied == desired_applied)
+        {
+            continue;
+        }
+
+        let Some(prev) = state.slots.remove(&port) else {
+            continue;
+        };
+        let ServerSlot {
+            port,
+            task,
+            cancel,
+            flow_stat: _,
+            users: previous_users,
+            applied: previous,
+            last_rx: _,
+            last_tx: _,
+        } = prev;
+        cancel.cancel();
+        await_slot_task(port, task, "rebuild").await;
+        // Awaiting the parent JoinHandle resolves the `tokio::select!`
+        // arm but does not await the TCP accept task that `Server::run`
+        // spawned and only aborts in `ServerHandle::drop`. Yield once
+        // before rebinding the same port; the retry loop covers the
+        // residual listener-drop race.
+        tokio::task::yield_now().await;
+
+        let active_users = desired_active_users.get(&port).cloned().unwrap_or_default();
+        match spawn_slot(inner.method, desired_slot, active_users).await {
+            Ok(slot) => {
+                state.slots.insert(port, slot);
+                changed = true;
+                reset_traffic = true;
+                tracing::info!(target: "nsp::ss", port, "ss slot rebuilt");
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "nsp::ss",
+                    port,
+                    error = %err,
+                    "ss slot rebuild failed; restoring previous slot"
+                );
+                match restore_previous_server(inner.method, previous, previous_users).await {
+                    Ok(restored) => {
+                        let restored_applied = restored.applied.clone();
+                        state.slots.insert(port, restored);
+                        if port == listen.port {
+                            restore_listen_to_applied(inner, &restored_applied, &listen).await;
+                        }
+                        reset_traffic = true;
+                    }
+                    Err(restore_err) => {
+                        let active_users = refresh_run_state_after_diff(&mut state, reset_traffic);
+                        emit_active_user_gauges(&state, removed_ports.iter().copied());
+                        drop(state);
+                        inner
+                            .metrics
+                            .active_users
+                            .store(active_users, Ordering::Relaxed);
+                        return Err(SsError::Config(format!(
+                            "{err}; failed to restore previous ss slot on port {port}: {restore_err}"
+                        )));
+                    }
+                }
+                let active_users = refresh_run_state_after_diff(&mut state, reset_traffic);
+                emit_active_user_gauges(&state, removed_ports.iter().copied());
+                drop(state);
+                inner
+                    .metrics
+                    .active_users
+                    .store(active_users, Ordering::Relaxed);
+                return Err(err);
+            }
+        }
+    }
+
+    if !changed {
+        tracing::debug!(
+            target: "nsp::ss",
+            active_users = desired_user_count,
+            "ss swap skipped: state unchanged"
+        );
+        return Ok(());
+    }
+
+    let active_users = refresh_run_state_after_diff(&mut state, reset_traffic);
+    emit_active_user_gauges(&state, removed_ports.iter().copied());
+    drop(state);
+
     inner.metrics.reload_count.fetch_add(1, Ordering::Relaxed);
     inner
         .metrics
@@ -1099,20 +1201,209 @@ async fn do_swap(inner: &Arc<Inner>) -> Result<(), SsError> {
     Ok(())
 }
 
-async fn restore_previous_server(
+fn build_desired_slots(
+    rows: Vec<nsp_db::SsUserRow>,
+    dk: &nsp_core::crypto::DataKey,
+    listen: &Listen,
+    server_psk: [u8; PSK_LEN],
+) -> Result<(DesiredSlots, ActiveUsersByPort), SsError> {
+    let mut desired: DesiredSlots = BTreeMap::new();
+    let mut active_users: ActiveUsersByPort = BTreeMap::new();
+
+    for row in rows {
+        let port = effective_user_port(&row, listen);
+        let plain = dk.open(&row.psk_enc)?;
+        let psk = psk_array(&plain, &row.name)?;
+        let id = row.id;
+        let name = row.name;
+
+        desired
+            .entry(port)
+            .or_insert_with(|| SlotDesired {
+                port,
+                bind: listen.bind,
+                server_psk,
+                users: Vec::new(),
+            })
+            .users
+            .push((name.clone(), psk));
+        active_users.entry(port).or_default().push(ActiveUser {
+            user_id: id,
+            user_name: Arc::from(name.as_str()),
+        });
+    }
+
+    for slot in desired.values_mut() {
+        slot.users
+            .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    }
+    if desired.is_empty() {
+        desired.insert(
+            listen.port,
+            SlotDesired {
+                port: listen.port,
+                bind: listen.bind,
+                server_psk,
+                users: Vec::new(),
+            },
+        );
+    }
+
+    Ok((desired, active_users))
+}
+
+async fn restore_listen_to_previous_listen(
     inner: &Arc<Inner>,
-    previous: AppliedState,
-    previous_user_set: Vec<ActiveUser>,
-    previous_active_users: u64,
+    previous: Option<&Listen>,
     failed_listen: &Listen,
-) -> Result<(), SsError> {
+) {
+    let Some(previous) = previous else {
+        return;
+    };
+    let mut listen = inner.listen.write().await;
+    if listen.bind == failed_listen.bind && listen.port == failed_listen.port {
+        *listen = previous.clone();
+    }
+}
+
+async fn restore_listen_to_applied(
+    inner: &Arc<Inner>,
+    previous: &AppliedSlotState,
+    failed_listen: &Listen,
+) {
+    let mut listen = inner.listen.write().await;
+    if listen.bind == failed_listen.bind && listen.port == failed_listen.port {
+        listen.bind = previous.bind;
+        listen.port = previous.port;
+    }
+}
+
+fn refresh_run_state_after_diff(state: &mut RunState, reset_traffic: bool) -> u64 {
+    let active_users = state
+        .slots
+        .values()
+        .map(|slot| slot.users.len() as u64)
+        .sum();
+    state.running = true;
+    state.active_users = active_users;
+    if reset_traffic {
+        state.last_rx = 0;
+        state.last_tx = 0;
+    }
+    active_users
+}
+
+fn emit_active_user_gauges<I>(state: &RunState, removed_ports: I)
+where
+    I: IntoIterator<Item = u16>,
+{
+    for port in removed_ports {
+        clear_active_user_gauge(port);
+    }
+    for (&port, slot) in &state.slots {
+        set_active_user_gauge(port, slot.users.len() as u64);
+    }
+}
+
+fn set_active_user_gauge(port: u16, users: u64) {
+    let labels = [("port", port.to_string())];
+    metrics::gauge!(METRIC_SS_ACTIVE_USERS, &labels).set(users as f64);
+}
+
+fn clear_active_user_gauge(port: u16) {
+    set_active_user_gauge(port, 0);
+}
+
+fn effective_user_port(row: &nsp_db::SsUserRow, listen: &Listen) -> u16 {
+    row.port.unwrap_or(listen.port)
+}
+
+async fn restore_previous_server(
+    method: CipherKind,
+    previous: AppliedSlotState,
+    previous_user_set: Vec<ActiveUser>,
+) -> Result<ServerSlot, SsError> {
+    let desired = SlotDesired {
+        port: previous.port,
+        bind: previous.bind,
+        server_psk: previous.server_psk,
+        users: previous.users,
+    };
+    spawn_slot(method, &desired, previous_user_set).await
+}
+
+async fn spawn_slot(
+    method: CipherKind,
+    desired: &SlotDesired,
+    users: Vec<ActiveUser>,
+) -> Result<ServerSlot, SsError> {
     let config = build_service_config(
-        previous.bind,
-        previous.port,
-        inner.method,
-        &previous.server_psk,
-        previous.users.clone(),
+        desired.bind,
+        desired.port,
+        method,
+        &desired.server_psk,
+        desired.users.clone(),
     )?;
+    let spawned = spawn_server_from_config(config).await?;
+    Ok(ServerSlot {
+        port: desired.port,
+        task: spawned.task,
+        cancel: spawned.cancel,
+        flow_stat: spawned.flow_stat,
+        users,
+        applied: desired.applied(),
+        last_rx: 0,
+        last_tx: 0,
+    })
+}
+
+async fn shutdown_slot(slot: ServerSlot, reason: &'static str) {
+    let ServerSlot {
+        port,
+        task,
+        cancel,
+        flow_stat: _,
+        users: _,
+        applied: _,
+        last_rx: _,
+        last_tx: _,
+    } = slot;
+    cancel.cancel();
+    await_slot_task(port, task, reason).await;
+}
+
+async fn await_slot_task(port: u16, task: JoinHandle<std::io::Result<()>>, reason: &'static str) {
+    match task.await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => {
+            tracing::warn!(
+                target: "nsp::ss",
+                port,
+                reason,
+                error = %err,
+                "ss slot task returned error during shutdown"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                target: "nsp::ss",
+                port,
+                reason,
+                error = %err,
+                "ss slot task join failed during shutdown"
+            );
+        }
+    }
+}
+
+struct SpawnedServer {
+    flow_stat: Arc<FlowStat>,
+    task: JoinHandle<std::io::Result<()>>,
+    cancel: CancellationToken,
+}
+
+#[cfg(not(test))]
+async fn spawn_server_from_config(config: SsServiceConfig) -> Result<SpawnedServer, SsError> {
     let (flow_stat, server) = build_single_server_with_retry(config).await?;
     let cancel = CancellationToken::new();
     let child = cancel.clone();
@@ -1122,31 +1413,16 @@ async fn restore_previous_server(
             _ = child.cancelled() => Ok(()),
         }
     });
+    Ok(SpawnedServer {
+        flow_stat,
+        task,
+        cancel,
+    })
+}
 
-    {
-        let mut listen = inner.listen.write().await;
-        if listen.bind == failed_listen.bind && listen.port == failed_listen.port {
-            listen.bind = previous.bind;
-            listen.port = previous.port;
-        }
-    }
-    {
-        let mut s = inner.state.write().await;
-        s.cancel = Some(cancel);
-        s.task = Some(task);
-        s.running = true;
-        s.active_users = previous_active_users;
-        s.user_set = previous_user_set;
-        s.flow_stat = Some(flow_stat);
-        s.last_rx = 0;
-        s.last_tx = 0;
-        s.applied = Some(previous);
-    }
-    inner
-        .metrics
-        .active_users
-        .store(previous_active_users, Ordering::Relaxed);
-    Ok(())
+#[cfg(test)]
+async fn spawn_server_from_config(config: SsServiceConfig) -> Result<SpawnedServer, SsError> {
+    tests::spawn_server_from_config(config).await
 }
 
 /// Thin reimplementation of the single-server branch of
@@ -1165,6 +1441,7 @@ async fn restore_previous_server(
 /// Returns the raw `io::Error` on failure so the caller can pattern
 /// match on `ErrorKind::AddrInUse` (see
 /// [`build_single_server_with_retry`]).
+#[cfg(not(test))]
 async fn build_single_server(
     config: SsServiceConfig,
 ) -> std::io::Result<(Arc<FlowStat>, shadowsocks_service::server::Server)> {
@@ -1196,6 +1473,7 @@ async fn build_single_server(
 /// `ServerConfig` is `Clone` (the `ServerUserManager` lives behind an
 /// `Arc` internally) so a fresh `SsServiceConfig` can be assembled
 /// per attempt without rebuilding the user manager.
+#[cfg(not(test))]
 async fn build_single_server_with_retry(
     config: SsServiceConfig,
 ) -> Result<(Arc<FlowStat>, shadowsocks_service::server::Server), SsError> {
@@ -1250,72 +1528,72 @@ async fn build_single_server_with_retry(
 }
 
 /// Read the live FlowStat, advance the watermark, and — when exactly
-/// one user is active — attribute the delta to that user via the
-/// per-user prom counter and the `ss_user_traffic_samples` table. The
+/// one user is active — attribute the delta to that user and port via
+/// the SS prom counter and the `ss_user_traffic_samples` table. The
 /// watermark advances unconditionally so a transient multi-user period
 /// does not produce one giant attribution when the set collapses back
 /// to a single user.
 async fn flush_ss_traffic(inner: &Arc<Inner>) {
-    let (delta_rx, delta_tx, attribution) = {
+    let attributions = {
         let mut s = inner.state.write().await;
-        let Some(flow) = s.flow_stat.clone() else {
-            return;
-        };
-        let raw_rx = flow.rx();
-        let raw_tx = flow.tx();
-        let drx = raw_rx.saturating_sub(s.last_rx);
-        let dtx = raw_tx.saturating_sub(s.last_tx);
-        s.last_rx = raw_rx;
-        s.last_tx = raw_tx;
-        let attribution: Option<ActiveUser> = if s.user_set.len() == 1 {
-            Some(s.user_set[0].clone())
-        } else {
-            None
-        };
-        (drx, dtx, attribution)
+        let mut attributions = Vec::new();
+        for (&port, slot) in &mut s.slots {
+            debug_assert_eq!(port, slot.port);
+            let raw_rx = slot.flow_stat.rx();
+            let raw_tx = slot.flow_stat.tx();
+            let delta_rx = raw_rx.saturating_sub(slot.last_rx);
+            let delta_tx = raw_tx.saturating_sub(slot.last_tx);
+            slot.last_rx = raw_rx;
+            slot.last_tx = raw_tx;
+            if delta_rx == 0 && delta_tx == 0 {
+                continue;
+            }
+            // Keep conservative attribution: multi-user slots share one FlowStat, so drop rather than guess.
+            if slot.users.len() != 1 {
+                tracing::debug!(
+                    target: "nsp::ss",
+                    port,
+                    delta_rx,
+                    delta_tx,
+                    "dropping ss traffic delta: not exactly one active user (no per-user attribution from upstream FlowStat)"
+                );
+                continue;
+            }
+            attributions.push((port, slot.users[0].clone(), delta_rx, delta_tx));
+        }
+        attributions
     };
-    if delta_rx == 0 && delta_tx == 0 {
+    if attributions.is_empty() {
         return;
     }
-    let Some(user) = attribution else {
-        tracing::debug!(
-            target: "nsp::ss",
-            delta_rx,
-            delta_tx,
-            "dropping ss traffic delta: not exactly one active user (no per-user attribution from upstream FlowStat)"
-        );
-        return;
-    };
     // Bump per-user prom counters first so a slow DB write does not
     // delay metric visibility on /metrics. The flusher emits directly
     // (instead of routing through `ByteObserver`) because no
     // per-connection counter buffer exists here — the global FlowStat
     // is the only source.
-    if delta_rx > 0 {
-        metrics::counter!(
-            METRIC_SS_RX_BYTES,
-            "user" => user.user_name.as_ref().to_owned(),
-        )
-        .increment(delta_rx);
-    }
-    if delta_tx > 0 {
-        metrics::counter!(
-            METRIC_SS_TX_BYTES,
-            "user" => user.user_name.as_ref().to_owned(),
-        )
-        .increment(delta_tx);
-    }
-
     let now = chrono::Utc::now().timestamp();
     let repo = SsTrafficRepo::new(&inner.db);
-    if let Err(err) = repo.record(&user.user_id, delta_rx, delta_tx, now).await {
-        tracing::warn!(
-            target: "nsp::ss",
-            user_id = %user.user_id,
-            error = %err,
-            "ss traffic record failed"
-        );
+    for (port, user, delta_rx, delta_tx) in attributions {
+        if delta_rx > 0 {
+            emit_ss_traffic_counter(METRIC_SS_RX_BYTES, user.user_name.as_ref(), port, delta_rx);
+        }
+        if delta_tx > 0 {
+            emit_ss_traffic_counter(METRIC_SS_TX_BYTES, user.user_name.as_ref(), port, delta_tx);
+        }
+        if let Err(err) = repo.record(&user.user_id, delta_rx, delta_tx, now).await {
+            tracing::warn!(
+                target: "nsp::ss",
+                user_id = %user.user_id,
+                error = %err,
+                "ss traffic record failed"
+            );
+        }
     }
+}
+
+fn emit_ss_traffic_counter(metric: &'static str, user_name: &str, port: u16, value: u64) {
+    let labels = [("user", user_name.to_owned()), ("port", port.to_string())];
+    metrics::counter!(metric, &labels).increment(value);
 }
 
 fn build_service_config(
@@ -1351,12 +1629,20 @@ fn psk_array(slice: &[u8], label: &str) -> Result<[u8; PSK_LEN], SsError> {
     })
 }
 
-fn probe_port_bindable(bind: IpAddr, port: u16) -> Availability {
-    // A best-effort bind: the port may still be bound in a few places we
-    // don't see (e.g. another process after this probe). Good enough for a
-    // status surface that caches the result briefly.
+pub fn validate_port_bind(bind: IpAddr, port: u16) -> std::io::Result<()> {
     let addr = SocketAddr::new(bind, port);
-    match std::net::TcpListener::bind(addr) {
+    let tcp = std::net::TcpListener::bind(addr)?;
+    let udp = std::net::UdpSocket::bind(addr)?;
+    drop(udp);
+    drop(tcp);
+    Ok(())
+}
+
+fn probe_port_bindable(bind: IpAddr, port: u16) -> Availability {
+    // A best-effort TCP+UDP bind: the port may still be bound in a few places
+    // we don't see (e.g. another process after this probe). Good enough for a
+    // status surface that caches the result briefly.
+    match validate_port_bind(bind, port) {
         Ok(_) => Availability {
             available: true,
             reason: None,
@@ -1439,9 +1725,277 @@ impl Driver for SsDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
+
+    #[derive(Default)]
+    struct SpawnServerMock {
+        calls_by_port: BTreeMap<u16, usize>,
+        failures_by_port: BTreeMap<u16, usize>,
+    }
+
+    fn spawn_server_mock() -> &'static Mutex<SpawnServerMock> {
+        static MOCK: OnceLock<Mutex<SpawnServerMock>> = OnceLock::new();
+        MOCK.get_or_init(|| Mutex::new(SpawnServerMock::default()))
+    }
+
+    fn spawn_server_mock_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    fn reset_spawn_server_mock() {
+        *spawn_server_mock().lock().unwrap() = SpawnServerMock::default();
+    }
+
+    fn fail_next_spawn_for_port(port: u16) {
+        spawn_server_mock()
+            .lock()
+            .unwrap()
+            .failures_by_port
+            .insert(port, 1);
+    }
+
+    fn spawn_call_count(port: u16) -> usize {
+        spawn_server_mock()
+            .lock()
+            .unwrap()
+            .calls_by_port
+            .get(&port)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    pub(super) async fn spawn_server_from_config(
+        config: SsServiceConfig,
+    ) -> Result<SpawnedServer, SsError> {
+        let inst = config.server.first().ok_or_else(|| {
+            SsError::Config("ss service config has zero server instances".to_owned())
+        })?;
+        if config.server.len() != 1 {
+            return Err(SsError::Config(format!(
+                "ss service config has {} server instances, expected 1",
+                config.server.len()
+            )));
+        }
+        let port = inst.config.addr().port();
+        {
+            let mut mock = spawn_server_mock().lock().unwrap();
+            *mock.calls_by_port.entry(port).or_default() += 1;
+            if let Some(remaining) = mock.failures_by_port.get_mut(&port) {
+                if *remaining > 0 {
+                    *remaining -= 1;
+                    if *remaining == 0 {
+                        mock.failures_by_port.remove(&port);
+                    }
+                    return Err(SsError::Config(format!(
+                        "mock ss spawn failure on port {port}"
+                    )));
+                }
+            }
+        }
+
+        let cancel = CancellationToken::new();
+        let child = cancel.clone();
+        let task = tokio::spawn(async move {
+            child.cancelled().await;
+            Ok(())
+        });
+        Ok(SpawnedServer {
+            flow_stat: Arc::new(FlowStat::new()),
+            task,
+            cancel,
+        })
+    }
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct CapturedKey {
+        name: String,
+        labels: Vec<(String, String)>,
+    }
+
+    impl CapturedKey {
+        fn from_key(key: &metrics::Key) -> Self {
+            Self {
+                name: key.name().to_owned(),
+                labels: key
+                    .labels()
+                    .map(|label| (label.key().to_owned(), label.value().to_owned()))
+                    .collect(),
+            }
+        }
+
+        fn has_label(&self, name: &str, value: &str) -> bool {
+            self.labels
+                .iter()
+                .any(|(label_name, label_value)| label_name == name && label_value == value)
+        }
+    }
+
+    #[derive(Default)]
+    struct CapturedMetrics {
+        counters: Mutex<Vec<CapturedKey>>,
+        gauge_sets: Mutex<Vec<(CapturedKey, f64)>>,
+    }
+
+    struct CapturingRecorder {
+        captured: Arc<CapturedMetrics>,
+    }
+
+    impl CapturingRecorder {
+        fn new() -> (Self, Arc<CapturedMetrics>) {
+            let captured = Arc::new(CapturedMetrics::default());
+            (
+                Self {
+                    captured: captured.clone(),
+                },
+                captured,
+            )
+        }
+    }
+
+    impl metrics::Recorder for CapturingRecorder {
+        fn describe_counter(
+            &self,
+            _key: metrics::KeyName,
+            _unit: Option<metrics::Unit>,
+            _description: metrics::SharedString,
+        ) {
+        }
+
+        fn describe_gauge(
+            &self,
+            _key: metrics::KeyName,
+            _unit: Option<metrics::Unit>,
+            _description: metrics::SharedString,
+        ) {
+        }
+
+        fn describe_histogram(
+            &self,
+            _key: metrics::KeyName,
+            _unit: Option<metrics::Unit>,
+            _description: metrics::SharedString,
+        ) {
+        }
+
+        fn register_counter(
+            &self,
+            key: &metrics::Key,
+            _metadata: &metrics::Metadata<'_>,
+        ) -> metrics::Counter {
+            let key = CapturedKey::from_key(key);
+            self.captured.counters.lock().unwrap().push(key);
+            metrics::Counter::noop()
+        }
+
+        fn register_gauge(
+            &self,
+            key: &metrics::Key,
+            _metadata: &metrics::Metadata<'_>,
+        ) -> metrics::Gauge {
+            metrics::Gauge::from_arc(Arc::new(CapturedGauge {
+                key: CapturedKey::from_key(key),
+                captured: self.captured.clone(),
+            }))
+        }
+
+        fn register_histogram(
+            &self,
+            _key: &metrics::Key,
+            _metadata: &metrics::Metadata<'_>,
+        ) -> metrics::Histogram {
+            metrics::Histogram::noop()
+        }
+    }
+
+    struct CapturedGauge {
+        key: CapturedKey,
+        captured: Arc<CapturedMetrics>,
+    }
+
+    impl metrics::GaugeFn for CapturedGauge {
+        fn increment(&self, value: f64) {
+            self.set(value);
+        }
+
+        fn decrement(&self, value: f64) {
+            self.set(-value);
+        }
+
+        fn set(&self, value: f64) {
+            self.captured
+                .gauge_sets
+                .lock()
+                .unwrap()
+                .push((self.key.clone(), value));
+        }
+    }
+
+    #[test]
+    fn rx_tx_gauges_carry_port_label() {
+        let (recorder, captured) = CapturingRecorder::new();
+
+        metrics::with_local_recorder(&recorder, || {
+            emit_ss_traffic_counter(METRIC_SS_RX_BYTES, "alice", 4433, 7);
+            emit_ss_traffic_counter(METRIC_SS_TX_BYTES, "alice", 4500, 9);
+        });
+
+        let counters = captured.counters.lock().unwrap();
+        let rx = counters
+            .iter()
+            .find(|key| key.name == METRIC_SS_RX_BYTES)
+            .expect("rx counter");
+        assert!(rx.has_label("user", "alice"));
+        assert!(rx.has_label("port", "4433"));
+
+        let tx = counters
+            .iter()
+            .find(|key| key.name == METRIC_SS_TX_BYTES)
+            .expect("tx counter");
+        assert!(tx.has_label("user", "alice"));
+        assert!(tx.has_label("port", "4500"));
+    }
+
+    #[test]
+    fn active_users_gauge_exists_per_port() {
+        let (recorder, captured) = CapturingRecorder::new();
+
+        metrics::with_local_recorder(&recorder, || {
+            set_active_user_gauge(4433, 1);
+            set_active_user_gauge(4500, 2);
+        });
+
+        let gauge_sets = captured.gauge_sets.lock().unwrap();
+        let active_count = gauge_sets
+            .iter()
+            .filter(|(key, _)| key.name == METRIC_SS_ACTIVE_USERS)
+            .count();
+        assert_eq!(active_count, 2);
+        assert!(gauge_sets
+            .iter()
+            .any(|(key, value)| key.has_label("port", "4433") && *value == 1.0));
+        assert!(gauge_sets
+            .iter()
+            .any(|(key, value)| key.has_label("port", "4500") && *value == 2.0));
+    }
+
+    #[test]
+    fn active_users_removed_port_resets_gauge() {
+        let (recorder, captured) = CapturingRecorder::new();
+
+        metrics::with_local_recorder(&recorder, || {
+            set_active_user_gauge(4433, 1);
+            clear_active_user_gauge(4433);
+        });
+
+        let gauge_sets = captured.gauge_sets.lock().unwrap();
+        assert!(gauge_sets.iter().any(|(key, value)| {
+            key.name == METRIC_SS_ACTIVE_USERS && key.has_label("port", "4433") && *value == 0.0
+        }));
+    }
 
     /// Apply-loop smoke test without a real server: we replace `do_swap`
     /// with a counter-incrementing stub via a direct copy of the debounce
@@ -1536,11 +2090,23 @@ mod tests {
         // single coalesced swap.
         let (d1_tx, d1_rx) = oneshot::channel();
         let (d2_tx, d2_rx) = oneshot::channel();
-        tx.send(ApplyTick { done: Some(d1_tx) }).unwrap();
+        tx.send(ApplyTick {
+            done: Some(d1_tx),
+            previous_listen: None,
+        })
+        .unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
-        tx.send(ApplyTick { done: None }).unwrap();
+        tx.send(ApplyTick {
+            done: None,
+            previous_listen: None,
+        })
+        .unwrap();
         tokio::time::sleep(Duration::from_millis(10)).await;
-        tx.send(ApplyTick { done: Some(d2_tx) }).unwrap();
+        tx.send(ApplyTick {
+            done: Some(d2_tx),
+            previous_listen: None,
+        })
+        .unwrap();
 
         // Advance past the debounce window so the swap stub runs.
         tokio::time::sleep(Duration::from_millis(700)).await;
@@ -1565,6 +2131,368 @@ mod tests {
         assert!(validate_name("ok_name-1").is_ok());
         assert!(validate_name("bad name").is_err());
         assert!(validate_name("bad/name").is_err());
+    }
+
+    async fn test_driver(default_port: u16) -> (SsDriver, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        let driver = SsDriver::new(
+            SsDriverConfig::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                default_port,
+                "example.test".to_owned(),
+                0,
+            ),
+            pool,
+            Arc::new(MasterKey::disabled()),
+        );
+        {
+            let mut state = driver.inner.state.write().await;
+            state.server_psk = Some([9u8; PSK_LEN]);
+            state.running = true;
+        }
+        (driver, dir)
+    }
+
+    async fn create_ss_user(
+        driver: &SsDriver,
+        id: &str,
+        name: &str,
+        psk_byte: u8,
+        port: Option<u16>,
+    ) {
+        let users = nsp_db::UsersRepo::new(&driver.inner.db);
+        users
+            .create(id, name, None, None)
+            .await
+            .expect("create user");
+        let ss = SsRepo::new(&driver.inner.db);
+        ss.enable_user(id, &[psk_byte; PSK_LEN])
+            .await
+            .expect("enable ss");
+        if let Some(port) = port {
+            assert!(ss.set_port(id, Some(port)).await.expect("set port"));
+        }
+    }
+
+    async fn rotate_ss_psk(driver: &SsDriver, id: &str, psk_byte: u8) {
+        SsRepo::new(&driver.inner.db)
+            .enable_user(id, &[psk_byte; PSK_LEN])
+            .await
+            .expect("rotate ss psk");
+    }
+
+    #[tokio::test]
+    async fn client_material_uses_user_port_override() {
+        let (driver, _dir) = test_driver(4499).await;
+        create_ss_user(&driver, "u1", "alice", 1, Some(4500)).await;
+        {
+            let mut state = driver.inner.state.write().await;
+            state.running = false;
+        }
+
+        let material = driver.user_client_material("u1").await.expect("material");
+        assert!(
+            material.url.contains("example.test:4500"),
+            "got: {}",
+            material.url
+        );
+
+        let rotated = driver.rotate_user("u1").await.expect("rotate");
+        assert!(
+            rotated.url.contains("example.test:4500"),
+            "got: {}",
+            rotated.url
+        );
+    }
+
+    #[tokio::test]
+    async fn do_swap_adds_and_removes_port_in_one_pass() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let (driver, _dir) = test_driver(4499).await;
+        create_ss_user(&driver, "u1", "alice", 1, None).await;
+        do_swap(&driver.inner).await.expect("initial swap");
+
+        let ss = SsRepo::new(&driver.inner.db);
+        assert!(ss.set_port("u1", Some(4500)).await.expect("move u1"));
+        create_ss_user(&driver, "u2", "bob", 2, None).await;
+        do_swap(&driver.inner).await.expect("swap");
+
+        assert_eq!(
+            driver.slots_snapshot().await,
+            vec![
+                (4499, vec!["bob".to_owned()]),
+                (4500, vec!["alice".to_owned()])
+            ]
+        );
+        assert_eq!(spawn_call_count(4500), 1);
+        assert_eq!(spawn_call_count(4499), 2);
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_no_op_when_db_state_unchanged() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let (driver, _dir) = test_driver(4511).await;
+        create_ss_user(&driver, "u1", "alice", 1, None).await;
+        do_swap(&driver.inner).await.expect("initial swap");
+        let builds = spawn_call_count(4511);
+
+        do_swap(&driver.inner).await.expect("unchanged swap");
+
+        assert_eq!(spawn_call_count(4511), builds);
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_rebuilds_default_slot_when_users_added_to_it() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let (driver, _dir) = test_driver(4512).await;
+        create_ss_user(&driver, "u1", "alice", 1, None).await;
+
+        do_swap(&driver.inner).await.expect("swap");
+
+        assert_eq!(spawn_call_count(4512), 1);
+        assert_eq!(
+            driver.slots_snapshot().await,
+            vec![(4512, vec!["alice".to_owned()])]
+        );
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_rebuilds_only_the_changed_slot() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let (driver, _dir) = test_driver(4513).await;
+        create_ss_user(&driver, "u1", "alice", 1, None).await;
+        create_ss_user(&driver, "u2", "bob", 2, Some(4500)).await;
+        do_swap(&driver.inner).await.expect("initial swap");
+
+        rotate_ss_psk(&driver, "u2", 3).await;
+        do_swap(&driver.inner).await.expect("rebuild swap");
+
+        assert_eq!(spawn_call_count(4513), 1);
+        assert_eq!(spawn_call_count(4500), 2);
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_add_failure_leaves_port_absent() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let (driver, _dir) = test_driver(4514).await;
+        create_ss_user(&driver, "u1", "alice", 1, None).await;
+        do_swap(&driver.inner).await.expect("initial swap");
+
+        create_ss_user(&driver, "u2", "bob", 2, Some(4500)).await;
+        fail_next_spawn_for_port(4500);
+        let err = do_swap(&driver.inner).await.expect_err("add should fail");
+
+        assert!(err.to_string().contains("mock ss spawn failure"));
+        assert_eq!(
+            driver.slots_snapshot().await,
+            vec![(4514, vec!["alice".to_owned()])]
+        );
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn set_listen_add_failure_restores_previous_default_not_override_slot() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let old_default = 4518;
+        let override_port = 4500;
+        let new_default = 4519;
+        let (driver, _dir) = test_driver(old_default).await;
+        create_ss_user(&driver, "u1", "alice", 1, None).await;
+        create_ss_user(&driver, "u2", "bob", 2, Some(override_port)).await;
+        do_swap(&driver.inner).await.expect("initial swap");
+        driver.spawn_apply_loop().await.expect("spawn apply loop");
+
+        fail_next_spawn_for_port(new_default);
+        let err = driver
+            .set_listen(None, Some(new_default), None)
+            .await
+            .expect_err("default add should fail");
+
+        assert!(err.to_string().contains("mock ss spawn failure"));
+        assert_eq!(driver.listen_port().await, old_default);
+        assert_eq!(
+            driver.slots_snapshot().await,
+            vec![
+                (override_port, vec!["bob".to_owned()]),
+                (old_default, vec!["alice".to_owned()])
+            ]
+        );
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_rebuild_failure_restores_previous_slot() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let (driver, _dir) = test_driver(4515).await;
+        create_ss_user(&driver, "u1", "alice", 1, Some(4500)).await;
+        do_swap(&driver.inner).await.expect("initial swap");
+
+        rotate_ss_psk(&driver, "u1", 2).await;
+        fail_next_spawn_for_port(4500);
+        let err = do_swap(&driver.inner)
+            .await
+            .expect_err("rebuild should fail");
+
+        assert!(err.to_string().contains("mock ss spawn failure"));
+        let state = driver.inner.state.read().await;
+        let slot = state.slots.get(&4500).expect("restored slot");
+        assert_eq!(slot.users[0].user_id, "u1");
+        assert_eq!(
+            slot.applied.users,
+            vec![("alice".to_owned(), [1u8; PSK_LEN])]
+        );
+        drop(state);
+        driver.stop().await.expect("stop");
+    }
+
+    #[test]
+    #[ignore = "RunState has no unhealthy flag to assert after shutdown task errors yet"]
+    fn do_swap_remove_failure_logs_and_marks_unhealthy() {
+        // TODO(SS-001): add a shutdown-failure hook once driver health has an observable state.
+    }
+
+    #[tokio::test]
+    async fn do_swap_active_users_sums_across_slots() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let (driver, _dir) = test_driver(4516).await;
+        create_ss_user(&driver, "u1", "alice", 1, None).await;
+        create_ss_user(&driver, "u2", "bob", 2, None).await;
+        create_ss_user(&driver, "u3", "cara", 3, Some(4500)).await;
+
+        do_swap(&driver.inner).await.expect("swap");
+
+        let state = driver.inner.state.read().await;
+        assert_eq!(state.active_users, 3);
+        drop(state);
+        assert_eq!(driver.inner.metrics.active_users.load(Ordering::Relaxed), 3);
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_resets_last_rx_tx_for_rebuilt_slot_only() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let (driver, _dir) = test_driver(4517).await;
+        create_ss_user(&driver, "u1", "alice", 1, None).await;
+        create_ss_user(&driver, "u2", "bob", 2, Some(4500)).await;
+        do_swap(&driver.inner).await.expect("initial swap");
+        {
+            let mut state = driver.inner.state.write().await;
+            let default = state.slots.get_mut(&4517).expect("default slot");
+            default.last_rx = 100;
+            default.last_tx = 200;
+            let changed = state.slots.get_mut(&4500).expect("changed slot");
+            changed.last_rx = 300;
+            changed.last_tx = 400;
+        }
+
+        rotate_ss_psk(&driver, "u2", 3).await;
+        do_swap(&driver.inner).await.expect("rebuild swap");
+
+        let state = driver.inner.state.read().await;
+        let default = state.slots.get(&4517).expect("default slot");
+        let changed = state.slots.get(&4500).expect("changed slot");
+        assert_eq!((default.last_rx, default.last_tx), (100, 200));
+        assert_eq!((changed.last_rx, changed.last_tx), (0, 0));
+        drop(state);
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_adds_new_port() {
+        let (driver, _dir) = test_driver(4433).await;
+        create_ss_user(&driver, "u1", "alice", 1, Some(4434)).await;
+
+        do_swap(&driver.inner).await.expect("swap");
+
+        {
+            let state = driver.inner.state.read().await;
+            let slot = state.slots.get(&4434).expect("4434 slot");
+            assert_eq!(slot.users.len(), 1);
+            assert_eq!(slot.users[0].user_id, "u1");
+            assert_eq!(slot.applied.users.len(), 1);
+            assert_eq!(slot.applied.users[0].0, "alice");
+            assert_eq!(state.active_users, 1);
+        }
+        let reloads = driver.inner.metrics.reload_count.load(Ordering::Relaxed);
+
+        do_swap(&driver.inner).await.expect("idempotent swap");
+
+        assert_eq!(
+            driver.inner.metrics.reload_count.load(Ordering::Relaxed),
+            reloads,
+            "unchanged desired state must not reload"
+        );
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_removes_port() {
+        let (driver, _dir) = test_driver(4433).await;
+        create_ss_user(&driver, "u1", "alice", 1, Some(4434)).await;
+        do_swap(&driver.inner).await.expect("initial swap");
+
+        let ss = SsRepo::new(&driver.inner.db);
+        assert!(ss.set_port("u1", None).await.expect("clear port"));
+        do_swap(&driver.inner).await.expect("swap after port clear");
+
+        {
+            let state = driver.inner.state.read().await;
+            let ports = state.slots.keys().copied().collect::<BTreeSet<_>>();
+            assert_eq!(ports, BTreeSet::from([4433]));
+            let slot = state.slots.get(&4433).expect("default slot");
+            assert_eq!(slot.users.len(), 1);
+            assert_eq!(slot.users[0].user_id, "u1");
+            assert_eq!(slot.applied.users[0].0, "alice");
+            assert_eq!(state.active_users, 1);
+        }
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_rebuilds_changed_port() {
+        let (driver, _dir) = test_driver(4434).await;
+        create_ss_user(&driver, "u1", "alice", 1, None).await;
+        do_swap(&driver.inner).await.expect("initial swap");
+        {
+            let mut state = driver.inner.state.write().await;
+            state.last_rx = 10;
+            state.last_tx = 20;
+        }
+
+        create_ss_user(&driver, "u2", "bob", 2, None).await;
+        do_swap(&driver.inner).await.expect("rebuild swap");
+
+        {
+            let state = driver.inner.state.read().await;
+            let slot = state.slots.get(&4434).expect("4434 slot");
+            let names = slot
+                .applied
+                .users
+                .iter()
+                .map(|(name, _)| name.as_str())
+                .collect::<Vec<_>>();
+            assert_eq!(names, vec!["alice", "bob"]);
+            assert_eq!(state.active_users, 2);
+            assert_eq!(state.last_rx, 0);
+            assert_eq!(state.last_tx, 0);
+        }
+        driver.stop().await.expect("stop");
     }
 
     #[test]

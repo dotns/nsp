@@ -13,8 +13,8 @@ use nsp_wg_driver::WgDriver;
 use tokio::task::JoinHandle;
 
 use super::{
-    METRIC_DB_POOL_IDLE, METRIC_DB_POOL_SIZE, METRIC_SS_ACTIVE_USERS, METRIC_SS_RELOAD,
-    METRIC_WG_LAST_HANDSHAKE_AGE, METRIC_WG_PEERS, METRIC_WG_RX_BYTES, METRIC_WG_TX_BYTES,
+    METRIC_DB_POOL_IDLE, METRIC_DB_POOL_SIZE, METRIC_SS_RELOAD, METRIC_WG_LAST_HANDSHAKE_AGE,
+    METRIC_WG_PEERS, METRIC_WG_RX_BYTES, METRIC_WG_TX_BYTES,
 };
 
 pub fn spawn_refresher(
@@ -45,7 +45,6 @@ async fn refresh_once(pool: &Pool, ss: Option<&SsDriver>, wg: Option<&WgDriver>)
 
     if let Some(ss) = ss {
         let s = ss.status().await;
-        metrics::gauge!(METRIC_SS_ACTIVE_USERS).set(s.users as f64);
         metrics::counter!(METRIC_SS_RELOAD).absolute(s.reload_count);
     }
 

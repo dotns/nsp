@@ -132,6 +132,33 @@ export interface SsStatus {
   last_swap_ms: number;
   available: boolean;
   reason?: string | null;
+  /**
+   * Per-listener slot membership. Populated by SS-001 P5; sorted by
+   * port ascending with user names sorted alphabetically inside each
+   * slot. Empty when the driver is not running.
+   */
+  slots?: SsSlot[];
+}
+
+/** One Shadowsocks listener slot: a port and the user names bound to it. */
+export interface SsSlot {
+  port: number;
+  users: string[];
+}
+
+/** Body for POST /api/ss/users/{id}/port-preflight. */
+export interface SsPortPreflightRequest {
+  port: number;
+}
+
+/** Response from POST /api/ss/users/{id}/port-preflight (HTTP 200). */
+export interface SsPortPreflightResponse {
+  ok: boolean;
+}
+
+/** Body for PUT /api/users/{id}/ss/port. Null clears the override. */
+export interface SsUserPortRequest {
+  port: number | null;
 }
 
 // ---- WireGuard (protocol status only) ----

@@ -52,6 +52,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(audit::protected_router(state.clone()))
         .merge(dns::protected_router(state.clone()))
         .merge(settings::protected_router(state.clone()))
+        .merge(ss::protected_admin_router(state.clone()))
         .nest("/api/protocol/ss", ss::protected_router(state.clone()))
         .nest("/api/protocol/wg", wg::protected_router(state.clone()))
         .nest(

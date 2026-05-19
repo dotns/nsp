@@ -31,6 +31,86 @@ function rewriteSsUrlHost(url: string, host: string): string {
   return url.replace(/@[^:@/]+:/, `@${host}:`);
 }
 
+function ssUrlPort(url: string): number {
+  const parsed = new URL(url);
+  if (parsed.protocol !== "ss:" || !parsed.port) {
+    throw new Error(`malformed ss URL: ${url}`);
+  }
+  return Number(parsed.port);
+}
+
+interface SsStatusSlot {
+  port: number;
+  users: string[];
+}
+
+type SsStatusWithSlots = SsStatus & {
+  slots?: SsStatusSlot[];
+};
+
+function normalizedSlots(status: SsStatusWithSlots): SsStatusSlot[] {
+  return (status.slots ?? [])
+    .map((slot) => ({
+      port: slot.port,
+      users: [...slot.users].sort(),
+    }))
+    .sort((a, b) => a.port - b.port);
+}
+
+function pickUnusedSsPorts(status: SsStatusWithSlots): [number, number] {
+  const used = new Set(normalizedSlots(status).map((slot) => slot.port));
+  const ports: number[] = [];
+  for (let port = 4444; port <= 4633; port += 1) {
+    if (!used.has(port)) {
+      ports.push(port);
+    }
+    if (ports.length === 2) {
+      return [ports[0]!, ports[1]!];
+    }
+  }
+  throw new Error("not enough unused SS ports in 4433-4633");
+}
+
+async function expectSsRoundTrip(ssUrl: string, localPort: number): Promise<void> {
+  const rewrittenUrl = rewriteSsUrlHost(ssUrl, env.serverHost);
+  let lastErr = "";
+  const deadline = Date.now() + 3_000;
+  let ok = false;
+  while (Date.now() < deadline && !ok) {
+    const proc = Bun.spawn(
+      ["sslocal", "-b", `127.0.0.1:${localPort}`, "--server-url", rewrittenUrl],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    try {
+      await Bun.sleep(500);
+      const r = await sh(
+        [
+          "curl",
+          "-s",
+          "--max-time",
+          "5",
+          "--socks5-hostname",
+          `127.0.0.1:${localPort}`,
+          `http://${env.serverHost}:8443/api/healthz`,
+        ],
+        { failOk: true },
+      );
+      if (r.code === 0 && r.stdout.includes('"ok":true')) {
+        ok = true;
+      } else {
+        lastErr = `code=${r.code} stdout=${r.stdout.slice(0, 120)} stderr=${r.stderr.slice(0, 120)}`;
+      }
+    } finally {
+      proc.kill();
+      await proc.exited;
+    }
+    if (!ok) {
+      await Bun.sleep(250);
+    }
+  }
+  expect(ok, `sslocal round trip never succeeded; last error: ${lastErr}`).toBe(true);
+}
+
 let client: Client;
 let userId = "";
 
@@ -267,6 +347,94 @@ describe("phase 5 — Shadowsocks", () => {
       ).toBe(0);
     },
     30_000,
+  );
+
+  test(
+    "two users on distinct ports — both ss URLs connect",
+    async () => {
+      const initialStatus = await client.ok<SsStatusWithSlots>(
+        "GET",
+        "/api/protocol/ss/status",
+      );
+      const [portA, portB] = pickUnusedSsPorts(initialStatus);
+      expect(portA).not.toBe(portB);
+      expect(portA).not.toBe(4433);
+      expect(portB).not.toBe(4433);
+
+      const suffix = uniqueSuffix();
+      const nameA = `ss-port-a-${suffix}`;
+      const nameB = `ss-port-b-${suffix}`;
+      const createdUsers: string[] = [];
+      const ssUsers: string[] = [];
+
+      try {
+        const userA = await client.ok<User>("POST", "/api/users", {
+          name: nameA,
+        });
+        createdUsers.push(userA.id);
+        const userB = await client.ok<User>("POST", "/api/users", {
+          name: nameB,
+        });
+        createdUsers.push(userB.id);
+
+        await client.ok<SsEnableResponse>("POST", `/api/users/${userA.id}/ss`);
+        ssUsers.push(userA.id);
+        await client.ok<SsEnableResponse>("POST", `/api/users/${userB.id}/ss`);
+        ssUsers.push(userB.id);
+
+        const setA = await client.status("PUT", `/api/users/${userA.id}/ss/port`, {
+          port: portA,
+        });
+        expect(setA.status).toBe(204);
+        const setB = await client.status("PUT", `/api/users/${userB.id}/ss/port`, {
+          port: portB,
+        });
+        expect(setB.status).toBe(204);
+
+        const detailA = await client.ok<SsDetail>(
+          "GET",
+          `/api/users/${userA.id}/ss`,
+        );
+        const detailB = await client.ok<SsDetail>(
+          "GET",
+          `/api/users/${userB.id}/ss`,
+        );
+        expect(detailA.url?.startsWith("ss://")).toBe(true);
+        expect(detailB.url?.startsWith("ss://")).toBe(true);
+        expect(ssUrlPort(detailA.url ?? "")).toBe(portA);
+        expect(ssUrlPort(detailB.url ?? "")).toBe(portB);
+
+        await expectSsRoundTrip(detailA.url ?? "", 1192);
+        await expectSsRoundTrip(detailB.url ?? "", 1193);
+
+        const status = await client.ok<SsStatusWithSlots>(
+          "GET",
+          "/api/protocol/ss/status",
+        );
+        const slots = normalizedSlots(status);
+        expect(slots.find((slot) => slot.port === portA)).toEqual({
+          port: portA,
+          users: [nameA],
+        });
+        expect(slots.find((slot) => slot.port === portB)).toEqual({
+          port: portB,
+          users: [nameB],
+        });
+      } finally {
+        for (const id of ssUsers) {
+          await client.status("PUT", `/api/users/${id}/ss/port`, {
+            port: null,
+          });
+        }
+        for (const id of ssUsers) {
+          await client.status("DELETE", `/api/users/${id}/ss`);
+        }
+        for (const id of createdUsers.reverse()) {
+          await client.status("DELETE", `/api/users/${id}`);
+        }
+      }
+    },
+    20_000,
   );
 
   test(

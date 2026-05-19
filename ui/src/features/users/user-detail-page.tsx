@@ -1,7 +1,8 @@
+import type { ReactNode } from 'react';
 import type { SecretBlock } from '@/features/users/components/secret-reveal';
-import type { UserProxyEnabled, UserSsEnabled, UserWgEnabled } from '@/shared/types';
+import type { SsSlot, UserProxyEnabled, UserSsEnabled, UserWgEnabled } from '@/shared/types';
 import { Link, useNavigate, useParams } from '@tanstack/react-router';
-import { ArrowLeft, KeyRound, RefreshCw, Trash2 } from 'lucide-react';
+import { ArrowLeft, Check, KeyRound, RefreshCw, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useProxyStatusQuery, useSsStatusQuery, useWgStatusQuery } from '@/features/services/api';
@@ -16,7 +17,9 @@ import {
   useRotateUserProxyMutation,
   useRotateUserSsMutation,
   useRotateUserWgMutation,
+  useSsPortPreflightMutation,
   useUpdateUserMutation,
+  useUpdateUserSsPortMutation,
   useUserProxyDetailQuery,
   useUsersQuery,
   useUserSsDetailQuery,
@@ -234,6 +237,19 @@ export function UserDetailPage() {
                   [t('userDetail.shadowsocks.meta.sip002'), ssDetail.data?.url ?? '—'],
                 ]
               : []
+          }
+          footer={
+            user.ss_enabled
+              ? (
+                  <SsPortRow
+                    userId={user.id}
+                    userName={user.name}
+                    slots={ssStatus.data?.slots ?? null}
+                    defaultPort={ssStatus.data?.listen_port ?? null}
+                    disabled={ssUnavailable}
+                  />
+                )
+              : null
           }
           actionLabel={
             user.ss_enabled
@@ -458,6 +474,8 @@ interface ProtocolCardProps {
    * driver is loaded but its preconditions aren't yet met.
    */
   pausedNotice?: string;
+  /** Extra content rendered inside the card body, beneath metaRows. */
+  footer?: ReactNode;
 }
 
 function ProtocolCard({
@@ -472,6 +490,7 @@ function ProtocolCard({
   togglePending,
   actionDisabled = false,
   pausedNotice,
+  footer,
 }: ProtocolCardProps) {
   const { t } = useTranslation();
   return (
@@ -520,6 +539,7 @@ function ProtocolCard({
           : (
               <p className="text-sm text-muted-foreground">{t('userDetail.notEnabled')}</p>
             )}
+        {footer ?? null}
         {enabled
           ? (
               <Button
@@ -536,6 +556,349 @@ function ProtocolCard({
       </CardContent>
     </Card>
   );
+}
+
+interface SsPortRowProps {
+  userId: string;
+  userName: string;
+  /** Listener slots snapshot. `null` while the status query is loading. */
+  slots: SsSlot[] | null;
+  /** Configured default port; `null` when the SS status hasn't loaded yet. */
+  defaultPort: number | null;
+  /** SS driver is absent or otherwise unavailable on the server. */
+  disabled: boolean;
+}
+
+/**
+ * Per-user Shadowsocks port row inside the SS protocol card.
+ *
+ * Read-only by default; clicking "Override" enters an editable mode
+ * that requires a successful POST /api/ss/users/:id/port-preflight
+ * against the chosen port before "Save" lights up. Save persists via
+ * PUT /api/users/:id/ss/port (`{ port }` or `{ port: null }`) and the
+ * driver reconciler is poked server-side to make the listener slot
+ * converge before the next /api/ss/status read returns.
+ *
+ * Exported so component-level Vitest cases can mount it without the
+ * full UserDetailPage harness.
+ */
+export function SsPortRow({
+  userId,
+  userName,
+  slots,
+  defaultPort,
+  disabled,
+}: SsPortRowProps) {
+  const { t } = useTranslation();
+  const toaster = useToaster();
+  const preflight = useSsPortPreflightMutation();
+  const savePort = useUpdateUserSsPortMutation();
+
+  // Effective port = the slot the user currently sits in. When slots
+  // aren't available (driver stopped, status loading, etc.) we cannot
+  // determine the override; surface `unknown` and render "Default"
+  // without a numeric so the row still makes sense to the operator.
+  const currentPort = useMemo<number | null | 'unknown'>(() => {
+    if (!slots)
+      return 'unknown';
+    const hit = slots.find((slot) => slot.users.includes(userName));
+    if (!hit)
+      return 'unknown';
+    if (defaultPort != null && hit.port === defaultPort)
+      return null;
+    return hit.port;
+  }, [slots, userName, defaultPort]);
+
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState('');
+  const [lastPreflightedPort, setLastPreflightedPort] = useState<number | null>(null);
+  const [status, setStatus] = useState<PortStatus>({ kind: 'idle' });
+
+  const draftPort = parsePort(draft);
+  const saveReady = draftPort !== null
+    && lastPreflightedPort === draftPort
+    && status.kind === 'ok';
+
+  const beginEdit = () => {
+    setEditing(true);
+    const seed = currentPort && currentPort !== 'unknown' ? String(currentPort) : '';
+    setDraft(seed);
+    setLastPreflightedPort(null);
+    setStatus({ kind: 'idle' });
+  };
+
+  const cancelEdit = () => {
+    setEditing(false);
+    setDraft('');
+    setLastPreflightedPort(null);
+    setStatus({ kind: 'idle' });
+  };
+
+  const onPreflight = () => {
+    if (draftPort === null) {
+      setStatus({ kind: 'invalid', message: t('userDetail.shadowsocks.ssPortInvalidInput') });
+      return;
+    }
+    preflight.mutate(
+      { id: userId, body: { port: draftPort } },
+      {
+        onSuccess: () => {
+          setLastPreflightedPort(draftPort);
+          setStatus({ kind: 'ok' });
+        },
+        onError: (err) => {
+          setLastPreflightedPort(null);
+          if (err.status === 409) {
+            setStatus({ kind: 'conflict' });
+            return;
+          }
+          if (err.status === 400) {
+            setStatus({ kind: 'invalid', message: err.code ?? err.message });
+            return;
+          }
+          if (err.status === 503) {
+            setStatus({ kind: 'probeError', message: err.code ?? err.message });
+            return;
+          }
+          setStatus({ kind: 'unknownError', message: err.code ?? err.message });
+        },
+      },
+    );
+  };
+
+  const onSave = () => {
+    if (!saveReady || draftPort === null)
+      return;
+    savePort.mutate(
+      { id: userId, body: { port: draftPort } },
+      {
+        onSuccess: () => {
+          toaster.success(t('userDetail.shadowsocks.ssPortSaved'));
+          cancelEdit();
+        },
+        onError: (err) => {
+          // Conflict racing the preflight is the realistic failure;
+          // surface it in-line so the operator can pick another port.
+          if (err.status === 409) {
+            setLastPreflightedPort(null);
+            setStatus({ kind: 'conflict' });
+            return;
+          }
+          if (err.status === 400) {
+            setLastPreflightedPort(null);
+            setStatus({ kind: 'invalid', message: err.code ?? err.message });
+            return;
+          }
+          toaster.error(
+            t('userDetail.shadowsocks.ssPortSaveFailed'),
+            err.code ?? err.message,
+          );
+        },
+      },
+    );
+  };
+
+  const onClear = () => {
+    savePort.mutate(
+      { id: userId, body: { port: null } },
+      {
+        onSuccess: () => {
+          toaster.success(t('userDetail.shadowsocks.ssPortSaved'));
+          cancelEdit();
+        },
+        onError: (err) =>
+          toaster.error(
+            t('userDetail.shadowsocks.ssPortSaveFailed'),
+            err.code ?? err.message,
+          ),
+      },
+    );
+  };
+
+  const display = renderCurrentPort(currentPort, defaultPort, t);
+  const inputId = `ss-port-${userId}`;
+
+  return (
+    <div
+      data-testid="ss-port-row"
+      className="grid gap-2 rounded-md border border-border/60 bg-muted/30 p-3"
+    >
+      <div className="flex items-center justify-between gap-2">
+        <div className="grid gap-0.5">
+          <span className="text-xs uppercase tracking-wide text-muted-foreground">
+            {t('userDetail.shadowsocks.meta.port')}
+          </span>
+          <span className="font-mono text-sm text-foreground/90">{display}</span>
+        </div>
+        {editing
+          ? null
+          : (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                disabled={disabled}
+                onClick={beginEdit}
+              >
+                {t('userDetail.shadowsocks.ssPortOverride')}
+              </Button>
+            )}
+      </div>
+
+      {editing
+        ? (
+            <div className="grid gap-2">
+              <Label htmlFor={inputId} className="sr-only">
+                {t('userDetail.shadowsocks.ssPortInputLabel')}
+              </Label>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  id={inputId}
+                  type="number"
+                  inputMode="numeric"
+                  min={1}
+                  max={65535}
+                  value={draft}
+                  className="w-32 font-mono"
+                  aria-label={t('userDetail.shadowsocks.ssPortInputAria')}
+                  onChange={(e) => {
+                    setDraft(e.target.value);
+                    // Editing invalidates the previous preflight result;
+                    // saveReady must demand a fresh probe against the
+                    // new value.
+                    if (lastPreflightedPort !== null) {
+                      setLastPreflightedPort(null);
+                      setStatus({ kind: 'idle' });
+                    }
+                  }}
+                />
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={preflight.isPending || savePort.isPending || draftPort === null}
+                  onClick={onPreflight}
+                >
+                  {preflight.isPending
+                    ? t('userDetail.working')
+                    : t('userDetail.shadowsocks.ssPortTestBind')}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={!saveReady || savePort.isPending}
+                  onClick={onSave}
+                >
+                  {savePort.isPending
+                    ? t('userDetail.working')
+                    : t('userDetail.shadowsocks.ssPortSave')}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={savePort.isPending}
+                  onClick={cancelEdit}
+                >
+                  {t('userDetail.shadowsocks.ssPortCancel')}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="ghost"
+                  disabled={savePort.isPending}
+                  onClick={onClear}
+                >
+                  {t('userDetail.shadowsocks.ssPortClear')}
+                </Button>
+              </div>
+              <SsPortStatus status={status} />
+            </div>
+          )
+        : null}
+    </div>
+  );
+}
+
+type PortStatus
+  = | { kind: 'idle' }
+    | { kind: 'ok' }
+    | { kind: 'conflict' }
+    | { kind: 'invalid'; message: string }
+    | { kind: 'probeError'; message: string }
+    | { kind: 'unknownError'; message: string };
+
+function renderCurrentPort(
+  current: number | null | 'unknown',
+  defaultPort: number | null,
+  t: (key: string, values?: Record<string, unknown>) => string,
+): string {
+  if (current === 'unknown')
+    return t('userDetail.shadowsocks.ssPortDefault');
+  if (current === null) {
+    return defaultPort != null
+      ? t('userDetail.shadowsocks.ssPortDefaultWithValue', { port: defaultPort })
+      : t('userDetail.shadowsocks.ssPortDefault');
+  }
+  return String(current);
+}
+
+function SsPortStatus({ status }: { status: PortStatus }) {
+  const { t } = useTranslation();
+  if (status.kind === 'idle')
+    return null;
+  if (status.kind === 'ok') {
+    return (
+      <p
+        className="inline-flex items-center gap-1 text-xs text-emerald-700 dark:text-emerald-300"
+        role="status"
+      >
+        <Check className="h-3.5 w-3.5" />
+        {t('userDetail.shadowsocks.ssPortPreflightOk')}
+      </p>
+    );
+  }
+  if (status.kind === 'conflict') {
+    return (
+      <p className="text-xs text-destructive" role="alert">
+        {t('userDetail.shadowsocks.ssPortPreflightConflict')}
+      </p>
+    );
+  }
+  if (status.kind === 'invalid') {
+    return (
+      <p className="text-xs text-destructive" role="alert">
+        {t('userDetail.shadowsocks.ssPortPreflightInvalid', { message: status.message })}
+      </p>
+    );
+  }
+  if (status.kind === 'probeError') {
+    return (
+      <p
+        className="text-xs text-amber-700 dark:text-amber-300"
+        role="alert"
+      >
+        {t('userDetail.shadowsocks.ssPortPreflightProbeError', { message: status.message })}
+      </p>
+    );
+  }
+  return (
+    <p className="text-xs text-destructive" role="alert">
+      {status.message}
+    </p>
+  );
+}
+
+function parsePort(input: string): number | null {
+  const trimmed = input.trim();
+  if (!trimmed)
+    return null;
+  if (!/^\d+$/.test(trimmed))
+    return null;
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(value) || value < 1 || value > 65535)
+    return null;
+  return value;
 }
 
 interface ExpiryCardProps {

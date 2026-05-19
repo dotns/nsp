@@ -22,7 +22,7 @@ use clap::Parser as _;
 use dns_driver::DnsDriver;
 use nsp_core::{
     auth,
-    config::{DnsConfig, DnsUpstream},
+    config::{DnsConfig, DnsUpstream, ProxyConfig},
     crypto::MasterKey,
     driver::Driver,
     reconciler::{ReconcileTarget, ReconcilerConfig},
@@ -35,6 +35,21 @@ use nsp_wg_driver::{WgConfig, WgDriver};
 use secrecy::{ExposeSecret, SecretString};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+fn ss_driver_config_from_proxy_config(config: &ProxyConfig) -> SsDriverConfig {
+    let domain = config
+        .http
+        .domain
+        .clone()
+        .unwrap_or_else(|| config.shadowsocks.bind.to_string());
+    SsDriverConfig::new(
+        config.shadowsocks.bind,
+        config.shadowsocks.port,
+        domain,
+        config.shadowsocks.apply_debounce_ms,
+    )
+    .with_port_range(config.shadowsocks.port_range)
+}
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -228,17 +243,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     }
 
     let ss_driver: Option<SsDriver> = if config.shadowsocks.enabled {
-        let domain = config
-            .http
-            .domain
-            .clone()
-            .unwrap_or_else(|| config.shadowsocks.bind.to_string());
-        let ss_cfg = SsDriverConfig::new(
-            config.shadowsocks.bind,
-            config.shadowsocks.port,
-            domain,
-            config.shadowsocks.apply_debounce_ms,
-        );
+        let ss_cfg = ss_driver_config_from_proxy_config(&config);
         let ss = SsDriver::new(ss_cfg, pool.clone(), master_key.clone());
         ss.spawn().await.context("spawn ss driver")?;
         app_state = app_state.with_ss_driver(ss.clone());
@@ -530,7 +535,16 @@ async fn hydrate_config_from_settings(
         config.wireguard.subnet = String::new();
     }
     if let Ok(port) = u16::try_from(row.ss_listen_port) {
+        let prior_port = config.shadowsocks.port;
         config.shadowsocks.port = port;
+        if let Err(err) = config.shadowsocks.validate_port_in_range() {
+            tracing::warn!(
+                ss_listen_port = row.ss_listen_port,
+                %err,
+                "settings ss_listen_port outside shadowsocks.port_range; keeping config value"
+            );
+            config.shadowsocks.port = prior_port;
+        }
     }
     if let Ok(port) = u16::try_from(row.wg_listen_port) {
         config.wireguard.port = port;
@@ -573,6 +587,63 @@ async fn bootstrap_admin(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsp_core::config::PortRange;
+
+    #[tokio::test]
+    async fn configured_shadowsocks_port_range_reaches_driver() {
+        let mut config = ProxyConfig::default();
+        config.shadowsocks.port = 5000;
+        config.shadowsocks.port_range = PortRange {
+            low: 5000,
+            high: 5099,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        let driver = SsDriver::new(
+            ss_driver_config_from_proxy_config(&config),
+            pool,
+            Arc::new(MasterKey::disabled()),
+        );
+
+        assert_eq!(
+            driver.port_range(),
+            PortRange {
+                low: 5000,
+                high: 5099
+            }
+        );
+    }
+
+    #[tokio::test]
+    async fn settings_hydrate_skips_shadowsocks_port_outside_range() {
+        let mut config = ProxyConfig::default();
+        config.shadowsocks.port = 5000;
+        config.shadowsocks.port_range = PortRange {
+            low: 5000,
+            high: 5099,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        nsp_db::SettingsRepo::new(&pool)
+            .patch(nsp_db::SettingsPatch {
+                ss_listen_port: Some(4433),
+                ..Default::default()
+            })
+            .await
+            .expect("store settings");
+
+        hydrate_config_from_settings(&pool, &mut config)
+            .await
+            .expect("hydrate settings");
+
+        assert_eq!(config.shadowsocks.port, 5000);
+    }
 
     #[test]
     fn should_seed_dns_settings_from_toml_only_when_uninitialized_and_toml_non_default() {

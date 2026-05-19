@@ -5,6 +5,9 @@
 import type { UseQueryOptions } from '@tanstack/react-query';
 import type { ApiError } from '@/shared/lib/http';
 import type {
+  SsPortPreflightRequest,
+  SsPortPreflightResponse,
+  SsUserPortRequest,
   UserCreateRequest,
   UserEntry,
   UserProtocolAck,
@@ -131,6 +134,44 @@ export function useRotateUserSsMutation() {
     onSuccess: (_data, id) => {
       qc.invalidateQueries({ queryKey: queryKeys.userSs(id) });
     },
+  });
+}
+
+// SS-001 P7: per-user port override + preflight.
+//
+// PUT /api/users/{id}/ss/port persists (or clears) the override and
+// triggers a reconciler tick so the live listener slots converge. The
+// preflight POST is a side-effect-free probe used to validate the
+// chosen port before Save lights up.
+export function useUpdateUserSsPortMutation() {
+  const qc = useQueryClient();
+  return useMutation<void, ApiError, { id: string; body: SsUserPortRequest }>({
+    mutationFn: ({ id, body }) =>
+      apiRequest<void>(`/api/users/${encodeURIComponent(id)}/ss/port`, {
+        method: 'PUT',
+        body,
+      }),
+    onSuccess: (_data, { id }) => {
+      qc.invalidateQueries({ queryKey: queryKeys.users });
+      qc.invalidateQueries({ queryKey: queryKeys.user(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.userSs(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.ssStatus });
+      qc.invalidateQueries({ queryKey: queryKeys.status });
+    },
+  });
+}
+
+export function useSsPortPreflightMutation() {
+  return useMutation<
+    SsPortPreflightResponse,
+    ApiError,
+    { id: string; body: SsPortPreflightRequest }
+  >({
+    mutationFn: ({ id, body }) =>
+      apiRequest<SsPortPreflightResponse>(
+        `/api/ss/users/${encodeURIComponent(id)}/port-preflight`,
+        { method: 'POST', body },
+      ),
   });
 }
 

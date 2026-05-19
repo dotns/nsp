@@ -1,7 +1,8 @@
-import type { UserEntry } from '@/shared/types';
+import type { ReactNode } from 'react';
+import type { SsSlot, UserEntry } from '@/shared/types';
 import { Link, useParams } from '@tanstack/react-router';
 import { ArrowLeft, Play, Square } from 'lucide-react';
-import { useMemo } from 'react';
+import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   useProxyStartMutation,
@@ -108,6 +109,9 @@ function ShadowsocksDetail() {
       fields={fields}
       users={ssUsers}
       usersLoading={users.isLoading}
+      extras={(
+        <SsSlotsCard slots={data?.slots ?? []} defaultPort={data?.listen_port ?? null} />
+      )}
     />
   );
 }
@@ -208,6 +212,8 @@ interface ServiceDetailLayoutProps {
   fields: Array<[string, string | number | undefined | null]>;
   users: UserEntry[];
   usersLoading: boolean;
+  /** Extra service-specific cards rendered between the status card and the users table. */
+  extras?: ReactNode;
 }
 
 function ServiceDetailLayout({
@@ -224,6 +230,7 @@ function ServiceDetailLayout({
   fields,
   users,
   usersLoading,
+  extras,
 }: ServiceDetailLayoutProps) {
   const { t } = useTranslation();
   const toaster = useToaster();
@@ -307,6 +314,8 @@ function ServiceDetailLayout({
           </dl>
         </CardContent>
       </Card>
+
+      {extras ?? null}
 
       <Card>
         <CardHeader>
@@ -406,6 +415,135 @@ function formatMs(ms: number): string {
   if (ms < 1000)
     return `${ms} ms`;
   return `${(ms / 1000).toFixed(2)} s`;
+}
+
+interface SsSlotsCardProps {
+  slots: SsSlot[];
+  /** Configured default port; null when SS status hasn't loaded. */
+  defaultPort: number | null;
+}
+
+/**
+ * "Listener slots" panel for the SS service detail page (SS-001 P7).
+ *
+ * Renders the slots list returned by `GET /api/ss/status.slots`. The
+ * default-port slot floats to the top when it has multiple users so
+ * operators can see the shared listener first; everything else is
+ * ordered by port ascending (matching the server's sort).
+ *
+ * Exported so component-level Vitest cases can mount it without the
+ * full ServiceDetailPage harness.
+ */
+export function SsSlotsCard({ slots, defaultPort }: SsSlotsCardProps) {
+  const { t } = useTranslation();
+  const sorted = useMemo(() => sortSlots(slots, defaultPort), [slots, defaultPort]);
+  return (
+    <Card>
+      <CardHeader>
+        <CardTitle className="text-base">
+          {t('serviceDetail.ss.slotHeading', { count: sorted.length })}
+        </CardTitle>
+      </CardHeader>
+      <CardContent className="p-0">
+        {sorted.length === 0
+          ? (
+              <p className="px-6 py-4 text-sm text-muted-foreground">
+                {t('serviceDetail.ss.slotEmpty')}
+              </p>
+            )
+          : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>{t('serviceDetail.ss.slotPort')}</TableHead>
+                    <TableHead>{t('serviceDetail.ss.slotUsers')}</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {sorted.map((slot) => (
+                    <SsSlotRow
+                      key={slot.port}
+                      slot={slot}
+                      isDefault={defaultPort != null && slot.port === defaultPort}
+                    />
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+      </CardContent>
+    </Card>
+  );
+}
+
+/** Pure helper exposed so the sort order is independently testable. */
+export function sortSlots(slots: SsSlot[], defaultPort: number | null): SsSlot[] {
+  // The brief: default-port row first when it carries multiple users;
+  // otherwise port ascending. The server already sorts by port and by
+  // user name, so we only reshuffle when the default needs to float.
+  const ascending = [...slots].sort((a, b) => a.port - b.port);
+  if (defaultPort == null)
+    return ascending;
+  const defaultIdx = ascending.findIndex((s) => s.port === defaultPort);
+  if (defaultIdx <= 0)
+    return ascending;
+  const defaultSlot = ascending[defaultIdx];
+  if (!defaultSlot || defaultSlot.users.length <= 1)
+    return ascending;
+  return [defaultSlot, ...ascending.filter((_, i) => i !== defaultIdx)];
+}
+
+function SsSlotRow({ slot, isDefault }: { slot: SsSlot; isDefault: boolean }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <TableRow>
+        <TableCell className="font-mono text-xs">
+          {slot.port}
+          {isDefault
+            ? (
+                <Badge variant="muted" className="ml-2">
+                  {t('serviceDetail.ss.slotDefaultTag')}
+                </Badge>
+              )
+            : null}
+        </TableCell>
+        <TableCell>
+          <div className="flex items-center gap-2">
+            <span className="text-sm">
+              {t('serviceDetail.ss.slotUserCount', { count: slot.users.length })}
+            </span>
+            {slot.users.length > 0
+              ? (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    onClick={() => setOpen((prev) => !prev)}
+                    aria-expanded={open}
+                  >
+                    {open
+                      ? t('serviceDetail.ss.slotHideUsers')
+                      : t('serviceDetail.ss.slotShowUsers')}
+                  </Button>
+                )
+              : null}
+          </div>
+          {open
+            ? (
+                <ul className="mt-2 grid gap-1 text-xs text-muted-foreground">
+                  {slot.users.map((name) => (
+                    <li key={name} className="font-mono">
+                      {name}
+                    </li>
+                  ))}
+                </ul>
+              )
+            : null}
+        </TableCell>
+      </TableRow>
+    </>
+  );
 }
 
 export default ServiceDetailPage;

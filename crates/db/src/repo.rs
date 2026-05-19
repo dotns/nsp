@@ -612,12 +612,15 @@ impl<'a> SsRepo<'a> {
         .bind(note)
         .execute(&mut *tx)
         .await?;
-        sqlx::query("INSERT INTO ss_credentials(user_id, psk_enc, updated_at) VALUES (?, ?, ?)")
-            .bind(id)
-            .bind(psk_enc)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "INSERT INTO ss_credentials(user_id, psk_enc, updated_at, port)
+             VALUES (?, ?, ?, NULL)",
+        )
+        .bind(id)
+        .bind(psk_enc)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -647,7 +650,7 @@ impl<'a> SsRepo<'a> {
     /// Fetch a single user row joined with its SS credential.
     pub async fn get_user(&self, id: &str) -> crate::Result<Option<SsUserRow>> {
         let row: Option<SsUserTuple> = sqlx::query_as(
-            "SELECT u.id, u.name, c.psk_enc, u.created_at, u.note
+            "SELECT u.id, u.name, c.psk_enc, u.created_at, u.note, c.port
              FROM users u
              INNER JOIN ss_credentials c ON c.user_id = u.id
              WHERE u.id = ? AND u.ss_enabled = 1",
@@ -655,13 +658,20 @@ impl<'a> SsRepo<'a> {
         .bind(id)
         .fetch_optional(self.pool)
         .await?;
-        Ok(row.map(ss_user_row_from_tuple))
+        row.map(ss_user_row_from_tuple).transpose()
     }
 
     /// List every SS-enabled user in creation order.
     pub async fn list_users(&self) -> crate::Result<Vec<SsUserRow>> {
+        self.list_with_ports().await
+    }
+
+    /// List every SS-enabled user in creation order, including each
+    /// per-user port override. `port = None` means the server default
+    /// listener is still in use.
+    pub async fn list_with_ports(&self) -> crate::Result<Vec<SsUserRow>> {
         let rows: Vec<SsUserTuple> = sqlx::query_as(
-            "SELECT u.id, u.name, c.psk_enc, u.created_at, u.note
+            "SELECT u.id, u.name, c.psk_enc, u.created_at, u.note, c.port
              FROM users u
              INNER JOIN ss_credentials c ON c.user_id = u.id
              WHERE u.ss_enabled = 1
@@ -669,7 +679,7 @@ impl<'a> SsRepo<'a> {
         )
         .fetch_all(self.pool)
         .await?;
-        Ok(rows.into_iter().map(ss_user_row_from_tuple).collect())
+        rows.into_iter().map(ss_user_row_from_tuple).collect()
     }
 
     /// Enable SS for an existing user: upsert the credential row and
@@ -686,7 +696,7 @@ impl<'a> SsRepo<'a> {
             return Err(crate::DbError::NotFound);
         }
         sqlx::query(
-            "INSERT INTO ss_credentials(user_id, psk_enc, updated_at) VALUES (?, ?, ?)
+            "INSERT INTO ss_credentials(user_id, psk_enc, updated_at, port) VALUES (?, ?, ?, NULL)
              ON CONFLICT(user_id) DO UPDATE SET
                 psk_enc = excluded.psk_enc,
                 updated_at = excluded.updated_at",
@@ -720,19 +730,91 @@ impl<'a> SsRepo<'a> {
         tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
+
+    /// Fetch the explicit port override for an SS credential. Returns
+    /// `None` both when the credential does not exist and when it uses the
+    /// default server listener; callers that need to distinguish those cases
+    /// should load the user row first.
+    pub async fn get_port(&self, user_id: &str) -> crate::Result<Option<u16>> {
+        let row: Option<(Option<i64>,)> =
+            sqlx::query_as("SELECT port FROM ss_credentials WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_optional(self.pool)
+                .await?;
+        row.and_then(|(port,)| port).map(db_port_to_u16).transpose()
+    }
+
+    /// Set or clear the explicit SS port override. Returns `false` when the
+    /// credential row does not exist.
+    pub async fn set_port(&self, user_id: &str, port: Option<u16>) -> crate::Result<bool> {
+        let db_port = port.map(ss_port_to_db).transpose()?;
+        let result =
+            sqlx::query("UPDATE ss_credentials SET port = ?, updated_at = ? WHERE user_id = ?")
+                .bind(db_port)
+                .bind(chrono::Utc::now().timestamp())
+                .bind(user_id)
+                .execute(self.pool)
+                .await
+                .map_err(|e| {
+                    if is_unique_violation(&e) {
+                        match port {
+                            Some(port) => {
+                                crate::DbError::Invalid(format!("ss port already in use: {port}"))
+                            }
+                            None => crate::DbError::Sqlx(e),
+                        }
+                    } else {
+                        crate::DbError::Sqlx(e)
+                    }
+                })?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    /// Check whether an explicit per-user SS port override is already
+    /// claimed by any credential row.
+    pub async fn port_in_use(&self, port: u16) -> crate::Result<bool> {
+        let port = ss_port_to_db(port)?;
+        let row: Option<(i64,)> =
+            sqlx::query_as("SELECT 1 FROM ss_credentials WHERE port = ? LIMIT 1")
+                .bind(port)
+                .fetch_optional(self.pool)
+                .await?;
+        Ok(row.is_some())
+    }
 }
 
-type SsUserTuple = (String, String, Vec<u8>, i64, Option<String>);
+type SsUserTuple = (String, String, Vec<u8>, i64, Option<String>, Option<i64>);
 
-fn ss_user_row_from_tuple(t: SsUserTuple) -> SsUserRow {
-    let (id, name, psk_enc, created_at, note) = t;
-    SsUserRow {
+fn ss_user_row_from_tuple(t: SsUserTuple) -> crate::Result<SsUserRow> {
+    let (id, name, psk_enc, created_at, note, port) = t;
+    Ok(SsUserRow {
         id,
         name,
         psk_enc,
         created_at,
         note,
+        port: port.map(db_port_to_u16).transpose()?,
+    })
+}
+
+fn db_port_to_u16(port: i64) -> crate::Result<u16> {
+    let port_u16 = u16::try_from(port)
+        .map_err(|_| crate::DbError::Invalid(format!("invalid ss port: {port}")))?;
+    if port_u16 == 0 {
+        return Err(crate::DbError::Invalid(
+            "ss port must be non-zero".to_owned(),
+        ));
     }
+    Ok(port_u16)
+}
+
+fn ss_port_to_db(port: u16) -> crate::Result<i64> {
+    if port == 0 {
+        return Err(crate::DbError::Invalid(
+            "ss port must be non-zero".to_owned(),
+        ));
+    }
+    Ok(i64::from(port))
 }
 
 /// A single SS-enabled user joined with its encrypted PSK blob. Consumers
@@ -744,6 +826,9 @@ pub struct SsUserRow {
     pub psk_enc: Vec<u8>,
     pub created_at: i64,
     pub note: Option<String>,
+    /// Explicit per-user listener port. `None` means the server-wide
+    /// default Shadowsocks port is used.
+    pub port: Option<u16>,
 }
 
 /// Persisted WireGuard peer row. The client-side private key is never
@@ -1245,6 +1330,123 @@ mod tests {
         })
         .await?;
         Ok(acc)
+    }
+
+    #[tokio::test]
+    async fn ss_repo_port_overrides_round_trip() {
+        let pool = pool().await;
+        let users = UsersRepo::new(&pool);
+        let ss = SsRepo::new(&pool);
+
+        users
+            .create("ss-a", "alice-ss-port", None, None)
+            .await
+            .unwrap();
+        ss.enable_user("ss-a", b"sealed-a").await.unwrap();
+
+        assert_eq!(ss.get_port("ss-a").await.unwrap(), None);
+        assert!(!ss.port_in_use(4434).await.unwrap());
+
+        assert!(ss.set_port("ss-a", Some(4434)).await.unwrap());
+        assert_eq!(ss.get_port("ss-a").await.unwrap(), Some(4434));
+        assert!(ss.port_in_use(4434).await.unwrap());
+
+        let row = ss.get_user("ss-a").await.unwrap().unwrap();
+        assert_eq!(row.port, Some(4434));
+
+        let rows = ss.list_with_ports().await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "ss-a");
+        assert_eq!(rows[0].port, Some(4434));
+
+        assert!(ss.set_port("ss-a", None).await.unwrap());
+        assert_eq!(ss.get_port("ss-a").await.unwrap(), None);
+        assert!(!ss.port_in_use(4434).await.unwrap());
+
+        assert!(!ss.set_port("missing", Some(4435)).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn ss_repo_rejects_duplicate_and_zero_ports() {
+        let pool = pool().await;
+        let users = UsersRepo::new(&pool);
+        let ss = SsRepo::new(&pool);
+
+        users
+            .create("ss-a", "alice-ss-dup", None, None)
+            .await
+            .unwrap();
+        users
+            .create("ss-b", "bob-ss-dup", None, None)
+            .await
+            .unwrap();
+        ss.enable_user("ss-a", b"sealed-a").await.unwrap();
+        ss.enable_user("ss-b", b"sealed-b").await.unwrap();
+
+        assert!(ss.set_port("ss-a", Some(4434)).await.unwrap());
+
+        let err = ss.set_port("ss-b", Some(4434)).await.unwrap_err();
+        assert!(
+            matches!(err, crate::DbError::Invalid(msg) if msg == "ss port already in use: 4434")
+        );
+
+        let err = ss.set_port("ss-b", Some(0)).await.unwrap_err();
+        assert!(matches!(err, crate::DbError::Invalid(msg) if msg == "ss port must be non-zero"));
+    }
+
+    #[tokio::test]
+    async fn ss_repo_port_in_use_concurrent_enable() {
+        let pool = pool().await;
+        let users = UsersRepo::new(&pool);
+        let ss = SsRepo::new(&pool);
+        let ids = [
+            "ss-race-0",
+            "ss-race-1",
+            "ss-race-2",
+            "ss-race-3",
+            "ss-race-4",
+            "ss-race-5",
+            "ss-race-6",
+            "ss-race-7",
+            "ss-race-8",
+            "ss-race-9",
+        ];
+        for (idx, id) in ids.iter().enumerate() {
+            users
+                .create(id, &format!("ss-race-user-{idx}"), None, None)
+                .await
+                .unwrap();
+            ss.enable_user(id, format!("sealed-{idx}").as_bytes())
+                .await
+                .unwrap();
+        }
+
+        let (r0, r1, r2, r3, r4, r5, r6, r7, r8, r9) = tokio::join!(
+            ss.set_port(ids[0], Some(4500)),
+            ss.set_port(ids[1], Some(4500)),
+            ss.set_port(ids[2], Some(4500)),
+            ss.set_port(ids[3], Some(4500)),
+            ss.set_port(ids[4], Some(4500)),
+            ss.set_port(ids[5], Some(4500)),
+            ss.set_port(ids[6], Some(4500)),
+            ss.set_port(ids[7], Some(4500)),
+            ss.set_port(ids[8], Some(4500)),
+            ss.set_port(ids[9], Some(4500)),
+        );
+
+        let mut winners = 0;
+        let mut conflicts = 0;
+        for result in [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9] {
+            match result {
+                Ok(true) => winners += 1,
+                Err(crate::DbError::Invalid(msg)) if msg == "ss port already in use: 4500" => {
+                    conflicts += 1;
+                }
+                other => panic!("unexpected set_port result: {other:?}"),
+            }
+        }
+        assert_eq!(winners, 1);
+        assert_eq!(conflicts, 9);
     }
 
     #[tokio::test]

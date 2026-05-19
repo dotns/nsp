@@ -82,19 +82,21 @@ impl TrafficCounters {
 
 /// Per-user byte observer. Used by the SS driver flusher to attribute a
 /// global-FlowStat delta to a known SS-enabled user: each `note_rx` /
-/// `note_tx` call bumps the in-memory atomics AND emits a per-user prom
-/// counter under the `nsp_ss_{rx,tx}_bytes_total{user}` series.
+/// `note_tx` call bumps the in-memory atomics AND emits a per-user,
+/// per-port prom counter under the `nsp_ss_{rx,tx}_bytes_total` series.
 #[derive(Clone)]
 pub struct ByteObserver {
     counters: Arc<TrafficCounters>,
     user_name: Arc<str>,
+    port: u16,
 }
 
 impl ByteObserver {
-    pub fn new(counters: Arc<TrafficCounters>, user_name: Arc<str>) -> Self {
+    pub fn new(counters: Arc<TrafficCounters>, user_name: Arc<str>, port: u16) -> Self {
         Self {
             counters,
             user_name,
+            port,
         }
     }
 
@@ -103,11 +105,11 @@ impl ByteObserver {
             return;
         }
         self.counters.rx.fetch_add(n, Ordering::Relaxed);
-        metrics::counter!(
-            crate::METRIC_SS_RX_BYTES,
-            "user" => self.user_name.as_ref().to_owned(),
-        )
-        .increment(n);
+        let labels = [
+            ("user", self.user_name.as_ref().to_owned()),
+            ("port", self.port.to_string()),
+        ];
+        metrics::counter!(crate::METRIC_SS_RX_BYTES, &labels,).increment(n);
     }
 
     pub fn note_tx(&self, n: u64) {
@@ -115,11 +117,11 @@ impl ByteObserver {
             return;
         }
         self.counters.tx.fetch_add(n, Ordering::Relaxed);
-        metrics::counter!(
-            crate::METRIC_SS_TX_BYTES,
-            "user" => self.user_name.as_ref().to_owned(),
-        )
-        .increment(n);
+        let labels = [
+            ("user", self.user_name.as_ref().to_owned()),
+            ("port", self.port.to_string()),
+        ];
+        metrics::counter!(crate::METRIC_SS_TX_BYTES, &labels,).increment(n);
     }
 }
 
@@ -205,7 +207,7 @@ mod tests {
 
     fn observer() -> (Arc<TrafficCounters>, ByteObserver) {
         let counters = Arc::new(TrafficCounters::new());
-        let observer = ByteObserver::new(counters.clone(), Arc::<str>::from("alice"));
+        let observer = ByteObserver::new(counters.clone(), Arc::<str>::from("alice"), 4433);
         (counters, observer)
     }
 

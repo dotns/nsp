@@ -53,7 +53,11 @@ backend = "kernel"
 [shadowsocks]
 enabled = false
 bind = "0.0.0.0"
+# Default listener port. Users with no explicit per-user port share this slot.
 port = 4433
+# Allowed band for explicit per-user port overrides. Inclusive both ends.
+# The API refuses `enable_user` outside this range with HTTP 409.
+port_range = "4433-4633"
 apply_debounce_ms = 500
 
 [proxy]

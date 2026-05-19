@@ -19,7 +19,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nsp_core::{crypto::MasterKey, reconciler::ReconcileTarget};
+use nsp_core::{config::PortRange, crypto::MasterKey, reconciler::ReconcileTarget};
 use nsp_db::SsRepo;
 use nsp_ss_driver::{driver::PSK_LEN, SsDriver, SsDriverConfig, SsError};
 use tokio::net::{TcpListener, TcpStream};
@@ -316,13 +316,18 @@ async fn failed_port_swap_restores_previous_listener() {
         .await
         .expect("bind occupied port");
     let occupied_port = occupied.local_addr().expect("occupied addr").port();
+    let port_range = PortRange {
+        low: old_port.min(occupied_port),
+        high: old_port.max(occupied_port),
+    };
     let driver = SsDriver::new(
         SsDriverConfig::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
             old_port,
             "127.0.0.1".to_owned(),
             50,
-        ),
+        )
+        .with_port_range(port_range),
         pool,
         Arc::new(MasterKey::generate()),
     );

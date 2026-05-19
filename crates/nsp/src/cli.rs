@@ -427,6 +427,9 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
     if let Some(policy) = args.control_conflict_policy {
         cfg.control.conflict_policy = policy;
     }
+    cfg.shadowsocks
+        .validate_port_in_range()
+        .map_err(anyhow::Error::msg)?;
     Ok(cfg)
 }
 
@@ -442,4 +445,43 @@ fn apply_listen(cfg: &mut ProxyConfig, listen: &str) -> anyhow::Result<()> {
         .with_context(|| format!("parse --listen value `{listen}` as port or socket address"))?;
     cfg.http.listen = addr;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_config_rejects_cli_shadowsocks_port_outside_range() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nsp.toml");
+        std::fs::write(
+            &path,
+            r#"
+            [shadowsocks]
+            enabled = true
+            bind = "0.0.0.0"
+            port = 5000
+            port_range = "5000-5099"
+            apply_debounce_ms = 500
+            "#,
+        )
+        .expect("write config");
+        let cli = Cli::try_parse_from([
+            "nsp",
+            "--config",
+            path.to_str().expect("utf-8 path"),
+            "--shadowsocks-port",
+            "4433",
+        ])
+        .expect("parse cli");
+
+        let err = load_config(&cli.serve).expect_err("port outside range must fail");
+
+        assert!(
+            err.to_string()
+                .contains("shadowsocks port 4433 is outside port_range 5000-5099"),
+            "{err}"
+        );
+    }
 }

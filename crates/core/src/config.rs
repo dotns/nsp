@@ -4,6 +4,7 @@
 //! `Defaults -> /etc/nsp/nsp.toml -> NSP_* env / CLI args`.
 
 use std::{
+    fmt,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
 };
@@ -205,14 +206,126 @@ where
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortRange {
+    pub low: u16,
+    pub high: u16,
+}
+
+impl PortRange {
+    fn parse(value: &str) -> Result<Self, String> {
+        if value.is_empty() {
+            return Err("empty".to_owned());
+        }
+
+        let Some((low, high)) = value.split_once('-') else {
+            return Err("missing dash".to_owned());
+        };
+        if high.contains('-') {
+            return Err("expected one dash".to_owned());
+        }
+
+        let low = parse_port_range_component("low", low)?;
+        let high = parse_port_range_component("high", high)?;
+        if low > high {
+            return Err("low > high".to_owned());
+        }
+
+        Ok(Self { low, high })
+    }
+}
+
+impl Default for PortRange {
+    fn default() -> Self {
+        Self {
+            low: 4433,
+            high: 4633,
+        }
+    }
+}
+
+impl fmt::Display for PortRange {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}-{}", self.low, self.high)
+    }
+}
+
+impl<'de> Deserialize<'de> for PortRange {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value).map_err(|err| {
+            serde::de::Error::custom(format!("invalid port range '{}': {}", value, err))
+        })
+    }
+}
+
+impl Serialize for PortRange {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
+fn parse_port_range_component(name: &str, component: &str) -> Result<u16, String> {
+    if component.is_empty() || !component.chars().all(|c| c.is_ascii_digit()) {
+        return Err(format!("{name} is non-numeric"));
+    }
+
+    let port = component
+        .parse::<u32>()
+        .map_err(|_| format!("{name} outside 1..=65535"))?;
+    if !(1..=u32::from(u16::MAX)).contains(&port) {
+        return Err(format!("{name} outside 1..=65535"));
+    }
+
+    Ok(port as u16)
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct ShadowsocksConfigDef {
+    enabled: bool,
+    bind: IpAddr,
+    port: u16,
+    #[serde(default)]
+    port_range: PortRange,
+    #[serde(default = "default_ss_apply_debounce_ms")]
+    apply_debounce_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ShadowsocksConfig {
     pub enabled: bool,
     pub bind: IpAddr,
     pub port: u16,
+    #[serde(default)]
+    pub port_range: PortRange,
     /// Debounce window (ms) for coalescing apply bursts.
     #[serde(default = "default_ss_apply_debounce_ms")]
     pub apply_debounce_ms: u64,
+}
+
+impl<'de> Deserialize<'de> for ShadowsocksConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let cfg = ShadowsocksConfigDef::deserialize(deserializer)?;
+        let cfg = Self {
+            enabled: cfg.enabled,
+            bind: cfg.bind,
+            port: cfg.port,
+            port_range: cfg.port_range,
+            apply_debounce_ms: cfg.apply_debounce_ms,
+        };
+        cfg.validate_port_in_range()
+            .map_err(serde::de::Error::custom)?;
+        Ok(cfg)
+    }
 }
 
 impl Default for ShadowsocksConfig {
@@ -221,8 +334,26 @@ impl Default for ShadowsocksConfig {
             enabled: false,
             bind: IpAddr::from([0, 0, 0, 0]),
             port: 4433,
+            port_range: PortRange::default(),
             apply_debounce_ms: default_ss_apply_debounce_ms(),
         }
+    }
+}
+
+impl ShadowsocksConfig {
+    pub fn validate_port_in_range(&self) -> Result<(), String> {
+        if self.port < self.port_range.low || self.port > self.port_range.high {
+            return Err(format!(
+                "shadowsocks port {} is outside port_range {}",
+                self.port, self.port_range
+            ));
+        }
+
+        Ok(())
+    }
+
+    pub fn validate_port_range(&self) -> Result<(), String> {
+        self.validate_port_in_range()
     }
 }
 
@@ -621,6 +752,145 @@ pub struct DnsUpstream {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use figment::{
+        providers::{Format, Serialized, Toml},
+        Figment,
+    };
+
+    fn decode_config(toml: &str) -> Result<ProxyConfig, Box<figment::Error>> {
+        Figment::from(Serialized::defaults(ProxyConfig::default()))
+            .merge(Toml::string(toml))
+            .extract()
+            .map_err(Box::new)
+    }
+
+    fn parse_port_range(value: &str) -> Result<PortRange, serde_json::Error> {
+        serde_json::from_str(&format!("{value:?}"))
+    }
+
+    #[test]
+    fn shadowsocks_port_range_defaults_when_missing() {
+        let cfg = decode_config(
+            r#"
+            [shadowsocks]
+            enabled = true
+            bind = "0.0.0.0"
+            port = 4433
+            apply_debounce_ms = 500
+            "#,
+        )
+        .expect("config should decode with default port range");
+
+        assert_eq!(
+            cfg.shadowsocks.port_range,
+            PortRange {
+                low: 4433,
+                high: 4633
+            }
+        );
+    }
+
+    #[test]
+    fn port_range_parses_and_displays_round_trip() {
+        let range = parse_port_range("5000-5099").expect("range should parse");
+
+        assert_eq!(
+            range,
+            PortRange {
+                low: 5000,
+                high: 5099
+            }
+        );
+        assert_eq!(range.to_string(), "5000-5099");
+        assert_eq!(
+            parse_port_range(&range.to_string()).expect("displayed range should parse"),
+            range
+        );
+    }
+
+    #[test]
+    fn port_range_rejects_invalid_values() {
+        for (value, expected) in [
+            ("", "empty"),
+            ("5000", "missing dash"),
+            ("abc-def", "low is non-numeric"),
+            ("0-100", "low outside 1..=65535"),
+            ("100-70000", "high outside 1..=65535"),
+            ("6000-5000", "low > high"),
+        ] {
+            let err = parse_port_range(value).expect_err("range should be rejected");
+            assert!(
+                err.to_string().contains(expected),
+                "expected {expected:?} in {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn shadowsocks_port_range_validation_rejects_enabled_port_outside_range() {
+        let err = decode_config(
+            r#"
+            [shadowsocks]
+            enabled = true
+            bind = "0.0.0.0"
+            port = 5000
+            port_range = "4433-4633"
+            apply_debounce_ms = 500
+            "#,
+        )
+        .expect_err("enabled shadowsocks port must be inside port_range");
+
+        assert!(
+            err.to_string()
+                .contains("shadowsocks port 5000 is outside port_range 4433-4633"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn shadowsocks_port_range_validation_rejects_disabled_port_outside_range() {
+        let err = decode_config(
+            r#"
+            [shadowsocks]
+            enabled = false
+            bind = "0.0.0.0"
+            port = 4433
+            port_range = "5000-5099"
+            apply_debounce_ms = 500
+            "#,
+        )
+        .expect_err("shadowsocks port must be inside port_range");
+
+        assert!(
+            err.to_string()
+                .contains("shadowsocks port 4433 is outside port_range 5000-5099"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn shadowsocks_port_range_validation_accepts_enabled_port_inside_range() {
+        let cfg = decode_config(
+            r#"
+            [shadowsocks]
+            enabled = true
+            bind = "0.0.0.0"
+            port = 4500
+            port_range = "4433-4633"
+            apply_debounce_ms = 500
+            "#,
+        )
+        .expect("enabled shadowsocks port inside port_range should decode");
+
+        assert_eq!(cfg.shadowsocks.port, 4500);
+        assert_eq!(
+            cfg.shadowsocks.port_range,
+            PortRange {
+                low: 4433,
+                high: 4633
+            }
+        );
+    }
 
     #[test]
     fn api_mode_default_is_enabled() {

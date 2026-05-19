@@ -116,7 +116,7 @@ fn describe_all() {
     describe_gauge!(
         METRIC_SS_ACTIVE_USERS,
         Unit::Count,
-        "Active Shadowsocks users registered with the running task."
+        "Number of SS-enabled users currently bound to each per-port slot."
     );
     describe_gauge!(
         METRIC_WG_PEERS,
@@ -146,12 +146,12 @@ fn describe_all() {
     describe_counter!(
         METRIC_SS_RX_BYTES,
         Unit::Bytes,
-        "Bytes the Shadowsocks server returned to the client, labeled by user."
+        "Bytes the Shadowsocks server returned to the client, labeled by user and listener port."
     );
     describe_counter!(
         METRIC_SS_TX_BYTES,
         Unit::Bytes,
-        "Bytes the Shadowsocks server received from the client, labeled by user."
+        "Bytes the Shadowsocks server received from the client, labeled by user and listener port."
     );
     describe_gauge!(
         METRIC_WG_LAST_HANDSHAKE_AGE,
@@ -206,7 +206,6 @@ fn describe_all() {
 
 pub const METRIC_HTTP_REQUESTS: &str = "nsp_http_requests_total";
 pub const METRIC_SS_RELOAD: &str = "nsp_ss_reload_total";
-pub const METRIC_SS_ACTIVE_USERS: &str = "nsp_ss_active_users";
 pub const METRIC_WG_PEERS: &str = "nsp_wg_peers";
 pub const METRIC_WG_RX_BYTES: &str = "nsp_wg_rx_bytes_total";
 pub const METRIC_WG_TX_BYTES: &str = "nsp_wg_tx_bytes_total";
@@ -215,7 +214,7 @@ pub const METRIC_WG_TX_BYTES: &str = "nsp_wg_tx_bytes_total";
 // `nsp-ss-driver`'s traffic flusher on the data path; this module
 // owns the description in the global recorder.
 pub use nsp_proxy_driver::{METRIC_PROXY_RX_BYTES, METRIC_PROXY_TX_BYTES};
-pub use nsp_ss_driver::{METRIC_SS_RX_BYTES, METRIC_SS_TX_BYTES};
+pub use nsp_ss_driver::{METRIC_SS_ACTIVE_USERS, METRIC_SS_RX_BYTES, METRIC_SS_TX_BYTES};
 pub const METRIC_WG_LAST_HANDSHAKE_AGE: &str = "nsp_wg_last_handshake_age_seconds";
 pub const METRIC_DB_POOL_IDLE: &str = "nsp_db_pool_idle";
 pub const METRIC_DB_POOL_SIZE: &str = "nsp_db_pool_size";

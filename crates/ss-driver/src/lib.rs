@@ -16,7 +16,7 @@ pub mod url;
 
 pub use counting::{ByteObserver, CountingStream, TrafficCounters};
 pub use driver::{
-    SsClientMaterial, SsDriver, SsDriverConfig, SsSnapshot, SsUserListing,
+    validate_port_bind, SsClientMaterial, SsDriver, SsDriverConfig, SsSnapshot, SsUserListing,
     DEFAULT_APPLY_DEBOUNCE_MS,
 };
 pub use error::SsError;
@@ -27,9 +27,13 @@ pub use nsp_db::{SsTrafficSample, SsTrafficSummary};
 
 /// Prometheus counter — total bytes the SS server returned to clients,
 /// labelled by `user` (the user's display name, matching WG / proxy
-/// convention).
+/// convention) and listener `port`.
 pub const METRIC_SS_RX_BYTES: &str = "nsp_ss_rx_bytes_total";
 
 /// Prometheus counter — total bytes the SS server received from
-/// clients, labelled by `user`.
+/// clients, labelled by `user` and listener `port`.
 pub const METRIC_SS_TX_BYTES: &str = "nsp_ss_tx_bytes_total";
+
+/// Prometheus gauge — SS-enabled users currently bound to a listener
+/// `port`.
+pub const METRIC_SS_ACTIVE_USERS: &str = "nsp_ss_active_users";
