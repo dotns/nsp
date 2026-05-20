@@ -15,6 +15,8 @@ use nsp_core::config::{SplitTunnelConfig, SplitTunnelSource};
 use nsp_netctl::{
     IptablesManager, ListFilter, RegisterOptions, RuleSpec, Source as IptablesSource, StoredRule,
 };
+#[cfg(test)]
+use tokio::sync::Notify;
 use tokio::{sync::Mutex, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
@@ -46,6 +48,8 @@ pub struct SplitDriver {
     refresh_task_starts: AtomicUsize,
     #[cfg(test)]
     refresh_task_abort_requests: AtomicUsize,
+    #[cfg(test)]
+    reload_db_load_pause: RwLock<Option<Arc<ReloadDbLoadPause>>>,
     cancel: CancellationToken,
     entry_count: AtomicUsize,
     userspace_wg_mangle_skipped: AtomicBool,
@@ -90,6 +94,30 @@ enum SettingsApply {
 enum ReloadRollback {
     Runtime(AppliedSnapshot),
     Db(Option<SplitTunnelSettingsRecord>),
+}
+
+#[cfg(test)]
+struct ReloadDbLoadPause {
+    entered: Notify,
+    release: Notify,
+}
+
+#[cfg(test)]
+impl ReloadDbLoadPause {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            entered: Notify::new(),
+            release: Notify::new(),
+        })
+    }
+
+    async fn wait_entered(&self) {
+        self.entered.notified().await;
+    }
+
+    fn release(&self) {
+        self.release.notify_one();
+    }
 }
 
 /// Owns split reload rollback across runtime side effects and split-tunnel DB
@@ -273,6 +301,8 @@ impl SplitDriver {
             refresh_task_starts: AtomicUsize::new(0),
             #[cfg(test)]
             refresh_task_abort_requests: AtomicUsize::new(0),
+            #[cfg(test)]
+            reload_db_load_pause: RwLock::new(None),
             cancel: CancellationToken::new(),
             entry_count: AtomicUsize::new(0),
             userspace_wg_mangle_skipped: AtomicBool::new(false),
@@ -400,7 +430,7 @@ impl SplitDriver {
     pub async fn apply_settings(self: &Arc<Self>, cfg: SplitTunnelConfig) -> Result<()> {
         cfg.validate().map_err(SplitError::InvalidConfig)?;
 
-        let (apply_result, interval_changed, was_enabled) = {
+        let apply_result = {
             let _guard = self.apply_lock.lock().await;
             let prior = self.cfg_snapshot();
             let interval_changed = prior.refresh_interval_secs != cfg.refresh_interval_secs;
@@ -413,7 +443,11 @@ impl SplitDriver {
                     SettingsApply::SaveInitialized,
                 )
                 .await;
-            (apply_result, interval_changed, was_enabled)
+            if apply_result.is_ok() {
+                self.reconcile_refresh_task_after_apply(&cfg, interval_changed, was_enabled)
+                    .await;
+            }
+            apply_result
         };
 
         if let Err(err) = apply_result {
@@ -421,23 +455,16 @@ impl SplitDriver {
             return Err(err);
         }
 
-        if cfg.enabled {
-            if interval_changed || !was_enabled {
-                self.abort_refresh_task().await;
-            }
-            self.ensure_refresh_task().await;
-        } else {
-            self.abort_refresh_task().await;
-        }
         Ok(())
     }
 
     pub async fn reload_from_db(self: &Arc<Self>) -> Result<()> {
-        let cfg = load_settings_from_db(&self.db).await?;
-        cfg.validate().map_err(SplitError::InvalidConfig)?;
-
-        let (apply_result, interval_changed, was_enabled) = {
+        let apply_result = {
             let _guard = self.apply_lock.lock().await;
+            let cfg = load_settings_from_db(&self.db).await?;
+            #[cfg(test)]
+            self.pause_after_reload_db_load().await;
+            cfg.validate().map_err(SplitError::InvalidConfig)?;
             let prior = self.cfg_snapshot();
             let interval_changed = prior.refresh_interval_secs != cfg.refresh_interval_secs;
             let was_enabled = prior.enabled;
@@ -445,7 +472,11 @@ impl SplitDriver {
             let apply_result = self
                 .apply_config_locked(&cfg, wg_interface.as_deref(), SettingsApply::None)
                 .await;
-            (apply_result, interval_changed, was_enabled)
+            if apply_result.is_ok() {
+                self.reconcile_refresh_task_after_apply(&cfg, interval_changed, was_enabled)
+                    .await;
+            }
+            apply_result
         };
 
         if let Err(err) = apply_result {
@@ -453,6 +484,15 @@ impl SplitDriver {
             return Err(err);
         }
 
+        Ok(())
+    }
+
+    async fn reconcile_refresh_task_after_apply(
+        self: &Arc<Self>,
+        cfg: &SplitTunnelConfig,
+        interval_changed: bool,
+        was_enabled: bool,
+    ) {
         if cfg.enabled {
             if interval_changed || !was_enabled {
                 self.abort_refresh_task().await;
@@ -461,7 +501,30 @@ impl SplitDriver {
         } else {
             self.abort_refresh_task().await;
         }
-        Ok(())
+    }
+
+    #[cfg(test)]
+    fn pause_next_reload_db_load(&self, pause: Arc<ReloadDbLoadPause>) {
+        let mut guard = match self.reload_db_load_pause.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(pause);
+    }
+
+    #[cfg(test)]
+    async fn pause_after_reload_db_load(&self) {
+        let pause = {
+            let mut guard = match self.reload_db_load_pause.write() {
+                Ok(guard) => guard,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            guard.take()
+        };
+        if let Some(pause) = pause {
+            pause.entered.notify_one();
+            pause.release.notified().await;
+        }
     }
 
     pub async fn hydrate_from_db(&self) -> Result<bool> {
@@ -1763,6 +1826,7 @@ mod tests {
             refresh_task_period: RwLock::new(None),
             refresh_task_starts: AtomicUsize::new(0),
             refresh_task_abort_requests: AtomicUsize::new(0),
+            reload_db_load_pause: RwLock::new(None),
             cancel: CancellationToken::new(),
             entry_count: AtomicUsize::new(0),
             userspace_wg_mangle_skipped: AtomicBool::new(false),
@@ -2410,6 +2474,111 @@ mod tests {
             .as_ref()
             .is_some_and(|task| !task.is_finished());
         assert!(task_is_running);
+        parts.driver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn apply_settings_disable_wins_after_refresh_abort_window() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: true,
+                refresh_interval_secs: 60,
+                ..SplitTunnelConfig::default()
+            },
+            vec![cidr("1.2.3.0/24")],
+        )
+        .await;
+        parts.driver.start("wg0").await.unwrap();
+        let old_task = parts.driver.refresh_task.lock().await.take().unwrap();
+        old_task.abort();
+        let _ = old_task.await;
+        let (release_abort, abort_released) = std::sync::mpsc::channel();
+        let blocking_task = tokio::task::spawn_blocking(move || {
+            let _ = abort_released.recv();
+        });
+        *parts.driver.refresh_task.lock().await = Some(blocking_task);
+        *parts.driver.refresh_task_period.write().unwrap() = Some(Duration::from_secs(60));
+        let initial_abort_requests = parts
+            .driver
+            .refresh_task_abort_requests
+            .load(Ordering::SeqCst);
+
+        let mut first_cfg = parts.driver.cfg_snapshot();
+        first_cfg.refresh_interval_secs = 120;
+        let mut second_cfg = parts.driver.cfg_snapshot();
+        second_cfg.enabled = false;
+
+        let first_driver = parts.driver.clone();
+        let first = tokio::spawn(async move { first_driver.apply_settings(first_cfg).await });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if parts
+                    .driver
+                    .refresh_task_abort_requests
+                    .load(Ordering::SeqCst)
+                    > initial_abort_requests
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            parts
+                .driver
+                .refresh_task_abort_requests
+                .load(Ordering::SeqCst),
+            initial_abort_requests + 1
+        );
+
+        let second_driver = parts.driver.clone();
+        let second = tokio::spawn(async move { second_driver.apply_settings(second_cfg).await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!second.is_finished());
+
+        release_abort.send(()).unwrap();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+
+        assert!(!parts.driver.cfg_snapshot().enabled);
+        let stored = load_settings_from_db(&parts.driver.db).await.unwrap();
+        assert!(!stored.enabled);
+        assert!(parts.driver.refresh_task.lock().await.is_none());
+        parts.driver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reload_from_db_cannot_apply_stale_snapshot_after_writer_commit() {
+        let parts = started_parts().await;
+        let pause = ReloadDbLoadPause::new();
+        parts.driver.pause_next_reload_db_load(pause.clone());
+
+        let reload_driver = parts.driver.clone();
+        let reload = tokio::spawn(async move { reload_driver.reload_from_db().await });
+        pause.wait_entered().await;
+
+        let writer_cfg = reload_cfg(0x300, "writer-cn0");
+        let writer_driver = parts.driver.clone();
+        let writer = tokio::spawn(async move { writer_driver.apply_settings(writer_cfg).await });
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!writer.is_finished());
+
+        pause.release();
+        reload.await.unwrap().unwrap();
+        writer.await.unwrap().unwrap();
+
+        let got = parts.driver.cfg_snapshot();
+        assert_eq!(got.mark_cn, 0x300);
+        assert_eq!(got.interface_cn, "writer-cn0");
+        let stored = load_settings_from_db(&parts.driver.db).await.unwrap();
+        assert_eq!(stored.mark_cn, 0x300);
+        assert_eq!(stored.interface_cn, "writer-cn0");
         parts.driver.stop().await.unwrap();
     }
 
