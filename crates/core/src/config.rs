@@ -593,11 +593,8 @@ impl SplitTunnelConfig {
                 "split_tunnel.mark_cn and split_tunnel.mark_default must be distinct".to_owned(),
             );
         }
-        if matches!(self.source, SplitTunnelSource::Auto) && self.refresh_interval_secs < 60 {
-            return Err(
-                "split_tunnel.refresh_interval_secs must be at least 60 when split_tunnel.source is auto"
-                    .to_owned(),
-            );
+        if self.refresh_interval_secs < 60 {
+            return Err("split_tunnel.refresh_interval_secs must be at least 60".to_owned());
         }
         Ok(())
     }
@@ -1389,6 +1386,15 @@ mod tests {
         }
         .validate()
         .expect_err("auto source refresh interval must be at least 60");
+        assert!(err.contains("refresh_interval_secs"));
+
+        let err = SplitTunnelConfig {
+            source: SplitTunnelSource::File(PathBuf::from("/tmp/cn.txt")),
+            refresh_interval_secs: 5,
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("file source refresh interval must match db minimum");
         assert!(err.contains("refresh_interval_secs"));
     }
 

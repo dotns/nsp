@@ -80,14 +80,12 @@ impl From<SourceSnapshot> for RefreshResponse {
 async fn get_status(
     State(state): State<Arc<AppState>>,
 ) -> Result<Json<SplitTunnelStatusResponse>, ApiError> {
-    let settings = load_settings_from_db(&state.db)
-        .await
-        .map_err(settings_load_error)?;
     let state_row = load_state(&state.db).await.map_err(|err| {
         tracing::error!(error = %err, "load split_tunnel_state failed");
         ApiError::Internal
     })?;
     let runtime = split_driver(&state)?.status_snapshot();
+    let settings = runtime.config;
 
     let now = epoch_seconds();
     let ipset = state_row.as_ref().map(|row| IpSetStatus {
@@ -275,7 +273,7 @@ mod tests {
     #[async_trait]
     impl SplitDriverHandle for MockSplitDriver {
         fn status_snapshot(&self) -> SplitStatus {
-            self.status
+            self.status.clone()
         }
 
         async fn apply_settings(
@@ -422,6 +420,7 @@ mod tests {
         seed_state(&db, Some(last_refresh_at), Some("blake3:abc"), false, None).await;
         let driver = MockSplitDriver::new(
             SplitStatus {
+                config: cfg.clone(),
                 entries_count: 9123,
                 userspace_wg_mangle_skipped: false,
             },
@@ -449,6 +448,47 @@ mod tests {
         assert_eq!(body["userspace_wg_mangle_skipped"], false);
         assert_eq!(body["degraded"], false);
         assert!(body["degraded_reason"].is_null());
+    }
+
+    #[tokio::test]
+    async fn get_status_uses_runtime_config_when_db_row_is_missing() {
+        let db = pool().await;
+        let runtime_cfg = SplitTunnelConfig {
+            enabled: false,
+            interface_cn: "toml-cn0".to_owned(),
+            interface_default: "toml-default0".to_owned(),
+            source: SplitTunnelSource::File(PathBuf::from("/tmp/toml-cn.txt")),
+            refresh_interval_secs: 7200,
+            mark_outbound_proxies: false,
+            mark_cn: 0x400,
+            mark_default: 0x401,
+        };
+        let driver = MockSplitDriver::new(
+            SplitStatus {
+                config: runtime_cfg.clone(),
+                ..SplitStatus::default()
+            },
+            snapshot(&[]),
+        );
+        let state = test_state(db.clone(), driver).await;
+
+        let response = send(state, Method::GET, "/api/split-tunnel/status", None).await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["enabled"], false);
+        assert_eq!(body["interface_cn"], "toml-cn0");
+        assert_eq!(body["interface_default"], "toml-default0");
+        assert_eq!(body["source"], "/tmp/toml-cn.txt");
+        assert_eq!(body["refresh_interval_secs"], 7200);
+        assert_eq!(body["mark_outbound_proxies"], false);
+        assert_eq!(body["mark_cn"], 0x400);
+        assert_eq!(body["mark_default"], 0x401);
+        assert!(body["ipset"].is_null());
+        assert!(load_settings_record_from_db(&db)
+            .await
+            .expect("load settings record")
+            .is_none());
     }
 
     #[tokio::test]
@@ -495,6 +535,38 @@ mod tests {
         assert_eq!(driver.reload_count(), 0);
         let stored = load_settings_from_db(&db).await.expect("load settings");
         assert_eq!(stored.mark_default, 257);
+    }
+
+    #[tokio::test]
+    async fn put_rejects_refresh_interval_below_db_check() {
+        let db = pool().await;
+        let driver = MockSplitDriver::new(SplitStatus::default(), snapshot(&[]));
+        let state = test_state(db.clone(), driver.clone()).await;
+        let body = json!({
+            "enabled": false,
+            "interface_cn": "",
+            "interface_default": "",
+            "source": "/tmp/cn.txt",
+            "refresh_interval_secs": 5,
+            "mark_outbound_proxies": true,
+            "mark_cn": 256,
+            "mark_default": 257
+        })
+        .to_string();
+
+        let response = send(state, Method::PUT, "/api/split-tunnel", Some(body)).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(driver.reload_count(), 0);
+        let body = body_json(response).await;
+        assert!(body["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("split_tunnel.refresh_interval_secs"));
+        assert!(load_settings_record_from_db(&db)
+            .await
+            .expect("load settings record")
+            .is_none());
     }
 
     #[tokio::test]

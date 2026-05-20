@@ -50,8 +50,9 @@ pub struct SplitDriver {
     rollback_trace: Option<Arc<std::sync::Mutex<Vec<&'static str>>>>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct SplitStatus {
+    pub config: SplitTunnelConfig,
     pub entries_count: u64,
     pub userspace_wg_mangle_skipped: bool,
 }
@@ -279,6 +280,7 @@ impl SplitDriver {
 
     pub fn status_snapshot(&self) -> SplitStatus {
         SplitStatus {
+            config: self.cfg_snapshot(),
             entries_count: self.entry_count.load(Ordering::Acquire) as u64,
             userspace_wg_mangle_skipped: self.userspace_wg_mangle_skipped.load(Ordering::Acquire),
         }
@@ -1744,7 +1746,14 @@ mod tests {
 
     async fn test_db() -> nsp_db::Pool {
         let seq = DB_SEQ.fetch_add(1, Ordering::SeqCst);
-        let dir = std::env::temp_dir().join(format!("nsp-split-driver-test-{seq}"));
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "nsp-split-driver-test-{}-{seq}-{nanos}",
+            std::process::id()
+        ));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         nsp_db::open(&dir.join("test.db")).await.unwrap()
