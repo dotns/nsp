@@ -21,7 +21,9 @@ pub use repo::{
     AuditLogRow, AuditRepo, ExpireSweep, ProxyCredentialRow, ProxyRepo, ServerConfigRepo, SsRepo,
     SsUserRow, UserRow, UserSource, UsersRepo, WgPeerInsert, WgPeerRow, WgRepo,
 };
-pub use settings::{SettingsPatch, SettingsRepo, SettingsRow};
+pub use settings::{
+    SettingsPatch, SettingsPatchOptions, SettingsRepo, SettingsRow, SS_LISTEN_PORT_IN_USE,
+};
 pub use traffic::{
     bucket_for, ProxyRecordOutcome, ProxyTrafficRepo, ProxyTrafficSample, ProxyTrafficSummary,
     RecordOutcome, SsRecordOutcome, SsTrafficRepo, SsTrafficSample, SsTrafficSummary,

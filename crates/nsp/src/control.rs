@@ -91,8 +91,8 @@ use nsp_core::{
     ReconcilerHandle,
 };
 use nsp_db::{
-    AuditRepo, Pool, ServerConfigRepo, SettingsPatch, SettingsRepo, SettingsRow, UserRow,
-    UserSource, UsersRepo,
+    AuditRepo, Pool, ServerConfigRepo, SettingsPatch, SettingsPatchOptions, SettingsRepo,
+    SettingsRow, UserRow, UserSource, UsersRepo,
 };
 use nsp_netctl::{IptablesManager, ListFilter, RegisterOptions, RuleSpec, Source, StoredRule};
 use nsp_ss_driver::SsDriver;
@@ -998,6 +998,7 @@ pub fn spawn(
                     &cfg,
                     reconciler.as_ref(),
                     iptables.as_deref(),
+                    ss.as_ref(),
                     &shared,
                 )
                 .await;
@@ -1109,6 +1110,7 @@ async fn run_config_once(
     cfg: &ControlConfig,
     reconciler: Option<&ReconcilerHandle>,
     iptables: Option<&dyn IptablesManager>,
+    ss: Option<&SsDriver>,
     shared: &tokio::sync::Mutex<SharedState>,
 ) {
     let cursor = match read_cursor(pool).await {
@@ -1147,7 +1149,15 @@ async fn run_config_once(
         }
     };
 
-    let mut outcome = match reconcile_outcome(pool, &snap, cfg.conflict_policy, iptables).await {
+    let mut outcome = match reconcile_outcome_with_runtime(
+        pool,
+        &snap,
+        cfg.conflict_policy,
+        iptables,
+        ss,
+    )
+    .await
+    {
         Ok(o) => o,
         Err(err) => {
             tracing::warn!(%err, "control: reconcile failed");
@@ -1189,7 +1199,7 @@ async fn run_config_once(
             issues = outcome.issues.len(),
             "control: reconcile applied"
         );
-        if rec_stats.touched_users() {
+        if rec_stats.touched_users() || rec_stats.settings_changed {
             if let Some(r) = reconciler {
                 r.notify();
             }
@@ -1320,11 +1330,22 @@ pub async fn reconcile(
 /// observed during apply (id collisions with local rows, refused
 /// deletes, etc.). Used by the polling loop so the next tick's
 /// request body can carry the events back to the control center.
+#[cfg(test)]
 pub async fn reconcile_outcome(
     pool: &Pool,
     snapshot: &Snapshot,
     policy: ConflictPolicy,
     iptables: Option<&dyn IptablesManager>,
+) -> Result<ReconcileOutcome> {
+    reconcile_outcome_with_runtime(pool, snapshot, policy, iptables, None).await
+}
+
+async fn reconcile_outcome_with_runtime(
+    pool: &Pool,
+    snapshot: &Snapshot,
+    policy: ConflictPolicy,
+    iptables: Option<&dyn IptablesManager>,
+    ss: Option<&SsDriver>,
 ) -> Result<ReconcileOutcome> {
     // Effective prune flag: the operator policy says so, OR the
     // server demanded `mode: "replace"` for this response.
@@ -1332,7 +1353,7 @@ pub async fn reconcile_outcome(
 
     let mut outcome = ReconcileOutcome::default();
     if let Some(s) = snapshot.settings.as_ref() {
-        outcome.stats.settings_changed = apply_settings(pool, s).await?;
+        outcome.stats.settings_changed = apply_settings(pool, s, ss).await?;
     }
 
     match snapshot.users.as_ref() {
@@ -1724,7 +1745,11 @@ pub async fn clear_cursor(pool: &Pool) -> Result<()> {
     Ok(())
 }
 
-async fn apply_settings(pool: &Pool, snap: &SnapshotSettings) -> Result<bool> {
+async fn apply_settings(
+    pool: &Pool,
+    snap: &SnapshotSettings,
+    ss: Option<&SsDriver>,
+) -> Result<bool> {
     let repo = SettingsRepo::new(pool);
     let current = repo.get().await?;
     let mut patch = SettingsPatch::default();
@@ -1753,6 +1778,13 @@ async fn apply_settings(pool: &Pool, snap: &SnapshotSettings) -> Result<bool> {
     if patch.is_empty() {
         return Ok(false);
     }
+    let rollback_patch = SettingsPatch {
+        domain: patch.domain.as_ref().map(|_| current.domain.clone()),
+        wg_subnet: patch.wg_subnet.as_ref().map(|_| current.wg_subnet.clone()),
+        ss_listen_port: patch.ss_listen_port.map(|_| current.ss_listen_port),
+        wg_listen_port: patch.wg_listen_port.map(|_| current.wg_listen_port),
+        ..Default::default()
+    };
     // Capture which fields changed for the audit detail before
     // patch consumes the values.
     let mut changed_fields: Vec<&'static str> = Vec::new();
@@ -1768,7 +1800,46 @@ async fn apply_settings(pool: &Pool, snap: &SnapshotSettings) -> Result<bool> {
     if patch.wg_listen_port.is_some() {
         changed_fields.push("wg_listen_port");
     }
-    repo.patch(patch).await?;
+    let updated = repo
+        .patch_checked(
+            patch,
+            SettingsPatchOptions {
+                ss_port_range: ss.map(SsDriver::port_range),
+            },
+        )
+        .await?;
+    if let Some(ss) = ss {
+        let port_changed = current.ss_listen_port != updated.ss_listen_port;
+        let domain_changed = current.domain != updated.domain;
+        if port_changed || domain_changed {
+            let port = u16::try_from(updated.ss_listen_port)
+                .context("control: stored ss_listen_port overflow")?;
+            let public_host = match updated.domain.clone() {
+                Some(domain) => Some(domain),
+                None if domain_changed => Some(ss.listen_bind().await.to_string()),
+                None => None,
+            };
+            if let Err(err) = ss.set_listen(None, Some(port), public_host).await {
+                let original = anyhow!(err).context("control: apply SS settings");
+                match repo.patch(rollback_patch).await {
+                    Ok(_) => {
+                        tracing::warn!(
+                            error = %original,
+                            "control: rolled back settings after SS runtime apply failed"
+                        );
+                    }
+                    Err(rollback_err) => {
+                        tracing::error!(
+                            error = %original,
+                            rollback_error = %rollback_err,
+                            "control: failed to roll back settings after SS runtime apply failed"
+                        );
+                    }
+                }
+                return Err(original);
+            }
+        }
+    }
     audit(
         pool,
         "control.settings.patch",
@@ -1950,7 +2021,13 @@ impl Client {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsp_core::{config::PortRange, crypto::MasterKey};
     use nsp_db::open;
+    use nsp_ss_driver::SsDriverConfig;
+    use std::{
+        net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket},
+        sync::Arc,
+    };
 
     async fn test_pool() -> Pool {
         let dir = std::env::temp_dir().join(format!(
@@ -1960,6 +2037,44 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         open(&dir.join("t.db")).await.expect("open db")
+    }
+
+    fn test_ss_driver(pool: &Pool, port: u16, port_range: PortRange) -> SsDriver {
+        let cfg = SsDriverConfig::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            "127.0.0.1".to_owned(),
+            1,
+        )
+        .with_port_range(port_range);
+        SsDriver::new(cfg, pool.clone(), Arc::new(MasterKey::disabled()))
+    }
+
+    fn free_local_port_excluding(excluded: u16) -> u16 {
+        loop {
+            let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve free tcp port");
+            let port = tcp.local_addr().expect("free tcp addr").port();
+            if port == excluded {
+                continue;
+            }
+            let Ok(udp) = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) else {
+                continue;
+            };
+            drop((tcp, udp));
+            return port;
+        }
+    }
+
+    fn occupied_local_port() -> (u16, TcpListener, UdpSocket) {
+        loop {
+            let tcp =
+                TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve occupied tcp port");
+            let port = tcp.local_addr().expect("occupied tcp addr").port();
+            let Ok(udp) = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) else {
+                continue;
+            };
+            return (port, tcp, udp);
+        }
     }
 
     fn full_snapshot(users: Vec<SnapshotUser>) -> Snapshot {
@@ -2107,6 +2222,201 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn control_settings_rejects_ss_listen_port_outside_runtime_range() {
+        let pool = test_pool().await;
+        SettingsRepo::new(&pool)
+            .patch(SettingsPatch {
+                ss_listen_port: Some(5000),
+                ..Default::default()
+            })
+            .await
+            .expect("seed settings");
+        let ss = test_ss_driver(
+            &pool,
+            5000,
+            PortRange {
+                low: 5000,
+                high: 5099,
+            },
+        );
+        let snap = Snapshot {
+            settings: Some(SnapshotSettings {
+                ss_listen_port: Some(4433),
+                ..SnapshotSettings::default()
+            }),
+            ..Snapshot::default()
+        };
+
+        let err =
+            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
+                .await
+                .unwrap_err();
+
+        assert!(err
+            .to_string()
+            .contains("shadowsocks port 4433 is outside port_range 5000-5099"));
+        assert_eq!(
+            SettingsRepo::new(&pool)
+                .get()
+                .await
+                .expect("settings")
+                .ss_listen_port,
+            5000
+        );
+        assert_eq!(ss.listen_port().await, 5000);
+    }
+
+    #[tokio::test]
+    async fn control_settings_rejects_ss_listen_port_claimed_by_user_override() {
+        let pool = test_pool().await;
+        SettingsRepo::new(&pool)
+            .patch(SettingsPatch {
+                ss_listen_port: Some(5000),
+                ..Default::default()
+            })
+            .await
+            .expect("seed settings");
+        UsersRepo::new(&pool)
+            .create("u1", "alice", None, None)
+            .await
+            .expect("create user");
+        let ss_repo = nsp_db::SsRepo::new(&pool);
+        ss_repo
+            .enable_user("u1", b"sealed-psk")
+            .await
+            .expect("enable ss");
+        ss_repo
+            .set_port("u1", Some(4500))
+            .await
+            .expect("set explicit port");
+        let ss = test_ss_driver(
+            &pool,
+            5000,
+            PortRange {
+                low: 4500,
+                high: 5099,
+            },
+        );
+        let snap = Snapshot {
+            settings: Some(SnapshotSettings {
+                ss_listen_port: Some(4500),
+                ..SnapshotSettings::default()
+            }),
+            ..Snapshot::default()
+        };
+
+        let err =
+            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
+                .await
+                .unwrap_err();
+
+        assert!(err
+            .to_string()
+            .contains("ss_listen_port 4500 conflicts with an explicit per-user port override"));
+        assert_eq!(
+            SettingsRepo::new(&pool)
+                .get()
+                .await
+                .expect("settings")
+                .ss_listen_port,
+            5000
+        );
+        assert_eq!(ss.listen_port().await, 5000);
+    }
+
+    #[tokio::test]
+    async fn control_settings_applies_ss_runtime_on_settings_only_change() {
+        let pool = test_pool().await;
+        let ss = test_ss_driver(
+            &pool,
+            4433,
+            PortRange {
+                low: 4400,
+                high: 5099,
+            },
+        );
+        let snap = Snapshot {
+            settings: Some(SnapshotSettings {
+                domain: Some(Some("proxy.example.com".into())),
+                ss_listen_port: Some(4500),
+                ..SnapshotSettings::default()
+            }),
+            ..Snapshot::default()
+        };
+
+        let outcome =
+            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
+                .await
+                .expect("reconcile");
+
+        assert!(outcome.stats.settings_changed);
+        assert_eq!(ss.listen_port().await, 4500);
+        assert_eq!(ss.public_host().await, "proxy.example.com");
+    }
+
+    #[tokio::test]
+    async fn control_settings_rolls_db_back_when_ss_runtime_apply_fails() {
+        let pool = test_pool().await;
+        let (blocked_port, blocked_tcp, blocked_udp) = occupied_local_port();
+        let old_port = free_local_port_excluding(blocked_port);
+        let port_range = PortRange {
+            low: old_port.min(blocked_port),
+            high: old_port.max(blocked_port),
+        };
+
+        SettingsRepo::new(&pool)
+            .patch(SettingsPatch {
+                ss_listen_port: Some(i64::from(old_port)),
+                ..Default::default()
+            })
+            .await
+            .expect("seed settings");
+        let ss = test_ss_driver(&pool, old_port, port_range);
+        ss.start().await.expect("start ss");
+
+        let snap = Snapshot {
+            settings: Some(SnapshotSettings {
+                ss_listen_port: Some(i64::from(blocked_port)),
+                ..SnapshotSettings::default()
+            }),
+            ..Snapshot::default()
+        };
+
+        let err =
+            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
+                .await
+                .expect_err("runtime apply should fail");
+
+        assert!(err.to_string().contains("control: apply SS settings"));
+        assert_eq!(
+            SettingsRepo::new(&pool)
+                .get()
+                .await
+                .expect("settings")
+                .ss_listen_port,
+            i64::from(old_port)
+        );
+        assert_eq!(ss.listen_port().await, old_port);
+
+        drop((blocked_tcp, blocked_udp));
+        let outcome =
+            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
+                .await
+                .expect("retry reconcile");
+        assert!(outcome.stats.settings_changed);
+        assert_eq!(
+            SettingsRepo::new(&pool)
+                .get()
+                .await
+                .expect("settings")
+                .ss_listen_port,
+            i64::from(blocked_port)
+        );
+        assert_eq!(ss.listen_port().await, blocked_port);
+        ss.stop().await.expect("stop ss");
+    }
+
+    #[tokio::test]
     async fn full_reconcile_clears_domain_with_explicit_null() {
         let pool = test_pool().await;
         SettingsRepo::new(&pool)
@@ -2116,6 +2426,17 @@ mod tests {
             })
             .await
             .expect("seed");
+        let ss = test_ss_driver(
+            &pool,
+            4433,
+            PortRange {
+                low: 4400,
+                high: 5099,
+            },
+        );
+        ss.set_listen(None, None, Some("old.example.com".into()))
+            .await
+            .expect("seed runtime host");
 
         let snap = Snapshot {
             settings: Some(SnapshotSettings {
@@ -2124,12 +2445,14 @@ mod tests {
             }),
             ..Snapshot::default()
         };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
-        assert!(stats.settings_changed);
+        let outcome =
+            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
+                .await
+                .expect("reconcile");
+        assert!(outcome.stats.settings_changed);
         let row = SettingsRepo::new(&pool).get().await.expect("settings");
         assert!(row.domain.is_none());
+        assert_eq!(ss.public_host().await, "127.0.0.1");
     }
 
     #[tokio::test]

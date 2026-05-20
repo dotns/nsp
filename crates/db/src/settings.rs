@@ -8,7 +8,11 @@
 //!
 //! Non-nullable fields use plain `Option<T>` (`None` = no change).
 
-use crate::Pool;
+use nsp_core::config::{PortRange, ShadowsocksConfig};
+
+use crate::{repo::SsRepo, Pool};
+
+pub const SS_LISTEN_PORT_IN_USE: &str = "conflicts with an explicit per-user port override";
 
 #[derive(Debug, Clone)]
 pub struct SettingsRow {
@@ -50,6 +54,11 @@ pub struct SettingsPatch {
     pub ss_listen_port: Option<i64>,
     pub wg_listen_port: Option<i64>,
     pub admin_password_hash: Option<String>,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct SettingsPatchOptions {
+    pub ss_port_range: Option<PortRange>,
 }
 
 impl SettingsPatch {
@@ -112,7 +121,8 @@ impl<'a> SettingsRepo<'a> {
             sqlx::query("UPDATE settings SET ss_listen_port = ? WHERE id = 1")
                 .bind(v)
                 .execute(&mut *tx)
-                .await?;
+                .await
+                .map_err(map_ss_port_invariant)?;
         }
         if let Some(v) = patch.wg_listen_port {
             sqlx::query("UPDATE settings SET wg_listen_port = ? WHERE id = 1")
@@ -138,6 +148,39 @@ impl<'a> SettingsRepo<'a> {
 
         tx.commit().await?;
         self.get().await
+    }
+
+    /// Apply `patch` after validating settings invariants that need runtime
+    /// context. Database triggers still enforce the cross-table port invariant
+    /// in case a concurrent writer wins after this pre-check.
+    pub async fn patch_checked(
+        &self,
+        patch: SettingsPatch,
+        options: SettingsPatchOptions,
+    ) -> crate::Result<SettingsRow> {
+        if let Some(port) = patch.ss_listen_port {
+            let port = db_ss_listen_port_to_u16(port)?;
+            if let Some(port_range) = options.ss_port_range {
+                ShadowsocksConfig {
+                    port,
+                    port_range,
+                    ..Default::default()
+                }
+                .validate_port_in_range()
+                .map_err(crate::DbError::Invalid)?;
+            }
+
+            let current = self.get().await?;
+            if i64::from(port) != current.ss_listen_port
+                && SsRepo::new(self.pool).port_in_use(port).await?
+            {
+                return Err(crate::DbError::Invalid(format!(
+                    "ss_listen_port {port} {SS_LISTEN_PORT_IN_USE}"
+                )));
+            }
+        }
+
+        self.patch(patch).await
     }
 
     /// Explicitly bump the token generation counter. Handlers call this
@@ -168,10 +211,39 @@ impl<'a> SettingsRepo<'a> {
     }
 }
 
+fn db_ss_listen_port_to_u16(port: i64) -> crate::Result<u16> {
+    let Ok(port) = u16::try_from(port) else {
+        return Err(crate::DbError::Invalid(
+            "ss_listen_port must be between 1 and 65535".into(),
+        ));
+    };
+    if port == 0 {
+        return Err(crate::DbError::Invalid(
+            "ss_listen_port must be non-zero".into(),
+        ));
+    }
+    Ok(port)
+}
+
+fn map_ss_port_invariant(err: sqlx::Error) -> crate::DbError {
+    if is_ss_port_invariant_violation(&err) {
+        crate::DbError::Invalid(format!("ss_listen_port {SS_LISTEN_PORT_IN_USE}"))
+    } else {
+        crate::DbError::Sqlx(err)
+    }
+}
+
+fn is_ss_port_invariant_violation(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db_err) => db_err.message().contains("ss_port_invariant"),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::open;
+    use crate::{open, UsersRepo};
 
     async fn test_pool() -> Pool {
         let dir = std::env::temp_dir().join(format!(
@@ -258,5 +330,68 @@ mod tests {
         let returned = repo.bump_token_generation().await.unwrap();
         assert_eq!(returned, before + 1);
         assert_eq!(repo.token_generation().await.unwrap(), before + 1);
+    }
+
+    #[tokio::test]
+    async fn checked_patch_rejects_port_outside_runtime_range() {
+        let pool = test_pool().await;
+        let repo = SettingsRepo::new(&pool);
+        repo.patch(SettingsPatch {
+            ss_listen_port: Some(5000),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let err = repo
+            .patch_checked(
+                SettingsPatch {
+                    ss_listen_port: Some(4433),
+                    ..Default::default()
+                },
+                SettingsPatchOptions {
+                    ss_port_range: Some(PortRange {
+                        low: 5000,
+                        high: 5099,
+                    }),
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert!(err
+            .to_string()
+            .contains("shadowsocks port 4433 is outside port_range 5000-5099"));
+        assert_eq!(repo.get().await.unwrap().ss_listen_port, 5000);
+    }
+
+    #[tokio::test]
+    async fn concurrent_default_and_explicit_port_writes_preserve_invariant() {
+        let pool = test_pool().await;
+        UsersRepo::new(&pool)
+            .create("u1", "alice", None, None)
+            .await
+            .unwrap();
+        let ss = SsRepo::new(&pool);
+        ss.enable_user("u1", b"sealed-psk").await.unwrap();
+
+        let settings_pool = pool.clone();
+        let ss_pool = pool.clone();
+        let (settings_result, ss_result) = tokio::join!(
+            async move {
+                SettingsRepo::new(&settings_pool)
+                    .patch(SettingsPatch {
+                        ss_listen_port: Some(4500),
+                        ..Default::default()
+                    })
+                    .await
+            },
+            async move { SsRepo::new(&ss_pool).set_port("u1", Some(4500)).await }
+        );
+
+        assert_ne!(settings_result.is_ok(), ss_result.is_ok());
+        let row = SettingsRepo::new(&pool).get().await.unwrap();
+        let explicit = SsRepo::new(&pool).get_port("u1").await.unwrap();
+        assert_ne!(Some(u16::try_from(row.ss_listen_port).unwrap()), explicit);
     }
 }

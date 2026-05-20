@@ -212,6 +212,9 @@ impl From<DbError> for PortApiError {
             DbError::Invalid(msg) if msg.contains("already in use") => {
                 Self::conflict("port already in use")
             }
+            DbError::Invalid(msg) if msg.contains("default listener") => {
+                Self::Conflict("use null to share the default port".to_owned())
+            }
             DbError::Invalid(msg) => Self::BadRequest(msg),
             other => {
                 tracing::error!(error = %other, "ss port api database error");
@@ -607,7 +610,7 @@ mod tests {
         http::{header, Method, Request},
     };
     use nsp_core::{auth, config::PortRange, crypto::MasterKey};
-    use nsp_db::{AuditRepo, SsRepo, UsersRepo};
+    use nsp_db::{AuditRepo, SettingsPatch, SettingsRepo, SsRepo, UsersRepo};
     use nsp_netctl::{
         DesiredClass, OwnerRanges, ReconcileReport, Result as NetctlResult, TcManager, TcOwner,
     };
@@ -1089,6 +1092,43 @@ mod tests {
         assert_eq!(response.status(), StatusCode::CONFLICT);
         let body = body_json(response).await;
         assert_eq!(body["error"], "port already in use");
+    }
+
+    #[tokio::test]
+    async fn put_port_rejects_stale_default_port_after_concurrent_settings_change() {
+        let ports = distinct_free_tcp_udp_ports(2);
+        let default_port = ports[0];
+        let new_default = ports[1];
+        let state = test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
+        create_ss_user(&state, "u1", "alice", 1).await;
+        SettingsRepo::new(&state.db)
+            .patch(SettingsPatch {
+                ss_listen_port: Some(i64::from(new_default)),
+                ..Default::default()
+            })
+            .await
+            .expect("simulate committed settings race");
+        let tok = token(&state);
+
+        let response = send(
+            state.clone(),
+            Method::PUT,
+            "/api/users/u1/ss/port",
+            Some(&tok),
+            Some(&format!(r#"{{"port":{new_default}}}"#)),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = body_json(response).await;
+        assert_eq!(body["error"], "use null to share the default port");
+        assert_eq!(
+            SsRepo::new(&state.db)
+                .get_port("u1")
+                .await
+                .expect("get port"),
+            None
+        );
     }
 
     #[tokio::test]

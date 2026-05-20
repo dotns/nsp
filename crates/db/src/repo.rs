@@ -375,6 +375,13 @@ fn is_unique_violation(err: &sqlx::Error) -> bool {
     }
 }
 
+fn is_ss_port_invariant_violation(err: &sqlx::Error) -> bool {
+    match err {
+        sqlx::Error::Database(db_err) => db_err.message().contains("ss_port_invariant"),
+        _ => false,
+    }
+}
+
 impl<'a> UsersRepo<'a> {
     pub fn new(pool: &'a Pool) -> Self {
         Self { pool }
@@ -975,6 +982,10 @@ impl<'a> SsRepo<'a> {
                             }
                             None => crate::DbError::Sqlx(e),
                         }
+                    } else if is_ss_port_invariant_violation(&e) {
+                        crate::DbError::Invalid(
+                            "ss port conflicts with current default listener".into(),
+                        )
                     } else {
                         crate::DbError::Sqlx(e)
                     }

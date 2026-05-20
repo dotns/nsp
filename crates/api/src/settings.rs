@@ -16,7 +16,9 @@ use axum::{
 };
 use ipnetwork::Ipv4Network;
 use nsp_core::{auth::hash_password, config::ShadowsocksConfig};
-use nsp_db::{SettingsPatch, SettingsRepo, SettingsRow, SsRepo};
+use nsp_db::{
+    DbError, SettingsPatch, SettingsPatchOptions, SettingsRepo, SettingsRow, SS_LISTEN_PORT_IN_USE,
+};
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
@@ -124,14 +126,6 @@ async fn patch_settings(
                 "ss_listen_port must be non-zero".into(),
             ));
         }
-        validate_ss_listen_port(state.as_ref(), port)?;
-        if i64::from(port) != current.ss_listen_port
-            && SsRepo::new(&state.db).port_in_use(port).await?
-        {
-            return Err(ApiError::Conflict(format!(
-                "ss_listen_port {port} conflicts with an explicit per-user port override; clear that override before changing the default"
-            )));
-        }
     }
     if let Some(port) = body.wg_listen_port {
         if port == 0 {
@@ -158,11 +152,28 @@ async fn patch_settings(
         patch.admin_password_hash = Some(phc);
     }
 
-    let updated = repo.patch(patch).await?;
+    let updated = repo
+        .patch_checked(
+            patch,
+            SettingsPatchOptions {
+                ss_port_range: state.ss_driver.as_ref().map(|ss| ss.port_range()),
+            },
+        )
+        .await
+        .map_err(map_settings_patch_error)?;
 
     apply_runtime(&state, Some(&current), &updated).await?;
 
     Ok(Json(SettingsView::from(&updated)))
+}
+
+fn map_settings_patch_error(err: DbError) -> ApiError {
+    match err {
+        DbError::Invalid(msg) if msg.contains(SS_LISTEN_PORT_IN_USE) => ApiError::Conflict(
+            format!("{msg}; clear that override before changing the default"),
+        ),
+        other => ApiError::from(other),
+    }
 }
 
 async fn reload(State(state): State<Arc<AppState>>) -> Result<StatusCode, ApiError> {
@@ -275,6 +286,7 @@ mod tests {
         config::PortRange,
         crypto::{JwtKey, MasterKey},
     };
+    use nsp_db::SsRepo;
     use nsp_ss_driver::{SsDriver, SsDriverConfig};
     use serde_json::Value;
     use std::{
