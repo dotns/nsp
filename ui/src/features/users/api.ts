@@ -175,6 +175,40 @@ export function useSsPortPreflightMutation() {
   });
 }
 
+// SS-002 P7: per-user rate. The server stores rate_kbps on the SS row
+// (0 = unlimited); changes here re-key the live shaper slot via the same
+// reconciler poke that drives port changes.
+export function useUserSsRateQuery(
+  id: string,
+  opts?: Partial<UseQueryOptions<{ kbps: number }, ApiError>>,
+) {
+  return useQuery<{ kbps: number }, ApiError>({
+    queryKey: queryKeys.userSsRate(id),
+    queryFn: () => apiRequest<{ kbps: number }>(`/api/users/${encodeURIComponent(id)}/ss/rate`),
+    enabled: !!id,
+    ...opts,
+  });
+}
+
+export function useUpdateUserSsRateMutation() {
+  const qc = useQueryClient();
+  return useMutation<void, ApiError, { id: string; kbps: number }>({
+    mutationFn: ({ id, kbps }) =>
+      apiRequest<void>(`/api/users/${encodeURIComponent(id)}/ss/rate`, {
+        method: 'PUT',
+        body: { kbps },
+      }),
+    onSuccess: (_data, { id }) => {
+      qc.invalidateQueries({ queryKey: queryKeys.users });
+      qc.invalidateQueries({ queryKey: queryKeys.user(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.userSs(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.userSsRate(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.ssStatus });
+      qc.invalidateQueries({ queryKey: queryKeys.status });
+    },
+  });
+}
+
 // ---- per-user WG ----
 
 export function useUserWgDetailQuery(id: string, opts?: Partial<UseQueryOptions<WgPeer, ApiError>>) {

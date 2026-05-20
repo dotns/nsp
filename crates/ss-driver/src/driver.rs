@@ -7,9 +7,11 @@
 //! task via `CancellationToken`, awaits its drop, and spawns a new task
 //! against the updated user set.
 
+#[cfg(test)]
+use std::sync::{Mutex as StdMutex, OnceLock as StdOnceLock};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
-    io,
+    fmt, io,
     net::{IpAddr, SocketAddr},
     os::fd::AsFd,
     sync::{
@@ -29,16 +31,24 @@ pub struct Availability {
 
 const AVAILABILITY_TTL: Duration = Duration::from_secs(10);
 
+#[cfg(test)]
+fn default_route_interface_override() -> &'static StdMutex<Option<Option<String>>> {
+    static OVERRIDE: StdOnceLock<StdMutex<Option<Option<String>>>> = StdOnceLock::new();
+    OVERRIDE.get_or_init(|| StdMutex::new(None))
+}
+
+use crate::shaper::RatedStream;
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use nsp_core::{
-    config::PortRange,
+    config::{PortRange, ProxyConfig},
     crypto::MasterKey,
     driver::{Driver, DriverStatus, ProtocolKind},
     reconciler::ReconcileTarget,
     Result as CoreResult,
 };
 use nsp_db::{Pool, ServerConfigRepo, SsRepo, SsTrafficRepo, SsTrafficSample, SsTrafficSummary};
+use nsp_netctl::{DesiredClass, Direction, FilterSpec, TcOwner};
 use nsp_split_driver::{apply_so_mark, NoopMarker, SplitMarker};
 use rand::{rngs::OsRng, RngCore};
 use shadowsocks_service::{
@@ -68,6 +78,7 @@ use uuid::Uuid;
 
 use crate::{
     error::SsError,
+    shaper::{InProcessShaperRegistry, PortLimiter, ShaperBackend, TcManagerHandle},
     url::{build_ss_qr_png, build_ss_url, ClientConfig},
     METRIC_SS_ACTIVE_USERS, METRIC_SS_RX_BYTES, METRIC_SS_TX_BYTES,
 };
@@ -118,7 +129,7 @@ const REBIND_RETRY_ATTEMPTS: u32 = 12;
 const REBIND_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 
 /// Static parameters the driver needs at construction time.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SsDriverConfig {
     pub bind: IpAddr,
     pub port: u16,
@@ -126,6 +137,25 @@ pub struct SsDriverConfig {
     pub public_host: String,
     pub method: CipherKind,
     pub debounce: Duration,
+    pub ingress_devs: Vec<String>,
+    pub wan_interface: Option<String>,
+    pub tc_manager: Option<TcManagerHandle>,
+}
+
+impl fmt::Debug for SsDriverConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SsDriverConfig")
+            .field("bind", &self.bind)
+            .field("port", &self.port)
+            .field("port_range", &self.port_range)
+            .field("public_host", &self.public_host)
+            .field("method", &format_args!("{}", self.method))
+            .field("debounce", &self.debounce)
+            .field("ingress_devs", &self.ingress_devs)
+            .field("wan_interface", &self.wan_interface)
+            .field("tc_manager", &self.tc_manager.is_some())
+            .finish()
+    }
 }
 
 impl SsDriverConfig {
@@ -142,11 +172,46 @@ impl SsDriverConfig {
             public_host,
             method,
             debounce: Duration::from_millis(debounce_ms),
+            ingress_devs: Vec::new(),
+            wan_interface: None,
+            tc_manager: None,
         }
+    }
+
+    pub fn from_proxy_config(config: &ProxyConfig) -> Self {
+        let domain = config
+            .http
+            .domain
+            .clone()
+            .unwrap_or_else(|| config.shadowsocks.bind.to_string());
+        Self::new(
+            config.shadowsocks.bind,
+            config.shadowsocks.port,
+            domain,
+            config.shadowsocks.apply_debounce_ms,
+        )
+        .with_port_range(config.shadowsocks.port_range)
+        .with_ingress_devs(config.shadowsocks.ingress_devs.clone())
+        .with_wan_interface(config.wireguard.wan_interface.clone())
     }
 
     pub fn with_port_range(mut self, port_range: PortRange) -> Self {
         self.port_range = port_range;
+        self
+    }
+
+    pub fn with_ingress_devs(mut self, ingress_devs: Vec<String>) -> Self {
+        self.ingress_devs = ingress_devs;
+        self
+    }
+
+    pub fn with_wan_interface(mut self, wan_interface: Option<String>) -> Self {
+        self.wan_interface = wan_interface;
+        self
+    }
+
+    pub fn with_tc_manager(mut self, tc_manager: TcManagerHandle) -> Self {
+        self.tc_manager = Some(tc_manager);
         self
     }
 }
@@ -170,8 +235,17 @@ pub struct SsSnapshot {
     pub users: u64,
     pub reload_count: u64,
     pub last_swap_ms: u64,
+    pub slots: Vec<SsSlotSnapshot>,
     pub udp_enabled: bool,
     pub udp_disabled_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsSlotSnapshot {
+    pub port: u16,
+    pub users: Vec<String>,
+    pub rate_kbps: u32,
+    pub shaper_backend: &'static str,
 }
 
 /// Client material returned for display / download.
@@ -216,6 +290,9 @@ struct Inner {
     /// trigger a hot swap without tearing down the driver handle.
     listen: RwLock<Listen>,
     port_range: PortRange,
+    ingress_devs: Vec<String>,
+    wan_interface: Option<String>,
+    tc_manager: Option<TcManagerHandle>,
     method: CipherKind,
     debounce: Duration,
     state: RwLock<RunState>,
@@ -277,6 +354,7 @@ struct AppliedSlotState {
     bind: IpAddr,
     port: u16,
     disable_udp_for_marker: bool,
+    rate_kbps: u32,
     server_psk: [u8; PSK_LEN],
     /// Sorted by `(name, psk)` so equality compares two stable
     /// representations of the same set without depending on DB row
@@ -289,6 +367,7 @@ struct SlotDesired {
     port: u16,
     bind: IpAddr,
     disable_udp_for_marker: bool,
+    rate_kbps: u32,
     server_psk: [u8; PSK_LEN],
     users: Vec<(String, [u8; PSK_LEN])>,
 }
@@ -302,6 +381,7 @@ impl SlotDesired {
             bind: self.bind,
             port: self.port,
             disable_udp_for_marker: self.disable_udp_for_marker,
+            rate_kbps: self.rate_kbps,
             server_psk: self.server_psk,
             users: self.users.clone(),
         }
@@ -312,14 +392,35 @@ struct ServerSlot {
     port: u16,
     task: JoinHandle<std::io::Result<()>>,
     cancel: CancellationToken,
-    flow_stat: Arc<FlowStat>,
+    flow_stat: SlotFlowStat,
     users: Vec<ActiveUser>,
     applied: AppliedSlotState,
     last_rx: u64,
     last_tx: u64,
 }
 
-#[derive(Default)]
+#[derive(Clone)]
+struct SlotFlowStat {
+    parts: Vec<Arc<FlowStat>>,
+}
+
+impl SlotFlowStat {
+    #[cfg(test)]
+    fn single(flow_stat: Arc<FlowStat>) -> Self {
+        Self {
+            parts: vec![flow_stat],
+        }
+    }
+
+    fn rx(&self) -> u64 {
+        self.parts.iter().map(|flow| flow.rx()).sum()
+    }
+
+    fn tx(&self) -> u64 {
+        self.parts.iter().map(|flow| flow.tx()).sum()
+    }
+}
+
 struct RunState {
     server_psk: Option<[u8; PSK_LEN]>,
     slots: HashMap<u16, ServerSlot>,
@@ -332,6 +433,33 @@ struct RunState {
     /// to zero whenever the slot set changes or a slot is rebuilt.
     last_rx: u64,
     last_tx: u64,
+    available_devs: Vec<String>,
+    shaper: ShaperBackend,
+}
+
+impl Default for RunState {
+    fn default() -> Self {
+        Self {
+            server_psk: None,
+            slots: HashMap::new(),
+            apply_task: None,
+            traffic_task: None,
+            marker_watch_task: None,
+            running: false,
+            active_users: 0,
+            last_rx: 0,
+            last_tx: 0,
+            available_devs: Vec::new(),
+            shaper: ShaperBackend::InProcess(InProcessShaperRegistry::default()),
+        }
+    }
+}
+
+fn slot_shaper_backend_name(shaper: &ShaperBackend, rate_kbps: u32) -> &'static str {
+    match (shaper, rate_kbps) {
+        (ShaperBackend::Tc(_), rate_kbps) if rate_kbps > 0 => "tc",
+        _ => "in-process",
+    }
 }
 
 /// Embedded Shadowsocks 2022 driver.
@@ -371,6 +499,9 @@ impl SsDriver {
                 public_host: config.public_host,
             }),
             port_range: config.port_range,
+            ingress_devs: config.ingress_devs,
+            wan_interface: config.wan_interface,
+            tc_manager: config.tc_manager,
             method: config.method,
             debounce: config.debounce,
             state: RwLock::new(RunState::default()),
@@ -398,6 +529,14 @@ impl SsDriver {
 
     pub async fn public_host(&self) -> String {
         self.inner.listen.read().await.public_host.clone()
+    }
+
+    pub async fn available_devs(&self) -> Vec<String> {
+        self.inner.state.read().await.available_devs.clone()
+    }
+
+    pub async fn shaper_backend(&self) -> ShaperBackend {
+        self.inner.state.read().await.shaper.clone()
     }
 
     /// Update the live listener. Any change (bind / port / public_host)
@@ -627,6 +766,7 @@ impl SsDriver {
         if self.is_running().await {
             return Ok(());
         }
+        self.probe_shaper_backend().await;
         let psk = self.load_or_generate_server_psk().await?;
         {
             let mut s = self.inner.state.write().await;
@@ -816,6 +956,7 @@ impl SsDriver {
             (s.running, s.active_users)
         };
         let listen = self.inner.listen.read().await.clone();
+        let slots = self.slots_snapshot().await;
         SsSnapshot {
             running,
             listen_port: listen.port,
@@ -824,6 +965,7 @@ impl SsDriver {
             users,
             reload_count: self.inner.metrics.reload_count.load(Ordering::Relaxed),
             last_swap_ms: self.inner.metrics.last_swap_ms.load(Ordering::Relaxed),
+            slots,
             udp_enabled: !self.inner.marker.may_mark_outbound(),
             udp_disabled_reason: self
                 .inner
@@ -833,7 +975,7 @@ impl SsDriver {
         }
     }
 
-    pub async fn slots_snapshot(&self) -> Vec<(u16, Vec<String>)> {
+    pub async fn slots_snapshot(&self) -> Vec<SsSlotSnapshot> {
         let mut slots = {
             let s = self.inner.state.read().await;
             s.slots
@@ -845,11 +987,16 @@ impl SsDriver {
                         .map(|user| user.user_name.to_string())
                         .collect::<Vec<_>>();
                     users.sort();
-                    (port, users)
+                    SsSlotSnapshot {
+                        port,
+                        users,
+                        rate_kbps: slot.applied.rate_kbps,
+                        shaper_backend: slot_shaper_backend_name(&s.shaper, slot.applied.rate_kbps),
+                    }
                 })
                 .collect::<Vec<_>>()
         };
-        slots.sort_by_key(|(port, _)| *port);
+        slots.sort_by_key(|slot| slot.port);
         slots
     }
 
@@ -930,10 +1077,63 @@ impl SsDriver {
         // `start` can take a new receiver.
         *self.inner.apply_ch.write().await = ApplyChannel::fresh();
         self.inner.metrics.active_users.store(0, Ordering::Relaxed);
+        if let Err(err) = remove_ss_tc_owner(self.inner.tc_manager.as_ref()).await {
+            tracing::warn!(
+                target: "nsp::ss",
+                error = %err,
+                "failed to clear ss tc rules during stop"
+            );
+        }
         Ok(())
     }
 
     // ------- internals -------
+
+    async fn probe_shaper_backend(&self) {
+        let candidate_devs = resolve_ingress_devs(
+            &self.inner.ingress_devs,
+            self.inner.wan_interface.as_deref(),
+        );
+        let mut available_devs = Vec::new();
+
+        if let Some(tc_manager) = self.inner.tc_manager.as_ref() {
+            if candidate_devs.is_empty() {
+                tracing::warn!(
+                    target: "nsp::ss",
+                    "SS rate caps unavailable — no shapeable WAN device"
+                );
+            }
+            for dev in &candidate_devs {
+                match tc_manager.ensure_dev_root(dev).await {
+                    Ok(true) => available_devs.push(dev.clone()),
+                    Ok(false) => {
+                        tracing::warn!(
+                            target: "nsp::ss",
+                            dev,
+                            "tc shaper unavailable for ingress device"
+                        );
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            target: "nsp::ss",
+                            dev,
+                            error = %err,
+                            "tc shaper probe failed"
+                        );
+                    }
+                }
+            }
+        }
+
+        let shaper = match (&self.inner.tc_manager, available_devs.is_empty()) {
+            (Some(tc_manager), false) => ShaperBackend::Tc(tc_manager.clone()),
+            _ => ShaperBackend::InProcess(InProcessShaperRegistry::default()),
+        };
+
+        let mut state = self.inner.state.write().await;
+        state.available_devs = available_devs;
+        state.shaper = shaper;
+    }
 
     /// Drain the global SS `FlowStat` every [`TRAFFIC_FLUSH_INTERVAL`],
     /// attribute the delta to the single active user (when exactly one
@@ -1108,12 +1308,22 @@ async fn do_swap_with_previous_listen(
     let desired_ports: BTreeSet<u16> = desired.keys().copied().collect();
     let mut changed = false;
     let mut reset_traffic = false;
+    let precommit_tc_shaping = build_precommit_ss_tc_shaping_plan(&state, &desired)?;
+    let previous_tc_shaping = if precommit_tc_shaping.is_some() {
+        build_current_ss_tc_shaping_plan(&state)?
+    } else {
+        None
+    };
+    if let Some(shaping) = precommit_tc_shaping.as_ref() {
+        apply_ss_shaping_plan(shaping).await?;
+    }
 
     for port in desired_ports.difference(&current_ports).copied() {
         let desired_slot = desired.get(&port).expect("desired port exists");
         let active_users = desired_active_users.get(&port).cloned().unwrap_or_default();
         let slot = match spawn_slot(
             inner.method,
+            &state.shaper,
             desired_slot,
             active_users,
             inner.marker.clone(),
@@ -1139,7 +1349,7 @@ async fn do_swap_with_previous_listen(
                     .metrics
                     .active_users
                     .store(active_users, Ordering::Relaxed);
-                return Err(err);
+                return Err(rollback_precommit_ss_shaping(previous_tc_shaping.as_ref(), err).await);
             }
         };
         state.slots.insert(port, slot);
@@ -1198,6 +1408,7 @@ async fn do_swap_with_previous_listen(
         let active_users = desired_active_users.get(&port).cloned().unwrap_or_default();
         match spawn_slot(
             inner.method,
+            &state.shaper,
             desired_slot,
             active_users,
             inner.marker.clone(),
@@ -1219,6 +1430,7 @@ async fn do_swap_with_previous_listen(
                 );
                 match restore_previous_server(
                     inner.method,
+                    &state.shaper,
                     previous,
                     previous_users,
                     inner.marker.clone(),
@@ -1241,9 +1453,14 @@ async fn do_swap_with_previous_listen(
                             .metrics
                             .active_users
                             .store(active_users, Ordering::Relaxed);
-                        return Err(SsError::Config(format!(
+                        let err = SsError::Config(format!(
                             "{err}; failed to restore previous ss slot on port {port}: {restore_err}"
-                        )));
+                        ));
+                        return Err(rollback_precommit_ss_shaping(
+                            previous_tc_shaping.as_ref(),
+                            err,
+                        )
+                        .await);
                     }
                 }
                 let active_users = refresh_run_state_after_diff(&mut state, reset_traffic);
@@ -1253,12 +1470,27 @@ async fn do_swap_with_previous_listen(
                     .metrics
                     .active_users
                     .store(active_users, Ordering::Relaxed);
-                return Err(err);
+                return Err(rollback_precommit_ss_shaping(previous_tc_shaping.as_ref(), err).await);
             }
         }
     }
 
+    let postcommit_shaping = if precommit_tc_shaping.is_none() {
+        Some(build_ss_shaping_plan(
+            inner.tc_manager.clone(),
+            &state,
+            &desired,
+            &removed_ports,
+        )?)
+    } else {
+        None
+    };
+
     if !changed {
+        drop(state);
+        if let Some(shaping) = postcommit_shaping.as_ref() {
+            apply_ss_shaping_plan(shaping).await?;
+        }
         tracing::debug!(
             target: "nsp::ss",
             active_users = desired_user_count,
@@ -1270,6 +1502,9 @@ async fn do_swap_with_previous_listen(
     let active_users = refresh_run_state_after_diff(&mut state, reset_traffic);
     emit_active_user_gauges(&state, removed_ports.iter().copied());
     drop(state);
+    if let Some(shaping) = postcommit_shaping.as_ref() {
+        apply_ss_shaping_plan(shaping).await?;
+    }
 
     inner.metrics.reload_count.fetch_add(1, Ordering::Relaxed);
     inner
@@ -1304,20 +1539,22 @@ fn build_desired_slots(
         let port = effective_user_port(&row, listen);
         let plain = dk.open(&row.psk_enc)?;
         let psk = psk_array(&plain, &row.name)?;
+        let rate_kbps = row.rate_kbps;
         let id = row.id;
         let name = row.name;
 
-        desired
-            .entry(port)
-            .or_insert_with(|| SlotDesired {
-                port,
-                bind: listen.bind,
-                disable_udp_for_marker,
-                server_psk,
-                users: Vec::new(),
-            })
-            .users
-            .push((name.clone(), psk));
+        let slot = desired.entry(port).or_insert_with(|| SlotDesired {
+            port,
+            bind: listen.bind,
+            disable_udp_for_marker,
+            rate_kbps,
+            server_psk,
+            users: Vec::new(),
+        });
+        if !slot.users.is_empty() {
+            slot.rate_kbps = merge_shared_slot_rate(slot.rate_kbps, rate_kbps);
+        }
+        slot.users.push((name.clone(), psk));
         active_users.entry(port).or_default().push(ActiveUser {
             user_id: id,
             user_name: Arc::from(name.as_str()),
@@ -1335,6 +1572,7 @@ fn build_desired_slots(
                 port: listen.port,
                 bind: listen.bind,
                 disable_udp_for_marker,
+                rate_kbps: 0,
                 server_psk,
                 users: Vec::new(),
             },
@@ -1397,6 +1635,188 @@ where
     }
 }
 
+#[derive(Clone)]
+struct SsShapingPlan {
+    tc_manager: Option<TcManagerHandle>,
+    tc_desired: Vec<DesiredClass>,
+}
+
+fn build_precommit_ss_tc_shaping_plan(
+    state: &RunState,
+    desired: &DesiredSlots,
+) -> Result<Option<SsShapingPlan>, SsError> {
+    let ShaperBackend::Tc(tc_manager) = &state.shaper else {
+        return Ok(None);
+    };
+    Ok(Some(SsShapingPlan {
+        tc_manager: Some(tc_manager.clone()),
+        tc_desired: build_ss_tc_desired_set(state, desired)?,
+    }))
+}
+
+fn build_current_ss_tc_shaping_plan(state: &RunState) -> Result<Option<SsShapingPlan>, SsError> {
+    let ShaperBackend::Tc(tc_manager) = &state.shaper else {
+        return Ok(None);
+    };
+    Ok(Some(SsShapingPlan {
+        tc_manager: Some(tc_manager.clone()),
+        tc_desired: build_ss_tc_desired_set_for_rates(
+            &state.available_devs,
+            state
+                .slots
+                .values()
+                .map(|slot| (slot.port, slot.applied.rate_kbps)),
+        )?,
+    }))
+}
+
+fn build_ss_shaping_plan(
+    configured_tc_manager: Option<TcManagerHandle>,
+    state: &RunState,
+    desired: &DesiredSlots,
+    removed_ports: &BTreeSet<u16>,
+) -> Result<SsShapingPlan, SsError> {
+    match &state.shaper {
+        ShaperBackend::Tc(tc_manager) => Ok(SsShapingPlan {
+            tc_manager: Some(tc_manager.clone()),
+            tc_desired: build_ss_tc_desired_set(state, desired)?,
+        }),
+        ShaperBackend::InProcess(registry) => {
+            for port in removed_ports {
+                registry.remove(*port);
+            }
+            for slot in desired.values() {
+                if !state.slots.contains_key(&slot.port) {
+                    continue;
+                }
+                if slot.rate_kbps == 0 {
+                    registry.remove(slot.port);
+                } else {
+                    registry.install(slot.port, slot.rate_kbps);
+                }
+            }
+            Ok(SsShapingPlan {
+                tc_manager: configured_tc_manager,
+                tc_desired: Vec::new(),
+            })
+        }
+    }
+}
+
+async fn apply_ss_shaping_plan(plan: &SsShapingPlan) -> Result<(), SsError> {
+    if let Some(tc_manager) = plan.tc_manager.as_ref() {
+        tc_manager
+            .apply(TcOwner::SsDriver, plan.tc_desired.clone())
+            .await
+            .map_err(|e| SsError::Apply(format!("apply ss tc desired set: {e}")))?;
+    }
+    Ok(())
+}
+
+async fn rollback_precommit_ss_shaping(
+    previous: Option<&SsShapingPlan>,
+    cause: SsError,
+) -> SsError {
+    let Some(previous) = previous else {
+        return cause;
+    };
+    if let Err(rollback_err) = apply_ss_shaping_plan(previous).await {
+        tracing::warn!(
+            target: "nsp::ss",
+            error = %rollback_err,
+            cause = %cause,
+            "failed to restore previous ss tc desired set after slot swap failure"
+        );
+        return SsError::Apply(format!(
+            "{cause}; failed to restore previous ss tc desired set: {rollback_err}"
+        ));
+    }
+    cause
+}
+
+fn build_ss_tc_desired_set(
+    state: &RunState,
+    desired: &DesiredSlots,
+) -> Result<Vec<DesiredClass>, SsError> {
+    build_ss_tc_desired_set_for_rates(
+        &state.available_devs,
+        desired.values().map(|slot| (slot.port, slot.rate_kbps)),
+    )
+}
+
+fn build_ss_tc_desired_set_for_rates<I>(
+    available_devs: &[String],
+    slots: I,
+) -> Result<Vec<DesiredClass>, SsError>
+where
+    I: IntoIterator<Item = (u16, u32)>,
+{
+    let rated_slots = slots
+        .into_iter()
+        .filter(|(_, rate_kbps)| *rate_kbps > 0)
+        .collect::<Vec<_>>();
+    let capacity = usize::try_from(TcOwner::SsDriver.ranges().capacity()).unwrap_or(usize::MAX);
+    if rated_slots.len() > capacity {
+        return Err(SsError::Apply(format!(
+            "ss tc desired set has {} rated slots; owner range supports {capacity}",
+            rated_slots.len()
+        )));
+    }
+
+    let Some(listener_dev) = available_devs.first() else {
+        return Ok(Vec::new());
+    };
+    let mut classes = Vec::with_capacity(rated_slots.len() * (1 + available_devs.len()));
+
+    for (port, rate_kbps) in rated_slots {
+        let class_id = ss_class_id_for_port(port);
+        classes.push(DesiredClass {
+            class_dev: listener_dev.clone(),
+            redirect_from: None,
+            direction: Direction::Egress,
+            class_id,
+            rate_kbps: u64::from(rate_kbps),
+            filter: FilterSpec::TcpSrcPort(port),
+        });
+        for ingress_dev in available_devs {
+            classes.push(DesiredClass {
+                class_dev: format!("nsp-ifb-{ingress_dev}"),
+                redirect_from: Some(ingress_dev.clone()),
+                direction: Direction::Ingress,
+                class_id,
+                rate_kbps: u64::from(rate_kbps),
+                filter: FilterSpec::TcpDstPort(port),
+            });
+        }
+    }
+    Ok(classes)
+}
+
+async fn remove_ss_tc_owner(tc_manager: Option<&TcManagerHandle>) -> Result<(), SsError> {
+    if let Some(tc_manager) = tc_manager {
+        tc_manager
+            .remove_owner(TcOwner::SsDriver)
+            .await
+            .map_err(|e| SsError::Apply(format!("remove ss tc owner: {e}")))?;
+    }
+    Ok(())
+}
+
+fn ss_class_id_for_port(port: u16) -> u32 {
+    let ranges = TcOwner::SsDriver.ranges();
+    let mask = ranges.capacity() - 1;
+    // SS operator port ranges are expected to stay inside one 4096-wide owner
+    // bucket; ports separated by 4096 would otherwise derive the same class id.
+    ranges.class_min + (u32::from(port) & mask)
+}
+
+fn merge_shared_slot_rate(current: u32, next: u32) -> u32 {
+    if current != 0 || next != 0 {
+        debug_assert!(false, "rate_kbps>0 with NULL port — DB invariant violated");
+    }
+    0
+}
+
 fn set_active_user_gauge(port: u16, users: u64) {
     let labels = [("port", port.to_string())];
     metrics::gauge!(METRIC_SS_ACTIVE_USERS, &labels).set(users as f64);
@@ -1412,6 +1832,7 @@ fn effective_user_port(row: &nsp_db::SsUserRow, listen: &Listen) -> u16 {
 
 async fn restore_previous_server(
     method: CipherKind,
+    shaper: &ShaperBackend,
     previous: AppliedSlotState,
     previous_user_set: Vec<ActiveUser>,
     marker: Arc<dyn SplitMarker>,
@@ -1420,18 +1841,21 @@ async fn restore_previous_server(
         port: previous.port,
         bind: previous.bind,
         disable_udp_for_marker: marker.may_mark_outbound(),
+        rate_kbps: previous.rate_kbps,
         server_psk: previous.server_psk,
         users: previous.users,
     };
-    spawn_slot(method, &desired, previous_user_set, marker).await
+    spawn_slot(method, shaper, &desired, previous_user_set, marker).await
 }
 
 async fn spawn_slot(
     method: CipherKind,
+    shaper: &ShaperBackend,
     desired: &SlotDesired,
     users: Vec<ActiveUser>,
     marker: Arc<dyn SplitMarker>,
 ) -> Result<ServerSlot, SsError> {
+    let limiter = slot_in_process_limiter(shaper, desired);
     let config = build_service_config(
         desired.bind,
         desired.port,
@@ -1439,7 +1863,7 @@ async fn spawn_slot(
         &desired.server_psk,
         desired.users.clone(),
     )?;
-    let spawned = spawn_server_from_config(config, marker).await?;
+    let spawned = spawn_server_from_config(config, marker, limiter).await?;
     Ok(ServerSlot {
         port: desired.port,
         task: spawned.task,
@@ -1450,6 +1874,18 @@ async fn spawn_slot(
         last_rx: 0,
         last_tx: 0,
     })
+}
+
+fn slot_in_process_limiter(shaper: &ShaperBackend, desired: &SlotDesired) -> Option<PortLimiter> {
+    let ShaperBackend::InProcess(registry) = shaper else {
+        return None;
+    };
+    if desired.rate_kbps == 0 {
+        registry.remove(desired.port);
+        return None;
+    }
+    registry.install(desired.port, desired.rate_kbps);
+    registry.get(desired.port)
 }
 
 async fn shutdown_slot(slot: ServerSlot, reason: &'static str) {
@@ -1492,7 +1928,7 @@ async fn await_slot_task(port: u16, task: JoinHandle<std::io::Result<()>>, reaso
 }
 
 struct SpawnedServer {
-    flow_stat: Arc<FlowStat>,
+    flow_stat: SlotFlowStat,
     task: JoinHandle<std::io::Result<()>>,
     cancel: CancellationToken,
 }
@@ -1501,8 +1937,9 @@ struct SpawnedServer {
 async fn spawn_server_from_config(
     config: SsServiceConfig,
     marker: Arc<dyn SplitMarker>,
+    limiter: Option<PortLimiter>,
 ) -> Result<SpawnedServer, SsError> {
-    let (flow_stat, server) = build_single_server_with_retry(config, marker).await?;
+    let (flow_stat, server) = build_single_server_with_retry(config, marker, limiter).await?;
     let cancel = CancellationToken::new();
     let child = cancel.clone();
     let task = tokio::spawn(async move {
@@ -1522,8 +1959,33 @@ async fn spawn_server_from_config(
 async fn spawn_server_from_config(
     config: SsServiceConfig,
     _marker: Arc<dyn SplitMarker>,
+    limiter: Option<PortLimiter>,
 ) -> Result<SpawnedServer, SsError> {
-    tests::spawn_server_from_config(config).await
+    tests::spawn_server_from_config(config, limiter).await
+}
+
+#[cfg(test)]
+type RatedServerFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send>>;
+
+#[cfg(test)]
+async fn run_rated_server_futures(
+    mut tcp: RatedServerFuture,
+    mut udp: Option<RatedServerFuture>,
+    cancel: CancellationToken,
+) -> io::Result<()> {
+    if let Some(udp) = udp.as_mut() {
+        tokio::select! {
+            res = tcp.as_mut() => res,
+            res = udp.as_mut() => res,
+            _ = cancel.cancelled() => Ok(()),
+        }
+    } else {
+        tokio::select! {
+            res = tcp.as_mut() => res,
+            _ = cancel.cancelled() => Ok(()),
+        }
+    }
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -1555,6 +2017,7 @@ struct MarkedTcpServer {
     svr_cfg: ServerConfig,
     listener: ProxyListener,
     marker: Arc<dyn SplitMarker>,
+    limiter: Option<PortLimiter>,
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -1564,6 +2027,7 @@ impl MarkedTcpServer {
         svr_cfg: ServerConfig,
         accept_opts: AcceptOpts,
         marker: Arc<dyn SplitMarker>,
+        limiter: Option<PortLimiter>,
     ) -> io::Result<Self> {
         let listener =
             ProxyListener::bind_with_opts(context.context(), &svr_cfg, accept_opts).await?;
@@ -1572,6 +2036,7 @@ impl MarkedTcpServer {
             svr_cfg,
             listener,
             marker,
+            limiter,
         })
     }
 
@@ -1585,9 +2050,12 @@ impl MarkedTcpServer {
 
         loop {
             let flow_stat = self.context.flow_stat();
+            let limiter = self.limiter.clone();
             let (local_stream, peer_addr) = match self
                 .listener
-                .accept_map(|s| MonProxyStream::from_stream(s, flow_stat))
+                .accept_map(move |s| {
+                    MonProxyStream::from_stream(RatedStream::new(s, limiter.clone()), flow_stat)
+                })
                 .await
             {
                 Ok(s) => s,
@@ -1630,7 +2098,7 @@ struct MarkedTcpServerClient {
     context: Arc<ServiceContext>,
     method: CipherKind,
     peer_addr: SocketAddr,
-    stream: ProxyServerStream<MonProxyStream<TokioTcpStream>>,
+    stream: ProxyServerStream<MonProxyStream<RatedStream<TokioTcpStream>>>,
     timeout: Option<Duration>,
     marker: Arc<dyn SplitMarker>,
 }
@@ -1829,7 +2297,8 @@ pub(crate) fn apply_ss_socket_mark_for_connect(
 async fn build_single_server_with_marker(
     config: SsServiceConfig,
     marker: Arc<dyn SplitMarker>,
-) -> io::Result<(Arc<FlowStat>, MarkedServer)> {
+    limiter: Option<PortLimiter>,
+) -> io::Result<(SlotFlowStat, MarkedServer)> {
     debug_assert_eq!(config.config_type, ConfigType::Server);
     let inst = config.server.into_iter().next().ok_or_else(|| {
         io::Error::new(
@@ -1854,6 +2323,7 @@ async fn build_single_server_with_marker(
                 svr_cfg.clone(),
                 accept_opts.clone(),
                 marker.clone(),
+                limiter.clone(),
             )
             .await?,
         )
@@ -1872,12 +2342,22 @@ async fn build_single_server_with_marker(
         udp_svr_cfg.set_mode(Mode::UdpOnly);
         let mut builder = ServerBuilder::new(udp_svr_cfg);
         builder.set_accept_opts(accept_opts);
-        Some(builder.build().await?)
+        let udp_flow_stat = builder.flow_stat();
+        Some((builder.build().await?, udp_flow_stat))
     } else {
         None
     };
+    let (udp, udp_flow_stat) = match udp {
+        Some((server, flow_stat)) => (Some(server), Some(flow_stat)),
+        None => (None, None),
+    };
 
-    Ok((flow_stat, MarkedServer { tcp, udp }))
+    let mut parts = vec![flow_stat];
+    if let Some(flow_stat) = udp_flow_stat {
+        parts.push(flow_stat);
+    }
+
+    Ok((SlotFlowStat { parts }, MarkedServer { tcp, udp }))
 }
 
 /// Bind retry shell over the marked single-server builder. Only retries
@@ -1893,7 +2373,8 @@ async fn build_single_server_with_marker(
 async fn build_single_server_with_retry(
     config: SsServiceConfig,
     marker: Arc<dyn SplitMarker>,
-) -> Result<(Arc<FlowStat>, MarkedServer), SsError> {
+    limiter: Option<PortLimiter>,
+) -> Result<(SlotFlowStat, MarkedServer), SsError> {
     let svr_cfg = config
         .server
         .into_iter()
@@ -1908,7 +2389,7 @@ async fn build_single_server_with_retry(
         attempt_cfg
             .server
             .push(ServerInstanceConfig::with_server_config(svr_cfg.clone()));
-        match build_single_server_with_marker(attempt_cfg, marker.clone()).await {
+        match build_single_server_with_marker(attempt_cfg, marker.clone(), limiter.clone()).await {
             Ok(pair) => {
                 if attempt > 0 {
                     tracing::info!(
@@ -2090,6 +2571,64 @@ fn validate_name(name: &str) -> Result<(), SsError> {
     Ok(())
 }
 
+fn resolve_ingress_devs(configured: &[String], wan_interface: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    let source = if configured.is_empty() {
+        match wan_interface.and_then(trim_non_empty) {
+            Some(wan) => vec![wan.to_owned()],
+            None => detected_default_route_interface()
+                .and_then(|dev| trim_non_empty(&dev).map(str::to_owned))
+                .into_iter()
+                .collect(),
+        }
+    } else {
+        configured.to_owned()
+    };
+
+    for dev in source {
+        let Some(dev) = trim_non_empty(&dev) else {
+            continue;
+        };
+        if seen.insert(dev.to_owned()) {
+            out.push(dev.to_owned());
+        }
+    }
+    out
+}
+
+fn detected_default_route_interface() -> Option<String> {
+    #[cfg(test)]
+    {
+        if let Some(dev) = default_route_interface_override().lock().unwrap().clone() {
+            return dev;
+        }
+    }
+    detect_default_route_interface()
+}
+
+fn trim_non_empty(value: &str) -> Option<&str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed)
+    }
+}
+
+fn detect_default_route_interface() -> Option<String> {
+    let text = std::fs::read_to_string("/proc/net/route").ok()?;
+    for line in text.lines().skip(1) {
+        let mut cols = line.split_whitespace();
+        let iface = cols.next()?;
+        let dest = cols.next()?;
+        if dest == "00000000" {
+            return Some(iface.to_owned());
+        }
+    }
+    None
+}
+
 #[async_trait]
 impl ReconcileTarget for SsDriver {
     fn name(&self) -> &'static str {
@@ -2142,16 +2681,119 @@ impl Driver for SsDriver {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use async_trait::async_trait;
+    use nsp_netctl::{
+        DesiredClass, Direction, FilterSpec, NetctlError, OwnerRanges, ReconcileReport,
+        Result as NetctlResult, TcManager, TcOwner,
+    };
     use std::collections::BTreeMap;
     use std::net::IpAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     #[derive(Default)]
     struct SpawnServerMock {
         calls_by_port: BTreeMap<u16, usize>,
         failures_by_port: BTreeMap<u16, usize>,
+    }
+
+    fn port_users(slots: Vec<SsSlotSnapshot>) -> Vec<(u16, Vec<String>)> {
+        slots
+            .into_iter()
+            .map(|slot| (slot.port, slot.users))
+            .collect()
+    }
+
+    #[derive(Default)]
+    struct ProbeTcManager {
+        availability: Mutex<BTreeMap<String, bool>>,
+        probe_errors: Mutex<BTreeMap<String, String>>,
+        apply_error: Mutex<Option<String>>,
+        remove_owner_error: Mutex<Option<String>>,
+        probes: Mutex<Vec<String>>,
+        applies: Mutex<Vec<(TcOwner, Vec<DesiredClass>)>>,
+        remove_owners: Mutex<Vec<TcOwner>>,
+    }
+
+    impl ProbeTcManager {
+        fn set_available(&self, dev: &str, available: bool) {
+            self.availability
+                .lock()
+                .unwrap()
+                .insert(dev.to_owned(), available);
+        }
+
+        fn set_probe_error(&self, dev: &str, error: &str) {
+            self.probe_errors
+                .lock()
+                .unwrap()
+                .insert(dev.to_owned(), error.to_owned());
+        }
+
+        fn set_apply_error(&self, error: &str) {
+            *self.apply_error.lock().unwrap() = Some(error.to_owned());
+        }
+
+        fn set_remove_owner_error(&self, error: &str) {
+            *self.remove_owner_error.lock().unwrap() = Some(error.to_owned());
+        }
+
+        fn probes(&self) -> Vec<String> {
+            self.probes.lock().unwrap().clone()
+        }
+
+        fn applies(&self) -> Vec<(TcOwner, Vec<DesiredClass>)> {
+            self.applies.lock().unwrap().clone()
+        }
+
+        fn remove_owners(&self) -> Vec<TcOwner> {
+            self.remove_owners.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl TcManager for ProbeTcManager {
+        fn owner_ranges(owner: TcOwner) -> OwnerRanges
+        where
+            Self: Sized,
+        {
+            owner.ranges()
+        }
+
+        async fn apply(&self, owner: TcOwner, desired: Vec<DesiredClass>) -> NetctlResult<()> {
+            if let Some(error) = self.apply_error.lock().unwrap().clone() {
+                return Err(NetctlError::Backend(error));
+            }
+            self.applies.lock().unwrap().push((owner, desired));
+            Ok(())
+        }
+
+        async fn ensure_dev_root(&self, dev: &str) -> NetctlResult<bool> {
+            self.probes.lock().unwrap().push(dev.to_owned());
+            if let Some(error) = self.probe_errors.lock().unwrap().get(dev).cloned() {
+                return Err(NetctlError::Backend(error));
+            }
+            Ok(self
+                .availability
+                .lock()
+                .unwrap()
+                .get(dev)
+                .copied()
+                .unwrap_or(false))
+        }
+
+        async fn reconcile(&self) -> NetctlResult<ReconcileReport> {
+            Ok(ReconcileReport::default())
+        }
+
+        async fn remove_owner(&self, owner: TcOwner) -> NetctlResult<()> {
+            self.remove_owners.lock().unwrap().push(owner);
+            if let Some(error) = self.remove_owner_error.lock().unwrap().clone() {
+                return Err(NetctlError::Backend(error));
+            }
+            Ok(())
+        }
     }
 
     fn spawn_server_mock() -> &'static Mutex<SpawnServerMock> {
@@ -2162,6 +2804,24 @@ mod tests {
     fn spawn_server_mock_lock() -> &'static tokio::sync::Mutex<()> {
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    fn default_route_override_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    struct DefaultRouteOverrideGuard;
+
+    impl Drop for DefaultRouteOverrideGuard {
+        fn drop(&mut self) {
+            *default_route_interface_override().lock().unwrap() = None;
+        }
+    }
+
+    fn install_default_route_interface_override(dev: Option<&str>) -> DefaultRouteOverrideGuard {
+        *default_route_interface_override().lock().unwrap() = Some(dev.map(str::to_owned));
+        DefaultRouteOverrideGuard
     }
 
     fn reset_spawn_server_mock() {
@@ -2188,6 +2848,7 @@ mod tests {
 
     pub(super) async fn spawn_server_from_config(
         config: SsServiceConfig,
+        _limiter: Option<PortLimiter>,
     ) -> Result<SpawnedServer, SsError> {
         let inst = config.server.first().ok_or_else(|| {
             SsError::Config("ss service config has zero server instances".to_owned())
@@ -2222,10 +2883,213 @@ mod tests {
             Ok(())
         });
         Ok(SpawnedServer {
-            flow_stat: Arc::new(FlowStat::new()),
+            flow_stat: SlotFlowStat::single(Arc::new(FlowStat::new())),
             task,
             cancel,
         })
+    }
+
+    async fn wait_until_bindable(addr: SocketAddr, timeout: Duration) {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if validate_port_bind(addr.ip(), addr.port()).is_ok() {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for {addr} to become bindable"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn rated_server_cancel_drops_bound_child_futures() {
+        let addr = loop {
+            let addr = SocketAddr::new(IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), {
+                let listener = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+                    .expect("reserve tcp port");
+                let port = listener.local_addr().expect("reserved addr").port();
+                drop(listener);
+                port
+            });
+            if validate_port_bind(addr.ip(), addr.port()).is_ok() {
+                break addr;
+            }
+        };
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+        let cancel = CancellationToken::new();
+        let server: RatedServerFuture = Box::pin(async move {
+            let tcp = std::net::TcpListener::bind(addr)?;
+            let udp = std::net::UdpSocket::bind(addr)?;
+            let _ = ready_tx.send(());
+            std::future::pending::<()>().await;
+            drop((tcp, udp));
+            Ok(())
+        });
+        let child_cancel = cancel.clone();
+        let task =
+            tokio::spawn(async move { run_rated_server_futures(server, None, child_cancel).await });
+
+        tokio::time::timeout(Duration::from_secs(1), ready_rx)
+            .await
+            .expect("server future bound port")
+            .expect("server future stayed alive");
+        assert!(
+            validate_port_bind(addr.ip(), addr.port()).is_err(),
+            "test server should hold {addr} before cancellation"
+        );
+
+        cancel.cancel();
+        tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .expect("rated server task stopped")
+            .expect("rated server task joined")
+            .expect("rated server task result");
+        wait_until_bindable(addr, Duration::from_millis(100)).await;
+    }
+
+    async fn start_probe_driver(config: SsDriverConfig) -> (SsDriver, tempfile::TempDir) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        let driver = SsDriver::new(config, pool, Arc::new(MasterKey::disabled()));
+        driver.start().await.expect("start driver");
+        (driver, dir)
+    }
+
+    fn probe_config(tc_manager: Arc<ProbeTcManager>) -> SsDriverConfig {
+        SsDriverConfig::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            4500,
+            "example.test".to_owned(),
+            0,
+        )
+        .with_tc_manager(tc_manager)
+    }
+
+    #[tokio::test]
+    async fn ss_driver_spawn_uses_inprocess_when_no_devs_available() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        tc_manager.set_available("eth0", false);
+        tc_manager.set_available("eth1", false);
+        let config = probe_config(tc_manager.clone())
+            .with_ingress_devs(vec!["eth0".to_owned(), "eth1".to_owned()]);
+
+        let (driver, _dir) = start_probe_driver(config).await;
+
+        assert_eq!(tc_manager.probes(), ["eth0", "eth1"]);
+        assert!(driver.available_devs().await.is_empty());
+        assert!(matches!(
+            driver.shaper_backend().await,
+            ShaperBackend::InProcess(_)
+        ));
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn ss_driver_spawn_falls_back_to_inprocess_when_all_devs_fail_probe() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        tc_manager.set_probe_error("eth0", "eth0 probe failed");
+        tc_manager.set_probe_error("eth1", "eth1 probe failed");
+        let config = probe_config(tc_manager.clone())
+            .with_ingress_devs(vec!["eth0".to_owned(), "eth1".to_owned()]);
+
+        let (driver, _dir) = start_probe_driver(config).await;
+
+        assert_eq!(tc_manager.probes(), ["eth0", "eth1"]);
+        assert!(driver.available_devs().await.is_empty());
+        assert!(matches!(
+            driver.shaper_backend().await,
+            ShaperBackend::InProcess(_)
+        ));
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn ss_driver_spawn_uses_tc_when_at_least_one_dev_available() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        tc_manager.set_available("eth0", false);
+        tc_manager.set_available("eth1", true);
+        let config = probe_config(tc_manager.clone())
+            .with_ingress_devs(vec!["eth0".to_owned(), "eth1".to_owned()]);
+
+        let (driver, _dir) = start_probe_driver(config).await;
+
+        assert_eq!(tc_manager.probes(), ["eth0", "eth1"]);
+        assert_eq!(driver.available_devs().await, ["eth1"]);
+        assert!(matches!(
+            driver.shaper_backend().await,
+            ShaperBackend::Tc(_)
+        ));
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn ss_driver_resolves_ingress_devs_when_empty_via_wg_wan_interface() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        tc_manager.set_available("wan0", true);
+        let config = probe_config(tc_manager.clone()).with_wan_interface(Some("wan0".to_owned()));
+
+        let (driver, _dir) = start_probe_driver(config).await;
+
+        assert_eq!(tc_manager.probes(), ["wan0"]);
+        assert_eq!(driver.available_devs().await, ["wan0"]);
+        assert!(matches!(
+            driver.shaper_backend().await,
+            ShaperBackend::Tc(_)
+        ));
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn ss_driver_resolves_ingress_devs_when_empty_via_detect_default_route() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        let _route_guard = default_route_override_lock().lock().await;
+        let _override = install_default_route_interface_override(Some("route0"));
+        reset_spawn_server_mock();
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        tc_manager.set_available("route0", true);
+        let config = probe_config(tc_manager.clone());
+
+        let (driver, _dir) = start_probe_driver(config).await;
+
+        assert_eq!(tc_manager.probes(), ["route0"]);
+        assert_eq!(driver.available_devs().await, ["route0"]);
+        assert!(matches!(
+            driver.shaper_backend().await,
+            ShaperBackend::Tc(_)
+        ));
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn ss_driver_stays_in_process_when_no_shapeable_dev_available() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        let _route_guard = default_route_override_lock().lock().await;
+        let _override = install_default_route_interface_override(None);
+        reset_spawn_server_mock();
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        let config = probe_config(tc_manager.clone());
+
+        let (driver, _dir) = start_probe_driver(config).await;
+
+        assert!(tc_manager.probes().is_empty());
+        assert!(driver.available_devs().await.is_empty());
+        assert!(matches!(
+            driver.shaper_backend().await,
+            ShaperBackend::InProcess(_)
+        ));
+        driver.stop().await.expect("stop");
     }
 
     #[derive(Clone, Debug, PartialEq)]
@@ -2552,20 +3416,21 @@ mod tests {
     }
 
     async fn test_driver(default_port: u16) -> (SsDriver, tempfile::TempDir) {
+        test_driver_with_config(SsDriverConfig::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            default_port,
+            "example.test".to_owned(),
+            0,
+        ))
+        .await
+    }
+
+    async fn test_driver_with_config(config: SsDriverConfig) -> (SsDriver, tempfile::TempDir) {
         let dir = tempfile::tempdir().expect("tempdir");
         let pool = nsp_db::open(&dir.path().join("test.db"))
             .await
             .expect("open db");
-        let driver = SsDriver::new(
-            SsDriverConfig::new(
-                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                default_port,
-                "example.test".to_owned(),
-                0,
-            ),
-            pool,
-            Arc::new(MasterKey::disabled()),
-        );
+        let driver = SsDriver::new(config, pool, Arc::new(MasterKey::disabled()));
         {
             let mut state = driver.inner.state.write().await;
             state.server_psk = Some([9u8; PSK_LEN]);
@@ -2595,11 +3460,339 @@ mod tests {
         }
     }
 
+    async fn set_ss_rate(driver: &SsDriver, id: &str, rate_kbps: u32) {
+        assert!(SsRepo::new(&driver.inner.db)
+            .set_rate(id, rate_kbps)
+            .await
+            .expect("set ss rate"));
+    }
+
     async fn rotate_ss_psk(driver: &SsDriver, id: &str, psk_byte: u8) {
         SsRepo::new(&driver.inner.db)
             .enable_user(id, &[psk_byte; PSK_LEN])
             .await
             .expect("rotate ss psk");
+    }
+
+    #[tokio::test]
+    async fn do_swap_emits_tc_desired_set_for_rated_slots() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        let (driver, _dir) = test_driver(4499).await;
+        {
+            let mut state = driver.inner.state.write().await;
+            state.available_devs = vec!["eth0".to_owned()];
+            state.shaper = ShaperBackend::Tc(tc_manager.clone());
+        }
+        create_ss_user(&driver, "u1", "alice", 1, Some(4500)).await;
+        set_ss_rate(&driver, "u1", 1_500).await;
+
+        do_swap(&driver.inner).await.expect("swap");
+
+        let applies = tc_manager.applies();
+        assert_eq!(applies.len(), 1);
+        assert_eq!(applies[0].0, TcOwner::SsDriver);
+        assert_eq!(
+            applies[0].1,
+            vec![
+                DesiredClass {
+                    class_dev: "eth0".to_owned(),
+                    redirect_from: None,
+                    direction: Direction::Egress,
+                    class_id: ss_class_id_for_port(4500),
+                    rate_kbps: 1_500,
+                    filter: FilterSpec::TcpSrcPort(4500),
+                },
+                DesiredClass {
+                    class_dev: "nsp-ifb-eth0".to_owned(),
+                    redirect_from: Some("eth0".to_owned()),
+                    direction: Direction::Ingress,
+                    class_id: ss_class_id_for_port(4500),
+                    rate_kbps: 1_500,
+                    filter: FilterSpec::TcpDstPort(4500),
+                },
+            ]
+        );
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_omits_zero_rate_slots_from_tc_desired_set() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        let registry = InProcessShaperRegistry::default();
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        let driver = SsDriver::new(
+            SsDriverConfig::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                4502,
+                "example.test".to_owned(),
+                0,
+            )
+            .with_tc_manager(tc_manager.clone()),
+            pool,
+            Arc::new(MasterKey::disabled()),
+        );
+        {
+            let mut state = driver.inner.state.write().await;
+            state.server_psk = Some([9u8; PSK_LEN]);
+            state.running = true;
+            state.shaper = ShaperBackend::InProcess(registry.clone());
+        }
+        create_ss_user(&driver, "u1", "alice", 1, None).await;
+
+        do_swap(&driver.inner).await.expect("swap");
+
+        let applies = tc_manager.applies();
+        assert_eq!(applies.len(), 1);
+        assert!(applies[0].1.is_empty());
+        assert!(registry.get(4502).is_none());
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_clears_tc_class_when_user_disabled() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        let (driver, _dir) = test_driver(4519).await;
+        {
+            let mut state = driver.inner.state.write().await;
+            state.available_devs = vec!["eth0".to_owned()];
+            state.shaper = ShaperBackend::Tc(tc_manager.clone());
+        }
+        create_ss_user(&driver, "u1", "alice", 1, Some(4520)).await;
+        set_ss_rate(&driver, "u1", 1_500).await;
+        do_swap(&driver.inner).await.expect("initial swap");
+        assert_eq!(tc_manager.applies().last().expect("tc apply").1.len(), 2);
+
+        assert!(SsRepo::new(&driver.inner.db)
+            .disable_user("u1")
+            .await
+            .expect("disable ss"));
+        do_swap(&driver.inner).await.expect("disable swap");
+
+        let applies = tc_manager.applies();
+        assert!(applies.last().expect("tc clear apply").1.is_empty());
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_propagates_tcmanager_apply_error_back_to_caller() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        tc_manager.set_apply_error("injected tc apply failure");
+        let (driver, _dir) = test_driver(4519).await;
+        {
+            let mut state = driver.inner.state.write().await;
+            state.available_devs = vec!["eth0".to_owned()];
+            state.shaper = ShaperBackend::Tc(tc_manager);
+        }
+        create_ss_user(&driver, "u1", "alice", 1, Some(4521)).await;
+        set_ss_rate(&driver, "u1", 1_500).await;
+
+        let err = do_swap(&driver.inner)
+            .await
+            .expect_err("tc apply failure should propagate");
+
+        assert!(err
+            .to_string()
+            .contains("apply ss tc desired set: backend: injected tc apply failure"));
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_aborts_slot_swap_when_tc_apply_fails() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        let (driver, _dir) = test_driver(4522).await;
+        {
+            let mut state = driver.inner.state.write().await;
+            state.available_devs = vec!["eth0".to_owned()];
+            state.shaper = ShaperBackend::Tc(tc_manager.clone());
+        }
+        create_ss_user(&driver, "u1", "alice", 1, Some(4523)).await;
+        set_ss_rate(&driver, "u1", 1_500).await;
+        do_swap(&driver.inner).await.expect("initial swap");
+        let initial_applies = tc_manager.applies();
+        assert_eq!(initial_applies.len(), 1);
+
+        rotate_ss_psk(&driver, "u1", 2).await;
+        tc_manager.set_apply_error("injected tc apply failure");
+        let err = do_swap(&driver.inner)
+            .await
+            .expect_err("tc apply failure should abort swap");
+
+        assert!(err
+            .to_string()
+            .contains("apply ss tc desired set: backend: injected tc apply failure"));
+        assert_eq!(tc_manager.applies(), initial_applies);
+        let state = driver.inner.state.read().await;
+        let slot = state.slots.get(&4523).expect("previous slot remains");
+        assert_eq!(
+            slot.applied.users,
+            vec![("alice".to_owned(), [1u8; PSK_LEN])]
+        );
+        drop(state);
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn ss_driver_stop_clears_tc_owner_rules() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        let config = SsDriverConfig::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            4524,
+            "example.test".to_owned(),
+            0,
+        )
+        .with_tc_manager(tc_manager.clone());
+        let (driver, _dir) = test_driver_with_config(config).await;
+        {
+            let mut state = driver.inner.state.write().await;
+            state.available_devs = vec!["eth0".to_owned()];
+            state.shaper = ShaperBackend::Tc(tc_manager.clone());
+        }
+        create_ss_user(&driver, "u1", "alice", 1, Some(4525)).await;
+        set_ss_rate(&driver, "u1", 1_500).await;
+        do_swap(&driver.inner).await.expect("swap");
+
+        driver.stop().await.expect("stop");
+
+        assert_eq!(tc_manager.remove_owners(), vec![TcOwner::SsDriver]);
+    }
+
+    #[tokio::test]
+    async fn ss_driver_stop_logs_and_continues_when_tc_remove_owner_fails() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        tc_manager.set_remove_owner_error("injected remove failure");
+        let config = SsDriverConfig::new(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            4526,
+            "example.test".to_owned(),
+            0,
+        )
+        .with_tc_manager(tc_manager.clone());
+        let (driver, _dir) = test_driver_with_config(config).await;
+        create_ss_user(&driver, "u1", "alice", 1, None).await;
+        do_swap(&driver.inner).await.expect("swap");
+
+        driver.stop().await.expect("stop should continue");
+
+        assert_eq!(tc_manager.remove_owners(), vec![TcOwner::SsDriver]);
+        assert!(!driver.is_running().await);
+        assert!(driver.slots_snapshot().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn do_swap_uses_inprocess_when_backend_is_inprocess() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let registry = InProcessShaperRegistry::default();
+        let (driver, _dir) = test_driver(4502).await;
+        {
+            let mut state = driver.inner.state.write().await;
+            state.shaper = ShaperBackend::InProcess(registry.clone());
+        }
+        create_ss_user(&driver, "u1", "alice", 1, Some(4503)).await;
+        set_ss_rate(&driver, "u1", 768).await;
+
+        do_swap(&driver.inner).await.expect("swap");
+
+        let limiter = registry.get(4503).expect("in-process limiter");
+        assert_eq!(limiter.rate_kbps(), 768);
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_includes_one_ingress_class_per_available_dev() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        let (driver, _dir) = test_driver(4502).await;
+        {
+            let mut state = driver.inner.state.write().await;
+            state.available_devs = vec!["eth0".to_owned(), "eth1".to_owned()];
+            state.shaper = ShaperBackend::Tc(tc_manager.clone());
+        }
+        create_ss_user(&driver, "u1", "alice", 1, Some(4504)).await;
+        set_ss_rate(&driver, "u1", 2_048).await;
+
+        do_swap(&driver.inner).await.expect("swap");
+
+        let applies = tc_manager.applies();
+        assert_eq!(applies.len(), 1);
+        let desired = &applies[0].1;
+        assert_eq!(desired.len(), 3);
+        assert_eq!(desired[0].direction, Direction::Egress);
+        assert_eq!(desired[0].class_dev, "eth0");
+        let ingress = desired
+            .iter()
+            .filter(|class| class.direction == Direction::Ingress)
+            .map(|class| (class.class_dev.as_str(), class.redirect_from.as_deref()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ingress,
+            vec![
+                ("nsp-ifb-eth0", Some("eth0")),
+                ("nsp-ifb-eth1", Some("eth1"))
+            ]
+        );
+        driver.stop().await.expect("stop");
+    }
+
+    #[test]
+    fn do_swap_capacity_guard_rejects_over_4096_rated_slots() {
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        let mut state = RunState {
+            available_devs: vec!["eth0".to_owned()],
+            shaper: ShaperBackend::Tc(tc_manager),
+            ..RunState::default()
+        };
+        state.server_psk = Some([9u8; PSK_LEN]);
+        state.running = true;
+        let mut desired = DesiredSlots::new();
+        for offset in 0..=TcOwner::SsDriver.ranges().capacity() {
+            let port = 4_433 + u16::try_from(offset).expect("test port offset fits u16");
+            desired.insert(
+                port,
+                SlotDesired {
+                    port,
+                    bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    disable_udp_for_marker: false,
+                    rate_kbps: 64,
+                    server_psk: [9u8; PSK_LEN],
+                    users: Vec::new(),
+                },
+            );
+        }
+
+        let err = build_ss_tc_desired_set(&state, &desired).expect_err("capacity guard");
+
+        assert!(
+            err.to_string().contains("owner range supports 4096"),
+            "got: {err}"
+        );
+    }
+
+    #[test]
+    fn class_id_derivation_is_stable_per_port() {
+        let first = ss_class_id_for_port(4500);
+        let second = ss_class_id_for_port(4500);
+
+        assert_eq!(first, second);
+        assert_ne!(first, ss_class_id_for_port(4501));
     }
 
     #[tokio::test]
@@ -2640,7 +3833,7 @@ mod tests {
         do_swap(&driver.inner).await.expect("swap");
 
         assert_eq!(
-            driver.slots_snapshot().await,
+            port_users(driver.slots_snapshot().await),
             vec![
                 (4499, vec!["bob".to_owned()]),
                 (4500, vec!["alice".to_owned()])
@@ -2677,7 +3870,7 @@ mod tests {
 
         assert_eq!(spawn_call_count(4512), 1);
         assert_eq!(
-            driver.slots_snapshot().await,
+            port_users(driver.slots_snapshot().await),
             vec![(4512, vec!["alice".to_owned()])]
         );
         driver.stop().await.expect("stop");
@@ -2714,7 +3907,7 @@ mod tests {
 
         assert!(err.to_string().contains("mock ss spawn failure"));
         assert_eq!(
-            driver.slots_snapshot().await,
+            port_users(driver.slots_snapshot().await),
             vec![(4514, vec!["alice".to_owned()])]
         );
         driver.stop().await.expect("stop");
@@ -2742,7 +3935,7 @@ mod tests {
         assert!(err.to_string().contains("mock ss spawn failure"));
         assert_eq!(driver.listen_port().await, old_default);
         assert_eq!(
-            driver.slots_snapshot().await,
+            port_users(driver.slots_snapshot().await),
             vec![
                 (override_port, vec!["bob".to_owned()]),
                 (old_default, vec!["alice".to_owned()])
@@ -2958,7 +4151,7 @@ mod tests {
         )
         .unwrap();
 
-        let (_flow, server) = build_single_server_with_marker(cfg, Arc::new(MarkingMarker))
+        let (_flow, server) = build_single_server_with_marker(cfg, Arc::new(MarkingMarker), None)
             .await
             .unwrap();
 
@@ -2979,7 +4172,7 @@ mod tests {
         )
         .unwrap();
 
-        let (_flow, server) = build_single_server_with_marker(cfg, Arc::new(NoopMarker))
+        let (_flow, server) = build_single_server_with_marker(cfg, Arc::new(NoopMarker), None)
             .await
             .unwrap();
 

@@ -10,14 +10,14 @@ use std::sync::Arc;
 
 use axum::{
     extract::{rejection::JsonRejection, Path, State},
-    http::StatusCode,
+    http::{header, StatusCode},
     middleware,
     response::{IntoResponse, Response},
     routing::{get, post, put},
     Json, Router,
 };
-use nsp_db::{DbError, SsRepo};
-use nsp_ss_driver::{validate_port_bind, SsDriver, SsSnapshot};
+use nsp_db::{AuditRepo, DbError, SsRepo};
+use nsp_ss_driver::{driver::SsSlotSnapshot, validate_port_bind, SsDriver, SsSnapshot};
 use serde::{de, Deserialize, Serialize};
 
 use crate::{error::ApiError, routes::require_auth, state::AppState};
@@ -40,6 +40,10 @@ pub fn admin_router() -> Router<Arc<AppState>> {
         .route("/api/ss/status", get(status))
         .route("/api/ss/users/:id/port-preflight", post(port_preflight))
         .route("/api/users/:id/ss/port", put(put_user_port))
+        .route(
+            "/api/users/:id/ss/rate",
+            get(get_user_rate).put(put_user_rate),
+        )
 }
 
 pub fn protected_admin_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
@@ -79,6 +83,8 @@ pub struct StatusResponse {
 pub struct StatusSlot {
     pub port: u16,
     pub users: Vec<String>,
+    pub rate_kbps: u32,
+    pub shaper_backend: &'static str,
 }
 
 impl From<SsSnapshot> for StatusResponse {
@@ -91,7 +97,7 @@ impl From<SsSnapshot> for StatusResponse {
             users: s.users,
             reload_count: s.reload_count,
             last_swap_ms: s.last_swap_ms,
-            slots: Vec::new(),
+            slots: slot_response(s.slots),
             udp_enabled: s.udp_enabled,
             udp_disabled_reason: s.udp_disabled_reason,
             available: true,
@@ -101,6 +107,12 @@ impl From<SsSnapshot> for StatusResponse {
 }
 
 const PORT_FIELD_REQUIRED: &str = "port field is required (use null to clear)";
+const MAX_RATE_KBPS: u32 = 1_000_000;
+const RATE_OUT_OF_RANGE: &str = "ss rate_kbps must be between 0 and 1000000";
+const RATE_REQUIRES_OWN_PORT: &str =
+    "per-user SS rate requires the user to own a port; set one via PUT /api/users/{id}/ss/port first";
+const PORT_CLEAR_REQUIRES_ZERO_RATE: &str =
+    "clearing the SS port requires the rate cap to be 0; set rate to 0 first via PUT /api/users/{id}/ss/rate or pass a non-null port";
 
 #[derive(Debug)]
 struct SetPortRequest {
@@ -152,9 +164,20 @@ struct PortPreflightRequest {
     port: u16,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetRateRequest {
+    kbps: u32,
+}
+
 #[derive(Debug, Serialize)]
 struct PortPreflightResponse {
     ok: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct RateResponse {
+    kbps: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -167,6 +190,7 @@ enum PortApiError {
     BadRequest(String),
     Conflict(String),
     NotFound,
+    ApplyAborted(String),
     Unavailable(String),
     Internal(String),
 }
@@ -203,9 +227,10 @@ impl From<nsp_ss_driver::SsError> for PortApiError {
             nsp_ss_driver::SsError::NotFound => Self::NotFound,
             nsp_ss_driver::SsError::Invalid(msg) => Self::BadRequest(msg),
             nsp_ss_driver::SsError::Db(db) => Self::from(db),
-            nsp_ss_driver::SsError::NotRunning
-            | nsp_ss_driver::SsError::Apply(_)
-            | nsp_ss_driver::SsError::ApplyAborted => Self::Unavailable(err.to_string()),
+            nsp_ss_driver::SsError::NotRunning | nsp_ss_driver::SsError::Apply(_) => {
+                Self::Unavailable(err.to_string())
+            }
+            nsp_ss_driver::SsError::ApplyAborted => Self::ApplyAborted(err.to_string()),
             other => {
                 tracing::error!(error = %other, "ss port api driver error");
                 Self::Internal("internal error".to_owned())
@@ -220,6 +245,15 @@ impl IntoResponse for PortApiError {
             Self::BadRequest(error) => (StatusCode::BAD_REQUEST, error),
             Self::Conflict(error) => (StatusCode::CONFLICT, error),
             Self::NotFound => (StatusCode::NOT_FOUND, "user not found".to_owned()),
+            Self::ApplyAborted(error) => {
+                let mut response =
+                    (StatusCode::SERVICE_UNAVAILABLE, Json(ErrorBody { error })).into_response();
+                response.headers_mut().insert(
+                    header::RETRY_AFTER,
+                    "5".parse().expect("static Retry-After header is valid"),
+                );
+                return response;
+            }
             Self::Unavailable(error) => (StatusCode::SERVICE_UNAVAILABLE, error),
             Self::Internal(error) => (StatusCode::INTERNAL_SERVER_ERROR, error),
         };
@@ -297,14 +331,30 @@ fn map_set_port_json_rejection(err: JsonRejection) -> PortApiError {
     }
 }
 
-fn slot_response(mut slots: Vec<(u16, Vec<String>)>) -> Vec<StatusSlot> {
-    for (_, users) in &mut slots {
-        users.sort();
+fn map_json_rejection(err: JsonRejection) -> PortApiError {
+    PortApiError::BadRequest(err.body_text())
+}
+
+fn validate_rate(kbps: u32) -> Result<(), PortApiError> {
+    if kbps > MAX_RATE_KBPS {
+        return Err(PortApiError::BadRequest(RATE_OUT_OF_RANGE.to_owned()));
     }
-    slots.sort_by_key(|(port, _)| *port);
+    Ok(())
+}
+
+fn slot_response(mut slots: Vec<SsSlotSnapshot>) -> Vec<StatusSlot> {
+    for slot in &mut slots {
+        slot.users.sort();
+    }
+    slots.sort_by_key(|slot| slot.port);
     slots
         .into_iter()
-        .map(|(port, users)| StatusSlot { port, users })
+        .map(|slot| StatusSlot {
+            port: slot.port,
+            users: slot.users,
+            rate_kbps: slot.rate_kbps,
+            shaper_backend: slot.shaper_backend,
+        })
         .collect()
 }
 
@@ -332,8 +382,64 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
     let mut resp: StatusResponse = snap.into();
     resp.available = avail.available;
     resp.reason = avail.reason;
-    resp.slots = slot_response(d.slots_snapshot().await);
     Json(resp)
+}
+
+async fn get_user_rate(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<RateResponse>, PortApiError> {
+    let repo = SsRepo::new(&state.db);
+    let kbps = repo.get_rate(&id).await?.unwrap_or(0);
+    Ok(Json(RateResponse { kbps }))
+}
+
+async fn put_user_rate(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    req: Result<Json<SetRateRequest>, JsonRejection>,
+) -> Result<StatusCode, PortApiError> {
+    let Json(req) = req.map_err(map_json_rejection)?;
+    validate_rate(req.kbps)?;
+    let d = state.ss_driver.as_ref().ok_or_else(|| {
+        PortApiError::Unavailable("shadowsocks driver not initialised".to_owned())
+    })?;
+    let _mutation_guard = d.lock_user_mutation(&id).await;
+    let repo = SsRepo::new(&state.db);
+    ensure_ss_user_exists(&repo, &id).await?;
+    if req.kbps != 0 && repo.get_port(&id).await?.is_none() {
+        return Err(PortApiError::Conflict(RATE_REQUIRES_OWN_PORT.to_owned()));
+    }
+    let old_rate = repo.get_rate(&id).await?.unwrap_or(0);
+    if !repo.set_rate(&id, req.kbps).await? {
+        return Err(PortApiError::NotFound);
+    }
+    if let Err(err) = sync_rate_update(d, &id, req.kbps).await {
+        match repo.set_rate(&id, old_rate).await {
+            Ok(true) => {
+                if let Err(resync_err) = sync_rate_update(d, &id, old_rate).await {
+                    tracing::error!(
+                        user_id = %id,
+                        error = %resync_err,
+                        "ss rate rollback resync failed"
+                    );
+                }
+            }
+            Ok(false) => {
+                tracing::error!(user_id = %id, "ss rate rollback skipped: credential missing");
+            }
+            Err(rollback_err) => {
+                tracing::error!(
+                    user_id = %id,
+                    error = %rollback_err,
+                    "ss rate rollback failed"
+                );
+            }
+        }
+        return Err(err.into());
+    }
+    state.notify_reconciler();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn put_user_port(
@@ -350,6 +456,20 @@ async fn put_user_port(
     let repo = SsRepo::new(&state.db);
     ensure_ss_user_exists(&repo, &id).await?;
     let old_port = repo.get_port(&id).await?;
+    let current_rate = repo.get_rate(&id).await?.unwrap_or(0);
+    if req.port.is_none() && current_rate > 0 {
+        AuditRepo::new(&state.db)
+            .append(
+                "api",
+                "ss.port.clear_rejected",
+                Some(&id),
+                Some(PORT_CLEAR_REQUIRES_ZERO_RATE),
+            )
+            .await?;
+        return Err(PortApiError::Conflict(
+            PORT_CLEAR_REQUIRES_ZERO_RATE.to_owned(),
+        ));
+    }
     if let Some(port) = req.port {
         validate_port_policy(port, &policy)?;
         if old_port != Some(port) {
@@ -405,6 +525,24 @@ async fn sync_port_update(
     port: Option<u16>,
 ) -> Result<(), nsp_ss_driver::SsError> {
     tests::maybe_sync_port_update(d, user_id, port).await
+}
+
+#[cfg(not(test))]
+async fn sync_rate_update(
+    d: &SsDriver,
+    _user_id: &str,
+    _rate_kbps: u32,
+) -> Result<(), nsp_ss_driver::SsError> {
+    d.sync_from_db().await
+}
+
+#[cfg(test)]
+async fn sync_rate_update(
+    d: &SsDriver,
+    user_id: &str,
+    rate_kbps: u32,
+) -> Result<(), nsp_ss_driver::SsError> {
+    tests::maybe_sync_rate_update(d, user_id, rate_kbps).await
 }
 
 async fn port_preflight(
@@ -463,12 +601,16 @@ async fn stop(State(state): State<Arc<AppState>>) -> Result<StatusCode, ApiError
 mod tests {
     use super::*;
 
+    use async_trait::async_trait;
     use axum::{
         body::{to_bytes, Body},
         http::{header, Method, Request},
     };
     use nsp_core::{auth, config::PortRange, crypto::MasterKey};
-    use nsp_db::{SsRepo, UsersRepo};
+    use nsp_db::{AuditRepo, SsRepo, UsersRepo};
+    use nsp_netctl::{
+        DesiredClass, OwnerRanges, ReconcileReport, Result as NetctlResult, TcManager, TcOwner,
+    };
     use nsp_ss_driver::SsDriverConfig;
     use secrecy::SecretString;
     use serde_json::{json, Value};
@@ -483,11 +625,45 @@ mod tests {
 
     const TEST_PSK_LEN: usize = 16;
 
+    struct UnavailableTcManager;
+
+    #[async_trait]
+    impl TcManager for UnavailableTcManager {
+        fn owner_ranges(owner: TcOwner) -> OwnerRanges
+        where
+            Self: Sized,
+        {
+            owner.ranges()
+        }
+
+        async fn apply(&self, _owner: TcOwner, _desired: Vec<DesiredClass>) -> NetctlResult<()> {
+            Ok(())
+        }
+
+        async fn ensure_dev_root(&self, _dev: &str) -> NetctlResult<bool> {
+            Ok(false)
+        }
+
+        async fn reconcile(&self) -> NetctlResult<ReconcileReport> {
+            Ok(ReconcileReport::default())
+        }
+
+        async fn remove_owner(&self, _owner: TcOwner) -> NetctlResult<()> {
+            Ok(())
+        }
+    }
+
     struct PortSyncHook {
         user_id: String,
         port: u16,
         entered: Arc<Notify>,
         release: Arc<Notify>,
+        fired: bool,
+    }
+
+    struct RateSyncHook {
+        user_id: String,
+        rate_kbps: u32,
         fired: bool,
     }
 
@@ -497,6 +673,16 @@ mod tests {
     }
 
     fn port_sync_hook_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    fn rate_sync_hook() -> &'static Mutex<Option<RateSyncHook>> {
+        static HOOK: OnceLock<Mutex<Option<RateSyncHook>>> = OnceLock::new();
+        HOOK.get_or_init(|| Mutex::new(None))
+    }
+
+    fn rate_sync_hook_lock() -> &'static tokio::sync::Mutex<()> {
         static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
     }
@@ -518,6 +704,18 @@ mod tests {
 
     fn clear_port_sync_failure() {
         *port_sync_hook().lock().expect("hook lock") = None;
+    }
+
+    fn install_rate_sync_abort(user_id: &str, rate_kbps: u32) {
+        *rate_sync_hook().lock().expect("hook lock") = Some(RateSyncHook {
+            user_id: user_id.to_owned(),
+            rate_kbps,
+            fired: false,
+        });
+    }
+
+    fn clear_rate_sync_abort() {
+        *rate_sync_hook().lock().expect("hook lock") = None;
     }
 
     pub(super) async fn maybe_sync_port_update(
@@ -543,6 +741,30 @@ mod tests {
             return Err(nsp_ss_driver::SsError::Apply(
                 "injected port sync failure".to_owned(),
             ));
+        }
+
+        d.sync_from_db().await
+    }
+
+    pub(super) async fn maybe_sync_rate_update(
+        d: &SsDriver,
+        user_id: &str,
+        rate_kbps: u32,
+    ) -> Result<(), nsp_ss_driver::SsError> {
+        let should_abort = {
+            let mut hook = rate_sync_hook().lock().expect("hook lock");
+            hook.as_mut().is_some_and(|hook| {
+                if hook.user_id == user_id && hook.rate_kbps == rate_kbps && !hook.fired {
+                    hook.fired = true;
+                    true
+                } else {
+                    false
+                }
+            })
+        };
+
+        if should_abort {
+            return Err(nsp_ss_driver::SsError::ApplyAborted);
         }
 
         d.sync_from_db().await
@@ -577,16 +799,22 @@ mod tests {
         port_range: PortRange,
         debounce_ms: u64,
     ) -> Arc<AppState> {
+        test_state_with_config(
+            SsDriverConfig::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port,
+                "127.0.0.1".to_owned(),
+                debounce_ms,
+            )
+            .with_port_range(port_range),
+        )
+        .await
+    }
+
+    async fn test_state_with_config(cfg: SsDriverConfig) -> Arc<AppState> {
         let db = pool().await;
         let master_key = master_key();
         let mut state = AppState::new(db.clone(), master_key.clone(), 60, "test");
-        let cfg = SsDriverConfig::new(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port,
-            "127.0.0.1".to_owned(),
-            debounce_ms,
-        )
-        .with_port_range(port_range);
         let ss = SsDriver::new(cfg, db, master_key);
         state = state.with_ss_driver(ss);
         Arc::new(state)
@@ -720,7 +948,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn put_port_null_clears_override() {
+    async fn put_user_port_null_accepts_when_rate_zero() {
         let state = test_state().await;
         create_ss_user_with_port(&state, "u1", "alice", 1, Some(4500)).await;
         let tok = token(&state);
@@ -742,6 +970,37 @@ mod tests {
                 .expect("get port"),
             None
         );
+    }
+
+    #[tokio::test]
+    async fn put_user_port_null_returns_409_when_rate_nonzero() {
+        let state = test_state().await;
+        create_ss_user_with_port(&state, "u1", "alice", 1, Some(4500)).await;
+        let repo = SsRepo::new(&state.db);
+        assert!(repo.set_rate("u1", 768).await.expect("seed rate"));
+        let tok = token(&state);
+
+        let response = send(
+            state.clone(),
+            Method::PUT,
+            "/api/users/u1/ss/port",
+            Some(&tok),
+            Some(r#"{"port":null}"#),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = body_json(response).await;
+        assert_eq!(body["error"], PORT_CLEAR_REQUIRES_ZERO_RATE);
+        assert_eq!(repo.get_port("u1").await.expect("get port"), Some(4500));
+        assert_eq!(repo.get_rate("u1").await.expect("get rate"), Some(768));
+        let audit = AuditRepo::new(&state.db).list(10).await.expect("audit");
+        assert!(audit.iter().any(|row| {
+            row.actor == "api"
+                && row.action == "ss.port.clear_rejected"
+                && row.target.as_deref() == Some("u1")
+                && row.detail.as_deref() == Some(PORT_CLEAR_REQUIRES_ZERO_RATE)
+        }));
     }
 
     #[tokio::test]
@@ -969,6 +1228,402 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn put_user_rate_returns_409_for_shared_port_user_with_nonzero_kbps() {
+        let state = test_state().await;
+        create_ss_user(&state, "u1", "alice", 1).await;
+        let tok = token(&state);
+
+        let response = send(
+            state.clone(),
+            Method::PUT,
+            "/api/users/u1/ss/rate",
+            Some(&tok),
+            Some(r#"{"kbps":768}"#),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let body = body_json(response).await;
+        assert_eq!(body["error"], RATE_REQUIRES_OWN_PORT);
+        assert_eq!(
+            SsRepo::new(&state.db)
+                .get_rate("u1")
+                .await
+                .expect("get rate"),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn put_user_rate_accepts_zero_kbps_for_shared_port_user() {
+        let state = test_state().await;
+        create_ss_user(&state, "u1", "alice", 1).await;
+        let tok = token(&state);
+
+        let response = send(
+            state.clone(),
+            Method::PUT,
+            "/api/users/u1/ss/rate",
+            Some(&tok),
+            Some(r#"{"kbps":0}"#),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            SsRepo::new(&state.db)
+                .get_rate("u1")
+                .await
+                .expect("get rate"),
+            Some(0)
+        );
+    }
+
+    #[tokio::test]
+    async fn put_user_rate_accepts_nonzero_kbps_for_user_with_explicit_port() {
+        let ports = distinct_free_tcp_udp_ports(2);
+        let default_port = ports[0];
+        let user_port = ports[1];
+        let state = test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
+        create_ss_user_with_port(&state, "u1", "alice", 1, Some(user_port)).await;
+        let ss = state.ss_driver.as_ref().expect("ss driver");
+        ss.start().await.expect("start ss");
+        let tok = token(&state);
+
+        let response = send(
+            state.clone(),
+            Method::PUT,
+            "/api/users/u1/ss/rate",
+            Some(&tok),
+            Some(r#"{"kbps":768}"#),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            SsRepo::new(&state.db)
+                .get_rate("u1")
+                .await
+                .expect("get rate"),
+            Some(768)
+        );
+        let slots = ss.slots_snapshot().await;
+        let slot = slots
+            .iter()
+            .find(|slot| slot.port == user_port)
+            .expect("user slot");
+        assert_eq!(slot.rate_kbps, 768);
+        assert_eq!(slot.shaper_backend, "in-process");
+        ss.stop().await.expect("stop ss");
+    }
+
+    #[tokio::test]
+    async fn put_user_rate_rolls_back_db_when_runtime_apply_aborts() {
+        let _hook_guard = rate_sync_hook_lock().lock().await;
+        let ports = distinct_free_tcp_udp_ports(2);
+        let default_port = ports[0];
+        let user_port = ports[1];
+        let state = test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
+        let user_id = "rate-rollback-user";
+        create_ss_user_with_port(&state, user_id, "alice", 1, Some(user_port)).await;
+        let repo = SsRepo::new(&state.db);
+        assert!(repo.set_rate(user_id, 256).await.expect("set old rate"));
+        let ss = state.ss_driver.as_ref().expect("ss driver");
+        ss.start().await.expect("start ss");
+        let tok = token(&state);
+        install_rate_sync_abort(user_id, 913);
+
+        let response = send(
+            state.clone(),
+            Method::PUT,
+            "/api/users/rate-rollback-user/ss/rate",
+            Some(&tok),
+            Some(r#"{"kbps":913}"#),
+        )
+        .await;
+        clear_rate_sync_abort();
+
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(
+            response
+                .headers()
+                .get(header::RETRY_AFTER)
+                .expect("Retry-After")
+                .to_str()
+                .unwrap(),
+            "5"
+        );
+        assert_eq!(
+            SsRepo::new(&state.db)
+                .get_rate(user_id)
+                .await
+                .expect("get rate"),
+            Some(256)
+        );
+        let slots = ss.slots_snapshot().await;
+        let slot = slots
+            .iter()
+            .find(|slot| slot.port == user_port)
+            .expect("user slot");
+        assert_eq!(slot.rate_kbps, 256);
+        ss.stop().await.expect("stop ss");
+    }
+
+    #[tokio::test]
+    async fn put_user_rate_updates_status_response() {
+        let ports = distinct_free_tcp_udp_ports(2);
+        let default_port = ports[0];
+        let user_port = ports[1];
+        let state = test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
+        create_ss_user_with_port(&state, "u1", "alice", 1, Some(user_port)).await;
+        let ss = state.ss_driver.as_ref().expect("ss driver");
+        ss.start().await.expect("start ss");
+        let tok = token(&state);
+
+        let before = send(
+            state.clone(),
+            Method::GET,
+            "/api/ss/status",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(before.status(), StatusCode::OK);
+        assert_eq!(body_json(before).await["slots"][0]["rate_kbps"], 0);
+
+        let put_response = send(
+            state.clone(),
+            Method::PUT,
+            "/api/users/u1/ss/rate",
+            Some(&tok),
+            Some(r#"{"kbps":768}"#),
+        )
+        .await;
+        assert_eq!(put_response.status(), StatusCode::NO_CONTENT);
+
+        let after = send(
+            state.clone(),
+            Method::GET,
+            "/api/ss/status",
+            Some(&tok),
+            None,
+        )
+        .await;
+        assert_eq!(after.status(), StatusCode::OK);
+        let body = body_json(after).await;
+        assert_eq!(body["slots"][0]["port"], user_port);
+        assert_eq!(body["slots"][0]["rate_kbps"], 768);
+        assert_eq!(body["slots"][0]["shaper_backend"], "in-process");
+        ss.stop().await.expect("stop ss");
+    }
+
+    #[tokio::test]
+    async fn put_user_rate_rejects_over_1_000_000() {
+        let state = test_state().await;
+        create_ss_user(&state, "u1", "alice", 1).await;
+        let tok = token(&state);
+
+        let response = send(
+            state,
+            Method::PUT,
+            "/api/users/u1/ss/rate",
+            Some(&tok),
+            Some(r#"{"kbps":1000001}"#),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert_eq!(body["error"], RATE_OUT_OF_RANGE);
+    }
+
+    #[tokio::test]
+    async fn put_user_rate_rejects_negative_via_deserialize() {
+        let state = test_state().await;
+        create_ss_user(&state, "u1", "alice", 1).await;
+        let tok = token(&state);
+
+        let response = send(
+            state,
+            Method::PUT,
+            "/api/users/u1/ss/rate",
+            Some(&tok),
+            Some(r#"{"kbps":-1}"#),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = body_json(response).await;
+        assert!(body["error"]
+            .as_str()
+            .expect("error string")
+            .contains("kbps"));
+    }
+
+    #[tokio::test]
+    async fn put_user_rate_returns_404_when_user_missing() {
+        let state = test_state().await;
+        let tok = token(&state);
+
+        let response = send(
+            state,
+            Method::PUT,
+            "/api/users/missing/ss/rate",
+            Some(&tok),
+            Some(r#"{"kbps":768}"#),
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let body = body_json(response).await;
+        assert_eq!(body["error"], "user not found");
+    }
+
+    #[tokio::test]
+    async fn get_user_rate_returns_zero_when_no_row() {
+        let state = test_state().await;
+        UsersRepo::new(&state.db)
+            .create("u1", "alice", None, None)
+            .await
+            .expect("create user");
+        let tok = token(&state);
+
+        let response = send(
+            state,
+            Method::GET,
+            "/api/users/u1/ss/rate",
+            Some(&tok),
+            None,
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body, json!({"kbps": 0}));
+    }
+
+    #[tokio::test]
+    async fn get_user_rate_round_trip() {
+        let state = test_state().await;
+        create_ss_user_with_port(&state, "u1", "alice", 1, Some(4500)).await;
+        let tok = token(&state);
+
+        let put_response = send(
+            state.clone(),
+            Method::PUT,
+            "/api/users/u1/ss/rate",
+            Some(&tok),
+            Some(r#"{"kbps":2048}"#),
+        )
+        .await;
+        assert_eq!(put_response.status(), StatusCode::NO_CONTENT);
+
+        let get_response = send(
+            state,
+            Method::GET,
+            "/api/users/u1/ss/rate",
+            Some(&tok),
+            None,
+        )
+        .await;
+
+        assert_eq!(get_response.status(), StatusCode::OK);
+        let body = body_json(get_response).await;
+        assert_eq!(body, json!({"kbps": 2048}));
+    }
+
+    #[test]
+    fn status_includes_rate_kbps_and_shaper_backend_per_slot() {
+        let snap = SsSnapshot {
+            running: true,
+            listen_port: 4433,
+            public_host: "ss.example.test".to_owned(),
+            method: "2022-blake3-aes-128-gcm".to_owned(),
+            users: 3,
+            reload_count: 7,
+            last_swap_ms: 11,
+            udp_enabled: true,
+            udp_disabled_reason: None,
+            slots: vec![
+                SsSlotSnapshot {
+                    port: 4501,
+                    users: vec!["zeta".to_owned(), "alpha".to_owned()],
+                    rate_kbps: 512,
+                    shaper_backend: "tc",
+                },
+                SsSlotSnapshot {
+                    port: 4500,
+                    users: vec!["beta".to_owned()],
+                    rate_kbps: 0,
+                    shaper_backend: "in-process",
+                },
+            ],
+        };
+
+        let body = serde_json::to_value(StatusResponse::from(snap)).expect("json body");
+
+        assert_eq!(
+            body["slots"],
+            json!([
+                {
+                    "port": 4500,
+                    "users": ["beta"],
+                    "rate_kbps": 0,
+                    "shaper_backend": "in-process"
+                },
+                {
+                    "port": 4501,
+                    "users": ["alpha", "zeta"],
+                    "rate_kbps": 512,
+                    "shaper_backend": "tc"
+                }
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn status_includes_in_process_backend_for_slot_with_no_tc_dev_available() {
+        let ports = distinct_free_tcp_udp_ports(2);
+        let default_port = ports[0];
+        let user_port = ports[1];
+        let state = test_state_with_config(
+            SsDriverConfig::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                default_port,
+                "127.0.0.1".to_owned(),
+                0,
+            )
+            .with_tc_manager(Arc::new(UnavailableTcManager))
+            .with_ingress_devs(vec!["eth0".to_owned()]),
+        )
+        .await;
+        create_ss_user_with_port(&state, "u1", "alice", 1, Some(user_port)).await;
+        assert!(SsRepo::new(&state.db)
+            .set_rate("u1", 512)
+            .await
+            .expect("set rate"));
+        let ss = state.ss_driver.as_ref().expect("ss driver");
+        ss.start().await.expect("start ss");
+        let tok = token(&state);
+
+        let response = send(
+            state.clone(),
+            Method::GET,
+            "/api/ss/status",
+            Some(&tok),
+            None,
+        )
+        .await;
+
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        ss.stop().await.expect("stop ss");
+        assert_eq!(body["slots"][0]["port"], user_port);
+        assert_eq!(body["slots"][0]["rate_kbps"], 512);
+        assert_eq!(body["slots"][0]["shaper_backend"], "in-process");
+    }
+
+    #[tokio::test]
     async fn port_preflight_rejects_collision_without_persisting() {
         let state = test_state().await;
         create_ss_user_with_port(&state, "u1", "alice", 1, Some(4500)).await;
@@ -1102,8 +1757,18 @@ mod tests {
         ss.stop().await.expect("stop ss");
 
         let mut expected = vec![
-            json!({"port": default_port, "users": ["alpha", "zeta"]}),
-            json!({"port": override_port, "users": ["beta"]}),
+            json!({
+                "port": default_port,
+                "users": ["alpha", "zeta"],
+                "rate_kbps": 0,
+                "shaper_backend": "in-process"
+            }),
+            json!({
+                "port": override_port,
+                "users": ["beta"],
+                "rate_kbps": 0,
+                "shaper_backend": "in-process"
+            }),
         ];
         expected.sort_by_key(|slot| slot["port"].as_u64().expect("port"));
         assert_eq!(body["slots"], Value::Array(expected));

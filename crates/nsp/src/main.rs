@@ -28,7 +28,7 @@ use nsp_core::{
     reconciler::{ReconcileTarget, ReconcilerConfig},
     spawn_reconciler,
 };
-use nsp_netctl::{DefaultManager, IptablesManager, ProcessBackend};
+use nsp_netctl::{DefaultManager, IptablesManager, ProcessBackend, ShellTcManager};
 use nsp_proxy_driver::{ProxyDriver, ProxyDriverConfig};
 use nsp_split_driver::{
     driver::load_effective_settings_from_db, IpSetBackedMarker, SplitDriver, SplitMarker,
@@ -39,19 +39,11 @@ use secrecy::{ExposeSecret, SecretString};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-fn ss_driver_config_from_proxy_config(config: &ProxyConfig) -> SsDriverConfig {
-    let domain = config
-        .http
-        .domain
-        .clone()
-        .unwrap_or_else(|| config.shadowsocks.bind.to_string());
-    SsDriverConfig::new(
-        config.shadowsocks.bind,
-        config.shadowsocks.port,
-        domain,
-        config.shadowsocks.apply_debounce_ms,
-    )
-    .with_port_range(config.shadowsocks.port_range)
+fn ss_driver_config_from_proxy_config(
+    config: &ProxyConfig,
+    tc_manager: Arc<ShellTcManager>,
+) -> SsDriverConfig {
+    SsDriverConfig::from_proxy_config(config).with_tc_manager(tc_manager)
 }
 
 #[tokio::main]
@@ -145,6 +137,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             None
         }
     };
+    let tc_manager = Arc::new(ShellTcManager::new(pool.clone()));
 
     let wg: Option<WgDriver> = if config.wireguard.enabled {
         let wg_cfg = WgConfig::from_core(&config.wireguard, config.http.domain.clone())
@@ -295,7 +288,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     }
 
     let ss_driver: Option<SsDriver> = if config.shadowsocks.enabled {
-        let ss_cfg = ss_driver_config_from_proxy_config(&config);
+        let ss_cfg = ss_driver_config_from_proxy_config(&config, tc_manager);
         let ss = SsDriver::with_marker(
             ss_cfg,
             pool.clone(),
@@ -661,8 +654,9 @@ mod tests {
         let pool = nsp_db::open(&dir.path().join("test.db"))
             .await
             .expect("open db");
+        let tc_manager = Arc::new(ShellTcManager::new(pool.clone()));
         let driver = SsDriver::new(
-            ss_driver_config_from_proxy_config(&config),
+            ss_driver_config_from_proxy_config(&config, tc_manager),
             pool,
             Arc::new(MasterKey::disabled()),
         );
@@ -674,6 +668,38 @@ mod tests {
                 high: 5099
             }
         );
+    }
+
+    #[tokio::test]
+    async fn configured_shadowsocks_tc_settings_reach_driver_config() {
+        let mut config = ProxyConfig::default();
+        config.shadowsocks.ingress_devs = vec!["eth0".to_owned()];
+        config.wireguard.wan_interface = Some("wan0".to_owned());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        let cfg = ss_driver_config_from_proxy_config(&config, Arc::new(ShellTcManager::new(pool)));
+
+        assert_eq!(cfg.ingress_devs, ["eth0"]);
+        assert_eq!(cfg.wan_interface.as_deref(), Some("wan0"));
+        assert!(cfg.tc_manager.is_some());
+    }
+
+    #[tokio::test]
+    async fn empty_shadowsocks_ingress_devs_still_reaches_driver_config() {
+        let config = ProxyConfig::default();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        let cfg = ss_driver_config_from_proxy_config(&config, Arc::new(ShellTcManager::new(pool)));
+
+        assert!(cfg.ingress_devs.is_empty());
+        assert!(cfg.wan_interface.is_none());
+        assert!(cfg.tc_manager.is_some());
     }
 
     #[tokio::test]

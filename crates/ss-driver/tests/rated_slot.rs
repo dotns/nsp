@@ -1,0 +1,126 @@
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    sync::Arc,
+    time::Instant,
+};
+
+use nsp_core::crypto::MasterKey;
+use nsp_db::SsRepo;
+use nsp_ss_driver::{validate_port_bind, SsDriver, SsDriverConfig};
+use shadowsocks_service::shadowsocks::{
+    config::{ServerConfig, ServerType},
+    context::Context,
+    relay::tcprelay::ProxyClientStream,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+const RATE_KBPS: u32 = 1_000;
+const BODY_BYTES: usize = 256 * 1024;
+
+#[tokio::test]
+async fn rated_slot_caps_loopback_download_throughput() {
+    let pool = ephemeral_pool().await;
+    let port = reserve_port();
+    let driver = SsDriver::new(
+        SsDriverConfig::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            port,
+            "127.0.0.1".to_owned(),
+            10,
+        ),
+        pool.clone(),
+        Arc::new(MasterKey::generate()),
+    );
+    driver.start().await.expect("start driver");
+    let user_port = loop {
+        let candidate = reserve_port();
+        if candidate != port {
+            break candidate;
+        }
+    };
+    let user = driver
+        .add_user("rated-loopback", None)
+        .await
+        .expect("add user");
+    let ss = SsRepo::new(&pool);
+    assert!(ss
+        .set_port(&user.id, Some(user_port))
+        .await
+        .expect("set explicit port"));
+    assert!(ss.set_rate(&user.id, RATE_KBPS).await.expect("set rate"));
+    driver.apply_all_blocking().await.expect("apply rate");
+
+    let material = driver
+        .user_client_material(&user.id)
+        .await
+        .expect("client material");
+    let server_config = ServerConfig::from_url(&material.url).expect("parse ss url");
+    let target = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .expect("bind target");
+    let target_addr = target.local_addr().expect("target addr");
+    let body = vec![0x5a; BODY_BYTES];
+    let target_task = tokio::spawn({
+        let body = body.clone();
+        async move {
+            let (mut stream, _) = target.accept().await.expect("accept target");
+            let mut request = [0; 1];
+            stream
+                .read_exact(&mut request)
+                .await
+                .expect("read request byte");
+            stream.write_all(&body).await.expect("write body");
+        }
+    });
+
+    let context = Context::new_shared(ServerType::Local);
+    let mut client = ProxyClientStream::connect(context, &server_config, target_addr)
+        .await
+        .expect("connect through ss");
+    client.write_all(b"x").await.expect("send request byte");
+    let mut received = vec![0; BODY_BYTES];
+    let started = Instant::now();
+    client
+        .read_exact(&mut received)
+        .await
+        .expect("read capped body");
+    let elapsed = started.elapsed();
+
+    target_task.await.expect("target task");
+    driver.stop().await.expect("stop driver");
+    pool.close().await;
+
+    assert_eq!(received, body);
+    let kbps = (BODY_BYTES as f64 * 8.0) / elapsed.as_secs_f64() / 1000.0;
+    assert!(
+        (850.0..=1150.0).contains(&kbps),
+        "throughput {kbps:.0} kbps outside +/-15% of {RATE_KBPS} kbps; elapsed {elapsed:?}"
+    );
+}
+
+async fn ephemeral_pool() -> nsp_db::Pool {
+    let dir = std::env::temp_dir().join(format!(
+        "nsp-ss-rated-slot-{}-{}",
+        std::process::id(),
+        uuid::Uuid::now_v7()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    nsp_db::open(&dir.join("test.db")).await.expect("open db")
+}
+
+fn reserve_port() -> u16 {
+    for _ in 0..32 {
+        let listener =
+            std::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+                .expect("reserve tcp port");
+        let port = listener.local_addr().expect("reserved addr").port();
+        drop(listener);
+        if validate_port_bind(IpAddr::V4(Ipv4Addr::LOCALHOST), port).is_ok() {
+            return port;
+        }
+    }
+    panic!("failed to reserve bindable tcp/udp port");
+}

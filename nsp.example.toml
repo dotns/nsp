@@ -81,6 +81,8 @@ mark_outbound_proxies = true
 mark_cn = 0x100
 mark_default = 0x101
 
+# Per-user rate limit is set via API: `PUT /api/users/{id}/ss/rate` body `{kbps:N}` (0..=1_000_000; 0 = unlimited).
+# rate_kbps applies to TCP only in v1; UDP relay bypasses the cap (see SS-005).
 [shadowsocks]
 enabled = false
 bind = "0.0.0.0"
@@ -89,6 +91,11 @@ port = 4433
 # Allowed band for explicit per-user port overrides. Inclusive both ends.
 # The API refuses `enable_user` outside this range with HTTP 409.
 port_range = "4433-4633"
+# Empty list auto-detects the WAN interface.
+# Explicit entries enable the `tc` HTB shaper backend (kernel mode) per dev.
+# Container hosts without `sch_htb` or `ifb` automatically fall back to the in-process shaper.
+ingress_devs = []
+# Debounce window (ms) for coalescing Shadowsocks apply bursts.
 apply_debounce_ms = 500
 
 [proxy]

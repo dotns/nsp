@@ -20,9 +20,11 @@ import {
   useSsPortPreflightMutation,
   useUpdateUserMutation,
   useUpdateUserSsPortMutation,
+  useUpdateUserSsRateMutation,
   useUserProxyDetailQuery,
   useUsersQuery,
   useUserSsDetailQuery,
+  useUserSsRateQuery,
   useUserWgDetailQuery,
 } from '@/features/users/api';
 import { SecretReveal } from '@/features/users/components/secret-reveal';
@@ -241,13 +243,16 @@ export function UserDetailPage() {
           footer={
             user.ss_enabled
               ? (
-                  <SsPortRow
-                    userId={user.id}
-                    userName={user.name}
-                    slots={ssStatus.data?.slots ?? null}
-                    defaultPort={ssStatus.data?.listen_port ?? null}
-                    disabled={ssUnavailable}
-                  />
+                  <div className="grid gap-2">
+                    <SsPortRow
+                      userId={user.id}
+                      userName={user.name}
+                      slots={ssStatus.data?.slots ?? null}
+                      defaultPort={ssStatus.data?.listen_port ?? null}
+                      disabled={ssUnavailable}
+                    />
+                    <SsRateRow userId={user.id} disabled={ssUnavailable} />
+                  </div>
                 )
               : null
           }
@@ -818,6 +823,140 @@ export function SsPortRow({
         : null}
     </div>
   );
+}
+
+interface SsRateRowProps {
+  userId: string;
+  /** SS driver is absent or otherwise unavailable on the server. */
+  disabled: boolean;
+}
+
+/**
+ * Per-user Shadowsocks rate row inside the SS protocol card.
+ *
+ * Reads the persisted rate via GET /api/users/:id/ss/rate (0 = unlimited)
+ * and writes it back via PUT with `{ kbps }`. Range is hard-clamped at the
+ * server to `0..=1_000_000`; we surface the same range as inline validation
+ * so the operator gets feedback before submit.
+ *
+ * Exported so component-level Vitest cases can mount it without the
+ * full UserDetailPage harness.
+ */
+export function SsRateRow({ userId, disabled }: SsRateRowProps) {
+  const { t } = useTranslation();
+  const toaster = useToaster();
+  const rateQuery = useUserSsRateQuery(userId);
+  const saveRate = useUpdateUserSsRateMutation();
+
+  const persisted = rateQuery.data?.kbps ?? 0;
+  const [draft, setDraft] = useState<string>(() => String(persisted));
+  const [touched, setTouched] = useState(false);
+
+  // Resync the draft when the upstream value changes (another tab saved,
+  // refetch landed). Only when the operator hasn't started editing.
+  /* eslint-disable react/set-state-in-effect */
+  useEffect(() => {
+    if (!touched)
+      setDraft(String(persisted));
+  }, [persisted, touched]);
+  /* eslint-enable react/set-state-in-effect */
+
+  const draftKbps = parseRate(draft);
+  const invalid = draft.trim() !== '' && draftKbps === null;
+  const inFlight = saveRate.isPending;
+  const inputId = `ss-rate-${userId}`;
+  const dirty = draftKbps !== null && draftKbps !== persisted;
+
+  const onSave = () => {
+    if (draftKbps === null)
+      return;
+    saveRate.mutate(
+      { id: userId, kbps: draftKbps },
+      {
+        onSuccess: () => {
+          toaster.success(t('userDetail.shadowsocks.ssRateSaved'));
+          setTouched(false);
+        },
+        onError: (err) =>
+          toaster.error(
+            t('userDetail.shadowsocks.ssRateSaveFailed'),
+            err.code ?? err.message,
+          ),
+      },
+    );
+  };
+
+  const display = persisted === 0
+    ? t('userDetail.shadowsocks.ssRateUnlimitedWithSentinel')
+    : String(persisted);
+
+  return (
+    <div
+      data-testid="ss-rate-row"
+      className="grid gap-2 rounded-md border border-border/60 bg-muted/30 p-3"
+    >
+      <div className="grid gap-0.5">
+        <span className="text-xs uppercase tracking-wide text-muted-foreground">
+          {t('userDetail.shadowsocks.ssRateLabel')}
+        </span>
+        <span className="font-mono text-sm text-foreground/90">{display}</span>
+      </div>
+      <div className="grid gap-2">
+        <Label htmlFor={inputId} className="sr-only">
+          {t('userDetail.shadowsocks.ssRateInputAria')}
+        </Label>
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            id={inputId}
+            type="number"
+            inputMode="numeric"
+            min={0}
+            max={1000000}
+            step={1}
+            value={draft}
+            className="w-32 font-mono"
+            aria-label={t('userDetail.shadowsocks.ssRateInputAria')}
+            disabled={disabled || inFlight}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              setTouched(true);
+            }}
+          />
+          <Button
+            type="button"
+            size="sm"
+            disabled={disabled || inFlight || invalid || !dirty}
+            onClick={onSave}
+          >
+            {inFlight ? t('userDetail.working') : t('userDetail.shadowsocks.ssRateSave')}
+          </Button>
+        </div>
+        {invalid
+          ? (
+              <p className="text-xs text-destructive" role="alert">
+                {t('userDetail.shadowsocks.ssRateInvalidInput')}
+              </p>
+            )
+          : (
+              <p className="text-xs text-muted-foreground">
+                {t('userDetail.shadowsocks.ssRateInputHint')}
+              </p>
+            )}
+      </div>
+    </div>
+  );
+}
+
+function parseRate(input: string): number | null {
+  const trimmed = input.trim();
+  if (!trimmed)
+    return null;
+  if (!/^\d+$/.test(trimmed))
+    return null;
+  const value = Number.parseInt(trimmed, 10);
+  if (!Number.isFinite(value) || value < 0 || value > 1_000_000)
+    return null;
+  return value;
 }
 
 type PortStatus

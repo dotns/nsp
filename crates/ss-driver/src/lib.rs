@@ -12,6 +12,7 @@
 pub mod counting;
 pub mod driver;
 pub mod error;
+pub mod shaper;
 pub mod url;
 
 pub use counting::{ByteObserver, CountingStream, TrafficCounters};
@@ -20,6 +21,9 @@ pub use driver::{
     DEFAULT_APPLY_DEBOUNCE_MS,
 };
 pub use error::SsError;
+pub use shaper::{
+    InProcessShaperRegistry, PortLimiter, RatedStream, ShaperBackend, TcManagerHandle,
+};
 
 // Re-exported so the api crate can render SS traffic responses without
 // importing nsp-db directly.

@@ -20,12 +20,14 @@ live-e2e = []
 [dependencies]
 nsp-core = { path = "../core" }
 nsp-db = { path = "../db" }
+nsp-netctl = { path = "../netctl" }
 nsp-split-driver = { path = "../split-driver" }
 
 async-trait = { workspace = true }
 base64 = { workspace = true }
 chrono = { workspace = true }
 futures = { workspace = true }
+governor = "0.10.4"
 hex = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }

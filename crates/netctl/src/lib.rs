@@ -13,12 +13,16 @@ pub mod error;
 pub mod manager;
 pub mod model;
 pub mod ssh_guard;
+pub mod tc;
 
 pub use backend::{IptablesBackend, LiveRule, ProcessBackend};
 pub use error::{NetctlError, Result};
 pub use manager::{DefaultManager, IptablesManager, RegisterOptions};
 pub use model::{ListFilter, ReconcileReport, RuleSpec, Source, StoredRule};
 pub use ssh_guard::SshGuard;
+pub use tc::{
+    DesiredClass, Direction, FilterSpec, OwnerRanges, ShellTcManager, TcManager, TcOwner,
+};
 
 #[cfg(test)]
 mod tests {

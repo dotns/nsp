@@ -26,6 +26,216 @@ pub struct AuditRepo<'a> {
     pub pool: &'a Pool,
 }
 
+/// Raw row as persisted in `tc_rules`.
+#[derive(Debug, Clone)]
+pub struct TcRuleRow {
+    pub id: String,
+    pub owner: String,
+    pub class_dev: String,
+    pub redirect_from: Option<String>,
+    pub parent: String,
+    pub direction: String,
+    pub class_id: i64,
+    pub rate_kbps: i64,
+    pub filter_kind: String,
+    pub filter_protocol: String,
+    pub filter_prio: i64,
+    pub filter_handle: i64,
+    pub filter_spec: String,
+    pub comment_tag: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Input row for replacing an owner's desired traffic-control state.
+#[derive(Debug, Clone)]
+pub struct TcRuleInsert {
+    pub id: String,
+    pub owner: String,
+    pub class_dev: String,
+    pub redirect_from: Option<String>,
+    pub parent: String,
+    pub direction: String,
+    pub class_id: i64,
+    pub rate_kbps: i64,
+    pub filter_kind: String,
+    pub filter_protocol: String,
+    pub filter_prio: i64,
+    pub filter_handle: i64,
+    pub filter_spec: String,
+    pub comment_tag: String,
+}
+
+type TcRuleTuple = (
+    String,
+    String,
+    String,
+    Option<String>,
+    String,
+    String,
+    i64,
+    i64,
+    String,
+    String,
+    i64,
+    i64,
+    String,
+    String,
+    i64,
+    i64,
+);
+
+fn tc_rule_row_from_tuple(t: TcRuleTuple) -> TcRuleRow {
+    let (
+        id,
+        owner,
+        class_dev,
+        redirect_from,
+        parent,
+        direction,
+        class_id,
+        rate_kbps,
+        filter_kind,
+        filter_protocol,
+        filter_prio,
+        filter_handle,
+        filter_spec,
+        comment_tag,
+        created_at,
+        updated_at,
+    ) = t;
+    TcRuleRow {
+        id,
+        owner,
+        class_dev,
+        redirect_from,
+        parent,
+        direction,
+        class_id,
+        rate_kbps,
+        filter_kind,
+        filter_protocol,
+        filter_prio,
+        filter_handle,
+        filter_spec,
+        comment_tag,
+        created_at,
+        updated_at,
+    }
+}
+
+pub struct TcRulesRepo<'a> {
+    pub pool: &'a Pool,
+}
+
+impl<'a> TcRulesRepo<'a> {
+    pub fn new(pool: &'a Pool) -> Self {
+        Self { pool }
+    }
+
+    /// Replace one owner's rows in a single transaction. Other owners are
+    /// intentionally untouched.
+    pub async fn replace_owner(
+        &self,
+        owner: &str,
+        inserts: Vec<TcRuleInsert>,
+    ) -> crate::Result<Vec<TcRuleRow>> {
+        let now = chrono::Utc::now().timestamp();
+        let mut tx = self.pool.begin().await?;
+
+        sqlx::query("DELETE FROM tc_rules WHERE owner = ?")
+            .bind(owner)
+            .execute(&mut *tx)
+            .await?;
+
+        let mut out = Vec::with_capacity(inserts.len());
+        for insert in inserts {
+            sqlx::query(
+                "INSERT INTO tc_rules(
+                    id, owner, class_dev, redirect_from, parent, direction, class_id, rate_kbps,
+                    filter_kind, filter_protocol, filter_prio, filter_handle, filter_spec,
+                    comment_tag, created_at, updated_at
+                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            )
+            .bind(&insert.id)
+            .bind(&insert.owner)
+            .bind(&insert.class_dev)
+            .bind(insert.redirect_from.as_deref())
+            .bind(&insert.parent)
+            .bind(&insert.direction)
+            .bind(insert.class_id)
+            .bind(insert.rate_kbps)
+            .bind(&insert.filter_kind)
+            .bind(&insert.filter_protocol)
+            .bind(insert.filter_prio)
+            .bind(insert.filter_handle)
+            .bind(&insert.filter_spec)
+            .bind(&insert.comment_tag)
+            .bind(now)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+
+            out.push(TcRuleRow {
+                id: insert.id,
+                owner: insert.owner,
+                class_dev: insert.class_dev,
+                redirect_from: insert.redirect_from,
+                parent: insert.parent,
+                direction: insert.direction,
+                class_id: insert.class_id,
+                rate_kbps: insert.rate_kbps,
+                filter_kind: insert.filter_kind,
+                filter_protocol: insert.filter_protocol,
+                filter_prio: insert.filter_prio,
+                filter_handle: insert.filter_handle,
+                filter_spec: insert.filter_spec,
+                comment_tag: insert.comment_tag,
+                created_at: now,
+                updated_at: now,
+            });
+        }
+
+        tx.commit().await?;
+        Ok(out)
+    }
+
+    pub async fn list(&self, owner: Option<&str>) -> crate::Result<Vec<TcRuleRow>> {
+        let rows: Vec<TcRuleTuple> = if let Some(owner) = owner {
+            sqlx::query_as(
+                "SELECT id, owner, class_dev, redirect_from, parent, direction, class_id, rate_kbps,
+                        filter_kind, filter_protocol, filter_prio, filter_handle, filter_spec,
+                        comment_tag, created_at, updated_at
+                   FROM tc_rules
+                  WHERE owner = ?
+                  ORDER BY owner ASC, class_dev ASC, parent ASC, filter_prio ASC, filter_handle ASC",
+            )
+            .bind(owner)
+            .fetch_all(self.pool)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT id, owner, class_dev, redirect_from, parent, direction, class_id, rate_kbps,
+                        filter_kind, filter_protocol, filter_prio, filter_handle, filter_spec,
+                        comment_tag, created_at, updated_at
+                   FROM tc_rules
+                  ORDER BY owner ASC, class_dev ASC, parent ASC, filter_prio ASC, filter_handle ASC",
+            )
+            .fetch_all(self.pool)
+            .await?
+        };
+        Ok(rows.into_iter().map(tc_rule_row_from_tuple).collect())
+    }
+
+    pub async fn delete_owner(&self, owner: &str) -> crate::Result<u64> {
+        let result = sqlx::query("DELETE FROM tc_rules WHERE owner = ?")
+            .bind(owner)
+            .execute(self.pool)
+            .await?;
+        Ok(result.rows_affected())
+    }
+}
+
 impl<'a> ServerConfigRepo<'a> {
     pub fn new(pool: &'a Pool) -> Self {
         Self { pool }
@@ -584,6 +794,8 @@ fn audit_row_from_tuple(t: AuditLogTuple) -> AuditLogRow {
 }
 
 impl<'a> SsRepo<'a> {
+    const MAX_RATE_KBPS: u32 = 1_000_000;
+
     pub fn new(pool: &'a Pool) -> Self {
         Self { pool }
     }
@@ -613,8 +825,8 @@ impl<'a> SsRepo<'a> {
         .execute(&mut *tx)
         .await?;
         sqlx::query(
-            "INSERT INTO ss_credentials(user_id, psk_enc, updated_at, port)
-             VALUES (?, ?, ?, NULL)",
+            "INSERT INTO ss_credentials(user_id, psk_enc, updated_at, port, rate_kbps)
+             VALUES (?, ?, ?, NULL, 0)",
         )
         .bind(id)
         .bind(psk_enc)
@@ -650,7 +862,7 @@ impl<'a> SsRepo<'a> {
     /// Fetch a single user row joined with its SS credential.
     pub async fn get_user(&self, id: &str) -> crate::Result<Option<SsUserRow>> {
         let row: Option<SsUserTuple> = sqlx::query_as(
-            "SELECT u.id, u.name, c.psk_enc, u.created_at, u.note, c.port
+            "SELECT u.id, u.name, c.psk_enc, u.created_at, u.note, c.port, c.rate_kbps
              FROM users u
              INNER JOIN ss_credentials c ON c.user_id = u.id
              WHERE u.id = ? AND u.ss_enabled = 1",
@@ -671,7 +883,7 @@ impl<'a> SsRepo<'a> {
     /// listener is still in use.
     pub async fn list_with_ports(&self) -> crate::Result<Vec<SsUserRow>> {
         let rows: Vec<SsUserTuple> = sqlx::query_as(
-            "SELECT u.id, u.name, c.psk_enc, u.created_at, u.note, c.port
+            "SELECT u.id, u.name, c.psk_enc, u.created_at, u.note, c.port, c.rate_kbps
              FROM users u
              INNER JOIN ss_credentials c ON c.user_id = u.id
              WHERE u.ss_enabled = 1
@@ -696,7 +908,7 @@ impl<'a> SsRepo<'a> {
             return Err(crate::DbError::NotFound);
         }
         sqlx::query(
-            "INSERT INTO ss_credentials(user_id, psk_enc, updated_at, port) VALUES (?, ?, ?, NULL)
+            "INSERT INTO ss_credentials(user_id, psk_enc, updated_at, port, rate_kbps) VALUES (?, ?, ?, NULL, 0)
              ON CONFLICT(user_id) DO UPDATE SET
                 psk_enc = excluded.psk_enc,
                 updated_at = excluded.updated_at",
@@ -781,12 +993,46 @@ impl<'a> SsRepo<'a> {
                 .await?;
         Ok(row.is_some())
     }
+
+    /// Fetch the configured per-user SS rate limit in Kbit/s. `0` means
+    /// unlimited and is returned as `Some(0)` when the credential exists.
+    pub async fn get_rate(&self, user_id: &str) -> crate::Result<Option<u32>> {
+        let row: Option<(i64,)> =
+            sqlx::query_as("SELECT rate_kbps FROM ss_credentials WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_optional(self.pool)
+                .await?;
+        row.map(|(rate,)| db_rate_to_u32(rate)).transpose()
+    }
+
+    /// Set the configured per-user SS rate limit in Kbit/s. `0` means
+    /// unlimited. Returns `false` when the credential row does not exist.
+    pub async fn set_rate(&self, user_id: &str, rate_kbps: u32) -> crate::Result<bool> {
+        let rate_kbps = ss_rate_to_db(rate_kbps)?;
+        let result = sqlx::query(
+            "UPDATE ss_credentials SET rate_kbps = ?, updated_at = ? WHERE user_id = ?",
+        )
+        .bind(rate_kbps)
+        .bind(chrono::Utc::now().timestamp())
+        .bind(user_id)
+        .execute(self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
-type SsUserTuple = (String, String, Vec<u8>, i64, Option<String>, Option<i64>);
+type SsUserTuple = (
+    String,
+    String,
+    Vec<u8>,
+    i64,
+    Option<String>,
+    Option<i64>,
+    i64,
+);
 
 fn ss_user_row_from_tuple(t: SsUserTuple) -> crate::Result<SsUserRow> {
-    let (id, name, psk_enc, created_at, note, port) = t;
+    let (id, name, psk_enc, created_at, note, port, rate_kbps) = t;
     Ok(SsUserRow {
         id,
         name,
@@ -794,6 +1040,7 @@ fn ss_user_row_from_tuple(t: SsUserTuple) -> crate::Result<SsUserRow> {
         created_at,
         note,
         port: port.map(db_port_to_u16).transpose()?,
+        rate_kbps: db_rate_to_u32(rate_kbps)?,
     })
 }
 
@@ -817,6 +1064,22 @@ fn ss_port_to_db(port: u16) -> crate::Result<i64> {
     Ok(i64::from(port))
 }
 
+fn db_rate_to_u32(rate_kbps: i64) -> crate::Result<u32> {
+    let rate_kbps = u32::try_from(rate_kbps)
+        .map_err(|_| crate::DbError::Invalid(format!("invalid ss rate_kbps: {rate_kbps}")))?;
+    ss_rate_to_db(rate_kbps).map(|_| rate_kbps)
+}
+
+fn ss_rate_to_db(rate_kbps: u32) -> crate::Result<i64> {
+    if rate_kbps > SsRepo::MAX_RATE_KBPS {
+        return Err(crate::DbError::Invalid(format!(
+            "ss rate_kbps must be between 0 and {}",
+            SsRepo::MAX_RATE_KBPS
+        )));
+    }
+    Ok(i64::from(rate_kbps))
+}
+
 /// A single SS-enabled user joined with its encrypted PSK blob. Consumers
 /// decrypt the blob at the edge so the DB layer never sees plaintext keys.
 #[derive(Debug, Clone)]
@@ -829,6 +1092,8 @@ pub struct SsUserRow {
     /// Explicit per-user listener port. `None` means the server-wide
     /// default Shadowsocks port is used.
     pub port: Option<u16>,
+    /// Per-user rate limit in Kbit/s. `0` means unlimited.
+    pub rate_kbps: u32,
 }
 
 /// Persisted WireGuard peer row. The client-side private key is never
@@ -1308,6 +1573,9 @@ impl<'a> ProxyRepo<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sqlx::sqlite::{
+        SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
+    };
 
     async fn pool() -> crate::Pool {
         let dir = std::env::temp_dir().join(format!(
@@ -1317,6 +1585,30 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         crate::open(&dir.join("t.db")).await.expect("open")
+    }
+
+    async fn raw_pool() -> crate::Pool {
+        let dir = std::env::temp_dir().join(format!(
+            "nsp-db-repo-raw-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let opts = SqliteConnectOptions::new()
+            .filename(dir.join("t.db"))
+            .create_if_missing(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Normal)
+            .foreign_keys(true);
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(opts)
+            .await
+            .expect("open raw db")
+    }
+
+    async fn run_raw_sql(pool: &crate::Pool, sql: &str) {
+        sqlx::raw_sql(sql).execute(pool).await.expect("run sql");
     }
 
     /// Test helper: drain `expire_due` into a single concatenated
@@ -1330,6 +1622,74 @@ mod tests {
         })
         .await?;
         Ok(acc)
+    }
+
+    #[tokio::test]
+    async fn ss_credentials_db_rejects_nonzero_rate_with_null_port() {
+        let pool = pool().await;
+        let users = UsersRepo::new(&pool);
+        let ss = SsRepo::new(&pool);
+
+        users
+            .create("ss-check", "alice-ss-check", None, None)
+            .await
+            .unwrap();
+        ss.enable_user("ss-check", b"sealed-check").await.unwrap();
+        assert!(ss.set_port("ss-check", Some(4501)).await.unwrap());
+        assert!(ss.set_rate("ss-check", 512).await.unwrap());
+
+        let err = sqlx::query("UPDATE ss_credentials SET port = NULL WHERE user_id = ?")
+            .bind("ss-check")
+            .execute(&pool)
+            .await
+            .expect_err("CHECK constraint should reject clearing a rated port");
+        assert!(
+            err.to_string().contains("CHECK constraint failed"),
+            "got: {err}"
+        );
+        assert_eq!(ss.get_port("ss-check").await.unwrap(), Some(4501));
+        assert_eq!(ss.get_rate("ss-check").await.unwrap(), Some(512));
+    }
+
+    #[tokio::test]
+    async fn ss_credentials_migration_clamps_nonzero_rate_with_null_port_to_zero() {
+        let pool = raw_pool().await;
+        run_raw_sql(
+            &pool,
+            r#"
+            CREATE TABLE users (
+              id TEXT PRIMARY KEY
+            );
+            CREATE TABLE ss_credentials (
+              user_id    TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+              psk_enc    BLOB NOT NULL,
+              updated_at INTEGER NOT NULL,
+              port       INTEGER NULL CHECK (port IS NULL OR (port BETWEEN 1 AND 65535)),
+              rate_kbps  INTEGER NOT NULL DEFAULT 0 CHECK (rate_kbps BETWEEN 0 AND 1000000)
+            );
+            CREATE UNIQUE INDEX idx_ss_credentials_port
+              ON ss_credentials(port)
+              WHERE port IS NOT NULL;
+            INSERT INTO users(id) VALUES ('ss-migrate');
+            INSERT INTO ss_credentials(user_id, psk_enc, updated_at, port, rate_kbps)
+              VALUES ('ss-migrate', x'01020304', 123, NULL, 768);
+            "#,
+        )
+        .await;
+
+        run_raw_sql(
+            &pool,
+            include_str!("../../../migrations/0014_ss_rate_requires_port.sql"),
+        )
+        .await;
+
+        let row: (Option<i64>, i64) =
+            sqlx::query_as("SELECT port, rate_kbps FROM ss_credentials WHERE user_id = ?")
+                .bind("ss-migrate")
+                .fetch_one(&pool)
+                .await
+                .expect("load migrated credential");
+        assert_eq!(row, (None, 0));
     }
 
     #[tokio::test]
@@ -1447,6 +1807,57 @@ mod tests {
         }
         assert_eq!(winners, 1);
         assert_eq!(conflicts, 9);
+    }
+
+    #[tokio::test]
+    async fn ss_repo_rate_round_trip() {
+        let pool = pool().await;
+        let users = UsersRepo::new(&pool);
+        let ss = SsRepo::new(&pool);
+
+        users
+            .create("ss-rate", "alice-ss-rate", None, None)
+            .await
+            .unwrap();
+        ss.enable_user("ss-rate", b"sealed-rate").await.unwrap();
+
+        assert_eq!(ss.get_rate("ss-rate").await.unwrap(), Some(0));
+        let row = ss.get_user("ss-rate").await.unwrap().unwrap();
+        assert_eq!(row.rate_kbps, 0);
+
+        assert!(ss.set_port("ss-rate", Some(4502)).await.unwrap());
+        assert!(ss.set_rate("ss-rate", 500).await.unwrap());
+        assert_eq!(ss.get_rate("ss-rate").await.unwrap(), Some(500));
+        let row = ss.get_user("ss-rate").await.unwrap().unwrap();
+        assert_eq!(row.rate_kbps, 500);
+    }
+
+    #[tokio::test]
+    async fn ss_repo_set_rate_rejects_above_cap() {
+        let pool = pool().await;
+        let users = UsersRepo::new(&pool);
+        let ss = SsRepo::new(&pool);
+
+        users
+            .create("ss-rate-cap", "alice-ss-rate-cap", None, None)
+            .await
+            .unwrap();
+        ss.enable_user("ss-rate-cap", b"sealed-rate-cap")
+            .await
+            .unwrap();
+
+        let err = ss.set_rate("ss-rate-cap", 1_000_001).await.unwrap_err();
+        assert!(
+            matches!(err, crate::DbError::Invalid(msg) if msg == "ss rate_kbps must be between 0 and 1000000")
+        );
+    }
+
+    #[tokio::test]
+    async fn ss_repo_get_rate_on_missing_user() {
+        let pool = pool().await;
+        let ss = SsRepo::new(&pool);
+
+        assert_eq!(ss.get_rate("nonexistent").await.unwrap(), None);
     }
 
     #[tokio::test]

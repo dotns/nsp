@@ -1,0 +1,2 @@
+ALTER TABLE ss_credentials ADD COLUMN rate_kbps INTEGER NOT NULL DEFAULT 0
+  CHECK (rate_kbps BETWEEN 0 AND 1000000);

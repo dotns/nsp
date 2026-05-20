@@ -4,6 +4,7 @@
 //! `Defaults -> /etc/nsp/nsp.toml -> NSP_* env / CLI args`.
 
 use std::{
+    collections::HashSet,
     fmt,
     net::{IpAddr, SocketAddr},
     path::PathBuf,
@@ -353,6 +354,8 @@ struct ShadowsocksConfigDef {
     port: u16,
     #[serde(default)]
     port_range: PortRange,
+    #[serde(default)]
+    ingress_devs: Vec<String>,
     #[serde(default = "default_ss_apply_debounce_ms")]
     apply_debounce_ms: u64,
 }
@@ -364,6 +367,8 @@ pub struct ShadowsocksConfig {
     pub port: u16,
     #[serde(default)]
     pub port_range: PortRange,
+    #[serde(default)]
+    pub ingress_devs: Vec<String>,
     /// Debounce window (ms) for coalescing apply bursts.
     #[serde(default = "default_ss_apply_debounce_ms")]
     pub apply_debounce_ms: u64,
@@ -380,6 +385,8 @@ impl<'de> Deserialize<'de> for ShadowsocksConfig {
             bind: cfg.bind,
             port: cfg.port,
             port_range: cfg.port_range,
+            ingress_devs: normalize_ingress_devs(cfg.ingress_devs)
+                .map_err(serde::de::Error::custom)?,
             apply_debounce_ms: cfg.apply_debounce_ms,
         };
         cfg.validate_port_in_range()
@@ -395,6 +402,7 @@ impl Default for ShadowsocksConfig {
             bind: IpAddr::from([0, 0, 0, 0]),
             port: 4433,
             port_range: PortRange::default(),
+            ingress_devs: Vec::new(),
             apply_debounce_ms: default_ss_apply_debounce_ms(),
         }
     }
@@ -419,6 +427,27 @@ impl ShadowsocksConfig {
 
 fn default_ss_apply_debounce_ms() -> u64 {
     500
+}
+
+fn normalize_ingress_devs(devs: Vec<String>) -> Result<Vec<String>, String> {
+    let mut seen = HashSet::new();
+    let mut normalized = Vec::with_capacity(devs.len());
+    for dev in devs {
+        let dev = dev.trim().to_owned();
+        if dev.is_empty() {
+            return Err("shadowsocks ingress_devs entry is empty".to_owned());
+        }
+        if !seen.insert(dev.clone()) {
+            tracing::warn!(
+                target: "nsp::config",
+                dev,
+                "duplicate shadowsocks ingress_devs entry; skipping"
+            );
+            continue;
+        }
+        normalized.push(dev);
+    }
+    Ok(normalized)
 }
 
 /// SOCKS5 + HTTP CONNECT proxy. Disabled by default — exposing a proxy
@@ -1014,6 +1043,58 @@ mod tests {
                 high: 4633
             }
         );
+    }
+
+    #[test]
+    fn shadowsocks_config_ingress_devs_parses_empty_list() {
+        let cfg = decode_config(
+            r#"
+            [shadowsocks]
+            enabled = true
+            bind = "0.0.0.0"
+            port = 4433
+            ingress_devs = []
+            "#,
+        )
+        .expect("config should decode with empty ingress_devs");
+
+        assert!(cfg.shadowsocks.ingress_devs.is_empty());
+    }
+
+    #[test]
+    fn shadowsocks_config_ingress_devs_rejects_empty_strings() {
+        let err = decode_config(
+            r#"
+            [shadowsocks]
+            enabled = true
+            bind = "0.0.0.0"
+            port = 4433
+            ingress_devs = ["eth0", ""]
+            "#,
+        )
+        .expect_err("empty ingress device should be rejected");
+
+        assert!(
+            err.to_string()
+                .contains("shadowsocks ingress_devs entry is empty"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn shadowsocks_config_ingress_devs_skips_duplicates() {
+        let cfg = decode_config(
+            r#"
+            [shadowsocks]
+            enabled = true
+            bind = "0.0.0.0"
+            port = 4433
+            ingress_devs = ["eth0", "eth0", "wan0"]
+            "#,
+        )
+        .expect("duplicates should warn and skip");
+
+        assert_eq!(cfg.shadowsocks.ingress_devs, ["eth0", "wan0"]);
     }
 
     #[test]
