@@ -118,7 +118,11 @@ impl InProcessShaperRegistry {
     }
 
     pub fn remove(&self, port: u16) {
-        write_lock(&self.inner).remove(&port);
+        let mut limiters = write_lock(&self.inner);
+        if let Some(limiter) = limiters.get(&port) {
+            limiter.update_rate(0);
+        }
+        limiters.remove(&port);
     }
 
     pub fn get(&self, port: u16) -> Option<PortLimiter> {
@@ -534,5 +538,25 @@ mod tests {
             registry.get(8388).map(|limiter| limiter.rate_kbps()),
             Some(256)
         );
+    }
+
+    #[tokio::test]
+    async fn registry_remove_flips_existing_limiter_handles_to_passthrough() {
+        let registry = InProcessShaperRegistry::default();
+
+        registry.install(8388, 8);
+        let accepted = registry.get(8388).expect("accepted limiter");
+        let mut stream = RatedStream::new(sink(), Some(accepted.clone()));
+
+        registry.remove(8388);
+
+        assert!(registry.get(8388).is_none());
+        assert_eq!(accepted.rate_kbps(), 0);
+        tokio::time::timeout(Duration::from_millis(250), async {
+            stream.write_all(&[0u8; 64 * 1024]).await.unwrap();
+            stream.flush().await.unwrap();
+        })
+        .await
+        .expect("removed limiter should be passthrough");
     }
 }

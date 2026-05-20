@@ -424,6 +424,7 @@ impl SlotFlowStat {
 struct RunState {
     server_psk: Option<[u8; PSK_LEN]>,
     slots: HashMap<u16, ServerSlot>,
+    class_ids: SsClassIdAllocator,
     apply_task: Option<JoinHandle<()>>,
     traffic_task: Option<JoinHandle<()>>,
     marker_watch_task: Option<JoinHandle<()>>,
@@ -442,6 +443,7 @@ impl Default for RunState {
         Self {
             server_psk: None,
             slots: HashMap::new(),
+            class_ids: SsClassIdAllocator::default(),
             apply_task: None,
             traffic_task: None,
             marker_watch_task: None,
@@ -452,6 +454,40 @@ impl Default for RunState {
             available_devs: Vec::new(),
             shaper: ShaperBackend::InProcess(InProcessShaperRegistry::default()),
         }
+    }
+}
+
+#[derive(Clone, Default)]
+struct SsClassIdAllocator {
+    by_port: BTreeMap<u16, u32>,
+    used: BTreeSet<u32>,
+}
+
+impl SsClassIdAllocator {
+    fn class_id_for_port(&mut self, port: u16) -> Result<u32, SsError> {
+        if let Some(class_id) = self.by_port.get(&port) {
+            return Ok(*class_id);
+        }
+
+        let ranges = TcOwner::SsDriver.ranges();
+        let preferred = ss_preferred_class_id_for_port(port);
+        let class_id = if !self.used.contains(&preferred) {
+            preferred
+        } else {
+            (0..ranges.capacity())
+                .map(|offset| ranges.class_min + offset)
+                .find(|candidate| !self.used.contains(candidate))
+                .ok_or_else(|| {
+                    SsError::Apply(format!(
+                        "ss tc class-id allocator exhausted; owner range supports {}",
+                        ranges.capacity()
+                    ))
+                })?
+        };
+
+        self.by_port.insert(port, class_id);
+        self.used.insert(class_id);
+        Ok(class_id)
     }
 }
 
@@ -1308,9 +1344,9 @@ async fn do_swap_with_previous_listen(
     let desired_ports: BTreeSet<u16> = desired.keys().copied().collect();
     let mut changed = false;
     let mut reset_traffic = false;
-    let precommit_tc_shaping = build_precommit_ss_tc_shaping_plan(&state, &desired)?;
+    let precommit_tc_shaping = build_precommit_ss_tc_shaping_plan(&mut state, &desired)?;
     let previous_tc_shaping = if precommit_tc_shaping.is_some() {
-        build_current_ss_tc_shaping_plan(&state)?
+        build_current_ss_tc_shaping_plan(&mut state)?
     } else {
         None
     };
@@ -1478,7 +1514,7 @@ async fn do_swap_with_previous_listen(
     let postcommit_shaping = if precommit_tc_shaping.is_none() {
         Some(build_ss_shaping_plan(
             inner.tc_manager.clone(),
-            &state,
+            &mut state,
             &desired,
             &removed_ports,
         )?)
@@ -1642,43 +1678,47 @@ struct SsShapingPlan {
 }
 
 fn build_precommit_ss_tc_shaping_plan(
-    state: &RunState,
+    state: &mut RunState,
     desired: &DesiredSlots,
 ) -> Result<Option<SsShapingPlan>, SsError> {
-    let ShaperBackend::Tc(tc_manager) = &state.shaper else {
+    let ShaperBackend::Tc(tc_manager) = state.shaper.clone() else {
         return Ok(None);
     };
+    let tc_desired = build_ss_tc_desired_set(state, desired)?;
     Ok(Some(SsShapingPlan {
-        tc_manager: Some(tc_manager.clone()),
-        tc_desired: build_ss_tc_desired_set(state, desired)?,
+        tc_manager: Some(tc_manager),
+        tc_desired,
     }))
 }
 
-fn build_current_ss_tc_shaping_plan(state: &RunState) -> Result<Option<SsShapingPlan>, SsError> {
-    let ShaperBackend::Tc(tc_manager) = &state.shaper else {
+fn build_current_ss_tc_shaping_plan(
+    state: &mut RunState,
+) -> Result<Option<SsShapingPlan>, SsError> {
+    let ShaperBackend::Tc(tc_manager) = state.shaper.clone() else {
         return Ok(None);
     };
+    let slots = state
+        .slots
+        .values()
+        .map(|slot| (slot.port, slot.applied.rate_kbps))
+        .collect::<Vec<_>>();
+    let tc_desired =
+        build_ss_tc_desired_set_for_rates(&state.available_devs, &mut state.class_ids, slots)?;
     Ok(Some(SsShapingPlan {
-        tc_manager: Some(tc_manager.clone()),
-        tc_desired: build_ss_tc_desired_set_for_rates(
-            &state.available_devs,
-            state
-                .slots
-                .values()
-                .map(|slot| (slot.port, slot.applied.rate_kbps)),
-        )?,
+        tc_manager: Some(tc_manager),
+        tc_desired,
     }))
 }
 
 fn build_ss_shaping_plan(
     configured_tc_manager: Option<TcManagerHandle>,
-    state: &RunState,
+    state: &mut RunState,
     desired: &DesiredSlots,
     removed_ports: &BTreeSet<u16>,
 ) -> Result<SsShapingPlan, SsError> {
-    match &state.shaper {
+    match state.shaper.clone() {
         ShaperBackend::Tc(tc_manager) => Ok(SsShapingPlan {
-            tc_manager: Some(tc_manager.clone()),
+            tc_manager: Some(tc_manager),
             tc_desired: build_ss_tc_desired_set(state, desired)?,
         }),
         ShaperBackend::InProcess(registry) => {
@@ -1735,17 +1775,19 @@ async fn rollback_precommit_ss_shaping(
 }
 
 fn build_ss_tc_desired_set(
-    state: &RunState,
+    state: &mut RunState,
     desired: &DesiredSlots,
 ) -> Result<Vec<DesiredClass>, SsError> {
-    build_ss_tc_desired_set_for_rates(
-        &state.available_devs,
-        desired.values().map(|slot| (slot.port, slot.rate_kbps)),
-    )
+    let slots = desired
+        .values()
+        .map(|slot| (slot.port, slot.rate_kbps))
+        .collect::<Vec<_>>();
+    build_ss_tc_desired_set_for_rates(&state.available_devs, &mut state.class_ids, slots)
 }
 
 fn build_ss_tc_desired_set_for_rates<I>(
     available_devs: &[String],
+    class_ids: &mut SsClassIdAllocator,
     slots: I,
 ) -> Result<Vec<DesiredClass>, SsError>
 where
@@ -1767,9 +1809,10 @@ where
         return Ok(Vec::new());
     };
     let mut classes = Vec::with_capacity(rated_slots.len() * (1 + available_devs.len()));
+    let mut next_class_ids = class_ids.clone();
 
     for (port, rate_kbps) in rated_slots {
-        let class_id = ss_class_id_for_port(port);
+        let class_id = next_class_ids.class_id_for_port(port)?;
         classes.push(DesiredClass {
             class_dev: listener_dev.clone(),
             redirect_from: None,
@@ -1789,6 +1832,7 @@ where
             });
         }
     }
+    *class_ids = next_class_ids;
     Ok(classes)
 }
 
@@ -1802,11 +1846,9 @@ async fn remove_ss_tc_owner(tc_manager: Option<&TcManagerHandle>) -> Result<(), 
     Ok(())
 }
 
-fn ss_class_id_for_port(port: u16) -> u32 {
+fn ss_preferred_class_id_for_port(port: u16) -> u32 {
     let ranges = TcOwner::SsDriver.ranges();
     let mask = ranges.capacity() - 1;
-    // SS operator port ranges are expected to stay inside one 4096-wide owner
-    // bucket; ports separated by 4096 would otherwise derive the same class id.
     ranges.class_min + (u32::from(port) & mask)
 }
 
@@ -3491,6 +3533,10 @@ mod tests {
         do_swap(&driver.inner).await.expect("swap");
 
         let applies = tc_manager.applies();
+        let mut expected_class_ids = SsClassIdAllocator::default();
+        let expected_class_id = expected_class_ids
+            .class_id_for_port(4500)
+            .expect("expected class id");
         assert_eq!(applies.len(), 1);
         assert_eq!(applies[0].0, TcOwner::SsDriver);
         assert_eq!(
@@ -3500,7 +3546,7 @@ mod tests {
                     class_dev: "eth0".to_owned(),
                     redirect_from: None,
                     direction: Direction::Egress,
-                    class_id: ss_class_id_for_port(4500),
+                    class_id: expected_class_id,
                     rate_kbps: 1_500,
                     filter: FilterSpec::TcpSrcPort(4500),
                 },
@@ -3508,7 +3554,7 @@ mod tests {
                     class_dev: "nsp-ifb-eth0".to_owned(),
                     redirect_from: Some("eth0".to_owned()),
                     direction: Direction::Ingress,
-                    class_id: ss_class_id_for_port(4500),
+                    class_id: expected_class_id,
                     rate_kbps: 1_500,
                     filter: FilterSpec::TcpDstPort(4500),
                 },
@@ -3716,6 +3762,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn do_swap_rate_clear_updates_existing_inprocess_limiter_handle() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let registry = InProcessShaperRegistry::default();
+        let (driver, _dir) = test_driver(4505).await;
+        {
+            let mut state = driver.inner.state.write().await;
+            state.shaper = ShaperBackend::InProcess(registry.clone());
+        }
+        create_ss_user(&driver, "u1", "alice", 1, Some(4506)).await;
+        set_ss_rate(&driver, "u1", 768).await;
+        do_swap(&driver.inner).await.expect("rated swap");
+        let accepted = registry.get(4506).expect("accepted limiter");
+
+        set_ss_rate(&driver, "u1", 0).await;
+        do_swap(&driver.inner).await.expect("rate clear swap");
+
+        assert!(registry.get(4506).is_none());
+        assert_eq!(accepted.rate_kbps(), 0);
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
     async fn do_swap_includes_one_ingress_class_per_available_dev() {
         let _guard = spawn_server_mock_lock().lock().await;
         reset_spawn_server_mock();
@@ -3778,7 +3847,7 @@ mod tests {
             );
         }
 
-        let err = build_ss_tc_desired_set(&state, &desired).expect_err("capacity guard");
+        let err = build_ss_tc_desired_set(&mut state, &desired).expect_err("capacity guard");
 
         assert!(
             err.to_string().contains("owner range supports 4096"),
@@ -3787,12 +3856,65 @@ mod tests {
     }
 
     #[test]
-    fn class_id_derivation_is_stable_per_port() {
-        let first = ss_class_id_for_port(4500);
-        let second = ss_class_id_for_port(4500);
+    fn tc_desired_set_allocates_collision_free_class_ids_across_4096_boundary() {
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        let mut state = RunState {
+            available_devs: vec!["eth0".to_owned()],
+            shaper: ShaperBackend::Tc(tc_manager),
+            ..RunState::default()
+        };
+        let mut desired = DesiredSlots::new();
+        for port in [4433, 8529] {
+            desired.insert(
+                port,
+                SlotDesired {
+                    port,
+                    bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    disable_udp_for_marker: false,
+                    rate_kbps: 64,
+                    server_psk: [9u8; PSK_LEN],
+                    users: Vec::new(),
+                },
+            );
+        }
 
+        let classes = build_ss_tc_desired_set(&mut state, &desired).expect("desired set");
+
+        let egress_class_ids = classes
+            .iter()
+            .filter(|class| class.direction == Direction::Egress)
+            .map(|class| class.class_id)
+            .collect::<Vec<_>>();
+        let ranges = TcOwner::SsDriver.ranges();
+        assert_eq!(egress_class_ids.len(), 2);
+        assert_ne!(egress_class_ids[0], egress_class_ids[1]);
+        assert!(egress_class_ids
+            .iter()
+            .all(|class_id| *class_id >= ranges.class_min && *class_id <= ranges.class_max));
+    }
+
+    #[test]
+    fn class_id_allocator_keeps_port_assignment_across_clear_and_readd() {
+        let mut class_ids = SsClassIdAllocator::default();
+        let available_devs = vec!["eth0".to_owned()];
+        let first =
+            build_ss_tc_desired_set_for_rates(&available_devs, &mut class_ids, [(8529, 64)])
+                .expect("initial desired set")[0]
+                .class_id;
+
+        let clear = build_ss_tc_desired_set_for_rates(
+            &available_devs,
+            &mut class_ids,
+            Vec::<(u16, u32)>::new(),
+        )
+        .expect("clear desired set");
+        let second =
+            build_ss_tc_desired_set_for_rates(&available_devs, &mut class_ids, [(8529, 64)])
+                .expect("readd desired set")[0]
+                .class_id;
+
+        assert!(clear.is_empty());
         assert_eq!(first, second);
-        assert_ne!(first, ss_class_id_for_port(4501));
     }
 
     #[tokio::test]
