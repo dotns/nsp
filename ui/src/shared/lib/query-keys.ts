@@ -8,6 +8,7 @@ export const queryKeys = {
   userSs: (id: string) => ['users', id, 'ss'] as const,
   userSsRate: (id: string) => ['users', id, 'ss', 'rate'] as const,
   userWg: (id: string) => ['users', id, 'wg'] as const,
+  userWgRate: (id: string) => ['users', id, 'wg', 'rate'] as const,
   userProxy: (id: string) => ['users', id, 'proxy'] as const,
   ssStatus: ['protocol', 'ss', 'status'] as const,
   wgStatus: ['protocol', 'wg', 'status'] as const,

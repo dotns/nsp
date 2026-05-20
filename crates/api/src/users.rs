@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use axum::{
-    extract::{Path, State},
+    extract::{rejection::JsonRejection, Path, State},
     http::{header, StatusCode},
     middleware,
     response::{IntoResponse, Response},
@@ -21,10 +21,10 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use nsp_db::{UserRow, UserSource, UsersRepo, WgRepo};
+use nsp_db::{DbError, UserRow, UserSource, UsersRepo, WgRepo};
 use nsp_proxy_driver::{ProxyDriver, ProxyTrafficSample, ProxyTrafficSummary};
 use nsp_ss_driver::{SsDriver, SsTrafficSample, SsTrafficSummary};
-use nsp_wg_driver::{PeerSecrets, PeerView, WgDriver, WgTrafficSample, WgTrafficSummary};
+use nsp_wg_driver::{PeerSecrets, PeerView, WgDriver, WgError, WgTrafficSample, WgTrafficSummary};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -45,6 +45,7 @@ pub fn router() -> Router<Arc<AppState>> {
             "/:id/wg",
             get(get_wg_detail).post(enable_wg).delete(disable_wg),
         )
+        .route("/:id/wg/rate", get(get_wg_rate).put(put_wg_rate))
         .route("/:id/wg/rotate", post(rotate_wg))
         .route("/:id/wg/traffic", get(wg_traffic))
         .route(
@@ -212,6 +213,8 @@ pub struct WgPeerDto {
     pub total_rx_bytes: u64,
     /// Cumulative TX bytes recorded by the traffic sampler.
     pub total_tx_bytes: u64,
+    /// Per-peer WireGuard rate limit in Kbit/s. `0` means unlimited.
+    pub rate_kbps: u32,
 }
 
 impl From<PeerView> for WgPeerDto {
@@ -232,7 +235,15 @@ impl From<PeerView> for WgPeerDto {
             last_handshake_secs: p.last_handshake_secs,
             total_rx_bytes: p.total_rx_bytes,
             total_tx_bytes: p.total_tx_bytes,
+            rate_kbps: 0,
         }
+    }
+}
+
+impl WgPeerDto {
+    fn with_rate_kbps(mut self, rate_kbps: u32) -> Self {
+        self.rate_kbps = rate_kbps;
+        self
     }
 }
 
@@ -315,6 +326,84 @@ impl From<PeerSecrets> for WgPeerSecretsDto {
 pub struct WgEnableRequest {
     #[serde(default)]
     pub public_key: Option<String>,
+}
+
+const MAX_WG_RATE_KBPS: u32 = 1_000_000;
+const WG_RATE_OUT_OF_RANGE: &str = "wg rate_kbps must be between 0 and 1000000";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WgRateRequest {
+    kbps: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct WgRateResponse {
+    kbps: u32,
+}
+
+#[derive(Debug, Serialize)]
+struct WgRateErrorBody {
+    error: String,
+}
+
+type WgRateApiError = (StatusCode, Json<WgRateErrorBody>);
+
+fn wg_rate_error(status: StatusCode, error: impl Into<String>) -> WgRateApiError {
+    (
+        status,
+        Json(WgRateErrorBody {
+            error: error.into(),
+        }),
+    )
+}
+
+fn map_wg_rate_json_rejection(err: JsonRejection) -> WgRateApiError {
+    wg_rate_error(StatusCode::BAD_REQUEST, err.body_text())
+}
+
+fn map_wg_rate_db_error(err: DbError) -> WgRateApiError {
+    match err {
+        DbError::NotFound => wg_rate_error(StatusCode::NOT_FOUND, "user not found"),
+        DbError::Invalid(msg) => wg_rate_error(StatusCode::BAD_REQUEST, msg),
+        other => {
+            tracing::error!(error = %other, "wg rate api database error");
+            wg_rate_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
+        }
+    }
+}
+
+fn validate_wg_rate(kbps: u32) -> Result<(), WgRateApiError> {
+    if kbps > MAX_WG_RATE_KBPS {
+        return Err(wg_rate_error(StatusCode::BAD_REQUEST, WG_RATE_OUT_OF_RANGE));
+    }
+    Ok(())
+}
+
+fn map_wg_rate_apply_error(err: WgError) -> WgRateApiError {
+    tracing::error!(error = %err, "wg rate runtime apply failed");
+    wg_rate_error(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "wireguard rate apply failed",
+    )
+}
+
+#[cfg(not(test))]
+async fn sync_wg_rate_update(
+    d: &WgDriver,
+    _user_id: &str,
+    _rate_kbps: u32,
+) -> Result<(), WgRateApiError> {
+    d.sync_from_db().await.map_err(map_wg_rate_apply_error)
+}
+
+#[cfg(test)]
+async fn sync_wg_rate_update(
+    d: &WgDriver,
+    user_id: &str,
+    rate_kbps: u32,
+) -> Result<(), WgRateApiError> {
+    tests::maybe_sync_wg_rate_update(d, user_id, rate_kbps).await
 }
 
 fn parse_wg_public_key(raw: Option<String>) -> Result<Option<[u8; 32]>, ApiError> {
@@ -622,13 +711,97 @@ async fn get_wg_detail(
     if !user.wg_enabled {
         return Err(ApiError::NotFound);
     }
+    let row = WgRepo::new(&state.db)
+        .get_by_user(&id)
+        .await?
+        .ok_or(ApiError::NotFound)?;
     let d = wg_driver(&state)?;
     let peers = d.list_peers().await?;
     let peer = peers
         .into_iter()
-        .find(|p| p.user_id.as_deref() == Some(id.as_str()))
+        .find(|p| p.id == row.id)
         .ok_or(ApiError::NotFound)?;
-    Ok(Json(WgPeerDto::from(peer)))
+    Ok(Json(WgPeerDto::from(peer).with_rate_kbps(row.rate_kbps)))
+}
+
+async fn get_wg_rate(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<WgRateResponse>, WgRateApiError> {
+    let kbps = WgRepo::new(&state.db)
+        .get_by_user(&id)
+        .await
+        .map_err(map_wg_rate_db_error)?
+        .map(|peer| peer.rate_kbps)
+        .unwrap_or(0);
+    Ok(Json(WgRateResponse { kbps }))
+}
+
+async fn put_wg_rate(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    req: Result<Json<WgRateRequest>, JsonRejection>,
+) -> Result<StatusCode, WgRateApiError> {
+    let Json(req) = req.map_err(map_wg_rate_json_rejection)?;
+    validate_wg_rate(req.kbps)?;
+
+    let users = UsersRepo::new(&state.db);
+    if users
+        .get(&id)
+        .await
+        .map_err(map_wg_rate_db_error)?
+        .is_none()
+    {
+        return Err(wg_rate_error(StatusCode::NOT_FOUND, "user not found"));
+    }
+    let d = state
+        .wg
+        .as_ref()
+        .ok_or_else(|| wg_rate_error(StatusCode::SERVICE_UNAVAILABLE, "wireguard disabled"))?;
+
+    let repo = WgRepo::new(&state.db);
+    let peer = repo
+        .get_by_user(&id)
+        .await
+        .map_err(map_wg_rate_db_error)?
+        .ok_or_else(|| wg_rate_error(StatusCode::NOT_FOUND, "wireguard peer not found"))?;
+    let old_rate = peer.rate_kbps;
+    repo.set_rate(&peer.id, req.kbps)
+        .await
+        .map_err(map_wg_rate_db_error)?;
+    if let Err(err) = sync_wg_rate_update(d, &id, req.kbps).await {
+        match repo.get_by_user(&id).await {
+            Ok(Some(current)) if current.id == peer.id && current.rate_kbps == req.kbps => {
+                match repo.set_rate(&peer.id, old_rate).await {
+                    Ok(()) => {
+                        if let Err(resync_err) = sync_wg_rate_update(d, &id, old_rate).await {
+                            tracing::error!(
+                                user_id = %id,
+                                error = ?resync_err,
+                                "wg rate rollback resync failed"
+                            );
+                        }
+                    }
+                    Err(rollback_err) => {
+                        tracing::error!(
+                            user_id = %id,
+                            error = %rollback_err,
+                            "wg rate rollback failed"
+                        );
+                    }
+                }
+            }
+            Ok(_) => {
+                tracing::warn!(user_id = %id, "wg rate rollback skipped: peer changed");
+            }
+            Err(read_err) => {
+                tracing::error!(user_id = %id, error = %read_err, "wg rate rollback read failed");
+            }
+        }
+        return Err(err);
+    }
+    state.notify_reconciler();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn enable_wg(
@@ -647,13 +820,14 @@ async fn enable_wg(
 
     let d = wg_driver(&state)?;
     let (view, secrets) = d.enable_user_wg(&id, public_key).await?;
+    let rate_kbps = WgRepo::new(&state.db).get_rate(&view.id).await?;
     state.notify_reconciler();
     let pending = !d.is_running().await;
     Ok((
         StatusCode::CREATED,
         Json(WgEnableResponse {
             user_id: id,
-            peer: WgPeerDto::from(view),
+            peer: WgPeerDto::from(view).with_rate_kbps(rate_kbps),
             secrets: secrets.map(WgPeerSecretsDto::from),
             pending,
         }),
@@ -724,11 +898,12 @@ async fn rotate_wg(
 
     let d = wg_driver(&state)?;
     let (view, secrets) = d.rotate_user_wg(&id, public_key).await?;
+    let rate_kbps = WgRepo::new(&state.db).get_rate(&view.id).await?;
     state.notify_reconciler();
     let pending = !d.is_running().await;
     Ok(Json(WgEnableResponse {
         user_id: id,
-        peer: WgPeerDto::from(view),
+        peer: WgPeerDto::from(view).with_rate_kbps(rate_kbps),
         secrets: Some(WgPeerSecretsDto::from(secrets)),
         pending,
     }))
@@ -850,6 +1025,278 @@ async fn rotate_proxy(
         http_url: material.http_url,
         pending,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    //! P11 coverage audit: WG rate API tests live here because
+    //! `/api/users/:id/wg/rate` is user-scoped. The handler owns the DB
+    //! update, synchronous runtime apply, and compensating rollback behavior.
+
+    use super::*;
+
+    use nsp_core::crypto::MasterKey;
+    use nsp_db::WgPeerInsert;
+    use nsp_wg_driver::{BackendKind, WgConfig};
+    use secrecy::SecretString;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    struct WgRateSyncHook {
+        user_id: String,
+        rate_kbps: u32,
+        fired: bool,
+    }
+
+    fn wg_rate_sync_hook() -> &'static Mutex<Option<WgRateSyncHook>> {
+        static HOOK: OnceLock<Mutex<Option<WgRateSyncHook>>> = OnceLock::new();
+        HOOK.get_or_init(|| Mutex::new(None))
+    }
+
+    fn wg_rate_sync_hook_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    fn install_wg_rate_sync_abort(user_id: &str, rate_kbps: u32) {
+        *wg_rate_sync_hook().lock().expect("hook lock") = Some(WgRateSyncHook {
+            user_id: user_id.to_owned(),
+            rate_kbps,
+            fired: false,
+        });
+    }
+
+    fn clear_wg_rate_sync_abort() {
+        *wg_rate_sync_hook().lock().expect("hook lock") = None;
+    }
+
+    pub(super) async fn maybe_sync_wg_rate_update(
+        d: &WgDriver,
+        user_id: &str,
+        rate_kbps: u32,
+    ) -> Result<(), WgRateApiError> {
+        let should_abort = {
+            let mut hook = wg_rate_sync_hook().lock().expect("hook lock");
+            hook.as_mut().is_some_and(|hook| {
+                if hook.user_id == user_id && hook.rate_kbps == rate_kbps && !hook.fired {
+                    hook.fired = true;
+                    true
+                } else {
+                    false
+                }
+            })
+        };
+
+        if should_abort {
+            return Err(wg_rate_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "apply aborted",
+            ));
+        }
+
+        d.sync_from_db().await.map_err(map_wg_rate_apply_error)
+    }
+
+    fn master_key() -> Arc<MasterKey> {
+        let generated = MasterKey::generate();
+        let b64 = SecretString::from(generated.to_base64());
+        Arc::new(MasterKey::from_base64(&b64).expect("decode master key"))
+    }
+
+    fn wg_config() -> WgConfig {
+        WgConfig {
+            interface: "wg-test".to_owned(),
+            listen_port: 51820,
+            subnet: Some("10.66.66.0/24".parse().expect("subnet")),
+            endpoint_host: Some("proxy.example.com".to_owned()),
+            wan_interface: None,
+            backend: BackendKind::Userspace,
+        }
+    }
+
+    async fn pool() -> nsp_db::Pool {
+        let dir = std::env::temp_dir().join(format!(
+            "nsp-wg-rate-api-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        nsp_db::open(&dir.join("test.db")).await.expect("open db")
+    }
+
+    async fn test_state() -> Arc<AppState> {
+        let db = pool().await;
+        let master_key = master_key();
+        let wg = WgDriver::new(wg_config(), db.clone(), master_key.clone());
+        wg.prepare().await.expect("prepare wg");
+        Arc::new(AppState::new(db, master_key, 60, "test").with_wg(wg))
+    }
+
+    async fn seed_peer(state: &AppState) {
+        UsersRepo::new(&state.db)
+            .create("u1", "alice", None, None)
+            .await
+            .expect("create user");
+        WgRepo::new(&state.db)
+            .enable_user(
+                "u1",
+                WgPeerInsert {
+                    id: "peer-u1".to_owned(),
+                    user_id: Some("u1".to_owned()),
+                    name: Some("alice".to_owned()),
+                    public_key: [7; 32],
+                    preshared_key_enc: None,
+                    allowed_ip: "10.66.66.2".to_owned(),
+                    endpoint: None,
+                    keepalive: None,
+                },
+            )
+            .await
+            .expect("seed wg peer");
+    }
+
+    async fn put_rate(
+        state: Arc<AppState>,
+        user_id: &str,
+        kbps: u32,
+    ) -> Result<StatusCode, WgRateApiError> {
+        put_wg_rate(
+            State(state),
+            Path(user_id.to_owned()),
+            Ok(Json(WgRateRequest { kbps })),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn put_user_rate_persists_and_returns_204() {
+        let state = test_state().await;
+        seed_peer(&state).await;
+
+        assert_eq!(
+            put_rate(state.clone(), "u1", 768).await.expect("put rate"),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            WgRepo::new(&state.db)
+                .get_by_user("u1")
+                .await
+                .expect("get peer")
+                .expect("peer")
+                .rate_kbps,
+            768
+        );
+    }
+
+    #[tokio::test]
+    async fn enable_wg_response_includes_existing_rate() {
+        let state = test_state().await;
+        seed_peer(&state).await;
+        WgRepo::new(&state.db)
+            .set_rate("peer-u1", 768)
+            .await
+            .expect("set rate");
+
+        let (status, Json(response)) = enable_wg(State(state), Path("u1".to_owned()), None)
+            .await
+            .expect("enable wg");
+
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(response.peer.rate_kbps, 768);
+        assert!(response.secrets.is_none());
+    }
+
+    #[tokio::test]
+    async fn rotate_wg_response_includes_existing_rate() {
+        let state = test_state().await;
+        seed_peer(&state).await;
+        WgRepo::new(&state.db)
+            .set_rate("peer-u1", 512)
+            .await
+            .expect("set rate");
+
+        let Json(response) = rotate_wg(State(state), Path("u1".to_owned()), None)
+            .await
+            .expect("rotate wg");
+
+        assert_eq!(response.peer.rate_kbps, 512);
+        assert!(response.secrets.is_some());
+    }
+
+    #[test]
+    fn nsp_example_omits_dev_only_wireguard_rate_doc_path() {
+        assert!(!include_str!("../../../nsp.example.toml")
+            .contains("docs/operations/wireguard-rate.md"));
+    }
+
+    #[tokio::test]
+    async fn put_user_wg_rate_rolls_back_db_when_runtime_apply_aborts() {
+        let _hook_guard = wg_rate_sync_hook_lock().lock().await;
+        let state = test_state().await;
+        seed_peer(&state).await;
+        let repo = WgRepo::new(&state.db);
+        repo.set_rate("peer-u1", 256)
+            .await
+            .expect("set old wg rate");
+        install_wg_rate_sync_abort("u1", 913);
+
+        let err = put_rate(state.clone(), "u1", 913)
+            .await
+            .expect_err("apply abort should fail");
+        clear_wg_rate_sync_abort();
+
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert_eq!(
+            WgRepo::new(&state.db)
+                .get_by_user("u1")
+                .await
+                .expect("get peer")
+                .expect("peer")
+                .rate_kbps,
+            256
+        );
+    }
+
+    #[tokio::test]
+    async fn put_user_rate_rejects_over_1_000_000() {
+        let err = put_rate(test_state().await, "u1", 1_000_001)
+            .await
+            .expect_err("rate must reject");
+        assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn put_user_rate_returns_404_when_user_missing() {
+        let err = put_rate(test_state().await, "missing", 768)
+            .await
+            .expect_err("missing user");
+        assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn get_user_rate_returns_zero_when_no_row() {
+        let state = test_state().await;
+        let Json(body) = get_wg_rate(State(state), Path("u1".to_owned()))
+            .await
+            .expect("get rate");
+        assert_eq!(body.kbps, 0);
+    }
+
+    #[tokio::test]
+    async fn get_user_rate_round_trip() {
+        let state = test_state().await;
+        seed_peer(&state).await;
+        assert_eq!(
+            put_rate(state.clone(), "u1", 2048).await.expect("put rate"),
+            StatusCode::NO_CONTENT
+        );
+        let Json(body) = get_wg_rate(State(state), Path("u1".to_owned()))
+            .await
+            .expect("get rate");
+        assert_eq!(body.kbps, 2048);
+    }
 }
 
 #[derive(Debug, Serialize)]

@@ -1391,6 +1391,10 @@ fn parse_handleish_string(value: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    //! P11 coverage audit: this section extends command-plan coverage only for
+    //! IP src/dst filter rendering. Existing tests already cover device setup,
+    //! owner pruning, capacity, and ingress cleanup behavior.
+
     use super::*;
     use std::collections::HashMap;
 
@@ -1570,6 +1574,34 @@ mod tests {
         }
     }
 
+    fn stored_rule(class_id: u32, filter: FilterSpec) -> StoredTcRule {
+        StoredTcRule {
+            identity: identity(TcOwner::SsDriver, "ifb0", class_id),
+            redirect_from: None,
+            class_id,
+            rate_kbps: 1024,
+            filter,
+        }
+    }
+
+    fn filter_command_args(rule: &StoredTcRule) -> Vec<String> {
+        ensure_command_plan(rule)
+            .unwrap()
+            .into_iter()
+            .find(|command| command.args.first().map(String::as_str) == Some("filter"))
+            .expect("filter command")
+            .args
+    }
+
+    fn contains_arg_sequence(args: &[String], expected: &[&str]) -> bool {
+        args.windows(expected.len()).any(|window| {
+            window
+                .iter()
+                .map(String::as_str)
+                .eq(expected.iter().copied())
+        })
+    }
+
     #[test]
     fn ensure_creates_ifb_device_and_mirred_redirect_for_ingress_class() {
         let rule = StoredTcRule {
@@ -1653,6 +1685,34 @@ mod tests {
                 .count(),
             0
         );
+    }
+
+    #[test]
+    fn apply_renders_ip_dst_filter_spec_correctly() {
+        let args = filter_command_args(&stored_rule(
+            0x1000,
+            FilterSpec::DstIp("10.66.0.2".parse().unwrap()),
+        ));
+
+        assert!(contains_arg_sequence(
+            &args,
+            &["match", "ip", "dst", "10.66.0.2/32"]
+        ));
+        assert!(contains_arg_sequence(&args, &["flowid", "1:1000"]));
+    }
+
+    #[test]
+    fn apply_renders_ip_src_filter_spec_correctly() {
+        let args = filter_command_args(&stored_rule(
+            0x1001,
+            FilterSpec::SrcIp("10.66.0.3".parse().unwrap()),
+        ));
+
+        assert!(contains_arg_sequence(
+            &args,
+            &["match", "ip", "src", "10.66.0.3/32"]
+        ));
+        assert!(contains_arg_sequence(&args, &["flowid", "1:1001"]));
     }
 
     #[tokio::test]

@@ -16,6 +16,7 @@ use axum::{
     Json, Router,
 };
 use nsp_wg_driver::{WgDriver, WgStatus};
+use serde::Serialize;
 
 use crate::{error::ApiError, routes::require_auth, state::AppState};
 
@@ -32,6 +33,14 @@ pub fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     router().route_layer(middleware::from_fn_with_state(state, require_auth))
 }
 
+pub fn admin_router() -> Router<Arc<AppState>> {
+    Router::new().route("/api/wg/status", get(status))
+}
+
+pub fn protected_admin_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
+    admin_router().route_layer(middleware::from_fn_with_state(state, require_auth))
+}
+
 fn driver(state: &Arc<AppState>) -> Result<&WgDriver, ApiError> {
     state
         .wg
@@ -39,23 +48,43 @@ fn driver(state: &Arc<AppState>) -> Result<&WgDriver, ApiError> {
         .ok_or_else(|| ApiError::Unavailable("wireguard disabled".into()))
 }
 
-async fn status(State(state): State<Arc<AppState>>) -> Result<Json<WgStatus>, ApiError> {
+#[derive(Debug, Serialize)]
+pub struct StatusResponse {
+    #[serde(flatten)]
+    pub status: WgStatus,
+    pub wg_tc_available: bool,
+}
+
+impl StatusResponse {
+    fn disabled() -> Self {
+        Self {
+            status: WgStatus {
+                running: false,
+                interface: String::new(),
+                listen_port: 0,
+                subnet: String::new(),
+                server_public_key: String::new(),
+                total_peers: 0,
+                endpoint_host: None,
+                available: false,
+                reason: Some("wireguard disabled in configuration".to_owned()),
+                backend: String::new(),
+            },
+            wg_tc_available: false,
+        }
+    }
+}
+
+async fn status(State(state): State<Arc<AppState>>) -> Result<Json<StatusResponse>, ApiError> {
     let Some(d) = state.wg.as_ref() else {
-        return Ok(Json(WgStatus {
-            running: false,
-            interface: String::new(),
-            listen_port: 0,
-            subnet: String::new(),
-            server_public_key: String::new(),
-            total_peers: 0,
-            endpoint_host: None,
-            available: false,
-            reason: Some("wireguard disabled in configuration".to_owned()),
-            backend: String::new(),
-        }));
+        return Ok(Json(StatusResponse::disabled()));
     };
     let s = d.status_view().await?;
-    Ok(Json(s))
+    let wg_tc_available = d.wg_tc_available().await;
+    Ok(Json(StatusResponse {
+        status: s,
+        wg_tc_available,
+    }))
 }
 
 /// Start the WireGuard data plane. Returns 204 on transition, 409 if

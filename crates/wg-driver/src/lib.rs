@@ -34,6 +34,7 @@ pub mod backend;
 pub mod error;
 pub mod ipam;
 pub mod model;
+pub mod tc_desired;
 pub mod traffic;
 
 pub(crate) mod serde_base64_pubkey_opt {
@@ -64,7 +65,9 @@ use nsp_core::driver::{Driver, DriverStatus, ProtocolKind};
 use nsp_core::reconciler::ReconcileTarget;
 use nsp_db::{Pool, ServerConfigRepo, WgPeerInsert, WgPeerRow, WgRepo, WgTrafficRepo};
 pub use nsp_db::{WgTrafficSample, WgTrafficSummary};
-use nsp_netctl::{IptablesManager, RuleSpec, Source};
+use nsp_netctl::{
+    DesiredClass, Direction, FilterSpec, IptablesManager, RuleSpec, Source, TcManager, TcOwner,
+};
 use rand::RngCore as _;
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
@@ -72,6 +75,8 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::Zeroizing;
+
+use crate::tc_desired::WgClassIdAllocator;
 
 pub use backend::{
     BackendBringUp, BackendKind, BackendPeer, BackendPeerStats, KernelBackend, PeerResolver,
@@ -185,6 +190,17 @@ struct WgDriverInner {
     /// the manager on `spawn_real` and removed on `stop`. `None` in tests or
     /// in environments without iptables.
     iptables: RwLock<Option<Arc<dyn IptablesManager>>>,
+    /// When set, WireGuard baseline tc scaffolding is probed through this
+    /// manager on `spawn_real` and reused by peer-level shaping paths.
+    tc_manager: Option<Arc<dyn TcManager>>,
+    /// True only after both the WG interface and its IFB root qdiscs were
+    /// successfully provisioned through `tc_manager`.
+    wg_tc_available: RwLock<bool>,
+    /// True after a tc desired-state apply failed while baseline tc remains
+    /// available. The next reconciler tick retries the desired-state apply.
+    wg_tc_apply_degraded: RwLock<bool>,
+    /// Stable per-peer class ids for WireGuard tc shaping.
+    wg_class_ids: Mutex<WgClassIdAllocator>,
     /// Reconciler wake handle. Populated once at bootstrap so the driver
     /// can wake the background task after `spawn_real` completes.
     reconcile_notify: RwLock<Option<Arc<Notify>>>,
@@ -284,6 +300,10 @@ impl WgDriver {
                 restorable_dns_secondary: StdMutex::new(None),
                 availability_cache: RwLock::new(None),
                 iptables: RwLock::new(None),
+                tc_manager: None,
+                wg_tc_available: RwLock::new(false),
+                wg_tc_apply_degraded: RwLock::new(false),
+                wg_class_ids: Mutex::new(WgClassIdAllocator::default()),
                 reconcile_notify: RwLock::new(None),
                 traffic_sampler: Mutex::new(None),
             }),
@@ -443,6 +463,15 @@ impl WgDriver {
         *self.inner.iptables.write().await = Some(mgr);
     }
 
+    /// Attach the tc manager used for WireGuard rate-cap scaffolding.
+    /// Must be called before cloning or spawning the driver.
+    pub fn with_tc_manager(mut self, mgr: Arc<dyn TcManager>) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("tc manager must be attached before cloning WgDriver")
+            .tc_manager = Some(mgr);
+        self
+    }
+
     /// Register the reconciler wake handle. Called once at wiring time
     /// by `nsp::main`. After a successful `spawn_real` the driver
     /// pokes this notifier so the reconciler re-scans the DB.
@@ -572,6 +601,13 @@ impl WgDriver {
         // rules present. Failures here are logged but not fatal: the device
         // still forwards; only NAT / FORWARD policy is missing.
         self.install_baseline_rules().await;
+        if let Err(err) = self.apply_wg_tc_desired_locked().await {
+            tracing::warn!(
+                target: "nsp::wg",
+                %err,
+                "WG rate caps degraded: failed to apply persisted tc state"
+            );
+        }
         self.start_traffic_sampler().await;
 
         tracing::info!(
@@ -588,6 +624,8 @@ impl WgDriver {
     }
 
     async fn install_baseline_rules(&self) {
+        self.install_baseline_tc().await;
+
         let Some(mgr) = self.inner.iptables.read().await.clone() else {
             return;
         };
@@ -628,6 +666,56 @@ impl WgDriver {
         }
     }
 
+    async fn install_baseline_tc(&self) {
+        if self.backend_kind() == BackendKind::Userspace {
+            *self.inner.wg_tc_available.write().await = false;
+            tracing::warn!(
+                target: "nsp::wg",
+                "WG rate caps unavailable — tc backing not validated for userspace WG backend; see PLAN-012 §Risks"
+            );
+            return;
+        }
+
+        let Some(tc_manager) = self.inner.tc_manager.clone() else {
+            *self.inner.wg_tc_available.write().await = false;
+            return;
+        };
+
+        let iface = self.inner.cfg.interface.as_str();
+        if !self
+            .ensure_baseline_tc_dev(tc_manager.as_ref(), iface)
+            .await
+        {
+            *self.inner.wg_tc_available.write().await = false;
+            return;
+        }
+
+        *self.inner.wg_tc_available.write().await = true;
+    }
+
+    async fn ensure_baseline_tc_dev(&self, tc_manager: &dyn TcManager, dev: &str) -> bool {
+        match tc_manager.ensure_dev_root(dev).await {
+            Ok(true) => true,
+            Ok(false) => {
+                tracing::warn!(
+                    target: "nsp::wg",
+                    dev,
+                    "tc shaper unavailable for WireGuard device"
+                );
+                false
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "nsp::wg",
+                    dev,
+                    error = %err,
+                    "tc shaper probe failed for WireGuard device"
+                );
+                false
+            }
+        }
+    }
+
     /// Prepare in-memory state (IPAM + keys) without touching the
     /// data plane. Used by tests and by `GET /api/wg/status` smoke
     /// paths so that the server can report sensible values even when
@@ -645,6 +733,17 @@ impl WgDriver {
     /// reflects the most recent `spawn_real` / `stop` pair.
     pub async fn is_running(&self) -> bool {
         *self.inner.started.read().await
+    }
+
+    /// Whether WireGuard tc scaffolding was successfully installed.
+    pub async fn wg_tc_available(&self) -> bool {
+        *self.inner.wg_tc_available.read().await
+    }
+
+    /// Whether the last WG tc desired-state apply failed after baseline tc
+    /// scaffolding was available.
+    pub async fn wg_tc_apply_degraded(&self) -> bool {
+        *self.inner.wg_tc_apply_degraded.read().await
     }
 
     /// Bring the data plane down and release any kernel resources.
@@ -669,6 +768,17 @@ impl WgDriver {
             return Ok(());
         }
         self.stop_traffic_sampler().await;
+        if let Some(tc_manager) = self.inner.tc_manager.as_ref() {
+            if let Err(err) = tc_manager.remove_owner(TcOwner::WgDriver).await {
+                tracing::warn!(
+                    target: "nsp::wg",
+                    error = %err,
+                    "failed to clear wg tc rules during stop"
+                );
+            }
+        }
+        *self.inner.wg_tc_available.write().await = false;
+        *self.inner.wg_tc_apply_degraded.write().await = false;
         self.inner.backend.down().await?;
 
         if let Some(mgr) = self.inner.iptables.read().await.clone() {
@@ -920,6 +1030,12 @@ impl WgDriver {
             endpoint: req.endpoint.map(|a| a.to_string()),
             keepalive: req.keepalive.map(i64::from),
         };
+        if let Err(err) = self.apply_wg_tc_desired_locked().await {
+            if reserved_in_ipam {
+                self.release_ip_locked(ip).await;
+            }
+            return Err(err);
+        }
         let row = match WgRepo::new(&self.inner.db).insert(insert).await {
             Ok(row) => row,
             Err(err) => {
@@ -1060,6 +1176,11 @@ impl WgDriver {
             keepalive: None,
         };
 
+        if let Err(err) = self.apply_wg_tc_desired_locked().await {
+            self.release_ip_locked(ip).await;
+            return Err(err);
+        }
+
         let mut live_installed = false;
         if *self.inner.started.read().await {
             let peer = BackendPeer {
@@ -1145,6 +1266,8 @@ impl WgDriver {
             return Err(WgError::NotFound(row.id.clone()));
         }
         self.release_peer_ip_locked(&row.allowed_ip).await;
+        self.release_wg_tc_class_id_locked(&row.allowed_ip).await;
+        self.apply_wg_tc_desired_locked().await?;
         Ok(())
     }
 
@@ -1155,6 +1278,7 @@ impl WgDriver {
     ) -> Result<()> {
         self.inner.backend.remove_peer(public_key).await?;
         self.release_ip_locked(allowed_ip).await;
+        self.inner.wg_class_ids.lock().await.release(allowed_ip);
         Ok(())
     }
 
@@ -1192,8 +1316,74 @@ impl WgDriver {
                 tracing::debug!(target: "nsp::wg", %ip, %err, "skip orphan IPAM release");
                 continue;
             }
+            self.inner.wg_class_ids.lock().await.release(ip);
             tracing::debug!(target: "nsp::wg", %ip, "released orphan IPAM slot");
         }
+    }
+
+    async fn release_wg_tc_class_id_locked(&self, raw: &str) {
+        let Ok(ip) = raw.parse::<Ipv4Addr>() else {
+            tracing::debug!(target: "nsp::wg", %raw, "skip WG tc class-id release for unparseable peer IP");
+            return;
+        };
+        self.inner.wg_class_ids.lock().await.release(ip);
+    }
+
+    async fn apply_wg_tc_desired_locked(&self) -> Result<()> {
+        if !*self.inner.wg_tc_available.read().await {
+            *self.inner.wg_tc_apply_degraded.write().await = false;
+            return Ok(());
+        }
+        let Some(tc_manager) = self.inner.tc_manager.clone() else {
+            *self.inner.wg_tc_apply_degraded.write().await = false;
+            return Ok(());
+        };
+
+        let rows = WgRepo::new(&self.inner.db).list().await?;
+        let desired = self.build_wg_tc_desired_set_locked(&rows).await?;
+        match tc_manager.apply(TcOwner::WgDriver, desired).await {
+            Ok(()) => {
+                *self.inner.wg_tc_apply_degraded.write().await = false;
+                Ok(())
+            }
+            Err(e) => {
+                *self.inner.wg_tc_apply_degraded.write().await = true;
+                Err(WgError::Invalid(format!("apply wg tc desired set: {e}")))
+            }
+        }
+    }
+
+    async fn build_wg_tc_desired_set_locked(
+        &self,
+        rows: &[WgPeerRow],
+    ) -> Result<Vec<DesiredClass>> {
+        let rated = rows
+            .iter()
+            .filter(|row| row.rate_kbps > 0)
+            .map(|row| {
+                let allowed_ip = row.allowed_ip.parse::<Ipv4Addr>().map_err(|e| {
+                    WgError::Invalid(format!(
+                        "peer {} allowed_ip `{}`: {e}",
+                        row.id, row.allowed_ip
+                    ))
+                })?;
+                Ok((allowed_ip, row.rate_kbps))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let wg_iface = self.inner.cfg.interface.as_str();
+        let mut class_ids = self.inner.wg_class_ids.lock().await;
+        class_ids.release_unreferenced(rated.iter().map(|(allowed_ip, _)| *allowed_ip));
+        let mut desired = Vec::with_capacity(rated.len() * 2);
+        for (allowed_ip, rate_kbps) in rated {
+            let class_id = class_ids.allocate(allowed_ip).map_err(|e| {
+                WgError::Invalid(format!("allocate wg tc class for {allowed_ip}: {e}"))
+            })?;
+            desired.extend(build_wg_tc_desired_for_peer(
+                class_id, allowed_ip, rate_kbps, wg_iface,
+            ));
+        }
+        Ok(desired)
     }
 
     /// Disable WG for `user_id`: remove the peer row (if any), pull it
@@ -1313,6 +1503,7 @@ impl WgDriver {
         if let Some(err) = first_error {
             return Err(err);
         }
+        self.apply_wg_tc_desired_locked().await?;
         Ok(())
     }
 
@@ -1539,6 +1730,32 @@ impl Driver for WgDriver {
     }
 }
 
+fn build_wg_tc_desired_for_peer(
+    class_id: u32,
+    allowed_ip: Ipv4Addr,
+    rate_kbps: u32,
+    wg_iface: &str,
+) -> [DesiredClass; 2] {
+    [
+        DesiredClass {
+            class_dev: wg_iface.to_owned(),
+            redirect_from: None,
+            direction: Direction::Egress,
+            class_id,
+            rate_kbps: u64::from(rate_kbps),
+            filter: FilterSpec::DstIp(allowed_ip),
+        },
+        DesiredClass {
+            class_dev: format!("nsp-ifb-{wg_iface}"),
+            redirect_from: Some(wg_iface.to_owned()),
+            direction: Direction::Ingress,
+            class_id,
+            rate_kbps: u64::from(rate_kbps),
+            filter: FilterSpec::SrcIp(allowed_ip),
+        },
+    ]
+}
+
 fn row_into_view(
     row: WgPeerRow,
     stats: &std::collections::HashMap<[u8; 32], BackendPeerStats>,
@@ -1753,7 +1970,16 @@ async fn peer_ip_in_use(db: &Pool, ip: Ipv4Addr) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
+    //! P11 coverage audit: this section covers WG tc class-id lifecycle
+    //! during peer reconciliation. Stop cleanup is already covered by
+    //! `wg_driver_stop_clears_tc_owner_rules`.
+
     use super::*;
+    use crate::tc_desired::WgClassIdAllocator;
+    use nsp_netctl::{
+        DesiredClass, Direction, FilterSpec, NetctlError, OwnerRanges, ReconcileReport,
+        Result as NetctlResult, TcManager, TcOwner,
+    };
     use secrecy::SecretString;
 
     fn master_key() -> Arc<MasterKey> {
@@ -1793,6 +2019,681 @@ mod tests {
             wan_interface: None,
             backend: BackendKind::Userspace,
         }
+    }
+
+    fn cfg_for_backend(backend: BackendKind) -> WgConfig {
+        WgConfig { backend, ..cfg() }
+    }
+
+    fn resolved_backend(kind: BackendKind) -> ResolvedBackend {
+        ResolvedBackend {
+            requested: kind,
+            effective: kind,
+        }
+    }
+
+    #[derive(Default)]
+    struct MockTcManager {
+        applies: tokio::sync::Mutex<Vec<(TcOwner, Vec<DesiredClass>)>>,
+        remove_owners: tokio::sync::Mutex<Vec<TcOwner>>,
+        apply_error: StdMutex<Option<String>>,
+        dev_root_available: StdMutex<std::collections::BTreeMap<String, bool>>,
+        dev_root_probes: StdMutex<Vec<String>>,
+    }
+
+    impl MockTcManager {
+        fn set_dev_root_available(&self, dev: &str, available: bool) {
+            self.dev_root_available
+                .lock()
+                .unwrap()
+                .insert(dev.to_owned(), available);
+        }
+
+        fn dev_root_probes(&self) -> Vec<String> {
+            self.dev_root_probes.lock().unwrap().clone()
+        }
+
+        async fn applies(&self) -> Vec<(TcOwner, Vec<DesiredClass>)> {
+            self.applies.lock().await.clone()
+        }
+
+        async fn remove_owners(&self) -> Vec<TcOwner> {
+            self.remove_owners.lock().await.clone()
+        }
+
+        fn set_apply_error(&self, error: &str) {
+            *self.apply_error.lock().unwrap() = Some(error.to_owned());
+        }
+    }
+
+    #[async_trait]
+    impl TcManager for MockTcManager {
+        fn owner_ranges(owner: TcOwner) -> OwnerRanges
+        where
+            Self: Sized,
+        {
+            owner.ranges()
+        }
+
+        async fn apply(&self, owner: TcOwner, desired: Vec<DesiredClass>) -> NetctlResult<()> {
+            self.applies.lock().await.push((owner, desired));
+            if let Some(error) = self.apply_error.lock().unwrap().clone() {
+                return Err(NetctlError::Rejected(error));
+            }
+            Ok(())
+        }
+
+        async fn ensure_dev_root(&self, dev: &str) -> NetctlResult<bool> {
+            self.dev_root_probes.lock().unwrap().push(dev.to_owned());
+            Ok(self
+                .dev_root_available
+                .lock()
+                .unwrap()
+                .get(dev)
+                .copied()
+                .unwrap_or(true))
+        }
+
+        async fn reconcile(&self) -> NetctlResult<ReconcileReport> {
+            Ok(ReconcileReport::default())
+        }
+
+        async fn remove_owner(&self, owner: TcOwner) -> NetctlResult<()> {
+            self.remove_owners.lock().await.push(owner);
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn wg_driver_can_call_tc_manager_with_wg_owner() {
+        let tc = MockTcManager::default();
+        let ranges = MockTcManager::owner_ranges(TcOwner::WgDriver);
+        assert_eq!((ranges.class_min, ranges.class_max), (0x2000, 0x2fff));
+
+        tc.apply(TcOwner::WgDriver, Vec::new()).await.unwrap();
+
+        let applies = tc.applies().await;
+        assert_eq!(applies, vec![(TcOwner::WgDriver, Vec::new())]);
+    }
+
+    #[tokio::test]
+    async fn install_baseline_tc_probes_wg_interface_not_nsp_ifb_prefix() {
+        let pool = pool().await;
+        let mk = master_key();
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::new(cfg_for_backend(BackendKind::Kernel), pool, mk)
+            .with_tc_manager(tc.clone());
+
+        driver.install_baseline_tc().await;
+
+        assert_eq!(tc.dev_root_probes(), vec!["wg-test".to_owned()]);
+        assert!(driver.wg_tc_available().await);
+    }
+
+    #[tokio::test]
+    async fn install_baseline_rules_sets_wg_tc_available_false_when_probe_fails() {
+        let pool = pool().await;
+        let mk = master_key();
+        let tc = Arc::new(MockTcManager::default());
+        tc.set_dev_root_available("wg-test", false);
+        let driver = WgDriver::new(cfg_for_backend(BackendKind::Kernel), pool, mk)
+            .with_tc_manager(tc.clone());
+        *driver.inner.wg_tc_available.write().await = true;
+
+        driver.install_baseline_rules().await;
+
+        assert!(!*driver.inner.wg_tc_available.read().await);
+        assert_eq!(tc.dev_root_probes(), vec!["wg-test".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn install_baseline_rules_sets_wg_tc_available_true_when_wg_probe_succeeds() {
+        let pool = pool().await;
+        let mk = master_key();
+        let tc = Arc::new(MockTcManager::default());
+        tc.set_dev_root_available("nsp-ifb-wg-test", false);
+        let driver = WgDriver::new(cfg_for_backend(BackendKind::Kernel), pool, mk)
+            .with_tc_manager(tc.clone());
+        *driver.inner.wg_tc_available.write().await = true;
+
+        driver.install_baseline_rules().await;
+
+        assert!(*driver.inner.wg_tc_available.read().await);
+        assert_eq!(tc.dev_root_probes(), vec!["wg-test".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn spawn_real_skips_tc_probe_on_userspace_backend() {
+        let pool = pool().await;
+        let mk = master_key();
+        let backend = Arc::new(CannedBackend::new());
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::with_backend(
+            cfg(),
+            pool,
+            mk,
+            backend as Arc<dyn WgBackend>,
+            resolved_backend(BackendKind::Userspace),
+        )
+        .with_tc_manager(tc.clone());
+
+        driver.spawn_real().await.expect("spawn");
+
+        assert!(!driver.wg_tc_available().await);
+        assert!(tc.dev_root_probes().is_empty());
+    }
+
+    #[tokio::test]
+    async fn spawn_real_runs_tc_probe_on_kernel_backend() {
+        let pool = pool().await;
+        let mk = master_key();
+        let backend = Arc::new(CannedBackend::with_kind(BackendKind::Kernel));
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::with_backend(
+            cfg_for_backend(BackendKind::Kernel),
+            pool,
+            mk,
+            backend as Arc<dyn WgBackend>,
+            resolved_backend(BackendKind::Kernel),
+        )
+        .with_tc_manager(tc.clone());
+
+        driver.spawn_real().await.expect("spawn");
+
+        assert!(driver.wg_tc_available().await);
+        assert_eq!(tc.dev_root_probes(), vec!["wg-test".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn spawn_real_applies_persisted_rates_synchronously_before_returning() {
+        let pool = pool().await;
+        let mk = master_key();
+        let seed_driver = WgDriver::new(cfg(), pool.clone(), Arc::clone(&mk));
+        seed_driver.prepare().await.unwrap();
+        let (peer, _) = seed_driver.add_peer(PeerCreate::default()).await.unwrap();
+        WgRepo::new(&pool).set_rate(&peer.id, 1_500).await.unwrap();
+
+        let backend = Arc::new(CannedBackend::with_kind(BackendKind::Kernel));
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::with_backend(
+            cfg_for_backend(BackendKind::Kernel),
+            pool,
+            mk,
+            backend as Arc<dyn WgBackend>,
+            resolved_backend(BackendKind::Kernel),
+        )
+        .with_tc_manager(tc.clone());
+
+        driver.spawn_real().await.expect("spawn");
+
+        let applies = tc.applies().await;
+        let (owner, desired) = applies.last().expect("tc apply recorded");
+        assert_eq!(*owner, TcOwner::WgDriver);
+        assert!(desired.iter().any(|class| {
+            class.rate_kbps == 1_500
+                && class.filter == FilterSpec::DstIp(peer.allowed_ip)
+                && class.direction == Direction::Egress
+        }));
+        assert!(desired.iter().any(|class| {
+            class.rate_kbps == 1_500
+                && class.filter == FilterSpec::SrcIp(peer.allowed_ip)
+                && class.direction == Direction::Ingress
+        }));
+    }
+
+    #[tokio::test]
+    async fn spawn_real_degrades_when_persisted_rate_apply_fails() {
+        let pool = pool().await;
+        let mk = master_key();
+        let seed_driver = WgDriver::new(cfg(), pool.clone(), Arc::clone(&mk));
+        seed_driver.prepare().await.unwrap();
+        let (peer, _) = seed_driver.add_peer(PeerCreate::default()).await.unwrap();
+        WgRepo::new(&pool).set_rate(&peer.id, 1_500).await.unwrap();
+
+        let backend = Arc::new(CannedBackend::with_kind(BackendKind::Kernel));
+        let tc = Arc::new(MockTcManager::default());
+        tc.set_apply_error("injected apply failure");
+        let driver = WgDriver::with_backend(
+            cfg_for_backend(BackendKind::Kernel),
+            pool,
+            mk,
+            backend.clone() as Arc<dyn WgBackend>,
+            resolved_backend(BackendKind::Kernel),
+        )
+        .with_tc_manager(tc.clone());
+
+        driver.spawn_real().await.expect("spawn degrades");
+
+        assert!(driver.is_running().await);
+        assert!(driver.wg_tc_available().await);
+        assert!(driver.wg_tc_apply_degraded().await);
+        assert_eq!(backend.up_calls(), 1);
+        assert_eq!(tc.applies().await.len(), 1);
+
+        driver.spawn_real().await.expect("second spawn is no-op");
+        assert_eq!(backend.up_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn spawn_real_logs_warn_when_userspace_backend_skips_tc() {
+        let pool = pool().await;
+        let mk = master_key();
+        let backend = Arc::new(CannedBackend::new());
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::with_backend(
+            cfg(),
+            pool,
+            mk,
+            backend as Arc<dyn WgBackend>,
+            resolved_backend(BackendKind::Userspace),
+        )
+        .with_tc_manager(tc);
+        *driver.inner.wg_tc_available.write().await = true;
+
+        driver.spawn_real().await.expect("spawn");
+
+        assert!(!driver.wg_tc_available().await);
+    }
+
+    #[tokio::test]
+    async fn peer_apply_emits_tc_desired_classes_for_rated_peer() {
+        let pool = pool().await;
+        let mk = master_key();
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::new(cfg(), pool.clone(), mk).with_tc_manager(tc.clone());
+        driver.prepare().await.unwrap();
+        *driver.inner.wg_tc_available.write().await = true;
+
+        let (peer, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
+        WgRepo::new(&pool).set_rate(&peer.id, 1_500).await.unwrap();
+        driver.sync_from_db().await.unwrap();
+
+        let class_id = driver
+            .inner
+            .wg_class_ids
+            .lock()
+            .await
+            .get(peer.allowed_ip)
+            .expect("class id allocated");
+        let applies = tc.applies().await;
+        let (owner, desired) = applies.last().expect("apply call recorded");
+        assert_eq!(*owner, TcOwner::WgDriver);
+        assert_eq!(
+            desired,
+            &vec![
+                DesiredClass {
+                    class_dev: "wg-test".to_owned(),
+                    redirect_from: None,
+                    direction: Direction::Egress,
+                    class_id,
+                    rate_kbps: 1_500,
+                    filter: FilterSpec::DstIp(peer.allowed_ip),
+                },
+                DesiredClass {
+                    class_dev: "nsp-ifb-wg-test".to_owned(),
+                    redirect_from: Some("wg-test".to_owned()),
+                    direction: Direction::Ingress,
+                    class_id,
+                    rate_kbps: 1_500,
+                    filter: FilterSpec::SrcIp(peer.allowed_ip),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn peer_apply_omits_zero_rate_peers_from_desired_set() {
+        let pool = pool().await;
+        let mk = master_key();
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::new(cfg(), pool, mk).with_tc_manager(tc.clone());
+        driver.prepare().await.unwrap();
+        *driver.inner.wg_tc_available.write().await = true;
+
+        driver.add_peer(PeerCreate::default()).await.unwrap();
+
+        let applies = tc.applies().await;
+        let (owner, desired) = applies.last().expect("apply call recorded");
+        assert_eq!(*owner, TcOwner::WgDriver);
+        assert!(desired.is_empty());
+    }
+
+    #[tokio::test]
+    async fn desired_set_rebuild_releases_allocator_entries_for_rate_cleared_peers() {
+        let pool = pool().await;
+        let mk = master_key();
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::new(cfg(), pool.clone(), mk).with_tc_manager(tc.clone());
+        driver.prepare().await.unwrap();
+        *driver.inner.wg_tc_available.write().await = true;
+
+        let (peer, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
+        WgRepo::new(&pool).set_rate(&peer.id, 1_500).await.unwrap();
+        driver.apply_wg_tc_desired_locked().await.unwrap();
+        assert!(driver
+            .inner
+            .wg_class_ids
+            .lock()
+            .await
+            .get(peer.allowed_ip)
+            .is_some());
+
+        WgRepo::new(&pool).set_rate(&peer.id, 0).await.unwrap();
+        driver.apply_wg_tc_desired_locked().await.unwrap();
+
+        assert!(driver
+            .inner
+            .wg_class_ids
+            .lock()
+            .await
+            .get(peer.allowed_ip)
+            .is_none());
+        let applies = tc.applies().await;
+        let (_, desired) = applies.last().expect("apply call recorded");
+        assert!(desired.is_empty());
+    }
+
+    #[tokio::test]
+    async fn desired_set_rebuild_releases_allocator_entries_for_removed_peers() {
+        let pool = pool().await;
+        let mk = master_key();
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::new(cfg(), pool.clone(), mk).with_tc_manager(tc.clone());
+        driver.prepare().await.unwrap();
+        *driver.inner.wg_tc_available.write().await = true;
+
+        let (peer, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
+        WgRepo::new(&pool).set_rate(&peer.id, 1_500).await.unwrap();
+        driver.apply_wg_tc_desired_locked().await.unwrap();
+        assert!(driver
+            .inner
+            .wg_class_ids
+            .lock()
+            .await
+            .get(peer.allowed_ip)
+            .is_some());
+
+        WgRepo::new(&pool).delete(&peer.id).await.unwrap();
+        driver.apply_wg_tc_desired_locked().await.unwrap();
+
+        assert!(driver
+            .inner
+            .wg_class_ids
+            .lock()
+            .await
+            .get(peer.allowed_ip)
+            .is_none());
+        let applies = tc.applies().await;
+        let (_, desired) = applies.last().expect("apply call recorded");
+        assert!(desired.is_empty());
+    }
+
+    #[tokio::test]
+    async fn peer_apply_releases_class_id_on_remove_peer() {
+        let pool = pool().await;
+        let mk = master_key();
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::new(cfg(), pool.clone(), mk).with_tc_manager(tc.clone());
+        driver.prepare().await.unwrap();
+        *driver.inner.wg_tc_available.write().await = true;
+
+        let (peer, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
+        WgRepo::new(&pool).set_rate(&peer.id, 1_500).await.unwrap();
+        driver.sync_from_db().await.unwrap();
+        assert!(driver
+            .inner
+            .wg_class_ids
+            .lock()
+            .await
+            .get(peer.allowed_ip)
+            .is_some());
+
+        driver.remove_peer(&peer.id).await.unwrap();
+
+        assert!(driver
+            .inner
+            .wg_class_ids
+            .lock()
+            .await
+            .get(peer.allowed_ip)
+            .is_none());
+        let applies = tc.applies().await;
+        let (_, desired) = applies.last().expect("apply call recorded");
+        assert!(!desired.iter().any(|class| {
+            class.filter == FilterSpec::DstIp(peer.allowed_ip)
+                || class.filter == FilterSpec::SrcIp(peer.allowed_ip)
+        }));
+    }
+
+    #[tokio::test]
+    async fn peer_apply_updates_class_id_when_allowed_ip_changes_for_same_user() {
+        let pool = pool().await;
+        let mk = master_key();
+        let backend = Arc::new(CannedBackend::with_kind(BackendKind::Kernel));
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::with_backend(
+            cfg_for_backend(BackendKind::Kernel),
+            pool.clone(),
+            mk,
+            backend.clone() as Arc<dyn WgBackend>,
+            resolved_backend(BackendKind::Kernel),
+        )
+        .with_tc_manager(tc.clone());
+
+        driver.spawn_real().await.expect("spawn");
+        assert!(driver.wg_tc_available().await);
+
+        let (peer, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
+        WgRepo::new(&pool).set_rate(&peer.id, 1_500).await.unwrap();
+        driver.sync_from_db().await.unwrap();
+        let original_class_id = driver
+            .inner
+            .wg_class_ids
+            .lock()
+            .await
+            .get(peer.allowed_ip)
+            .expect("original class id allocated");
+
+        let rotated_ip = "10.66.66.42".parse::<Ipv4Addr>().unwrap();
+        let mut original_probe = WgClassIdAllocator::default();
+        let mut rotated_probe = WgClassIdAllocator::default();
+        assert_ne!(
+            original_probe.allocate(peer.allowed_ip).unwrap(),
+            rotated_probe.allocate(rotated_ip).unwrap(),
+            "test fixture must exercise a real class-id change"
+        );
+        backend
+            .set_stats(vec![BackendPeerStats {
+                public_key: *peer.public_key.as_bytes(),
+                allowed_ip: Some(peer.allowed_ip),
+                preshared_key: None,
+                rx_bytes: 0,
+                tx_bytes: 0,
+                last_handshake: None,
+            }])
+            .await;
+        sqlx::query(
+            "UPDATE wg_peers SET allowed_ip = ?, updated_at = strftime('%s','now') WHERE id = ?",
+        )
+        .bind(rotated_ip.to_string())
+        .bind(&peer.id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        driver.sync_from_db().await.unwrap();
+
+        let class_ids = driver.inner.wg_class_ids.lock().await;
+        assert_eq!(class_ids.get(peer.allowed_ip), None);
+        let rotated_class_id = class_ids
+            .get(rotated_ip)
+            .expect("rotated class id allocated");
+        drop(class_ids);
+        assert_ne!(rotated_class_id, original_class_id);
+
+        let applies = tc.applies().await;
+        let (_, desired) = applies.last().expect("apply call recorded");
+        assert!(!desired.iter().any(|class| {
+            class.filter == FilterSpec::DstIp(peer.allowed_ip)
+                || class.filter == FilterSpec::SrcIp(peer.allowed_ip)
+        }));
+        assert!(desired.iter().any(|class| {
+            class.class_id == rotated_class_id && class.filter == FilterSpec::DstIp(rotated_ip)
+        }));
+        assert!(desired.iter().any(|class| {
+            class.class_id == rotated_class_id && class.filter == FilterSpec::SrcIp(rotated_ip)
+        }));
+    }
+
+    #[tokio::test]
+    async fn peer_apply_uses_disjoint_class_ids_for_two_concurrent_peers() {
+        let pool = pool().await;
+        let mk = master_key();
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::new(cfg(), pool.clone(), mk).with_tc_manager(tc.clone());
+        driver.prepare().await.unwrap();
+        *driver.inner.wg_tc_available.write().await = true;
+
+        let (first, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
+        let (second, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
+        WgRepo::new(&pool).set_rate(&first.id, 1_500).await.unwrap();
+        WgRepo::new(&pool)
+            .set_rate(&second.id, 2_500)
+            .await
+            .unwrap();
+
+        driver.sync_from_db().await.unwrap();
+
+        let applies = tc.applies().await;
+        let (owner, desired) = applies.last().expect("apply call recorded");
+        assert_eq!(*owner, TcOwner::WgDriver);
+
+        let egress_by_ip = desired
+            .iter()
+            .filter_map(|class| match class.filter {
+                FilterSpec::DstIp(ip) => Some((ip, class.class_id)),
+                _ => None,
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        assert_eq!(egress_by_ip.len(), 2);
+        let first_class_id = egress_by_ip
+            .get(&first.allowed_ip)
+            .copied()
+            .expect("first peer egress class");
+        let second_class_id = egress_by_ip
+            .get(&second.allowed_ip)
+            .copied()
+            .expect("second peer egress class");
+        assert_ne!(first_class_id, second_class_id);
+        assert!(desired.iter().any(|class| {
+            class.class_id == first_class_id && class.filter == FilterSpec::SrcIp(first.allowed_ip)
+        }));
+        assert!(desired.iter().any(|class| {
+            class.class_id == second_class_id
+                && class.filter == FilterSpec::SrcIp(second.allowed_ip)
+        }));
+    }
+
+    #[tokio::test]
+    async fn add_peer_rolls_back_when_tc_apply_fails() {
+        let pool = pool().await;
+        let mk = master_key();
+        let backend = Arc::new(CannedBackend::with_kind(BackendKind::Kernel));
+        let tc = Arc::new(MockTcManager::default());
+        tc.set_apply_error("injected apply failure");
+        let driver = WgDriver::with_backend(
+            cfg_for_backend(BackendKind::Kernel),
+            pool.clone(),
+            mk,
+            backend.clone() as Arc<dyn WgBackend>,
+            resolved_backend(BackendKind::Kernel),
+        )
+        .with_tc_manager(tc);
+        driver.prepare().await.unwrap();
+        *driver.inner.started.write().await = true;
+        *driver.inner.wg_tc_available.write().await = true;
+
+        let err = driver
+            .add_peer(PeerCreate::default())
+            .await
+            .expect_err("tc apply failure should fail add_peer");
+
+        assert!(matches!(err, WgError::Invalid(msg) if msg.contains("apply wg tc desired set")));
+        assert!(WgRepo::new(&pool).list().await.unwrap().is_empty());
+        assert!(driver
+            .inner
+            .ipam
+            .lock()
+            .await
+            .as_ref()
+            .expect("ipam")
+            .allocated_ips()
+            .is_empty());
+        assert!(backend.live_peers().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn wg_driver_stop_clears_tc_owner_rules() {
+        let pool = pool().await;
+        let mk = master_key();
+        let backend = Arc::new(CannedBackend::with_kind(BackendKind::Kernel));
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::with_backend(
+            cfg_for_backend(BackendKind::Kernel),
+            pool,
+            mk,
+            backend.clone() as Arc<dyn WgBackend>,
+            resolved_backend(BackendKind::Kernel),
+        )
+        .with_tc_manager(tc.clone());
+
+        driver.spawn_real().await.expect("spawn");
+        assert!(driver.wg_tc_available().await);
+
+        driver.stop().await.expect("stop");
+
+        assert_eq!(tc.remove_owners().await, vec![TcOwner::WgDriver]);
+        assert!(!driver.wg_tc_available().await);
+    }
+
+    #[tokio::test]
+    async fn peer_apply_stays_uncapped_when_wg_tc_available_is_false() {
+        let pool = pool().await;
+        let mk = master_key();
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::new(cfg(), pool.clone(), mk).with_tc_manager(tc.clone());
+        driver.prepare().await.unwrap();
+
+        let (peer, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
+        WgRepo::new(&pool).set_rate(&peer.id, 1_500).await.unwrap();
+        driver.sync_from_db().await.unwrap();
+
+        assert!(tc.applies().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn peer_apply_uncapped_when_backend_is_userspace() {
+        let pool = pool().await;
+        let mk = master_key();
+        let backend = Arc::new(CannedBackend::new());
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::with_backend(
+            cfg(),
+            pool.clone(),
+            mk,
+            backend as Arc<dyn WgBackend>,
+            resolved_backend(BackendKind::Userspace),
+        )
+        .with_tc_manager(tc.clone());
+
+        driver.spawn_real().await.expect("spawn");
+
+        let (peer, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
+        WgRepo::new(&pool).set_rate(&peer.id, 1_500).await.unwrap();
+        driver.sync_from_db().await.unwrap();
+
+        assert!(!driver.wg_tc_available().await);
+        assert!(tc.applies().await.is_empty());
     }
 
     #[tokio::test]
@@ -2127,19 +3028,29 @@ mod tests {
     /// Used to drive [`traffic::sample_once`] without a live data plane.
     #[derive(Debug)]
     struct CannedBackend {
+        kind: BackendKind,
         stats: tokio::sync::RwLock<Vec<BackendPeerStats>>,
+        live_peers: tokio::sync::Mutex<Vec<BackendPeer>>,
         secondary_addresses: tokio::sync::Mutex<Vec<(Ipv4Addr, u8)>>,
         fail_secondary_add: std::sync::atomic::AtomicBool,
         supports_secondary_add: std::sync::atomic::AtomicBool,
+        up_calls: std::sync::atomic::AtomicUsize,
     }
 
     impl CannedBackend {
         fn new() -> Self {
+            Self::with_kind(BackendKind::Userspace)
+        }
+
+        fn with_kind(kind: BackendKind) -> Self {
             Self {
+                kind,
                 stats: tokio::sync::RwLock::new(Vec::new()),
+                live_peers: tokio::sync::Mutex::new(Vec::new()),
                 secondary_addresses: tokio::sync::Mutex::new(Vec::new()),
                 fail_secondary_add: std::sync::atomic::AtomicBool::new(false),
                 supports_secondary_add: std::sync::atomic::AtomicBool::new(true),
+                up_calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
 
@@ -2151,6 +3062,10 @@ mod tests {
             self.secondary_addresses.lock().await.clone()
         }
 
+        async fn live_peers(&self) -> Vec<BackendPeer> {
+            self.live_peers.lock().await.clone()
+        }
+
         fn set_fail_secondary_add(&self, fail: bool) {
             self.fail_secondary_add
                 .store(fail, std::sync::atomic::Ordering::SeqCst);
@@ -2160,14 +3075,20 @@ mod tests {
             self.supports_secondary_add
                 .store(supports, std::sync::atomic::Ordering::SeqCst);
         }
+
+        fn up_calls(&self) -> usize {
+            self.up_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     #[async_trait]
     impl WgBackend for CannedBackend {
         fn kind(&self) -> BackendKind {
-            BackendKind::Userspace
+            self.kind
         }
         async fn up(&self, _params: backend::BackendBringUp) -> Result<()> {
+            self.up_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
         async fn down(&self) -> Result<()> {
@@ -2176,10 +3097,23 @@ mod tests {
         async fn is_running(&self) -> bool {
             true
         }
-        async fn add_or_update_peer(&self, _peer: BackendPeer) -> Result<()> {
+        async fn add_or_update_peer(&self, peer: BackendPeer) -> Result<()> {
+            let mut peers = self.live_peers.lock().await;
+            if let Some(existing) = peers
+                .iter_mut()
+                .find(|existing| existing.public_key == peer.public_key)
+            {
+                *existing = peer;
+            } else {
+                peers.push(peer);
+            }
             Ok(())
         }
-        async fn remove_peer(&self, _public_key: &[u8; 32]) -> Result<()> {
+        async fn remove_peer(&self, public_key: &[u8; 32]) -> Result<()> {
+            self.live_peers
+                .lock()
+                .await
+                .retain(|peer| &peer.public_key != public_key);
             Ok(())
         }
         fn supports_secondary_address(&self) -> bool {

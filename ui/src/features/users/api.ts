@@ -269,6 +269,40 @@ export function useRotateUserWgMutation() {
   });
 }
 
+// WG-001 P8: per-user WG rate. The server stores rate_kbps on the WG peer
+// row (0 = unlimited); changes here re-key the live tc class via the same
+// reconciler poke that drives peer updates.
+export function useUserWgRateQuery(
+  id: string,
+  opts?: Partial<UseQueryOptions<{ kbps: number }, ApiError>>,
+) {
+  return useQuery<{ kbps: number }, ApiError>({
+    queryKey: queryKeys.userWgRate(id),
+    queryFn: () => apiRequest<{ kbps: number }>(`/api/users/${encodeURIComponent(id)}/wg/rate`),
+    enabled: !!id,
+    ...opts,
+  });
+}
+
+export function useUpdateUserWgRateMutation() {
+  const qc = useQueryClient();
+  return useMutation<void, ApiError, { id: string; kbps: number }>({
+    mutationFn: ({ id, kbps }) =>
+      apiRequest<void>(`/api/users/${encodeURIComponent(id)}/wg/rate`, {
+        method: 'PUT',
+        body: { kbps },
+      }),
+    onSuccess: (_data, { id }) => {
+      qc.invalidateQueries({ queryKey: queryKeys.users });
+      qc.invalidateQueries({ queryKey: queryKeys.user(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.userWg(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.userWgRate(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.wgStatus });
+      qc.invalidateQueries({ queryKey: queryKeys.status });
+    },
+  });
+}
+
 // ---- per-user proxy ----
 
 export function useUserProxyDetailQuery(

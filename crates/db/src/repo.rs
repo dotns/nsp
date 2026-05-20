@@ -1110,6 +1110,7 @@ pub struct WgPeerRow {
     pub keepalive: Option<i64>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub rate_kbps: u32,
 }
 
 /// Input for an insert / rotate. The PSK blob, when present, is the
@@ -1140,9 +1141,12 @@ type WgPeerTuple = (
     Option<i64>,     // keepalive
     i64,             // created_at
     i64,             // updated_at
+    i64,             // rate_kbps
 );
 
 impl<'a> WgRepo<'a> {
+    const MAX_RATE_KBPS: u32 = 1_000_000;
+
     pub fn new(pool: &'a Pool) -> Self {
         Self { pool }
     }
@@ -1152,7 +1156,7 @@ impl<'a> WgRepo<'a> {
         let rows = sqlx::query_as::<_, WgPeerTuple>(
             "SELECT id, user_id, name, public_key,
                     preshared_key_enc, allowed_ip, endpoint, keepalive,
-                    created_at, updated_at
+                    created_at, updated_at, rate_kbps
                FROM wg_peers
               ORDER BY created_at ASC, id ASC",
         )
@@ -1167,7 +1171,7 @@ impl<'a> WgRepo<'a> {
         let row = sqlx::query_as::<_, WgPeerTuple>(
             "SELECT id, user_id, name, public_key,
                     preshared_key_enc, allowed_ip, endpoint, keepalive,
-                    created_at, updated_at
+                    created_at, updated_at, rate_kbps
                FROM wg_peers
               WHERE id = ?",
         )
@@ -1188,7 +1192,7 @@ impl<'a> WgRepo<'a> {
         let row = sqlx::query_as::<_, WgPeerTuple>(
             "SELECT id, user_id, name, public_key,
                     preshared_key_enc, allowed_ip, endpoint, keepalive,
-                    created_at, updated_at
+                    created_at, updated_at, rate_kbps
                FROM wg_peers
               WHERE public_key = ?",
         )
@@ -1206,8 +1210,8 @@ impl<'a> WgRepo<'a> {
             "INSERT INTO wg_peers(
                 id, user_id, name, public_key,
                 preshared_key_enc, allowed_ip, endpoint, keepalive,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                created_at, updated_at, rate_kbps
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
         )
         .bind(&peer.id)
         .bind(peer.user_id.as_deref())
@@ -1233,6 +1237,7 @@ impl<'a> WgRepo<'a> {
             keepalive: peer.keepalive,
             created_at: now,
             updated_at: now,
+            rate_kbps: 0,
         })
     }
 
@@ -1281,7 +1286,7 @@ impl<'a> WgRepo<'a> {
         let row = sqlx::query_as::<_, WgPeerTuple>(
             "SELECT id, user_id, name, public_key,
                     preshared_key_enc, allowed_ip, endpoint, keepalive,
-                    created_at, updated_at
+                    created_at, updated_at, rate_kbps
                FROM wg_peers
               WHERE user_id = ?
               LIMIT 1",
@@ -1319,8 +1324,8 @@ impl<'a> WgRepo<'a> {
             "INSERT INTO wg_peers(
                 id, user_id, name, public_key,
                 preshared_key_enc, allowed_ip, endpoint, keepalive,
-                created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                created_at, updated_at, rate_kbps
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
         )
         .bind(&insert.id)
         .bind(insert.user_id.as_deref())
@@ -1357,6 +1362,7 @@ impl<'a> WgRepo<'a> {
             keepalive: insert.keepalive,
             created_at: now,
             updated_at: now,
+            rate_kbps: 0,
         })
     }
 
@@ -1375,6 +1381,31 @@ impl<'a> WgRepo<'a> {
         tx.commit().await?;
         Ok(result.rows_affected() > 0)
     }
+
+    /// Fetch the configured per-peer WG rate limit in Kbit/s. `0` means
+    /// unlimited and is also returned when the peer row does not exist.
+    pub async fn get_rate(&self, peer_id: &str) -> crate::Result<u32> {
+        let row: Option<(i64,)> = sqlx::query_as("SELECT rate_kbps FROM wg_peers WHERE id = ?")
+            .bind(peer_id)
+            .fetch_optional(self.pool)
+            .await?;
+        row.map(|(rate,)| db_wg_rate_to_u32(rate))
+            .transpose()
+            .map(|rate| rate.unwrap_or(0))
+    }
+
+    /// Set the configured per-peer WG rate limit in Kbit/s. `0` means
+    /// unlimited. Missing peer rows are ignored.
+    pub async fn set_rate(&self, peer_id: &str, rate_kbps: u32) -> crate::Result<()> {
+        let rate_kbps = wg_rate_to_db(rate_kbps)?;
+        sqlx::query("UPDATE wg_peers SET rate_kbps = ?, updated_at = ? WHERE id = ?")
+            .bind(rate_kbps)
+            .bind(chrono::Utc::now().timestamp())
+            .bind(peer_id)
+            .execute(self.pool)
+            .await?;
+        Ok(())
+    }
 }
 
 fn row_into_peer(row: WgPeerTuple) -> crate::Result<WgPeerRow> {
@@ -1389,6 +1420,7 @@ fn row_into_peer(row: WgPeerTuple) -> crate::Result<WgPeerRow> {
         keepalive,
         created_at,
         updated_at,
+        rate_kbps,
     ) = row;
     let public_key = <[u8; 32]>::try_from(public_key.as_slice())
         .map_err(|_| crate::DbError::Invalid("wg_peers.public_key length".into()))?;
@@ -1403,7 +1435,24 @@ fn row_into_peer(row: WgPeerTuple) -> crate::Result<WgPeerRow> {
         keepalive,
         created_at,
         updated_at,
+        rate_kbps: db_wg_rate_to_u32(rate_kbps)?,
     })
+}
+
+fn db_wg_rate_to_u32(rate_kbps: i64) -> crate::Result<u32> {
+    let rate_kbps = u32::try_from(rate_kbps)
+        .map_err(|_| crate::DbError::Invalid(format!("invalid wg rate_kbps: {rate_kbps}")))?;
+    wg_rate_to_db(rate_kbps).map(|_| rate_kbps)
+}
+
+fn wg_rate_to_db(rate_kbps: u32) -> crate::Result<i64> {
+    if rate_kbps > WgRepo::MAX_RATE_KBPS {
+        return Err(crate::DbError::Invalid(format!(
+            "wg rate_kbps must be between 0 and {}",
+            WgRepo::MAX_RATE_KBPS
+        )));
+    }
+    Ok(i64::from(rate_kbps))
 }
 
 /// A single proxy-enabled user joined with the encrypted password blob.
@@ -1609,6 +1658,19 @@ mod tests {
 
     async fn run_raw_sql(pool: &crate::Pool, sql: &str) {
         sqlx::raw_sql(sql).execute(pool).await.expect("run sql");
+    }
+
+    fn wg_peer(id: &str, key_byte: u8, allowed_ip: &str) -> WgPeerInsert {
+        WgPeerInsert {
+            id: id.to_owned(),
+            user_id: None,
+            name: None,
+            public_key: [key_byte; 32],
+            preshared_key_enc: None,
+            allowed_ip: allowed_ip.to_owned(),
+            endpoint: None,
+            keepalive: None,
+        }
     }
 
     /// Test helper: drain `expire_due` into a single concatenated
@@ -1833,6 +1895,31 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wg_repo_get_rate_returns_zero_when_no_row() {
+        let pool = pool().await;
+        let wg = WgRepo::new(&pool);
+
+        assert_eq!(wg.get_rate("missing-peer").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn wg_repo_set_rate_persists() {
+        let pool = pool().await;
+        let wg = WgRepo::new(&pool);
+        let inserted = wg
+            .insert(wg_peer("wg-rate", 10, "10.0.0.10"))
+            .await
+            .unwrap();
+        assert_eq!(inserted.rate_kbps, 0);
+
+        wg.set_rate("wg-rate", 500).await.unwrap();
+
+        assert_eq!(wg.get_rate("wg-rate").await.unwrap(), 500);
+        let row = wg.get("wg-rate").await.unwrap().unwrap();
+        assert_eq!(row.rate_kbps, 500);
+    }
+
+    #[tokio::test]
     async fn ss_repo_set_rate_rejects_above_cap() {
         let pool = pool().await;
         let users = UsersRepo::new(&pool);
@@ -1853,11 +1940,95 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wg_repo_set_rate_rejects_over_1_000_000() {
+        let pool = pool().await;
+        let wg = WgRepo::new(&pool);
+
+        let err = wg.set_rate("wg-rate-cap", 1_000_001).await.unwrap_err();
+        assert!(
+            matches!(err, crate::DbError::Invalid(msg) if msg == "wg rate_kbps must be between 0 and 1000000")
+        );
+    }
+
+    #[tokio::test]
     async fn ss_repo_get_rate_on_missing_user() {
         let pool = pool().await;
         let ss = SsRepo::new(&pool);
 
         assert_eq!(ss.get_rate("nonexistent").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn wg_repo_set_rate_zero_clears() {
+        let pool = pool().await;
+        let wg = WgRepo::new(&pool);
+        wg.insert(wg_peer("wg-clear", 11, "10.0.0.11"))
+            .await
+            .unwrap();
+
+        wg.set_rate("wg-clear", 750).await.unwrap();
+        assert_eq!(wg.get_rate("wg-clear").await.unwrap(), 750);
+
+        wg.set_rate("wg-clear", 0).await.unwrap();
+        assert_eq!(wg.get_rate("wg-clear").await.unwrap(), 0);
+        let row = wg.get("wg-clear").await.unwrap().unwrap();
+        assert_eq!(row.rate_kbps, 0);
+    }
+
+    #[tokio::test]
+    async fn wg_rate_migration_defaults_existing_rows_and_accepts_range() {
+        let pool = raw_pool().await;
+        sqlx::query(
+            "CREATE TABLE wg_peers (id TEXT PRIMARY KEY, user_id TEXT NULL, name TEXT, public_key BLOB NOT NULL UNIQUE, preshared_key_enc BLOB, allowed_ip TEXT NOT NULL UNIQUE, endpoint TEXT, keepalive INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        sqlx::query(
+            "INSERT INTO wg_peers(id, user_id, name, public_key, preshared_key_enc, allowed_ip, endpoint, keepalive, created_at, updated_at) VALUES (?, NULL, NULL, ?, NULL, ?, NULL, NULL, ?, ?)",
+        )
+        .bind("legacy-peer")
+        .bind([12u8; 32].as_slice())
+        .bind("10.0.0.12")
+        .bind(now)
+        .bind(now)
+        .execute(&pool)
+            .await
+            .unwrap();
+
+        sqlx::query(include_str!("../../../migrations/0015_wg_rate.sql"))
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let (legacy_rate,): (i64,) =
+            sqlx::query_as("SELECT rate_kbps FROM wg_peers WHERE id = 'legacy-peer'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(legacy_rate, 0);
+
+        sqlx::query(
+            "INSERT INTO wg_peers(id, user_id, name, public_key, preshared_key_enc, allowed_ip, endpoint, keepalive, created_at, updated_at, rate_kbps) VALUES (?, NULL, NULL, ?, NULL, ?, NULL, NULL, ?, ?, ?)",
+        )
+        .bind("max-rate-peer")
+        .bind([13u8; 32].as_slice())
+        .bind("10.0.0.13")
+        .bind(now)
+        .bind(now)
+        .bind(1_000_000_i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let (max_rate,): (i64,) =
+            sqlx::query_as("SELECT rate_kbps FROM wg_peers WHERE id = 'max-rate-peer'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(max_rate, 1_000_000);
     }
 
     #[tokio::test]

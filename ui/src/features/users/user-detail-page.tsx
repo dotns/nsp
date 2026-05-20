@@ -21,11 +21,13 @@ import {
   useUpdateUserMutation,
   useUpdateUserSsPortMutation,
   useUpdateUserSsRateMutation,
+  useUpdateUserWgRateMutation,
   useUserProxyDetailQuery,
   useUsersQuery,
   useUserSsDetailQuery,
   useUserSsRateQuery,
   useUserWgDetailQuery,
+  useUserWgRateQuery,
 } from '@/features/users/api';
 import { SecretReveal } from '@/features/users/components/secret-reveal';
 import { Badge } from '@/shared/components/ui/badge';
@@ -313,6 +315,13 @@ export function UserDetailPage() {
                   ],
                 ]
               : []
+          }
+          footer={
+            user.wg_enabled
+              ? (
+                  <WgRateRow userId={user.id} disabled={wgUnavailable} />
+                )
+              : null
           }
           actionLabel={
             user.wg_enabled ? t('userDetail.wireguard.rotate') : t('userDetail.wireguard.enable')
@@ -957,6 +966,126 @@ function parseRate(input: string): number | null {
   if (!Number.isFinite(value) || value < 0 || value > 1_000_000)
     return null;
   return value;
+}
+
+interface WgRateRowProps {
+  userId: string;
+  /** WG driver is absent or otherwise unavailable on the server. */
+  disabled: boolean;
+}
+
+/**
+ * Per-user WireGuard rate row inside the WG protocol card.
+ *
+ * Mirrors `SsRateRow`: reads the persisted rate via GET /api/users/:id/wg/rate
+ * (0 = unlimited) and writes it back via PUT with `{ kbps }`. Range is
+ * hard-clamped at the server to `0..=1_000_000`; the same range surfaces
+ * here as inline validation so the operator gets feedback before submit.
+ *
+ * Exported so component-level Vitest cases can mount it without the
+ * full UserDetailPage harness.
+ */
+export function WgRateRow({ userId, disabled }: WgRateRowProps) {
+  const { t } = useTranslation();
+  const toaster = useToaster();
+  const rateQuery = useUserWgRateQuery(userId);
+  const saveRate = useUpdateUserWgRateMutation();
+
+  const persisted = rateQuery.data?.kbps ?? 0;
+  const [draft, setDraft] = useState<string>(() => String(persisted));
+  const [touched, setTouched] = useState(false);
+
+  /* eslint-disable react/set-state-in-effect */
+  useEffect(() => {
+    if (!touched)
+      setDraft(String(persisted));
+  }, [persisted, touched]);
+  /* eslint-enable react/set-state-in-effect */
+
+  const draftKbps = parseRate(draft);
+  const invalid = draft.trim() !== '' && draftKbps === null;
+  const inFlight = saveRate.isPending;
+  const inputId = `wg-rate-${userId}`;
+  const dirty = draftKbps !== null && draftKbps !== persisted;
+
+  const onSave = () => {
+    if (draftKbps === null)
+      return;
+    saveRate.mutate(
+      { id: userId, kbps: draftKbps },
+      {
+        onSuccess: () => {
+          toaster.success(t('userDetail.wireguard.wgRateSaved'));
+          setTouched(false);
+        },
+        onError: (err) =>
+          toaster.error(
+            t('userDetail.wireguard.wgRateSaveFailed'),
+            err.code ?? err.message,
+          ),
+      },
+    );
+  };
+
+  const display = persisted === 0
+    ? t('userDetail.wireguard.wgRateUnlimitedWithSentinel')
+    : String(persisted);
+
+  return (
+    <div
+      data-testid="wg-rate-row"
+      className="grid gap-2 rounded-md border border-border/60 bg-muted/30 p-3"
+    >
+      <div className="grid gap-0.5">
+        <span className="text-xs uppercase tracking-wide text-muted-foreground">
+          {t('userDetail.wireguard.wgRateLabel')}
+        </span>
+        <span className="font-mono text-sm text-foreground/90">{display}</span>
+      </div>
+      <div className="grid gap-2">
+        <Label htmlFor={inputId} className="sr-only">
+          {t('userDetail.wireguard.wgRateInputAria')}
+        </Label>
+        <div className="flex flex-wrap items-center gap-2">
+          <Input
+            id={inputId}
+            type="number"
+            inputMode="numeric"
+            min={0}
+            max={1000000}
+            step={1}
+            value={draft}
+            className="w-32 font-mono"
+            aria-label={t('userDetail.wireguard.wgRateInputAria')}
+            disabled={disabled || inFlight}
+            onChange={(e) => {
+              setDraft(e.target.value);
+              setTouched(true);
+            }}
+          />
+          <Button
+            type="button"
+            size="sm"
+            disabled={disabled || inFlight || invalid || !dirty}
+            onClick={onSave}
+          >
+            {inFlight ? t('userDetail.working') : t('userDetail.wireguard.wgRateSave')}
+          </Button>
+        </div>
+        {invalid
+          ? (
+              <p className="text-xs text-destructive" role="alert">
+                {t('userDetail.wireguard.wgRateInvalidInput')}
+              </p>
+            )
+          : (
+              <p className="text-xs text-muted-foreground">
+                {t('userDetail.wireguard.wgRateInputHint')}
+              </p>
+            )}
+      </div>
+    </div>
+  );
 }
 
 type PortStatus

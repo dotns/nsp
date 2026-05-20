@@ -142,7 +142,8 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     let wg: Option<WgDriver> = if config.wireguard.enabled {
         let wg_cfg = WgConfig::from_core(&config.wireguard, config.http.domain.clone())
             .context("build wg config")?;
-        let wg = WgDriver::new(wg_cfg, pool.clone(), master_key.clone());
+        let wg = WgDriver::new(wg_cfg, pool.clone(), master_key.clone())
+            .with_tc_manager(tc_manager.clone());
         if let Some(mgr) = iptables.clone() {
             wg.set_iptables(mgr).await;
         }

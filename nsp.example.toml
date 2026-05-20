@@ -49,6 +49,8 @@ interface = "wg0"
 # implementation when the kernel module is unavailable. `auto` picks
 # `kernel` when its preconditions are met and otherwise falls back.
 backend = "kernel"
+# Per-peer rate limit is set via API: PUT /api/users/{id}/wg/rate body {kbps: N} (0..=1_000_000; 0 = unlimited).
+# Same kernel-tc + ifb requirement as Shadowsocks rate caps (see [shadowsocks].ingress_devs comment). Userspace WG backend does NOT install rate caps.
 
 [split_tunnel]
 # Off by default. Enabling adds policy-routing tables, ip rules in

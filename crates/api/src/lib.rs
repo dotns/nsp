@@ -54,6 +54,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(dns::protected_router(state.clone()))
         .merge(settings::protected_router(state.clone()))
         .merge(ss::protected_admin_router(state.clone()))
+        .merge(wg::protected_admin_router(state.clone()))
         .merge(split_tunnel::protected_router(state.clone()))
         .nest("/api/protocol/ss", ss::protected_router(state.clone()))
         .nest("/api/protocol/wg", wg::protected_router(state.clone()))
@@ -318,6 +319,17 @@ mod tests {
         assert_eq!(body["running"], false);
         assert_eq!(body["available"], false);
         assert!(body["reason"].as_str().is_some());
+    }
+
+    #[tokio::test]
+    async fn status_includes_wg_tc_available_flag() {
+        let state = test_state(true).await;
+        let tok = token(&state);
+
+        let response = send(state, Method::GET, "/api/wg/status", Some(&tok), None).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = body_json(response).await;
+        assert_eq!(body["wg_tc_available"], false);
     }
 
     #[tokio::test]
