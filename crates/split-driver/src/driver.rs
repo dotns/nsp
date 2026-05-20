@@ -82,14 +82,13 @@ enum SettingsApply {
 }
 
 enum ReloadRollback {
-    InMemory(SplitTunnelConfig),
     Runtime(AppliedSnapshot),
     Db(Option<SplitTunnelSettingsRecord>),
 }
 
-/// Owns split reload rollback across in-memory config, runtime side effects,
-/// and split-tunnel DB rows. All snapshots are captured before the first layer
-/// is mutated, then successful layer attempts register their restore action.
+/// Owns split reload rollback across runtime side effects and split-tunnel DB
+/// rows. The candidate config is staged here and published only after runtime
+/// and DB work commits.
 ///
 /// `rt_tables` is ensured during snapshot acquisition before policy-route
 /// listing. It is idempotent owner metadata rather than generation state; this
@@ -100,6 +99,7 @@ struct ReloadTransaction {
     rollback: Vec<ReloadRollback>,
     armed: usize,
     committed: bool,
+    pending_cfg: Option<SplitTunnelConfig>,
 }
 
 #[async_trait]
@@ -112,7 +112,6 @@ pub trait SplitDriverHandle: Send + Sync {
 
 impl ReloadTransaction {
     async fn begin(driver: Arc<SplitDriver>) -> Result<Self> {
-        let prior_cfg = driver.cfg_snapshot();
         let prior_db = load_settings_record_from_db(&driver.db).await?;
         driver.policy_mgr.ensure_rt_tables_file().await?;
         let prior_runtime = driver.capture_applied_snapshot().await?;
@@ -120,23 +119,22 @@ impl ReloadTransaction {
         Ok(Self {
             driver,
             rollback: vec![
-                ReloadRollback::InMemory(prior_cfg),
                 ReloadRollback::Runtime(prior_runtime),
                 ReloadRollback::Db(prior_db),
             ],
             armed: 0,
             committed: false,
+            pending_cfg: None,
         })
     }
 
-    fn apply_in_memory(&mut self, cfg: SplitTunnelConfig) {
-        self.armed = self.armed.max(1);
-        self.driver.replace_cfg(cfg);
+    fn stage_config(&mut self, cfg: SplitTunnelConfig) {
+        self.pending_cfg = Some(cfg);
     }
 
     #[cfg(test)]
-    fn apply_in_memory_result(&mut self, cfg: Result<SplitTunnelConfig>) -> Result<()> {
-        self.apply_in_memory(cfg?);
+    fn stage_config_result(&mut self, cfg: Result<SplitTunnelConfig>) -> Result<()> {
+        self.stage_config(cfg?);
         Ok(())
     }
 
@@ -147,14 +145,14 @@ impl ReloadTransaction {
         desired_rules: &[DesiredRule],
         desired_routes: &[DesiredRoute],
     ) -> Result<()> {
-        self.armed = self.armed.max(2);
+        self.armed = self.armed.max(1);
         self.driver
             .apply_enabled_config_once_locked(cfg, wg_interface, desired_rules, desired_routes)
             .await
     }
 
     async fn apply_disabled_runtime(&mut self, cfg: &SplitTunnelConfig) -> Result<()> {
-        self.armed = self.armed.max(2);
+        self.armed = self.armed.max(1);
         IpSetBackedMarker::configure(
             &self.driver.marker_state,
             cfg.mark_cn,
@@ -170,14 +168,14 @@ impl ReloadTransaction {
             SettingsApply::None => false,
             SettingsApply::SaveInitialized => true,
             SettingsApply::SeedIfAbsent => {
-                matches!(self.rollback.get(2), Some(ReloadRollback::Db(None)))
+                matches!(self.rollback.get(1), Some(ReloadRollback::Db(None)))
             }
         };
         if !should_apply {
             return Ok(());
         }
 
-        self.armed = self.armed.max(3);
+        self.armed = self.armed.max(2);
         match settings {
             SettingsApply::SaveInitialized => save_settings_to_db(&self.driver.db, cfg).await?,
             SettingsApply::SeedIfAbsent => persist_settings(&self.driver.db, cfg, false).await?,
@@ -206,6 +204,9 @@ impl ReloadTransaction {
     }
 
     fn commit(mut self) {
+        if let Some(cfg) = self.pending_cfg.take() {
+            self.driver.replace_cfg(cfg);
+        }
         self.armed = 0;
         self.committed = true;
     }
@@ -547,7 +548,7 @@ impl SplitDriver {
             (Vec::new(), Vec::new())
         };
         let mut tx = ReloadTransaction::begin(self.clone()).await?;
-        tx.apply_in_memory(cfg.clone());
+        tx.stage_config(cfg.clone());
 
         let runtime_result = if cfg.enabled {
             match wg_interface {
@@ -835,11 +836,6 @@ async fn run_reload_rollback(
         armed -= 1;
         let step = rollback.remove(armed);
         match step {
-            ReloadRollback::InMemory(cfg) => {
-                #[cfg(test)]
-                driver.record_rollback_layer("in_memory");
-                driver.replace_cfg(cfg);
-            }
             ReloadRollback::Runtime(snapshot) => {
                 #[cfg(test)]
                 driver.record_rollback_layer("runtime");
@@ -1237,7 +1233,7 @@ async fn persist_settings_at(
     .bind(cfg.interface_default.trim())
     .bind(source_kind)
     .bind(source_value)
-    .bind(cfg.refresh_interval_secs as i64)
+    .bind(refresh_interval_secs_db_value(cfg.refresh_interval_secs)?)
     .bind(bool_i64(cfg.mark_outbound_proxies))
     .bind(cfg.mark_cn as i64)
     .bind(cfg.mark_default as i64)
@@ -1246,6 +1242,12 @@ async fn persist_settings_at(
     .execute(db)
     .await?;
     Ok(())
+}
+
+fn refresh_interval_secs_db_value(value: u64) -> Result<i64> {
+    value.try_into().map_err(|_| {
+        SplitError::InvalidConfig("split_tunnel.refresh_interval_secs overflow".to_owned())
+    })
 }
 
 fn source_columns(source: &SplitTunnelSource) -> (&'static str, Option<String>) {
@@ -1659,6 +1661,10 @@ mod tests {
             self.calls.load(Ordering::SeqCst)
         }
 
+        fn active(&self) -> usize {
+            self.active.load(Ordering::SeqCst)
+        }
+
         fn set_delay_ms(&self, delay_ms: u64) {
             self.delay_ms.store(delay_ms, Ordering::SeqCst);
         }
@@ -1796,6 +1802,16 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         assert_eq!(rollback_trace(parts), expected);
+    }
+
+    async fn wait_for_source_fetch(parts: &DriverParts) {
+        for _ in 0..100 {
+            if parts.source.active() > 0 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out waiting for split source fetch");
     }
 
     async fn fail_settings_save_for_interface(db: &nsp_db::Pool, interface_cn: &str) {
@@ -2132,7 +2148,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reload_fails_at_layer_1_in_memory_nothing_to_roll_back() {
+    async fn reload_fails_while_staging_config_publishes_nothing() {
         let parts = test_driver(
             SplitTunnelConfig {
                 enabled: true,
@@ -2148,7 +2164,7 @@ mod tests {
             .unwrap();
 
         let err = tx
-            .apply_in_memory_result(Err(SplitError::InvalidConfig("layer 1".to_owned())))
+            .stage_config_result(Err(SplitError::InvalidConfig("layer 1".to_owned())))
             .unwrap_err();
         tx.rollback_now().await.unwrap();
 
@@ -2158,7 +2174,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reload_fails_at_layer_2_kernel_rolls_back_layer_1() {
+    async fn reload_fails_at_runtime_layer_rolls_back_runtime_only() {
         let parts = started_parts().await;
         let old_cfg = parts.driver.cfg_snapshot();
         parts.iptables.fail_next_register();
@@ -2171,12 +2187,35 @@ mod tests {
             .unwrap_err();
 
         assert!(err.to_string().contains("mock register failure"));
-        assert_eq!(rollback_trace(&parts), vec!["runtime", "in_memory"]);
+        assert_eq!(rollback_trace(&parts), vec!["runtime"]);
         assert_eq!(parts.driver.cfg_snapshot().mark_cn, old_cfg.mark_cn);
     }
 
     #[tokio::test]
-    async fn reload_fails_at_layer_3_db_rolls_back_layer_2_then_layer_1() {
+    async fn status_snapshot_keeps_committed_config_until_failed_apply_rolls_back() {
+        let parts = started_parts().await;
+        let old_cfg = parts.driver.status_snapshot().config;
+        parts.source.set_delay_ms(250);
+        parts.iptables.fail_next_register();
+        let driver = parts.driver.clone();
+
+        let apply =
+            tokio::spawn(async move { driver.apply_settings(reload_cfg(0x200, "cn1")).await });
+        wait_for_source_fetch(&parts).await;
+
+        let in_flight = parts.driver.status_snapshot().config;
+        assert_eq!(in_flight.interface_cn, old_cfg.interface_cn);
+        assert_eq!(in_flight.mark_cn, old_cfg.mark_cn);
+
+        let err = apply.await.unwrap().unwrap_err();
+        assert!(err.to_string().contains("mock register failure"));
+        let final_cfg = parts.driver.status_snapshot().config;
+        assert_eq!(final_cfg.interface_cn, old_cfg.interface_cn);
+        assert_eq!(final_cfg.mark_cn, old_cfg.mark_cn);
+    }
+
+    #[tokio::test]
+    async fn reload_fails_at_db_layer_rolls_back_db_then_runtime() {
         let parts = started_parts().await;
         let old_cfg = parts.driver.cfg_snapshot();
         fail_settings_save_for_interface(&parts.driver.db, "db-fail-cn0").await;
@@ -2189,7 +2228,7 @@ mod tests {
             .unwrap_err();
 
         assert!(err.to_string().contains("mock settings failure"));
-        assert_eq!(rollback_trace(&parts), vec!["db", "runtime", "in_memory"]);
+        assert_eq!(rollback_trace(&parts), vec!["db", "runtime"]);
         assert_eq!(parts.driver.cfg_snapshot().mark_cn, old_cfg.mark_cn);
         let stored = load_settings_from_db(&parts.driver.db).await.unwrap();
         assert_eq!(stored.mark_cn, old_cfg.mark_cn);
@@ -2208,7 +2247,7 @@ mod tests {
                 .unwrap_err();
 
         assert!(panic.is_panic());
-        wait_for_rollback_trace(&parts, &["runtime", "in_memory"]).await;
+        wait_for_rollback_trace(&parts, &["runtime"]).await;
         assert_eq!(parts.driver.cfg_snapshot().mark_cn, old_cfg.mark_cn);
     }
 
@@ -2236,7 +2275,7 @@ mod tests {
         second.await.unwrap().unwrap();
 
         assert_eq!(parts.source.max_active(), 1);
-        assert_eq!(rollback_trace(&parts), vec!["db", "runtime", "in_memory"]);
+        assert_eq!(rollback_trace(&parts), vec!["db", "runtime"]);
         assert_eq!(parts.driver.cfg_snapshot().mark_cn, 0x300);
         let stored = load_settings_from_db(&parts.driver.db).await.unwrap();
         assert_eq!(stored.mark_cn, 0x300);

@@ -570,6 +570,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn put_rejects_refresh_interval_over_i64_max() {
+        let db = pool().await;
+        let driver = MockSplitDriver::new(SplitStatus::default(), snapshot(&[]));
+        let state = test_state(db.clone(), driver.clone()).await;
+        let body = json!({
+            "enabled": false,
+            "interface_cn": "",
+            "interface_default": "",
+            "source": "/tmp/cn.txt",
+            "refresh_interval_secs": 9_223_372_036_854_775_808_u64,
+            "mark_outbound_proxies": true,
+            "mark_cn": 256,
+            "mark_default": 257
+        })
+        .to_string();
+
+        let response = send(state, Method::PUT, "/api/split-tunnel", Some(body)).await;
+
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(driver.reload_count(), 0);
+        let body = body_json(response).await;
+        assert!(body["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("split_tunnel.refresh_interval_secs"));
+        assert!(load_settings_record_from_db(&db)
+            .await
+            .expect("load settings record")
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn put_persists_and_triggers_reload() {
         let db = pool().await;
         let driver = MockSplitDriver::new(SplitStatus::default(), snapshot(&[]));

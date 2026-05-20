@@ -596,9 +596,16 @@ impl SplitTunnelConfig {
         if self.refresh_interval_secs < 60 {
             return Err("split_tunnel.refresh_interval_secs must be at least 60".to_owned());
         }
+        if self.refresh_interval_secs > SPLIT_TUNNEL_MAX_REFRESH_INTERVAL_SECS {
+            return Err(format!(
+                "split_tunnel.refresh_interval_secs must be at most {SPLIT_TUNNEL_MAX_REFRESH_INTERVAL_SECS}"
+            ));
+        }
         Ok(())
     }
 }
+
+const SPLIT_TUNNEL_MAX_REFRESH_INTERVAL_SECS: u64 = 86_400 * 365;
 
 fn default_split_tunnel_refresh_interval_secs() -> u64 {
     86_400
@@ -1395,6 +1402,14 @@ mod tests {
         }
         .validate()
         .expect_err("file source refresh interval must match db minimum");
+        assert!(err.contains("refresh_interval_secs"));
+
+        let err = SplitTunnelConfig {
+            refresh_interval_secs: i64::MAX as u64 + 1,
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("refresh interval must stay within the configured upper bound");
         assert!(err.contains("refresh_interval_secs"));
     }
 
