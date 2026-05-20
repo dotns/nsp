@@ -56,14 +56,15 @@ use shadowsocks_service::{
     net::{FlowStat, MonProxyStream},
     server::{context::ServiceContext, ServerBuilder},
     shadowsocks::{
-        config::{Mode, ServerConfig, ServerUser, ServerUserManager},
+        config::{Mode, ServerAddr, ServerConfig, ServerUser, ServerUserManager},
         crypto::CipherKind,
-        net::AcceptOpts,
+        net::{AcceptOpts, UdpSocket as SsUdpSocket},
         relay::{
             socks5::Address,
             tcprelay::{
                 proxy_stream::ProxyServerStream, utils::copy_encrypted_bidirectional, ProxyListener,
             },
+            udprelay::MAXIMUM_UDP_PAYLOAD_SIZE,
         },
     },
 };
@@ -104,6 +105,12 @@ const TRAFFIC_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 /// behaviour byte-for-byte identical to the working `run_server`
 /// code path.
 const SERVER_DEFAULT_KEEPALIVE: Duration = Duration::from_secs(15);
+const SS_UDP_ASSOCIATION_TTL: Duration = Duration::from_secs(5 * 60);
+#[cfg(not(test))]
+const MAX_UDP_PROXY_ASSOCIATIONS: usize = 4096;
+#[cfg(test)]
+const MAX_UDP_PROXY_ASSOCIATIONS: usize = 32;
+const UDP_PROXY_SEND_CHANNEL_SIZE: usize = 1024;
 const UDP_DISABLED_BY_SPLIT_MARKER_REASON: &str =
     "UDP disabled because split outbound marking is available and the embedded UDP relay cannot apply per-destination SO_MARK";
 
@@ -360,6 +367,16 @@ struct AppliedSlotState {
     /// representations of the same set without depending on DB row
     /// order.
     users: Vec<(String, [u8; PSK_LEN])>,
+}
+
+impl AppliedSlotState {
+    fn same_runtime_except_rate(&self, other: &Self) -> bool {
+        self.bind == other.bind
+            && self.port == other.port
+            && self.disable_udp_for_marker == other.disable_udp_for_marker
+            && self.server_psk == other.server_psk
+            && self.users == other.users
+    }
 }
 
 #[derive(Clone)]
@@ -1411,12 +1428,14 @@ async fn do_swap_with_previous_listen(
     for &port in current_ports.intersection(&desired_ports) {
         let desired_slot = desired.get(&port).expect("desired port exists");
         let desired_applied = desired_slot.applied();
-        if state
-            .slots
-            .get(&port)
-            .is_some_and(|slot| slot.applied == desired_applied)
-        {
-            continue;
+        if let Some(slot) = state.slots.get_mut(&port) {
+            if slot.applied == desired_applied {
+                continue;
+            }
+            if slot.applied.same_runtime_except_rate(&desired_applied) {
+                slot.applied.rate_kbps = desired_applied.rate_kbps;
+                continue;
+            }
         }
 
         let Some(prev) = state.slots.remove(&port) else {
@@ -1677,6 +1696,13 @@ struct SsShapingPlan {
     tc_desired: Vec<DesiredClass>,
 }
 
+#[derive(Clone, Copy)]
+struct SsTcSlotRate {
+    port: u16,
+    rate_kbps: u32,
+    udp_enabled: bool,
+}
+
 fn build_precommit_ss_tc_shaping_plan(
     state: &mut RunState,
     desired: &DesiredSlots,
@@ -1700,7 +1726,11 @@ fn build_current_ss_tc_shaping_plan(
     let slots = state
         .slots
         .values()
-        .map(|slot| (slot.port, slot.applied.rate_kbps))
+        .map(|slot| SsTcSlotRate {
+            port: slot.port,
+            rate_kbps: slot.applied.rate_kbps,
+            udp_enabled: !slot.applied.disable_udp_for_marker,
+        })
         .collect::<Vec<_>>();
     let tc_desired =
         build_ss_tc_desired_set_for_rates(&state.available_devs, &mut state.class_ids, slots)?;
@@ -1729,11 +1759,7 @@ fn build_ss_shaping_plan(
                 if !state.slots.contains_key(&slot.port) {
                     continue;
                 }
-                if slot.rate_kbps == 0 {
-                    registry.remove(slot.port);
-                } else {
-                    registry.install(slot.port, slot.rate_kbps);
-                }
+                registry.install(slot.port, slot.rate_kbps);
             }
             Ok(SsShapingPlan {
                 tc_manager: configured_tc_manager,
@@ -1780,7 +1806,11 @@ fn build_ss_tc_desired_set(
 ) -> Result<Vec<DesiredClass>, SsError> {
     let slots = desired
         .values()
-        .map(|slot| (slot.port, slot.rate_kbps))
+        .map(|slot| SsTcSlotRate {
+            port: slot.port,
+            rate_kbps: slot.rate_kbps,
+            udp_enabled: !slot.disable_udp_for_marker,
+        })
         .collect::<Vec<_>>();
     build_ss_tc_desired_set_for_rates(&state.available_devs, &mut state.class_ids, slots)
 }
@@ -1791,11 +1821,11 @@ fn build_ss_tc_desired_set_for_rates<I>(
     slots: I,
 ) -> Result<Vec<DesiredClass>, SsError>
 where
-    I: IntoIterator<Item = (u16, u32)>,
+    I: IntoIterator<Item = SsTcSlotRate>,
 {
     let rated_slots = slots
         .into_iter()
-        .filter(|(_, rate_kbps)| *rate_kbps > 0)
+        .filter(|slot| slot.rate_kbps > 0)
         .collect::<Vec<_>>();
     let capacity = usize::try_from(TcOwner::SsDriver.ranges().capacity()).unwrap_or(usize::MAX);
     if rated_slots.len() > capacity {
@@ -1808,10 +1838,12 @@ where
     let Some(listener_dev) = available_devs.first() else {
         return Ok(Vec::new());
     };
-    let mut classes = Vec::with_capacity(rated_slots.len() * (1 + available_devs.len()));
+    let mut classes = Vec::with_capacity(rated_slots.len() * (1 + available_devs.len()) * 2);
     let mut next_class_ids = class_ids.clone();
 
-    for (port, rate_kbps) in rated_slots {
+    for slot in rated_slots {
+        let port = slot.port;
+        let rate_kbps = slot.rate_kbps;
         let class_id = next_class_ids.class_id_for_port(port)?;
         classes.push(DesiredClass {
             class_dev: listener_dev.clone(),
@@ -1821,6 +1853,16 @@ where
             rate_kbps: u64::from(rate_kbps),
             filter: FilterSpec::TcpSrcPort(port),
         });
+        if slot.udp_enabled {
+            classes.push(DesiredClass {
+                class_dev: listener_dev.clone(),
+                redirect_from: None,
+                direction: Direction::Egress,
+                class_id,
+                rate_kbps: u64::from(rate_kbps),
+                filter: FilterSpec::UdpSrcPort(port),
+            });
+        }
         for ingress_dev in available_devs {
             classes.push(DesiredClass {
                 class_dev: format!("nsp-ifb-{ingress_dev}"),
@@ -1830,6 +1872,16 @@ where
                 rate_kbps: u64::from(rate_kbps),
                 filter: FilterSpec::TcpDstPort(port),
             });
+            if slot.udp_enabled {
+                classes.push(DesiredClass {
+                    class_dev: format!("nsp-ifb-{ingress_dev}"),
+                    redirect_from: Some(ingress_dev.clone()),
+                    direction: Direction::Ingress,
+                    class_id,
+                    rate_kbps: u64::from(rate_kbps),
+                    filter: FilterSpec::UdpDstPort(port),
+                });
+            }
         }
     }
     *class_ids = next_class_ids;
@@ -1922,10 +1974,6 @@ fn slot_in_process_limiter(shaper: &ShaperBackend, desired: &SlotDesired) -> Opt
     let ShaperBackend::InProcess(registry) = shaper else {
         return None;
     };
-    if desired.rate_kbps == 0 {
-        registry.remove(desired.port);
-        return None;
-    }
     registry.install(desired.port, desired.rate_kbps);
     registry.get(desired.port)
 }
@@ -2033,7 +2081,7 @@ async fn run_rated_server_futures(
 #[cfg_attr(test, allow(dead_code))]
 struct MarkedServer {
     tcp: Option<MarkedTcpServer>,
-    udp: Option<shadowsocks_service::server::Server>,
+    udp: Option<MarkedUdpServer>,
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -2132,6 +2180,228 @@ impl MarkedTcpServer {
                 }
             });
         }
+    }
+}
+
+struct MarkedUdpServer {
+    upstream: shadowsocks_service::server::Server,
+    proxy: MarkedUdpProxy,
+}
+
+impl MarkedUdpServer {
+    async fn run(self) -> io::Result<()> {
+        tokio::select! {
+            res = self.upstream.run() => res,
+            res = self.proxy.run() => res,
+        }
+    }
+}
+
+struct MarkedUdpProxy {
+    listener: Arc<SsUdpSocket>,
+    upstream_addr: SocketAddr,
+    limiter: Option<PortLimiter>,
+    associations: HashMap<SocketAddr, MarkedUdpProxyAssociationEntry>,
+}
+
+impl MarkedUdpProxy {
+    async fn bind(
+        listen_addr: SocketAddr,
+        upstream_addr: SocketAddr,
+        accept_opts: AcceptOpts,
+        limiter: Option<PortLimiter>,
+    ) -> io::Result<Self> {
+        let listener = Arc::new(SsUdpSocket::listen_with_opts(&listen_addr, accept_opts).await?);
+        tracing::info!(
+            target: "nsp::ss",
+            listen = %listener.local_addr()?,
+            upstream = %upstream_addr,
+            "shadowsocks udp rate proxy listening"
+        );
+        Ok(Self {
+            listener,
+            upstream_addr,
+            limiter,
+            associations: HashMap::new(),
+        })
+    }
+
+    async fn run(mut self) -> io::Result<()> {
+        let mut cleanup_timer = tokio::time::interval(SS_UDP_ASSOCIATION_TTL);
+        let mut buffer = [0u8; MAXIMUM_UDP_PAYLOAD_SIZE];
+        loop {
+            tokio::select! {
+                _ = cleanup_timer.tick() => {
+                    let now = Instant::now();
+                    self.associations.retain(|_, entry| {
+                        now.duration_since(entry.last_seen) < SS_UDP_ASSOCIATION_TTL
+                    });
+                }
+                packet = self.listener.recv_from(&mut buffer) => {
+                    let (n, peer_addr) = packet?;
+                    if let Some(limiter) = self.limiter.as_ref() {
+                        limiter.acquire_datagram(n).await;
+                    }
+                    self.send_to_upstream(peer_addr, buffer[..n].to_vec()).await?;
+                }
+            }
+        }
+    }
+
+    async fn send_to_upstream(&mut self, peer_addr: SocketAddr, data: Vec<u8>) -> io::Result<()> {
+        if !self.associations.contains_key(&peer_addr) {
+            if self.associations.len() >= MAX_UDP_PROXY_ASSOCIATIONS {
+                self.evict_lru_association();
+            }
+            let assoc = match MarkedUdpProxyAssociation::new(
+                peer_addr,
+                self.upstream_addr,
+                self.listener.clone(),
+                self.limiter.clone(),
+            )
+            .await
+            {
+                Ok(assoc) => assoc,
+                Err(err) => {
+                    tracing::debug!(
+                        target: "nsp::ss",
+                        peer = %peer_addr,
+                        error = %err,
+                        "ss udp proxy association creation failed; dropping packet"
+                    );
+                    return Ok(());
+                }
+            };
+            self.associations.insert(
+                peer_addr,
+                MarkedUdpProxyAssociationEntry {
+                    last_seen: Instant::now(),
+                    assoc,
+                },
+            );
+        }
+        let send_result = {
+            let entry = self.associations.get_mut(&peer_addr).expect("association");
+            entry.last_seen = Instant::now();
+            entry.assoc.try_send(data)
+        };
+        match send_result {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::debug!(
+                    target: "nsp::ss",
+                    peer = %peer_addr,
+                    "ss udp proxy association channel full; dropping packet"
+                );
+                Ok(())
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::debug!(
+                    target: "nsp::ss",
+                    peer = %peer_addr,
+                    "ss udp proxy association channel closed; dropping association"
+                );
+                self.associations.remove(&peer_addr);
+                Ok(())
+            }
+        }
+    }
+
+    fn evict_lru_association(&mut self) {
+        if let Some(peer_addr) = self
+            .associations
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_seen)
+            .map(|(peer_addr, _)| *peer_addr)
+        {
+            self.associations.remove(&peer_addr);
+            tracing::debug!(
+                target: "nsp::ss",
+                peer = %peer_addr,
+                "ss udp proxy association cap reached; evicted least-recently-active peer"
+            );
+        }
+    }
+}
+
+struct MarkedUdpProxyAssociationEntry {
+    last_seen: Instant,
+    assoc: MarkedUdpProxyAssociation,
+}
+
+struct MarkedUdpProxyAssociation {
+    handle: JoinHandle<()>,
+    tx: mpsc::Sender<Vec<u8>>,
+}
+
+impl Drop for MarkedUdpProxyAssociation {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+impl MarkedUdpProxyAssociation {
+    async fn new(
+        peer_addr: SocketAddr,
+        upstream_addr: SocketAddr,
+        listener: Arc<SsUdpSocket>,
+        limiter: Option<PortLimiter>,
+    ) -> io::Result<Self> {
+        let socket = tokio::net::UdpSocket::bind(loopback_any(upstream_addr)).await?;
+        socket.connect(upstream_addr).await?;
+        let (tx, mut rx) = mpsc::channel::<Vec<u8>>(UDP_PROXY_SEND_CHANNEL_SIZE);
+        let handle = tokio::spawn(async move {
+            let mut buffer = [0u8; MAXIMUM_UDP_PAYLOAD_SIZE];
+            loop {
+                tokio::select! {
+                    data = rx.recv() => {
+                        let Some(data) = data else { break };
+                        if let Err(err) = socket.send(&data).await {
+                            tracing::debug!(target: "nsp::ss", peer = %peer_addr, error = %err, "ss udp proxy upstream send failed");
+                            break;
+                        }
+                    }
+                    packet = socket.recv(&mut buffer) => {
+                        let n = match packet {
+                            Ok(n) => n,
+                            Err(err) => {
+                                tracing::debug!(target: "nsp::ss", peer = %peer_addr, error = %err, "ss udp proxy upstream recv failed");
+                                break;
+                            }
+                        };
+                        if let Some(limiter) = limiter.as_ref() {
+                            limiter.acquire_datagram(n).await;
+                        }
+                        if let Err(err) = listener.send_to(&buffer[..n], peer_addr).await {
+                            tracing::debug!(target: "nsp::ss", peer = %peer_addr, error = %err, "ss udp proxy client send failed");
+                            break;
+                        }
+                    }
+                }
+            }
+        });
+        Ok(Self { handle, tx })
+    }
+
+    fn try_send(&self, data: Vec<u8>) -> Result<(), mpsc::error::TrySendError<Vec<u8>>> {
+        self.tx.try_send(data)
+    }
+}
+
+fn loopback_any(addr: SocketAddr) -> SocketAddr {
+    match addr {
+        SocketAddr::V4(_) => SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
+        SocketAddr::V6(_) => SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, 0)),
+    }
+}
+
+fn server_config_socket_addr(svr_cfg: &ServerConfig) -> io::Result<SocketAddr> {
+    match svr_cfg.addr() {
+        ServerAddr::SocketAddr(addr) => Ok(*addr),
+        ServerAddr::DomainName(..) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ss server bind address must be a socket address",
+        )),
     }
 }
 
@@ -2325,8 +2595,8 @@ pub(crate) fn apply_ss_socket_mark_for_connect(
 /// Thin reimplementation of the single-server branch of
 /// `shadowsocks_service::server::run`. We accept exactly one server
 /// instance, pull the `ServerConfig` out of it (with `user_manager`
-/// intact), run TCP locally so the outbound connect path can apply a
-/// per-destination mark, and keep UDP on the upstream server path.
+/// intact), and run TCP/UDP locally so nsp can apply split marking and
+/// in-process rate limits on both relay paths.
 ///
 /// Apart from `flow_stat()` capture and the marked TCP connect path,
 /// the only deviation from a default `ServerBuilder` is the
@@ -2361,7 +2631,7 @@ async fn build_single_server_with_marker(
     let tcp = if mode.enable_tcp() {
         Some(
             MarkedTcpServer::new(
-                context,
+                context.clone(),
                 svr_cfg.clone(),
                 accept_opts.clone(),
                 marker.clone(),
@@ -2373,6 +2643,7 @@ async fn build_single_server_with_marker(
         None
     };
 
+    let mut parts = vec![flow_stat];
     let udp = if mode.enable_udp() && disable_udp_for_marker {
         tracing::info!(
             target: "nsp::ss",
@@ -2380,24 +2651,24 @@ async fn build_single_server_with_marker(
         );
         None
     } else if mode.enable_udp() {
-        let mut udp_svr_cfg = svr_cfg;
+        let public_addr = server_config_socket_addr(&svr_cfg)?;
+        let mut udp_svr_cfg = svr_cfg.clone();
         udp_svr_cfg.set_mode(Mode::UdpOnly);
+        udp_svr_cfg.set_addr(loopback_any(public_addr));
         let mut builder = ServerBuilder::new(udp_svr_cfg);
-        builder.set_accept_opts(accept_opts);
+        builder.set_accept_opts(accept_opts.clone());
         let udp_flow_stat = builder.flow_stat();
-        Some((builder.build().await?, udp_flow_stat))
+        let upstream = builder.build().await?;
+        let upstream_addr = upstream
+            .udp_server()
+            .ok_or_else(|| io::Error::other("ss udp upstream missing"))?
+            .local_addr()?;
+        let proxy = MarkedUdpProxy::bind(public_addr, upstream_addr, accept_opts, limiter).await?;
+        parts.push(udp_flow_stat);
+        Some(MarkedUdpServer { upstream, proxy })
     } else {
         None
     };
-    let (udp, udp_flow_stat) = match udp {
-        Some((server, flow_stat)) => (Some(server), Some(flow_stat)),
-        None => (None, None),
-    };
-
-    let mut parts = vec![flow_stat];
-    if let Some(flow_stat) = udp_flow_stat {
-        parts.push(flow_stat);
-    }
 
     Ok((SlotFlowStat { parts }, MarkedServer { tcp, udp }))
 }
@@ -2747,6 +3018,14 @@ mod tests {
             .collect()
     }
 
+    fn tc_slot(port: u16, rate_kbps: u32, udp_enabled: bool) -> SsTcSlotRate {
+        SsTcSlotRate {
+            port,
+            rate_kbps,
+            udp_enabled,
+        }
+    }
+
     #[derive(Default)]
     struct ProbeTcManager {
         availability: Mutex<BTreeMap<String, bool>>,
@@ -2989,6 +3268,157 @@ mod tests {
             .expect("rated server task joined")
             .expect("rated server task result");
         wait_until_bindable(addr, Duration::from_millis(100)).await;
+    }
+
+    #[tokio::test]
+    async fn udp_proxy_isolates_closed_peer_channel() {
+        let any = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+        let listener = Arc::new(
+            SsUdpSocket::listen_with_opts(&any, AcceptOpts::default())
+                .await
+                .expect("bind proxy listener"),
+        );
+        let proxy_addr = listener.local_addr().expect("proxy addr");
+        let upstream = tokio::net::UdpSocket::bind(any)
+            .await
+            .expect("bind upstream");
+        let upstream_addr = upstream.local_addr().expect("upstream addr");
+        let closed_peer = tokio::net::UdpSocket::bind(any)
+            .await
+            .expect("bind closed peer");
+        let closed_peer_addr = closed_peer.local_addr().expect("closed peer addr");
+        let healthy_peer = tokio::net::UdpSocket::bind(any)
+            .await
+            .expect("bind healthy peer");
+
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(1);
+        drop(rx);
+        let mut proxy = MarkedUdpProxy {
+            listener,
+            upstream_addr,
+            limiter: None,
+            associations: HashMap::new(),
+        };
+        proxy.associations.insert(
+            closed_peer_addr,
+            MarkedUdpProxyAssociationEntry {
+                last_seen: Instant::now(),
+                assoc: MarkedUdpProxyAssociation {
+                    handle: tokio::spawn(async { std::future::pending::<()>().await }),
+                    tx,
+                },
+            },
+        );
+        let proxy_task = tokio::spawn(proxy.run());
+
+        closed_peer
+            .send_to(b"drop", proxy_addr)
+            .await
+            .expect("send to closed association");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        healthy_peer
+            .send_to(b"ok", proxy_addr)
+            .await
+            .expect("send healthy packet");
+        let mut buffer = [0u8; 32];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), upstream.recv_from(&mut buffer))
+            .await
+            .expect("healthy packet reached upstream")
+            .expect("recv healthy packet");
+        assert_eq!(&buffer[..n], b"ok");
+
+        closed_peer
+            .send_to(b"rebuilt", proxy_addr)
+            .await
+            .expect("send rebuilt packet");
+        let (n, _) = tokio::time::timeout(Duration::from_secs(1), upstream.recv_from(&mut buffer))
+            .await
+            .expect("rebuilt peer packet reached upstream")
+            .expect("recv rebuilt packet");
+        assert_eq!(&buffer[..n], b"rebuilt");
+        proxy_task.abort();
+        let _ = proxy_task.await;
+    }
+
+    #[tokio::test]
+    async fn udp_proxy_caps_associations_and_stays_available() {
+        let any = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
+        let listener = Arc::new(
+            SsUdpSocket::listen_with_opts(&any, AcceptOpts::default())
+                .await
+                .expect("bind proxy listener"),
+        );
+        let upstream = tokio::net::UdpSocket::bind(any)
+            .await
+            .expect("bind upstream");
+        let upstream_addr = upstream.local_addr().expect("upstream addr");
+        let known_peer = tokio::net::UdpSocket::bind(any)
+            .await
+            .expect("bind known peer");
+        let known_peer_addr = known_peer.local_addr().expect("known peer addr");
+        let mut proxy = MarkedUdpProxy {
+            listener,
+            upstream_addr,
+            limiter: None,
+            associations: HashMap::new(),
+        };
+
+        for i in 0..(MAX_UDP_PROXY_ASSOCIATIONS + 8) {
+            let peer = tokio::net::UdpSocket::bind(any)
+                .await
+                .expect("bind flood peer");
+            proxy
+                .send_to_upstream(peer.local_addr().expect("flood peer addr"), vec![i as u8])
+                .await
+                .expect("send flood packet");
+        }
+
+        assert_eq!(proxy.associations.len(), MAX_UDP_PROXY_ASSOCIATIONS);
+
+        proxy
+            .send_to_upstream(known_peer_addr, b"known-after-flood".to_vec())
+            .await
+            .expect("send known peer after flood");
+
+        let mut buffer = [0u8; 64];
+        let upstream_peer_addr = recv_udp_payload(
+            &upstream,
+            &mut buffer,
+            b"known-after-flood",
+            Duration::from_secs(1),
+        )
+        .await;
+        upstream
+            .send_to(b"known-ok", upstream_peer_addr)
+            .await
+            .expect("send upstream response");
+        let (n, _) =
+            tokio::time::timeout(Duration::from_secs(1), known_peer.recv_from(&mut buffer))
+                .await
+                .expect("known peer received response")
+                .expect("recv known peer response");
+
+        assert_eq!(&buffer[..n], b"known-ok");
+        assert_eq!(proxy.associations.len(), MAX_UDP_PROXY_ASSOCIATIONS);
+    }
+
+    async fn recv_udp_payload(
+        socket: &tokio::net::UdpSocket,
+        buffer: &mut [u8],
+        expected: &[u8],
+        timeout: Duration,
+    ) -> SocketAddr {
+        tokio::time::timeout(timeout, async {
+            loop {
+                let (n, addr) = socket.recv_from(buffer).await.expect("recv udp packet");
+                if &buffer[..n] == expected {
+                    break addr;
+                }
+            }
+        })
+        .await
+        .expect("expected udp payload")
     }
 
     async fn start_probe_driver(config: SsDriverConfig) -> (SsDriver, tempfile::TempDir) {
@@ -3551,6 +3981,14 @@ mod tests {
                     filter: FilterSpec::TcpSrcPort(4500),
                 },
                 DesiredClass {
+                    class_dev: "eth0".to_owned(),
+                    redirect_from: None,
+                    direction: Direction::Egress,
+                    class_id: expected_class_id,
+                    rate_kbps: 1_500,
+                    filter: FilterSpec::UdpSrcPort(4500),
+                },
+                DesiredClass {
                     class_dev: "nsp-ifb-eth0".to_owned(),
                     redirect_from: Some("eth0".to_owned()),
                     direction: Direction::Ingress,
@@ -3558,8 +3996,34 @@ mod tests {
                     rate_kbps: 1_500,
                     filter: FilterSpec::TcpDstPort(4500),
                 },
+                DesiredClass {
+                    class_dev: "nsp-ifb-eth0".to_owned(),
+                    redirect_from: Some("eth0".to_owned()),
+                    direction: Direction::Ingress,
+                    class_id: expected_class_id,
+                    rate_kbps: 1_500,
+                    filter: FilterSpec::UdpDstPort(4500),
+                },
             ]
         );
+
+        set_ss_rate(&driver, "u1", 2_000).await;
+        do_swap(&driver.inner).await.expect("rate update swap");
+
+        let applies = tc_manager.applies();
+        let updated = &applies.last().expect("updated tc apply").1;
+        assert_eq!(applies.len(), 2);
+        assert_eq!(spawn_call_count(4500), 1);
+        assert_eq!(updated.len(), 4);
+        assert!(updated
+            .iter()
+            .all(|class| class.class_id == expected_class_id && class.rate_kbps == 2_000));
+        assert!(updated
+            .iter()
+            .any(|class| class.filter == FilterSpec::UdpSrcPort(4500)));
+        assert!(updated
+            .iter()
+            .any(|class| class.filter == FilterSpec::UdpDstPort(4500)));
         driver.stop().await.expect("stop");
     }
 
@@ -3597,7 +4061,10 @@ mod tests {
         let applies = tc_manager.applies();
         assert_eq!(applies.len(), 1);
         assert!(applies[0].1.is_empty());
-        assert!(registry.get(4502).is_none());
+        assert_eq!(
+            registry.get(4502).map(|limiter| limiter.rate_kbps()),
+            Some(0)
+        );
         driver.stop().await.expect("stop");
     }
 
@@ -3615,7 +4082,7 @@ mod tests {
         create_ss_user(&driver, "u1", "alice", 1, Some(4520)).await;
         set_ss_rate(&driver, "u1", 1_500).await;
         do_swap(&driver.inner).await.expect("initial swap");
-        assert_eq!(tc_manager.applies().last().expect("tc apply").1.len(), 2);
+        assert_eq!(tc_manager.applies().last().expect("tc apply").1.len(), 4);
 
         assert!(SsRepo::new(&driver.inner.db)
             .disable_user("u1")
@@ -3776,10 +4243,19 @@ mod tests {
         do_swap(&driver.inner).await.expect("rated swap");
         let accepted = registry.get(4506).expect("accepted limiter");
 
+        set_ss_rate(&driver, "u1", 1_024).await;
+        do_swap(&driver.inner).await.expect("rate update swap");
+
+        assert_eq!(accepted.rate_kbps(), 1_024);
+        assert_eq!(spawn_call_count(4506), 1);
+
         set_ss_rate(&driver, "u1", 0).await;
         do_swap(&driver.inner).await.expect("rate clear swap");
 
-        assert!(registry.get(4506).is_none());
+        assert_eq!(
+            registry.get(4506).map(|limiter| limiter.rate_kbps()),
+            Some(0)
+        );
         assert_eq!(accepted.rate_kbps(), 0);
         driver.stop().await.expect("stop");
     }
@@ -3803,22 +4279,62 @@ mod tests {
         let applies = tc_manager.applies();
         assert_eq!(applies.len(), 1);
         let desired = &applies[0].1;
-        assert_eq!(desired.len(), 3);
+        assert_eq!(desired.len(), 6);
         assert_eq!(desired[0].direction, Direction::Egress);
         assert_eq!(desired[0].class_dev, "eth0");
         let ingress = desired
             .iter()
             .filter(|class| class.direction == Direction::Ingress)
-            .map(|class| (class.class_dev.as_str(), class.redirect_from.as_deref()))
+            .map(|class| {
+                (
+                    class.class_dev.as_str(),
+                    class.redirect_from.as_deref(),
+                    &class.filter,
+                )
+            })
             .collect::<Vec<_>>();
         assert_eq!(
             ingress,
             vec![
-                ("nsp-ifb-eth0", Some("eth0")),
-                ("nsp-ifb-eth1", Some("eth1"))
+                ("nsp-ifb-eth0", Some("eth0"), &FilterSpec::TcpDstPort(4504)),
+                ("nsp-ifb-eth0", Some("eth0"), &FilterSpec::UdpDstPort(4504)),
+                ("nsp-ifb-eth1", Some("eth1"), &FilterSpec::TcpDstPort(4504)),
+                ("nsp-ifb-eth1", Some("eth1"), &FilterSpec::UdpDstPort(4504))
             ]
         );
         driver.stop().await.expect("stop");
+    }
+
+    #[test]
+    fn tc_desired_set_omits_udp_filters_when_udp_disabled() {
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        let mut state = RunState {
+            available_devs: vec!["eth0".to_owned()],
+            shaper: ShaperBackend::Tc(tc_manager),
+            ..RunState::default()
+        };
+        let mut desired = DesiredSlots::new();
+        desired.insert(
+            4507,
+            SlotDesired {
+                port: 4507,
+                bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                disable_udp_for_marker: true,
+                rate_kbps: 512,
+                server_psk: [9u8; PSK_LEN],
+                users: Vec::new(),
+            },
+        );
+
+        let classes = build_ss_tc_desired_set(&mut state, &desired).expect("desired set");
+
+        assert_eq!(
+            classes
+                .iter()
+                .map(|class| &class.filter)
+                .collect::<Vec<_>>(),
+            vec![&FilterSpec::TcpSrcPort(4507), &FilterSpec::TcpDstPort(4507)]
+        );
     }
 
     #[test]
@@ -3882,7 +4398,10 @@ mod tests {
 
         let egress_class_ids = classes
             .iter()
-            .filter(|class| class.direction == Direction::Egress)
+            .filter(|class| {
+                class.direction == Direction::Egress
+                    && matches!(class.filter, FilterSpec::TcpSrcPort(_))
+            })
             .map(|class| class.class_id)
             .collect::<Vec<_>>();
         let ranges = TcOwner::SsDriver.ranges();
@@ -3897,21 +4416,27 @@ mod tests {
     fn class_id_allocator_keeps_port_assignment_across_clear_and_readd() {
         let mut class_ids = SsClassIdAllocator::default();
         let available_devs = vec!["eth0".to_owned()];
-        let first =
-            build_ss_tc_desired_set_for_rates(&available_devs, &mut class_ids, [(8529, 64)])
-                .expect("initial desired set")[0]
-                .class_id;
+        let first = build_ss_tc_desired_set_for_rates(
+            &available_devs,
+            &mut class_ids,
+            [tc_slot(8529, 64, true)],
+        )
+        .expect("initial desired set")[0]
+            .class_id;
 
         let clear = build_ss_tc_desired_set_for_rates(
             &available_devs,
             &mut class_ids,
-            Vec::<(u16, u32)>::new(),
+            Vec::<SsTcSlotRate>::new(),
         )
         .expect("clear desired set");
-        let second =
-            build_ss_tc_desired_set_for_rates(&available_devs, &mut class_ids, [(8529, 64)])
-                .expect("readd desired set")[0]
-                .class_id;
+        let second = build_ss_tc_desired_set_for_rates(
+            &available_devs,
+            &mut class_ids,
+            [tc_slot(8529, 64, true)],
+        )
+        .expect("readd desired set")[0]
+            .class_id;
 
         assert!(clear.is_empty());
         assert_eq!(first, second);

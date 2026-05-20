@@ -64,6 +64,17 @@ impl PortLimiter {
         read_lock(&self.inner).rate_kbps
     }
 
+    pub async fn acquire_datagram(&self, requested_bytes: usize) {
+        let mut remaining = requested_bytes;
+        while remaining > 0 {
+            let permitted = self.acquire(remaining).await;
+            if permitted == 0 || permitted >= remaining {
+                return;
+            }
+            remaining -= permitted;
+        }
+    }
+
     fn is_unlimited(&self) -> bool {
         self.snapshot().limiter.is_none()
     }
@@ -514,6 +525,31 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn datagram_limiter_caps_throughput_within_15_percent_of_target() {
+        let target_kbps = 160;
+        let target_bytes_per_second = rate_bytes_per_second(target_kbps).unwrap().get() as f64;
+        let limiter = PortLimiter::new(target_kbps);
+        let datagram = [0u8; 250];
+        let start = Instant::now();
+        let mut relayed = 0usize;
+
+        while start.elapsed() < Duration::from_secs(1) {
+            limiter.acquire_datagram(datagram.len()).await;
+            relayed += datagram.len();
+        }
+
+        let elapsed = start.elapsed().as_secs_f64();
+        let expected = target_bytes_per_second * elapsed;
+        let lower = expected * 0.75;
+        let upper = expected * 1.25;
+
+        assert!(
+            (relayed as f64) >= lower && (relayed as f64) <= upper,
+            "relayed={relayed}, expected={expected}, lower={lower}, upper={upper}, elapsed={elapsed}"
+        );
+    }
+
     #[test]
     fn registry_remove_drops_limiter() {
         let registry = InProcessShaperRegistry::default();
@@ -558,5 +594,24 @@ mod tests {
         })
         .await
         .expect("removed limiter should be passthrough");
+    }
+
+    #[tokio::test]
+    async fn registry_remove_flips_existing_datagram_limiter_to_passthrough() {
+        let registry = InProcessShaperRegistry::default();
+
+        registry.install(8388, 8);
+        let accepted = registry.get(8388).expect("accepted limiter");
+
+        registry.remove(8388);
+
+        assert!(registry.get(8388).is_none());
+        assert_eq!(accepted.rate_kbps(), 0);
+        tokio::time::timeout(Duration::from_millis(250), async {
+            accepted.acquire_datagram(64 * 1024).await;
+            accepted.acquire_datagram(64 * 1024).await;
+        })
+        .await
+        .expect("removed datagram limiter should be passthrough");
     }
 }

@@ -23,6 +23,7 @@ const TC_PARENT_ROOT: &str = "1:";
 const TC_INGRESS_PARENT: &str = "ffff:";
 const TC_FILTER_KIND_U32: &str = "u32";
 const TC_FILTER_PROTOCOL_IP: &str = "ip";
+const TC_FILTER_UDP_PRIO_OFFSET: u16 = 1;
 const TC_INGRESS_REDIRECT_PRIO: u16 = 1;
 const TC_INGRESS_REDIRECT_HANDLE: u32 = 1;
 
@@ -121,6 +122,8 @@ pub enum FilterSpec {
     DstIp(Ipv4Addr),
     TcpSrcPort(u16),
     TcpDstPort(u16),
+    UdpSrcPort(u16),
+    UdpDstPort(u16),
 }
 
 impl FilterSpec {
@@ -151,6 +154,8 @@ impl FilterSpec {
             ],
             Self::TcpSrcPort(port) => tcp_port_match_tokens("sport", *port),
             Self::TcpDstPort(port) => tcp_port_match_tokens("dport", *port),
+            Self::UdpSrcPort(port) => udp_port_match_tokens("sport", *port),
+            Self::UdpDstPort(port) => udp_port_match_tokens("dport", *port),
         };
         Ok(tokens)
     }
@@ -1035,13 +1040,14 @@ fn desired_to_insert(owner: TcOwner, desired: DesiredClass) -> Result<TcRuleInse
     }
 
     let filter_protocol = desired.filter.filter_protocol();
+    let filter_prio = filter_prio_for(owner, &desired.filter)?;
     desired.filter.tc_match_tokens(filter_protocol)?;
     let filter_handle = handle_for_class(owner, desired.class_id)?;
     let id = stable_rule_id(
         owner,
         &desired.class_dev,
         TC_PARENT_ROOT,
-        ranges.filter_prio,
+        filter_prio,
         filter_handle,
         TC_FILTER_KIND_U32,
         filter_protocol,
@@ -1061,7 +1067,7 @@ fn desired_to_insert(owner: TcOwner, desired: DesiredClass) -> Result<TcRuleInse
         rate_kbps,
         filter_kind: TC_FILTER_KIND_U32.to_owned(),
         filter_protocol: filter_protocol.to_owned(),
-        filter_prio: i64::from(ranges.filter_prio),
+        filter_prio: i64::from(filter_prio),
         filter_handle: i64::from(filter_handle),
         filter_spec,
         comment_tag,
@@ -1172,10 +1178,21 @@ fn owner_from_filter(filter_prio: u16, filter_handle: u32) -> Option<TcOwner> {
         .into_iter()
         .find(|owner| {
             let ranges = owner.ranges();
-            filter_prio == ranges.filter_prio
+            let udp_prio = ranges.filter_prio.saturating_add(TC_FILTER_UDP_PRIO_OFFSET);
+            (filter_prio == ranges.filter_prio || filter_prio == udp_prio)
                 && filter_handle >= ranges.handle_min
                 && filter_handle <= ranges.handle_max
         })
+}
+
+fn filter_prio_for(owner: TcOwner, filter: &FilterSpec) -> Result<u16> {
+    let base = owner.ranges().filter_prio;
+    match filter {
+        FilterSpec::UdpSrcPort(_) | FilterSpec::UdpDstPort(_) => base
+            .checked_add(TC_FILTER_UDP_PRIO_OFFSET)
+            .ok_or_else(|| NetctlError::Invalid("udp filter prio overflow".to_owned())),
+        _ => Ok(base),
+    }
 }
 
 fn stable_rule_id(
@@ -1225,11 +1242,19 @@ fn validate_device_name(field: &str, value: &str) -> Result<()> {
 }
 
 fn tcp_port_match_tokens(kind: &str, port: u16) -> Vec<String> {
+    port_match_tokens("6", kind, port)
+}
+
+fn udp_port_match_tokens(kind: &str, port: u16) -> Vec<String> {
+    port_match_tokens("17", kind, port)
+}
+
+fn port_match_tokens(protocol: &str, kind: &str, port: u16) -> Vec<String> {
     vec![
         "match".to_owned(),
         "ip".to_owned(),
         "protocol".to_owned(),
-        "6".to_owned(),
+        protocol.to_owned(),
         "0xff".to_owned(),
         "match".to_owned(),
         "ip".to_owned(),
@@ -1574,9 +1599,20 @@ mod tests {
         }
     }
 
+    fn identity_for_filter(
+        owner: TcOwner,
+        class_dev: &str,
+        class_id: u32,
+        filter: &FilterSpec,
+    ) -> TcRuleIdentity {
+        let mut identity = identity(owner, class_dev, class_id);
+        identity.filter_prio = filter_prio_for(owner, filter).unwrap();
+        identity
+    }
+
     fn stored_rule(class_id: u32, filter: FilterSpec) -> StoredTcRule {
         StoredTcRule {
-            identity: identity(TcOwner::SsDriver, "ifb0", class_id),
+            identity: identity_for_filter(TcOwner::SsDriver, "ifb0", class_id, &filter),
             redirect_from: None,
             class_id,
             rate_kbps: 1024,
@@ -1715,6 +1751,43 @@ mod tests {
         assert!(contains_arg_sequence(&args, &["flowid", "1:1001"]));
     }
 
+    #[test]
+    fn apply_renders_udp_dst_filter_spec_correctly() {
+        let args = filter_command_args(&stored_rule(0x1000, FilterSpec::UdpDstPort(10000)));
+
+        assert!(contains_arg_sequence(
+            &args,
+            &["match", "ip", "protocol", "17", "0xff"]
+        ));
+        assert!(contains_arg_sequence(
+            &args,
+            &["match", "ip", "dport", "10000", "0xffff"]
+        ));
+        assert!(contains_arg_sequence(
+            &args,
+            &[
+                "prio",
+                &(SS_RANGES.filter_prio + TC_FILTER_UDP_PRIO_OFFSET).to_string()
+            ]
+        ));
+        assert!(contains_arg_sequence(&args, &["flowid", "1:1000"]));
+    }
+
+    #[test]
+    fn apply_renders_udp_src_filter_spec_correctly() {
+        let args = filter_command_args(&stored_rule(0x1001, FilterSpec::UdpSrcPort(10001)));
+
+        assert!(contains_arg_sequence(
+            &args,
+            &["match", "ip", "protocol", "17", "0xff"]
+        ));
+        assert!(contains_arg_sequence(
+            &args,
+            &["match", "ip", "sport", "10001", "0xffff"]
+        ));
+        assert!(contains_arg_sequence(&args, &["flowid", "1:1001"]));
+    }
+
     #[tokio::test]
     async fn ensure_dev_root_returns_false_when_tc_unavailable() {
         let pool = pool().await;
@@ -1796,6 +1869,47 @@ mod tests {
             }]
         );
         assert_eq!(kernel.ensured().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn apply_accepts_tcp_and_udp_filters_sharing_one_class_id() {
+        let pool = pool().await;
+        let kernel = Arc::new(MockTcKernel::default());
+        let mgr = manager(pool.clone(), kernel.clone());
+
+        mgr.apply(
+            TcOwner::SsDriver,
+            vec![
+                desired(0x1000, FilterSpec::TcpSrcPort(10000)),
+                desired(0x1000, FilterSpec::UdpSrcPort(10000)),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let rows = TcRulesRepo::new(&pool)
+            .list(Some(TcOwner::SsDriver.as_tag()))
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(kernel.device_setups().await.len(), 1);
+        assert_eq!(
+            kernel.ensured().await,
+            vec![
+                identity_for_filter(
+                    TcOwner::SsDriver,
+                    "ifb0",
+                    0x1000,
+                    &FilterSpec::TcpSrcPort(10000),
+                ),
+                identity_for_filter(
+                    TcOwner::SsDriver,
+                    "ifb0",
+                    0x1000,
+                    &FilterSpec::UdpSrcPort(10000),
+                ),
+            ]
+        );
     }
 
     #[tokio::test]
