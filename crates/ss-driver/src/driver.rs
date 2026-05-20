@@ -506,6 +506,16 @@ impl SsClassIdAllocator {
         self.used.insert(class_id);
         Ok(class_id)
     }
+
+    fn release_unreferenced<I>(&mut self, referenced_ports: I)
+    where
+        I: IntoIterator<Item = u16>,
+    {
+        let referenced_ports = referenced_ports.into_iter().collect::<BTreeSet<_>>();
+        self.by_port
+            .retain(|port, _| referenced_ports.contains(port));
+        self.used = self.by_port.values().copied().collect();
+    }
 }
 
 fn slot_shaper_backend_name(shaper: &ShaperBackend, rate_kbps: u32) -> &'static str {
@@ -1126,6 +1136,12 @@ impl SsDriver {
             t.abort();
             let _ = t.await;
         }
+        self.inner
+            .state
+            .write()
+            .await
+            .class_ids
+            .release_unreferenced(std::iter::empty::<u16>());
         // Replace the apply channel with a fresh pair so a subsequent
         // `start` can take a new receiver.
         *self.inner.apply_ch.write().await = ApplyChannel::fresh();
@@ -1423,6 +1439,10 @@ async fn do_swap_with_previous_listen(
         changed = true;
         reset_traffic = true;
         tracing::info!(target: "nsp::ss", port, "ss slot removed");
+    }
+    if !removed_ports.is_empty() {
+        let active_ports = state.slots.keys().copied().collect::<Vec<_>>();
+        state.class_ids.release_unreferenced(active_ports);
     }
 
     for &port in current_ports.intersection(&desired_ports) {
@@ -4096,6 +4116,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn do_swap_releases_tc_class_id_after_removed_slot_teardown() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let tc_manager = Arc::new(ProbeTcManager::default());
+        let (driver, _dir) = test_driver(4527).await;
+        {
+            let mut state = driver.inner.state.write().await;
+            state.available_devs = vec!["eth0".to_owned()];
+            state.shaper = ShaperBackend::Tc(tc_manager);
+        }
+        create_ss_user(&driver, "u1", "alice", 1, Some(4528)).await;
+        set_ss_rate(&driver, "u1", 1_500).await;
+        do_swap(&driver.inner).await.expect("initial swap");
+        {
+            let state = driver.inner.state.read().await;
+            assert!(state.class_ids.by_port.contains_key(&4528));
+        }
+
+        assert!(SsRepo::new(&driver.inner.db)
+            .disable_user("u1")
+            .await
+            .expect("disable ss"));
+        do_swap(&driver.inner).await.expect("disable swap");
+
+        let state = driver.inner.state.read().await;
+        assert!(!state.class_ids.by_port.contains_key(&4528));
+        assert!(!state
+            .class_ids
+            .used
+            .contains(&ss_preferred_class_id_for_port(4528)));
+        drop(state);
+        driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
     async fn do_swap_propagates_tcmanager_apply_error_back_to_caller() {
         let _guard = spawn_server_mock_lock().lock().await;
         reset_spawn_server_mock();
@@ -4440,6 +4495,42 @@ mod tests {
 
         assert!(clear.is_empty());
         assert_eq!(first, second);
+    }
+
+    #[test]
+    fn class_id_allocator_reuses_range_after_many_teardown_releases() {
+        let mut class_ids = SsClassIdAllocator::default();
+        let available_devs = vec!["eth0".to_owned()];
+        let ranges = TcOwner::SsDriver.ranges();
+
+        for offset in 0..=ranges.capacity() {
+            let port = 4_433u16 + u16::try_from(offset).expect("test port offset fits u16");
+            build_ss_tc_desired_set_for_rates(
+                &available_devs,
+                &mut class_ids,
+                [tc_slot(port, 64, true)],
+            )
+            .expect("rated desired set");
+            let clear = build_ss_tc_desired_set_for_rates(
+                &available_devs,
+                &mut class_ids,
+                Vec::<SsTcSlotRate>::new(),
+            )
+            .expect("clear desired set");
+            assert!(clear.is_empty());
+            class_ids.release_unreferenced(std::iter::empty::<u16>());
+        }
+
+        let next_port =
+            4_433u16 + u16::try_from(ranges.capacity() + 1).expect("test port offset fits u16");
+        let classes = build_ss_tc_desired_set_for_rates(
+            &available_devs,
+            &mut class_ids,
+            [tc_slot(next_port, 64, true)],
+        )
+        .expect("new rated port after allocator churn");
+
+        assert!(!classes.is_empty());
     }
 
     #[tokio::test]

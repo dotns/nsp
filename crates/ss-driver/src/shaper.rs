@@ -11,7 +11,10 @@ use std::{
 
 use governor::{DefaultDirectRateLimiter, Quota, RateLimiter};
 use nsp_netctl::TcManager;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
+    sync::Notify,
+};
 
 const BITS_PER_KILOBIT: u64 = 1_000;
 const BITS_PER_BYTE: u64 = 8;
@@ -34,6 +37,7 @@ pub enum ShaperBackend {
 #[derive(Clone)]
 pub struct PortLimiter {
     inner: Arc<RwLock<LimiterState>>,
+    changed: Arc<Notify>,
 }
 
 #[derive(Clone)]
@@ -41,23 +45,30 @@ struct LimiterState {
     rate_kbps: u32,
     limiter: Option<Arc<DefaultDirectRateLimiter>>,
     max_chunk_bytes: usize,
+    generation: u64,
 }
 
 #[derive(Clone)]
 struct LimiterSnapshot {
     limiter: Option<Arc<DefaultDirectRateLimiter>>,
     max_chunk_bytes: usize,
+    generation: u64,
 }
 
 impl PortLimiter {
     pub fn new(rate_kbps: u32) -> Self {
         Self {
-            inner: Arc::new(RwLock::new(limiter_state(rate_kbps))),
+            inner: Arc::new(RwLock::new(limiter_state(rate_kbps, 0))),
+            changed: Arc::new(Notify::new()),
         }
     }
 
     pub fn update_rate(&self, rate_kbps: u32) {
-        *write_lock(&self.inner) = limiter_state(rate_kbps);
+        let mut state = write_lock(&self.inner);
+        let generation = state.generation.wrapping_add(1);
+        *state = limiter_state(rate_kbps, generation);
+        drop(state);
+        self.changed.notify_waiters();
     }
 
     pub fn rate_kbps(&self) -> u32 {
@@ -84,6 +95,21 @@ impl PortLimiter {
         LimiterSnapshot {
             limiter: state.limiter.clone(),
             max_chunk_bytes: state.max_chunk_bytes,
+            generation: state.generation,
+        }
+    }
+
+    fn generation(&self) -> u64 {
+        read_lock(&self.inner).generation
+    }
+
+    async fn changed_since(&self, generation: u64) {
+        loop {
+            let notified = self.changed.notified();
+            if self.generation() != generation {
+                return;
+            }
+            notified.await;
         }
     }
 
@@ -92,22 +118,37 @@ impl PortLimiter {
             return 0;
         }
 
-        let snapshot = self.snapshot();
-        let Some(limiter) = snapshot.limiter else {
-            return requested_bytes;
-        };
+        loop {
+            let snapshot = self.snapshot();
+            let Some(limiter) = snapshot.limiter else {
+                return requested_bytes;
+            };
 
-        let permitted = requested_bytes.min(snapshot.max_chunk_bytes);
-        let Some(non_zero_permitted) = non_zero_u32(permitted) else {
-            return 0;
-        };
+            let permitted = requested_bytes.min(snapshot.max_chunk_bytes);
+            let Some(non_zero_permitted) = non_zero_u32(permitted) else {
+                return 0;
+            };
 
-        if limiter.until_n_ready(non_zero_permitted).await.is_ok() {
-            return permitted;
+            let changed = self.changed_since(snapshot.generation);
+            tokio::pin!(changed);
+            tokio::select! {
+                biased;
+                () = &mut changed => continue,
+                ready = limiter.until_n_ready(non_zero_permitted) => {
+                    if ready.is_ok() {
+                        return permitted;
+                    }
+                }
+            }
+
+            let changed = self.changed_since(snapshot.generation);
+            tokio::pin!(changed);
+            tokio::select! {
+                biased;
+                () = &mut changed => continue,
+                () = limiter.until_ready() => return 1,
+            }
         }
-
-        limiter.until_ready().await;
-        1
     }
 }
 
@@ -353,12 +394,13 @@ fn bounded_io_slices<'a>(
     limited
 }
 
-fn limiter_state(rate_kbps: u32) -> LimiterState {
+fn limiter_state(rate_kbps: u32, generation: u64) -> LimiterState {
     let Some(rate_bytes_per_second) = rate_bytes_per_second(rate_kbps) else {
         return LimiterState {
             rate_kbps,
             limiter: None,
             max_chunk_bytes: usize::MAX,
+            generation,
         };
     };
 
@@ -369,6 +411,7 @@ fn limiter_state(rate_kbps: u32) -> LimiterState {
         rate_kbps,
         limiter: Some(Arc::new(RateLimiter::direct(quota))),
         max_chunk_bytes: burst_bytes.get() as usize,
+        generation,
     }
 }
 
@@ -409,11 +452,14 @@ fn write_lock<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use std::{
-        sync::atomic::{AtomicBool, Ordering},
+        future::Future,
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+        task::{Context, Poll},
         time::{Duration, Instant},
     };
 
     use super::*;
+    use futures::task::{waker_ref, ArcWake};
     use tokio::{
         io::{duplex, sink, AsyncReadExt, AsyncWriteExt},
         task::JoinSet,
@@ -594,6 +640,51 @@ mod tests {
         })
         .await
         .expect("removed limiter should be passthrough");
+    }
+
+    #[tokio::test]
+    async fn registry_remove_wakes_stream_pending_on_old_permit() {
+        struct WakeCounter {
+            wakes: AtomicUsize,
+        }
+
+        impl ArcWake for WakeCounter {
+            fn wake_by_ref(arc_self: &Arc<Self>) {
+                arc_self.wakes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let registry = InProcessShaperRegistry::default();
+        registry.install(8388, 8);
+        let accepted = registry.get(8388).expect("accepted limiter");
+        let mut stream = RatedStream::new(sink(), Some(accepted.clone()));
+        let payload = vec![0u8; 64 * 1024];
+        let wake_counter = Arc::new(WakeCounter {
+            wakes: AtomicUsize::new(0),
+        });
+        let waker = waker_ref(&wake_counter);
+        let mut cx = Context::from_waker(&waker);
+        let mut write = Box::pin(stream.write_all(&payload));
+
+        assert!(
+            matches!(write.as_mut().poll(&mut cx), Poll::Pending),
+            "initial write should park inside the limited permit future"
+        );
+        let wakes_before_remove = wake_counter.wakes.load(Ordering::SeqCst);
+
+        registry.remove(8388);
+
+        assert!(
+            wake_counter.wakes.load(Ordering::SeqCst) > wakes_before_remove,
+            "remove should wake tasks waiting on the old limiter generation"
+        );
+        match write.as_mut().poll(&mut cx) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(err)) => panic!("write failed after remove: {err}"),
+            Poll::Pending => panic!("removed limiter should resume as passthrough"),
+        }
+        assert!(registry.get(8388).is_none());
+        assert_eq!(accepted.rate_kbps(), 0);
     }
 
     #[tokio::test]
