@@ -20,6 +20,7 @@ live-e2e = []
 [dependencies]
 nsp-core = { path = "../core" }
 nsp-db = { path = "../db" }
+nsp-split-driver = { path = "../split-driver" }
 
 async-trait = { workspace = true }
 base64 = { workspace = true }

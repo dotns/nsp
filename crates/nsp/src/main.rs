@@ -30,8 +30,11 @@ use nsp_core::{
 };
 use nsp_netctl::{DefaultManager, IptablesManager, ProcessBackend};
 use nsp_proxy_driver::{ProxyDriver, ProxyDriverConfig};
+use nsp_split_driver::{
+    driver::load_effective_settings_from_db, IpSetBackedMarker, SplitDriver, SplitMarker,
+};
 use nsp_ss_driver::{SsDriver, SsDriverConfig};
-use nsp_wg_driver::{WgConfig, WgDriver};
+use nsp_wg_driver::{BackendKind, WgConfig, WgDriver};
 use secrecy::{ExposeSecret, SecretString};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -121,6 +124,15 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     // toml still provides defaults for fields the user hasn't set.
     hydrate_config_from_settings(&pool, &mut config).await?;
 
+    // Split API settings must be effective before dependency gates decide startup.
+    config.split_tunnel = load_effective_settings_from_db(&pool, &config.split_tunnel)
+        .await
+        .context("load effective split_tunnel_settings")?;
+    config
+        .split_tunnel
+        .validate()
+        .map_err(|err| anyhow!("validate split_tunnel_settings: {err}"))?;
+
     // Probe for the `iptables` binary. When present, construct the unified
     // rule manager and reconcile any persisted rules that may be missing
     // from the kernel after a crash restart. A missing or unusable backend
@@ -161,6 +173,43 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         tracing::info!("wireguard driver disabled by config");
         None
     };
+
+    let (split_driver, split_marker): (Option<Arc<SplitDriver>>, Arc<dyn SplitMarker>) =
+        if let Some(iptables_mgr) = iptables.clone() {
+            let split_driver = Arc::new(SplitDriver::new(
+                config.split_tunnel.clone(),
+                iptables_mgr,
+                pool.clone(),
+                config.wireguard.wan_interface.clone(),
+            ));
+            split_driver
+                .hydrate_from_db()
+                .await
+                .context("hydrate split_tunnel_settings")?;
+            let split_marker = split_driver.marker_handle();
+            if let Some(wg_driver) = wg.as_ref() {
+                split_driver
+                    .start_with_kernel_wg_backend(
+                        wg_driver.interface(),
+                        matches!(wg_driver.backend_kind(), BackendKind::Kernel),
+                    )
+                    .await
+                    .context("start split driver")?;
+            } else if config.split_tunnel.enabled {
+                tracing::warn!(
+                    "split tunnel enabled but wireguard is disabled; split driver will not start"
+                );
+            }
+            (Some(split_driver), split_marker)
+        } else if config.split_tunnel.enabled {
+            return Err(anyhow!("split_tunnel.enabled requires iptables manager"));
+        } else {
+            let (marker, _) = IpSetBackedMarker::new(
+                config.split_tunnel.mark_cn,
+                config.split_tunnel.mark_default,
+            );
+            (None, marker)
+        };
 
     // DNS forwarder. The `dns_settings` row is the runtime source of
     // truth — the toml [dns] block is documentation / initial seed
@@ -238,13 +287,21 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     if let Some(mgr) = iptables.clone() {
         app_state = app_state.with_iptables(mgr);
     }
+    if let Some(split) = split_driver.clone() {
+        app_state = app_state.with_split_driver(split);
+    }
     if let Some(dns) = dns_driver.clone() {
         app_state = app_state.with_dns_driver(dns);
     }
 
     let ss_driver: Option<SsDriver> = if config.shadowsocks.enabled {
         let ss_cfg = ss_driver_config_from_proxy_config(&config);
-        let ss = SsDriver::new(ss_cfg, pool.clone(), master_key.clone());
+        let ss = SsDriver::with_marker(
+            ss_cfg,
+            pool.clone(),
+            master_key.clone(),
+            split_marker.clone(),
+        );
         ss.spawn().await.context("spawn ss driver")?;
         app_state = app_state.with_ss_driver(ss.clone());
         Some(ss)
@@ -268,7 +325,8 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         );
         proxy_cfg.block_private_destinations = config.proxy.block_private_destinations;
         proxy_cfg.max_inflight = config.proxy.max_inflight;
-        let proxy = ProxyDriver::new(proxy_cfg, pool.clone(), master_key);
+        let proxy =
+            ProxyDriver::with_marker(proxy_cfg, pool.clone(), master_key, split_marker.clone());
         match proxy.start().await {
             Ok(()) => tracing::info!("proxy driver up"),
             Err(err) => {
@@ -409,6 +467,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             router,
             pool,
             ss_driver,
+            split_driver,
             wg,
             proxy_driver,
         )
@@ -424,7 +483,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         // `NSP_API=disabled` runs as a passive data plane with no
         // admin channel at all (legitimate, if unusual).
         tracing::info!("api=disabled — listener not bound; admin port is not present on this host");
-        server::wait_for_shutdown_signal(pool, ss_driver, wg, proxy_driver).await
+        server::wait_for_shutdown_signal(pool, ss_driver, split_driver, wg, proxy_driver).await
     };
 
     if let Some(d) = dns_driver {

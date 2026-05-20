@@ -16,7 +16,7 @@ import {
   useReconcileIptablesRulesMutation,
 } from '@/features/iptables/api';
 import { EmptyState } from '@/shared/components/empty-state';
-import { Badge } from '@/shared/components/ui/badge';
+import { SourceBadge } from '@/shared/components/SourceBadge';
 import { Button } from '@/shared/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/shared/components/ui/card';
 import {
@@ -59,6 +59,7 @@ const SOURCE_FILTER_OPTIONS: Array<{ key: 'all' | IptablesSource; label: string 
   { key: 'all', label: 'iptables.filter.all' },
   { key: 'user', label: 'iptables.filter.user' },
   { key: 'wg-driver', label: 'iptables.filter.wgDriver' },
+  { key: 'split-driver', label: 'iptables.filter.splitDriver' },
 ];
 
 function parseSshGuard(err: ApiError): IptablesSshGuardBody | null {
@@ -283,14 +284,6 @@ export function IptablesPage() {
         : null}
     </div>
   );
-}
-
-function SourceBadge({ source }: { source: IptablesSource }) {
-  const { t } = useTranslation();
-  if (source === 'wg-driver') {
-    return <Badge variant="secondary">{t('iptables.sources.wgDriver')}</Badge>;
-  }
-  return <Badge variant="success">{t('iptables.sources.user')}</Badge>;
 }
 
 interface NewRuleDialogProps {

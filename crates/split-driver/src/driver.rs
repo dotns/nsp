@@ -1,0 +1,2539 @@
+//! Top-level split-tunnel runner.
+
+use std::{
+    mem,
+    net::{IpAddr, Ipv4Addr},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc, RwLock,
+    },
+    time::Duration,
+};
+
+use async_trait::async_trait;
+use nsp_core::config::{SplitTunnelConfig, SplitTunnelSource};
+use nsp_netctl::{
+    IptablesManager, ListFilter, RegisterOptions, RuleSpec, Source as IptablesSource, StoredRule,
+};
+use tokio::{sync::Mutex, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    error::{Result, SplitError},
+    ipset::{self, IpSetCreateOpts},
+    mangle::{self, MangleInputs},
+    marker::{self, IpSetBackedMarker, IpSetBackedMarkerInner},
+    policy::{self, DesiredRoute, DesiredRule},
+    source::{self, SourceSnapshot},
+};
+
+/// Top-level split-tunnel runner. Owns policy, ipset, iptables, source, marker
+/// state, an apply lock, and the background refresh task.
+pub struct SplitDriver {
+    cfg: RwLock<SplitTunnelConfig>,
+    ipset_mgr: Arc<dyn ipset::IpSetManager>,
+    policy_mgr: Arc<dyn policy::PolicyManager>,
+    iptables: Arc<dyn IptablesManager>,
+    source: Arc<dyn source::SourceFetcher>,
+    marker: Arc<IpSetBackedMarker>,
+    marker_state: Arc<IpSetBackedMarkerInner>,
+    db: nsp_db::Pool,
+    apply_lock: Arc<Mutex<()>>,
+    refresh_task: Mutex<Option<JoinHandle<()>>>,
+    cancel: CancellationToken,
+    entry_count: AtomicUsize,
+    userspace_wg_mangle_skipped: AtomicBool,
+    wg_interface: RwLock<Option<String>>,
+    wireguard_wan_interface: Option<String>,
+    is_kernel_wg_backend: AtomicBool,
+    #[cfg(test)]
+    rollback_trace: Option<Arc<std::sync::Mutex<Vec<&'static str>>>>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SplitStatus {
+    pub entries_count: u64,
+    pub userspace_wg_mangle_skipped: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct SplitTunnelSettingsRecord {
+    pub config: SplitTunnelConfig,
+    pub initialized: bool,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+struct AppliedSnapshot {
+    marker: marker::IpSetBackedMarkerSnapshot,
+    policy_rules: Vec<DesiredRule>,
+    policy_routes: Vec<DesiredRoute>,
+    iptables_rules: Vec<StoredRule>,
+    entry_count: usize,
+    userspace_wg_mangle_skipped: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum SettingsApply {
+    None,
+    SaveInitialized,
+    SeedIfAbsent,
+}
+
+enum ReloadRollback {
+    InMemory(SplitTunnelConfig),
+    Runtime(AppliedSnapshot),
+    Db(Option<SplitTunnelSettingsRecord>),
+}
+
+/// Owns split reload rollback across in-memory config, runtime side effects,
+/// and split-tunnel DB rows. All snapshots are captured before the first layer
+/// is mutated, then successful layer attempts register their restore action.
+///
+/// `rt_tables` is ensured during snapshot acquisition before policy-route
+/// listing. It is idempotent owner metadata rather than generation state; this
+/// transaction restores the nsp rules/routes that depend on those names, but
+/// does not remove the table-name file after it has been made available.
+struct ReloadTransaction {
+    driver: Arc<SplitDriver>,
+    rollback: Vec<ReloadRollback>,
+    armed: usize,
+    committed: bool,
+}
+
+#[async_trait]
+pub trait SplitDriverHandle: Send + Sync {
+    fn status_snapshot(&self) -> SplitStatus;
+    async fn apply_settings(self: Arc<Self>, cfg: SplitTunnelConfig) -> Result<()>;
+    async fn reload_from_db(self: Arc<Self>) -> Result<()>;
+    async fn refresh_now(&self) -> Result<SourceSnapshot>;
+}
+
+impl ReloadTransaction {
+    async fn begin(driver: Arc<SplitDriver>) -> Result<Self> {
+        let prior_cfg = driver.cfg_snapshot();
+        let prior_db = load_settings_record_from_db(&driver.db).await?;
+        driver.policy_mgr.ensure_rt_tables_file().await?;
+        let prior_runtime = driver.capture_applied_snapshot().await?;
+
+        Ok(Self {
+            driver,
+            rollback: vec![
+                ReloadRollback::InMemory(prior_cfg),
+                ReloadRollback::Runtime(prior_runtime),
+                ReloadRollback::Db(prior_db),
+            ],
+            armed: 0,
+            committed: false,
+        })
+    }
+
+    fn apply_in_memory(&mut self, cfg: SplitTunnelConfig) {
+        self.armed = self.armed.max(1);
+        self.driver.replace_cfg(cfg);
+    }
+
+    #[cfg(test)]
+    fn apply_in_memory_result(&mut self, cfg: Result<SplitTunnelConfig>) -> Result<()> {
+        self.apply_in_memory(cfg?);
+        Ok(())
+    }
+
+    async fn apply_enabled_runtime(
+        &mut self,
+        cfg: &SplitTunnelConfig,
+        wg_interface: &str,
+        desired_rules: &[DesiredRule],
+        desired_routes: &[DesiredRoute],
+    ) -> Result<()> {
+        self.armed = self.armed.max(2);
+        self.driver
+            .apply_enabled_config_once_locked(cfg, wg_interface, desired_rules, desired_routes)
+            .await
+    }
+
+    async fn apply_disabled_runtime(&mut self, cfg: &SplitTunnelConfig) -> Result<()> {
+        self.armed = self.armed.max(2);
+        IpSetBackedMarker::configure(
+            &self.driver.marker_state,
+            cfg.mark_cn,
+            cfg.mark_default,
+            cfg.enabled,
+            cfg.mark_outbound_proxies,
+        );
+        self.driver.remove_runtime_state_once_locked().await
+    }
+
+    async fn apply_db(&mut self, settings: SettingsApply, cfg: &SplitTunnelConfig) -> Result<()> {
+        let should_apply = match settings {
+            SettingsApply::None => false,
+            SettingsApply::SaveInitialized => true,
+            SettingsApply::SeedIfAbsent => {
+                matches!(self.rollback.get(2), Some(ReloadRollback::Db(None)))
+            }
+        };
+        if !should_apply {
+            return Ok(());
+        }
+
+        self.armed = self.armed.max(3);
+        match settings {
+            SettingsApply::SaveInitialized => save_settings_to_db(&self.driver.db, cfg).await?,
+            SettingsApply::SeedIfAbsent => persist_settings(&self.driver.db, cfg, false).await?,
+            SettingsApply::None => {}
+        }
+        Ok(())
+    }
+
+    async fn rollback_after_error(&mut self, err: &SplitError) {
+        if let Err(rollback_err) = self.rollback_now().await {
+            tracing::error!(
+                target: "nsp::split::driver",
+                error = %err,
+                rollback_error = %rollback_err,
+                "split reload failed and transaction rollback also failed"
+            );
+        }
+    }
+
+    async fn rollback_now(&mut self) -> Result<()> {
+        let result =
+            run_reload_rollback(self.driver.as_ref(), &mut self.rollback, self.armed).await;
+        self.armed = 0;
+        self.committed = true;
+        result
+    }
+
+    fn commit(mut self) {
+        self.armed = 0;
+        self.committed = true;
+    }
+}
+
+impl Drop for ReloadTransaction {
+    fn drop(&mut self) {
+        if self.committed || self.armed == 0 {
+            return;
+        }
+
+        let driver = self.driver.clone();
+        let mut rollback = mem::take(&mut self.rollback);
+        let armed = self.armed;
+        self.armed = 0;
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            tracing::error!(
+                target: "nsp::split::driver",
+                "split reload transaction dropped without a tokio runtime for rollback"
+            );
+            return;
+        };
+        let task = handle.spawn(async move {
+            if let Err(err) = run_reload_rollback(driver.as_ref(), &mut rollback, armed).await {
+                tracing::error!(
+                    target: "nsp::split::driver",
+                    error = %err,
+                    "split reload transaction drop rollback failed"
+                );
+            }
+        });
+        mem::drop(task);
+    }
+}
+
+impl SplitDriver {
+    pub fn new(
+        cfg: SplitTunnelConfig,
+        iptables: Arc<dyn IptablesManager>,
+        db: nsp_db::Pool,
+        wireguard_wan_interface: Option<String>,
+    ) -> Self {
+        let (marker, marker_state) = IpSetBackedMarker::new(cfg.mark_cn, cfg.mark_default);
+        Self {
+            cfg: RwLock::new(cfg),
+            ipset_mgr: Arc::new(ipset::ShellIpSetManager::new()),
+            policy_mgr: Arc::new(policy::ShellPolicyManager::new()),
+            iptables,
+            source: Arc::new(source::DefaultSourceFetcher::new()),
+            marker,
+            marker_state,
+            db,
+            apply_lock: Arc::new(Mutex::new(())),
+            refresh_task: Mutex::new(None),
+            cancel: CancellationToken::new(),
+            entry_count: AtomicUsize::new(0),
+            userspace_wg_mangle_skipped: AtomicBool::new(false),
+            wg_interface: RwLock::new(None),
+            wireguard_wan_interface: normalize_optional_interface(
+                wireguard_wan_interface.as_deref(),
+            ),
+            is_kernel_wg_backend: AtomicBool::new(true),
+            #[cfg(test)]
+            rollback_trace: None,
+        }
+    }
+
+    /// Production marker handle for ss-driver and proxy-driver.
+    pub fn marker_handle(&self) -> Arc<dyn marker::SplitMarker> {
+        self.marker.clone()
+    }
+
+    pub fn status_snapshot(&self) -> SplitStatus {
+        SplitStatus {
+            entries_count: self.entry_count.load(Ordering::Acquire) as u64,
+            userspace_wg_mangle_skipped: self.userspace_wg_mangle_skipped.load(Ordering::Acquire),
+        }
+    }
+
+    /// Start assuming the kernel WireGuard backend. Tests and callers that
+    /// know the WG backend can use `start_with_kernel_wg_backend`.
+    pub async fn start(self: &Arc<Self>, wg_interface: &str) -> Result<()> {
+        self.start_with_kernel_wg_backend(wg_interface, true).await
+    }
+
+    /// Start the split-tunnel runtime. When WG is userspace, only WG-ingress
+    /// mangle installation is skipped; ipset, policy routing, and marker
+    /// refresh still run.
+    pub async fn start_with_kernel_wg_backend(
+        self: &Arc<Self>,
+        wg_interface: &str,
+        is_kernel_wg_backend: bool,
+    ) -> Result<()> {
+        self.set_wg_runtime(wg_interface, is_kernel_wg_backend);
+
+        let cfg = self.cfg_snapshot();
+        if !cfg.enabled {
+            return Ok(());
+        }
+
+        {
+            let _guard = self.apply_lock.lock().await;
+            self.apply_config_locked(&cfg, Some(wg_interface), SettingsApply::SeedIfAbsent)
+                .await?;
+        }
+
+        if !is_kernel_wg_backend {
+            tracing::warn!(
+                target: "nsp::split::driver",
+                "userspace WireGuard backend selected; skipping split-driver WG mangle install"
+            );
+        }
+
+        self.ensure_refresh_task().await;
+        Ok(())
+    }
+
+    /// Stop the background task and remove split-driver-owned kernel state.
+    pub async fn stop(&self) -> Result<()> {
+        self.cancel.cancel();
+        if let Some(task) = self.refresh_task.lock().await.take() {
+            task.abort();
+            let _ = task.await;
+        }
+
+        let cfg = self.cfg_snapshot();
+        if !cfg.enabled {
+            IpSetBackedMarker::clear(&self.marker_state);
+            self.entry_count.store(0, Ordering::Release);
+            self.userspace_wg_mangle_skipped
+                .store(false, Ordering::Release);
+            return Ok(());
+        }
+
+        let _guard = self.apply_lock.lock().await;
+        let mut first_error = None;
+        if let Err(err) = self
+            .iptables
+            .remove_by_source(IptablesSource::SplitDriver)
+            .await
+        {
+            first_error.get_or_insert_with(|| err.into());
+        }
+        if let Err(err) = policy::reconcile(self.policy_mgr.as_ref(), &[], &[]).await {
+            first_error.get_or_insert_with(|| err.into());
+        }
+        if let Err(err) =
+            destroy_ipset_if_present(self.ipset_mgr.as_ref(), ipset::PRIMARY_SET_NAME).await
+        {
+            first_error.get_or_insert(err);
+        }
+        let temp = format!("{}{}", ipset::PRIMARY_SET_NAME, ipset::TEMP_SET_SUFFIX);
+        if let Err(err) = destroy_ipset_if_present(self.ipset_mgr.as_ref(), &temp).await {
+            first_error.get_or_insert(err);
+        }
+        IpSetBackedMarker::clear(&self.marker_state);
+        if let Some(err) = first_error {
+            Err(err)
+        } else {
+            self.entry_count.store(0, Ordering::Release);
+            self.userspace_wg_mangle_skipped
+                .store(false, Ordering::Release);
+            Ok(())
+        }
+    }
+
+    /// Fetch the configured source, rebuild the kernel ipset, reload the
+    /// marker state, and persist the refresh state row.
+    pub async fn refresh_now(&self) -> Result<SourceSnapshot> {
+        let _guard = self.apply_lock.lock().await;
+        let cfg = self.cfg_snapshot();
+        if !cfg.enabled {
+            return Err(SplitError::Disabled);
+        }
+        self.refresh_now_locked(&cfg).await
+    }
+
+    pub async fn apply_settings(self: &Arc<Self>, cfg: SplitTunnelConfig) -> Result<()> {
+        cfg.validate().map_err(SplitError::InvalidConfig)?;
+
+        let prior = self.cfg_snapshot();
+        let interval_changed = prior.refresh_interval_secs != cfg.refresh_interval_secs;
+        let was_enabled = prior.enabled;
+
+        let apply_result = {
+            let _guard = self.apply_lock.lock().await;
+            let wg_interface = self.wg_interface_snapshot();
+            self.apply_config_locked(
+                &cfg,
+                wg_interface.as_deref(),
+                SettingsApply::SaveInitialized,
+            )
+            .await
+        };
+
+        if let Err(err) = apply_result {
+            self.persist_reload_failure(&err).await;
+            return Err(err);
+        }
+
+        if cfg.enabled {
+            if interval_changed || !was_enabled {
+                self.abort_refresh_task().await;
+            }
+            self.ensure_refresh_task().await;
+        } else {
+            self.abort_refresh_task().await;
+        }
+        Ok(())
+    }
+
+    pub async fn reload_from_db(self: &Arc<Self>) -> Result<()> {
+        let cfg = load_settings_from_db(&self.db).await?;
+        cfg.validate().map_err(SplitError::InvalidConfig)?;
+
+        let prior = self.cfg_snapshot();
+        let interval_changed = prior.refresh_interval_secs != cfg.refresh_interval_secs;
+        let was_enabled = prior.enabled;
+
+        let apply_result = {
+            let _guard = self.apply_lock.lock().await;
+            let wg_interface = self.wg_interface_snapshot();
+            self.apply_config_locked(&cfg, wg_interface.as_deref(), SettingsApply::None)
+                .await
+        };
+
+        if let Err(err) = apply_result {
+            self.persist_reload_failure(&err).await;
+            return Err(err);
+        }
+
+        if cfg.enabled {
+            if interval_changed || !was_enabled {
+                self.abort_refresh_task().await;
+            }
+            self.ensure_refresh_task().await;
+        } else {
+            self.abort_refresh_task().await;
+        }
+        Ok(())
+    }
+
+    pub async fn hydrate_from_db(&self) -> Result<bool> {
+        let Some(record) = load_settings_record_from_db(&self.db).await? else {
+            return Ok(false);
+        };
+        record
+            .config
+            .validate()
+            .map_err(SplitError::InvalidConfig)?;
+        self.replace_cfg(record.config.clone());
+        IpSetBackedMarker::configure(
+            &self.marker_state,
+            record.config.mark_cn,
+            record.config.mark_default,
+            false,
+            record.config.mark_outbound_proxies,
+        );
+        Ok(true)
+    }
+
+    async fn refresh_now_locked(&self, cfg: &SplitTunnelConfig) -> Result<SourceSnapshot> {
+        let snapshot = self.source.fetch(&source_from_config(&cfg.source)).await?;
+        self.ipset_mgr
+            .create(ipset::PRIMARY_SET_NAME, &IpSetCreateOpts::default())
+            .await?;
+        ipset::rebuild_atomic(
+            self.ipset_mgr.as_ref(),
+            ipset::PRIMARY_SET_NAME,
+            &snapshot.cidrs,
+            &IpSetCreateOpts::default(),
+        )
+        .await?;
+        IpSetBackedMarker::reload_configured(
+            &self.marker_state,
+            &snapshot.cidrs,
+            cfg.mark_cn,
+            cfg.mark_default,
+            cfg.enabled,
+            cfg.mark_outbound_proxies,
+        );
+        self.entry_count
+            .store(snapshot.cidrs.len(), Ordering::Release);
+        persist_state(&self.db, Some(&snapshot), false, None).await?;
+        Ok(snapshot)
+    }
+
+    async fn ensure_refresh_task(self: &Arc<Self>) {
+        let mut guard = self.refresh_task.lock().await;
+        if guard.as_ref().is_some_and(|task| !task.is_finished()) {
+            return;
+        }
+        *guard = Some(spawn_refresh_task(self.clone()));
+    }
+
+    async fn abort_refresh_task(&self) {
+        if let Some(task) = self.refresh_task.lock().await.take() {
+            task.abort();
+            let _ = task.await;
+        }
+    }
+
+    async fn refresh_now_for_task(&self) -> Result<SourceSnapshot> {
+        let _guard = self.apply_lock.lock().await;
+        let cfg = self.cfg_snapshot();
+        let result = if cfg.enabled {
+            self.refresh_now_locked(&cfg).await
+        } else {
+            Err(SplitError::Disabled)
+        };
+
+        if let Err(err) = &result {
+            let reason = err.to_string();
+            if let Err(state_err) = persist_degraded_state(&self.db, &reason).await {
+                tracing::warn!(
+                    target: "nsp::split::driver",
+                    error = %state_err,
+                    "failed to persist split degraded state"
+                );
+            }
+        }
+
+        result
+    }
+
+    async fn apply_config_locked(
+        self: &Arc<Self>,
+        cfg: &SplitTunnelConfig,
+        wg_interface: Option<&str>,
+        settings: SettingsApply,
+    ) -> Result<()> {
+        let (desired_rules, desired_routes) = if cfg.enabled {
+            (
+                desired_rules(cfg),
+                desired_routes(cfg, self.wireguard_wan_interface.as_deref())?,
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let mut tx = ReloadTransaction::begin(self.clone()).await?;
+        tx.apply_in_memory(cfg.clone());
+
+        let runtime_result = if cfg.enabled {
+            match wg_interface {
+                Some(wg_interface) => {
+                    tx.apply_enabled_runtime(cfg, wg_interface, &desired_rules, &desired_routes)
+                        .await
+                }
+                None => Err(SplitError::InvalidConfig(
+                    "split tunnel reload requires a wired wireguard interface".to_owned(),
+                )),
+            }
+        } else {
+            tx.apply_disabled_runtime(cfg).await
+        };
+        if let Err(err) = runtime_result {
+            tx.rollback_after_error(&err).await;
+            return Err(err);
+        }
+
+        if let Err(err) = tx.apply_db(settings, cfg).await {
+            tx.rollback_after_error(&err).await;
+            return Err(err);
+        }
+
+        tx.commit();
+        Ok(())
+    }
+
+    async fn apply_enabled_config_once_locked(
+        &self,
+        cfg: &SplitTunnelConfig,
+        wg_interface: &str,
+        desired_rules: &[DesiredRule],
+        desired_routes: &[DesiredRoute],
+    ) -> Result<()> {
+        persist_rules(&self.db, desired_rules, desired_routes).await?;
+        self.policy_mgr.ensure_rt_tables_file().await?;
+        policy::reconcile(self.policy_mgr.as_ref(), desired_rules, desired_routes).await?;
+        self.refresh_now_locked(cfg).await?;
+
+        self.iptables
+            .remove_by_source(IptablesSource::SplitDriver)
+            .await?;
+        if self.is_kernel_wg_backend.load(Ordering::Acquire) {
+            let rules = mangle::build_wg_mangle_rules(&MangleInputs {
+                wg_interface,
+                ipset_name: ipset::PRIMARY_SET_NAME,
+                mark_cn: cfg.mark_cn,
+                mark_default: cfg.mark_default,
+            });
+            self.iptables
+                .register(
+                    IptablesSource::SplitDriver,
+                    rules,
+                    RegisterOptions::default(),
+                )
+                .await?;
+            self.userspace_wg_mangle_skipped
+                .store(false, Ordering::Release);
+        } else {
+            self.userspace_wg_mangle_skipped
+                .store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    async fn remove_runtime_state_once_locked(&self) -> Result<()> {
+        let mut first_error = None;
+        if let Err(err) = self
+            .iptables
+            .remove_by_source(IptablesSource::SplitDriver)
+            .await
+        {
+            first_error.get_or_insert_with(|| err.into());
+        }
+        if let Err(err) = policy::reconcile(self.policy_mgr.as_ref(), &[], &[]).await {
+            first_error.get_or_insert_with(|| err.into());
+        }
+        if let Err(err) =
+            destroy_ipset_if_present(self.ipset_mgr.as_ref(), ipset::PRIMARY_SET_NAME).await
+        {
+            first_error.get_or_insert(err);
+        }
+        let temp = format!("{}{}", ipset::PRIMARY_SET_NAME, ipset::TEMP_SET_SUFFIX);
+        if let Err(err) = destroy_ipset_if_present(self.ipset_mgr.as_ref(), &temp).await {
+            first_error.get_or_insert(err);
+        }
+        IpSetBackedMarker::clear(&self.marker_state);
+        self.entry_count.store(0, Ordering::Release);
+        self.userspace_wg_mangle_skipped
+            .store(false, Ordering::Release);
+        if let Some(err) = first_error {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn persist_reload_failure(&self, err: &SplitError) {
+        let reason = err.to_string();
+        if let Err(state_err) = persist_degraded_state(&self.db, &reason).await {
+            tracing::warn!(
+                target: "nsp::split::driver",
+                error = %state_err,
+                "failed to persist split degraded state after reload failure"
+            );
+        }
+    }
+
+    async fn capture_applied_snapshot(&self) -> Result<AppliedSnapshot> {
+        Ok(AppliedSnapshot {
+            marker: IpSetBackedMarker::snapshot(&self.marker_state),
+            policy_rules: self.policy_mgr.list_nsp_rules().await?,
+            policy_routes: self.policy_mgr.list_nsp_routes().await?,
+            iptables_rules: self
+                .iptables
+                .list(ListFilter {
+                    source: Some(IptablesSource::SplitDriver),
+                })
+                .await?,
+            entry_count: self.entry_count.load(Ordering::Acquire),
+            userspace_wg_mangle_skipped: self.userspace_wg_mangle_skipped.load(Ordering::Acquire),
+        })
+    }
+
+    async fn restore_applied_snapshot(&self, snapshot: AppliedSnapshot) -> Result<()> {
+        let mut first_error = None;
+        if let Err(err) = self.restore_iptables_rules(&snapshot.iptables_rules).await {
+            first_error.get_or_insert(err);
+        }
+        if let Err(err) = self.restore_marker_ipset(&snapshot).await {
+            first_error.get_or_insert(err);
+        }
+        if let Err(err) = policy::reconcile(
+            self.policy_mgr.as_ref(),
+            &snapshot.policy_rules,
+            &snapshot.policy_routes,
+        )
+        .await
+        {
+            first_error.get_or_insert_with(|| err.into());
+        }
+        if let Some(err) = first_error {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    async fn restore_iptables_rules(&self, rules: &[StoredRule]) -> Result<()> {
+        self.iptables
+            .remove_by_source(IptablesSource::SplitDriver)
+            .await?;
+        if rules.is_empty() {
+            return Ok(());
+        }
+        let specs = rules
+            .iter()
+            .map(|rule| RuleSpec {
+                table: rule.table.clone(),
+                chain: rule.chain.clone(),
+                spec: rule.spec.clone(),
+                comment: rule.comment.clone(),
+                priority: rule.priority,
+            })
+            .collect();
+        self.iptables
+            .register(
+                IptablesSource::SplitDriver,
+                specs,
+                RegisterOptions::default(),
+            )
+            .await?;
+        Ok(())
+    }
+
+    async fn restore_marker_ipset(&self, snapshot: &AppliedSnapshot) -> Result<()> {
+        let mut first_error = None;
+        if snapshot.marker.enabled {
+            if let Err(err) = self
+                .ipset_mgr
+                .create(ipset::PRIMARY_SET_NAME, &IpSetCreateOpts::default())
+                .await
+            {
+                first_error.get_or_insert_with(|| err.into());
+            } else if let Err(err) = ipset::rebuild_atomic(
+                self.ipset_mgr.as_ref(),
+                ipset::PRIMARY_SET_NAME,
+                &snapshot.marker.cidrs,
+                &IpSetCreateOpts::default(),
+            )
+            .await
+            {
+                first_error.get_or_insert(err.into());
+            }
+        } else {
+            if let Err(err) =
+                destroy_ipset_if_present(self.ipset_mgr.as_ref(), ipset::PRIMARY_SET_NAME).await
+            {
+                first_error.get_or_insert(err);
+            }
+            let temp = format!("{}{}", ipset::PRIMARY_SET_NAME, ipset::TEMP_SET_SUFFIX);
+            if let Err(err) = destroy_ipset_if_present(self.ipset_mgr.as_ref(), &temp).await {
+                first_error.get_or_insert(err);
+            }
+        }
+        IpSetBackedMarker::restore(&self.marker_state, &snapshot.marker);
+        self.entry_count
+            .store(snapshot.entry_count, Ordering::Release);
+        self.userspace_wg_mangle_skipped
+            .store(snapshot.userspace_wg_mangle_skipped, Ordering::Release);
+        if let Some(err) = first_error {
+            Err(err)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn set_wg_runtime(&self, wg_interface: &str, is_kernel_wg_backend: bool) {
+        let mut guard = match self.wg_interface.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = Some(wg_interface.to_owned());
+        self.is_kernel_wg_backend
+            .store(is_kernel_wg_backend, Ordering::Release);
+    }
+
+    fn wg_interface_snapshot(&self) -> Option<String> {
+        match self.wg_interface.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn cfg_snapshot(&self) -> SplitTunnelConfig {
+        match self.cfg.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    fn replace_cfg(&self, cfg: SplitTunnelConfig) {
+        let mut guard = match self.cfg.write() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        *guard = cfg;
+    }
+
+    #[cfg(test)]
+    fn record_rollback_layer(&self, layer: &'static str) {
+        if let Some(trace) = &self.rollback_trace {
+            trace.lock().unwrap().push(layer);
+        }
+    }
+}
+
+#[async_trait]
+impl SplitDriverHandle for SplitDriver {
+    fn status_snapshot(&self) -> SplitStatus {
+        SplitDriver::status_snapshot(self)
+    }
+
+    async fn apply_settings(self: Arc<Self>, cfg: SplitTunnelConfig) -> Result<()> {
+        SplitDriver::apply_settings(&self, cfg).await
+    }
+
+    async fn reload_from_db(self: Arc<Self>) -> Result<()> {
+        SplitDriver::reload_from_db(&self).await
+    }
+
+    async fn refresh_now(&self) -> Result<SourceSnapshot> {
+        SplitDriver::refresh_now(self).await
+    }
+}
+
+async fn run_reload_rollback(
+    driver: &SplitDriver,
+    rollback: &mut Vec<ReloadRollback>,
+    mut armed: usize,
+) -> Result<()> {
+    let mut first_error = None;
+    while armed > 0 {
+        armed -= 1;
+        let step = rollback.remove(armed);
+        match step {
+            ReloadRollback::InMemory(cfg) => {
+                #[cfg(test)]
+                driver.record_rollback_layer("in_memory");
+                driver.replace_cfg(cfg);
+            }
+            ReloadRollback::Runtime(snapshot) => {
+                #[cfg(test)]
+                driver.record_rollback_layer("runtime");
+                if let Err(err) = driver.restore_applied_snapshot(snapshot).await {
+                    first_error.get_or_insert(err);
+                }
+            }
+            ReloadRollback::Db(snapshot) => {
+                #[cfg(test)]
+                driver.record_rollback_layer("db");
+                if let Err(err) = restore_settings_record_to_db(&driver.db, snapshot.as_ref()).await
+                {
+                    first_error.get_or_insert(err);
+                }
+            }
+        }
+    }
+
+    if let Some(err) = first_error {
+        Err(err)
+    } else {
+        Ok(())
+    }
+}
+
+fn spawn_refresh_task(driver: Arc<SplitDriver>) -> JoinHandle<()> {
+    spawn_refresh_task_with_period(
+        driver.clone(),
+        Duration::from_secs(driver.cfg_snapshot().refresh_interval_secs.max(1)),
+    )
+}
+
+fn spawn_refresh_task_with_period(driver: Arc<SplitDriver>, period: Duration) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = driver.cancel.cancelled() => break,
+                _ = tokio::time::sleep(period) => {
+                    if driver.cancel.is_cancelled() {
+                        break;
+                    }
+                    if let Err(err) = driver.refresh_now_for_task().await {
+                        let reason = err.to_string();
+                        tracing::warn!(
+                            target: "nsp::split::driver",
+                            error = %reason,
+                            "split source refresh failed"
+                        );
+                    }
+                }
+            }
+        }
+    })
+}
+
+fn source_from_config(source: &SplitTunnelSource) -> source::Source {
+    match source {
+        SplitTunnelSource::Auto => source::Source::ApnicLatest,
+        SplitTunnelSource::File(path) => source::Source::File(path.clone()),
+    }
+}
+
+fn desired_rules(cfg: &SplitTunnelConfig) -> Vec<DesiredRule> {
+    vec![
+        DesiredRule {
+            priority: policy::RULE_PRIORITY_BAND_MIN,
+            fwmark: cfg.mark_cn,
+            fwmark_mask: u32::MAX,
+            table: policy::TABLE_NSP_CN,
+        },
+        DesiredRule {
+            priority: policy::RULE_PRIORITY_BAND_MIN + 1,
+            fwmark: cfg.mark_default,
+            fwmark_mask: u32::MAX,
+            table: policy::TABLE_NSP_DEFAULT,
+        },
+    ]
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MainDefaultRoute {
+    interface: String,
+    gateway: Option<IpAddr>,
+}
+
+fn desired_routes(
+    cfg: &SplitTunnelConfig,
+    wireguard_wan_interface: Option<&str>,
+) -> Result<Vec<DesiredRoute>> {
+    let main_defaults = read_main_default_routes();
+    desired_routes_with_main_defaults(cfg, wireguard_wan_interface, &main_defaults)
+}
+
+fn desired_routes_with_main_defaults(
+    cfg: &SplitTunnelConfig,
+    wireguard_wan_interface: Option<&str>,
+    main_defaults: &[MainDefaultRoute],
+) -> Result<Vec<DesiredRoute>> {
+    let cn_dev = trimmed_non_empty(&cfg.interface_cn, "split_tunnel.interface_cn")?;
+    let default_dev =
+        resolve_interface_default(cfg, wireguard_wan_interface, main_defaults, &cn_dev);
+    let cn_gateway = route_gateway_for_dev(main_defaults, &cn_dev);
+    let default_gateway = route_gateway_for_dev(main_defaults, &default_dev);
+    log_missing_route_gateway(policy::TABLE_NSP_CN, &cn_dev, cn_gateway);
+    log_missing_route_gateway(policy::TABLE_NSP_DEFAULT, &default_dev, default_gateway);
+
+    Ok(vec![
+        DesiredRoute {
+            table: policy::TABLE_NSP_CN,
+            kind: None,
+            dst: "default".to_owned(),
+            gateway: cn_gateway,
+            dev: cn_dev,
+        },
+        DesiredRoute {
+            table: policy::TABLE_NSP_DEFAULT,
+            kind: None,
+            dst: "default".to_owned(),
+            gateway: default_gateway,
+            dev: default_dev,
+        },
+    ])
+}
+
+fn resolve_interface_default(
+    cfg: &SplitTunnelConfig,
+    wireguard_wan_interface: Option<&str>,
+    main_defaults: &[MainDefaultRoute],
+    cn_dev: &str,
+) -> String {
+    // Default egress interface priority is deterministic:
+    // 1. explicit split_tunnel.interface_default
+    // 2. wireguard.wan_interface
+    // 3. /proc/net/route default-route auto-detect
+    normalize_optional_interface(Some(&cfg.interface_default))
+        .or_else(|| normalize_optional_interface(wireguard_wan_interface))
+        .or_else(|| main_defaults.first().map(|route| route.interface.clone()))
+        .unwrap_or_else(|| cn_dev.to_owned())
+}
+
+fn route_gateway_for_dev(main_defaults: &[MainDefaultRoute], dev: &str) -> Option<IpAddr> {
+    main_defaults
+        .iter()
+        .find(|route| route.interface == dev && route.gateway.is_some())
+        .and_then(|route| route.gateway)
+}
+
+fn log_missing_route_gateway(table: &str, dev: &str, gateway: Option<IpAddr>) {
+    if gateway.is_none() {
+        tracing::debug!(
+            target: "nsp::split::driver",
+            table,
+            dev,
+            "main-table default route gateway not found; installing direct default route"
+        );
+    }
+}
+
+fn trimmed_non_empty(value: &str, name: &str) -> Result<String> {
+    let value = value.trim();
+    if value.is_empty() {
+        Err(SplitError::InvalidConfig(format!("{name} is required")))
+    } else {
+        Ok(value.to_owned())
+    }
+}
+
+fn normalize_optional_interface(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn read_main_default_routes() -> Vec<MainDefaultRoute> {
+    std::fs::read_to_string("/proc/net/route")
+        .map(|content| parse_main_default_routes(&content))
+        .unwrap_or_default()
+}
+
+fn parse_main_default_routes(content: &str) -> Vec<MainDefaultRoute> {
+    content
+        .lines()
+        .skip(1)
+        .filter_map(parse_proc_net_route_line)
+        .collect()
+}
+
+fn parse_proc_net_route_line(line: &str) -> Option<MainDefaultRoute> {
+    const RTF_GATEWAY: u32 = 0x2;
+
+    let mut fields = line.split_whitespace();
+    let interface = fields.next()?;
+    let destination = fields.next()?;
+    let gateway_hex = fields.next()?;
+    let flags = fields
+        .next()
+        .and_then(|value| u32::from_str_radix(value, 16).ok())
+        .unwrap_or_default();
+
+    if destination != "00000000" {
+        return None;
+    }
+
+    let gateway = parse_proc_net_route_ipv4(gateway_hex)
+        .filter(|gateway| !gateway.is_unspecified() && flags & RTF_GATEWAY != 0)
+        .map(IpAddr::V4);
+
+    Some(MainDefaultRoute {
+        interface: interface.to_owned(),
+        gateway,
+    })
+}
+
+fn parse_proc_net_route_ipv4(value: &str) -> Option<Ipv4Addr> {
+    let raw = u32::from_str_radix(value, 16).ok()?;
+    Some(Ipv4Addr::from(raw.to_le_bytes()))
+}
+
+async fn destroy_ipset_if_present(mgr: &dyn ipset::IpSetManager, name: &str) -> Result<()> {
+    match mgr.destroy(name).await {
+        Ok(()) | Err(ipset::IpSetError::NotFound { .. }) => Ok(()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub async fn load_settings_from_db(db: &nsp_db::Pool) -> Result<SplitTunnelConfig> {
+    Ok(load_settings_record_from_db(db)
+        .await?
+        .map(|record| record.config)
+        .unwrap_or_default())
+}
+
+pub async fn load_effective_settings_from_db(
+    db: &nsp_db::Pool,
+    fallback: &SplitTunnelConfig,
+) -> Result<SplitTunnelConfig> {
+    Ok(load_settings_record_from_db(db)
+        .await?
+        .map(|record| record.config)
+        .unwrap_or_else(|| fallback.clone()))
+}
+
+pub async fn load_settings_record_from_db(
+    db: &nsp_db::Pool,
+) -> Result<Option<SplitTunnelSettingsRecord>> {
+    let row = sqlx::query_as::<
+        _,
+        (
+            i64,
+            String,
+            String,
+            String,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ),
+    >(
+        r#"
+        SELECT
+            enabled, interface_cn, interface_default, source_kind, source_value,
+            refresh_interval_secs, mark_outbound_proxies, mark_cn, mark_default,
+            initialized, updated_at
+        FROM split_tunnel_settings
+        WHERE id = 1
+        "#,
+    )
+    .fetch_optional(db)
+    .await?;
+
+    let Some((
+        enabled,
+        interface_cn,
+        interface_default,
+        source_kind,
+        source_value,
+        refresh_interval_secs,
+        mark_outbound_proxies,
+        mark_cn,
+        mark_default,
+        initialized,
+        updated_at,
+    )) = row
+    else {
+        return Ok(None);
+    };
+
+    Ok(Some(SplitTunnelSettingsRecord {
+        config: SplitTunnelConfig {
+            enabled: enabled != 0,
+            interface_cn,
+            interface_default,
+            source: split_source_from_columns(&source_kind, source_value)?,
+            refresh_interval_secs: refresh_interval_secs.try_into().map_err(|_| {
+                SplitError::InvalidConfig("split_tunnel.refresh_interval_secs overflow".to_owned())
+            })?,
+            mark_outbound_proxies: mark_outbound_proxies != 0,
+            mark_cn: mark_cn.try_into().map_err(|_| {
+                SplitError::InvalidConfig("split_tunnel.mark_cn overflow".to_owned())
+            })?,
+            mark_default: mark_default.try_into().map_err(|_| {
+                SplitError::InvalidConfig("split_tunnel.mark_default overflow".to_owned())
+            })?,
+        },
+        initialized: initialized != 0,
+        updated_at,
+    }))
+}
+
+pub async fn save_settings_to_db(db: &nsp_db::Pool, cfg: &SplitTunnelConfig) -> Result<()> {
+    persist_settings(db, cfg, true).await
+}
+
+pub async fn restore_settings_record_to_db(
+    db: &nsp_db::Pool,
+    record: Option<&SplitTunnelSettingsRecord>,
+) -> Result<()> {
+    let Some(record) = record else {
+        sqlx::query("DELETE FROM split_tunnel_settings WHERE id = 1")
+            .execute(db)
+            .await?;
+        return Ok(());
+    };
+    persist_settings_at(db, &record.config, record.initialized, record.updated_at).await
+}
+
+fn split_source_from_columns(
+    source_kind: &str,
+    source_value: Option<String>,
+) -> Result<SplitTunnelSource> {
+    match source_kind {
+        "auto" => Ok(SplitTunnelSource::Auto),
+        "file" => {
+            let path = source_value.ok_or_else(|| {
+                SplitError::InvalidConfig(
+                    "split_tunnel.source_value is required when source_kind is file".to_owned(),
+                )
+            })?;
+            if path.trim().is_empty() {
+                return Err(SplitError::InvalidConfig(
+                    "split_tunnel.source file path must not be empty".to_owned(),
+                ));
+            }
+            Ok(SplitTunnelSource::File(path.into()))
+        }
+        other => Err(SplitError::InvalidConfig(format!(
+            "unsupported split_tunnel.source_kind `{other}`"
+        ))),
+    }
+}
+
+async fn persist_settings(
+    db: &nsp_db::Pool,
+    cfg: &SplitTunnelConfig,
+    initialized: bool,
+) -> Result<()> {
+    persist_settings_at(db, cfg, initialized, epoch_seconds()).await
+}
+
+async fn persist_settings_at(
+    db: &nsp_db::Pool,
+    cfg: &SplitTunnelConfig,
+    initialized: bool,
+    updated_at: i64,
+) -> Result<()> {
+    let (source_kind, source_value) = source_columns(&cfg.source);
+    sqlx::query(
+        r#"
+        INSERT INTO split_tunnel_settings (
+            id, enabled, interface_cn, interface_default, source_kind, source_value,
+            refresh_interval_secs, mark_outbound_proxies, mark_cn, mark_default,
+            initialized, updated_at
+        )
+        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            enabled = excluded.enabled,
+            interface_cn = excluded.interface_cn,
+            interface_default = excluded.interface_default,
+            source_kind = excluded.source_kind,
+            source_value = excluded.source_value,
+            refresh_interval_secs = excluded.refresh_interval_secs,
+            mark_outbound_proxies = excluded.mark_outbound_proxies,
+            mark_cn = excluded.mark_cn,
+            mark_default = excluded.mark_default,
+            initialized = excluded.initialized,
+            updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(bool_i64(cfg.enabled))
+    .bind(cfg.interface_cn.trim())
+    .bind(cfg.interface_default.trim())
+    .bind(source_kind)
+    .bind(source_value)
+    .bind(cfg.refresh_interval_secs as i64)
+    .bind(bool_i64(cfg.mark_outbound_proxies))
+    .bind(cfg.mark_cn as i64)
+    .bind(cfg.mark_default as i64)
+    .bind(bool_i64(initialized))
+    .bind(updated_at)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+fn source_columns(source: &SplitTunnelSource) -> (&'static str, Option<String>) {
+    match source {
+        SplitTunnelSource::Auto => ("auto", None),
+        SplitTunnelSource::File(path) => ("file", Some(path.to_string_lossy().into_owned())),
+    }
+}
+
+async fn persist_rules(
+    db: &nsp_db::Pool,
+    rules: &[DesiredRule],
+    routes: &[DesiredRoute],
+) -> Result<()> {
+    let now = epoch_seconds();
+    sqlx::query("DELETE FROM split_tunnel_rules")
+        .execute(db)
+        .await?;
+
+    for rule in rules {
+        sqlx::query(
+            r#"
+            INSERT INTO split_tunnel_rules (
+                id, kind, rule_priority, rule_fwmark, rule_table, created_at, updated_at
+            )
+            VALUES (?, 'rule', ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(format!("rule-{}", rule.table))
+        .bind(rule.priority as i64)
+        .bind(rule.fwmark as i64)
+        .bind(rule.table)
+        .bind(now)
+        .bind(now)
+        .execute(db)
+        .await?;
+    }
+
+    for route in routes {
+        sqlx::query(
+            r#"
+            INSERT INTO split_tunnel_rules (
+                id, kind, route_table, route_dst, route_gw, route_dev, created_at, updated_at
+            )
+            VALUES (?, 'route', ?, ?, ?, ?, ?, ?)
+            "#,
+        )
+        .bind(format!("route-{}-{}", route.table, route.dst))
+        .bind(route.table)
+        .bind(&route.dst)
+        .bind(route.gateway.map(|addr| addr.to_string()))
+        .bind(&route.dev)
+        .bind(now)
+        .bind(now)
+        .execute(db)
+        .await?;
+    }
+
+    Ok(())
+}
+
+async fn persist_state(
+    db: &nsp_db::Pool,
+    snapshot: Option<&SourceSnapshot>,
+    degraded: bool,
+    degraded_reason: Option<&str>,
+) -> Result<()> {
+    let now = epoch_seconds();
+    let last_refresh_at = snapshot.map(|snapshot| snapshot.fetched_at);
+    let content_hash = snapshot.map(|snapshot| snapshot.content_hash.as_str());
+    sqlx::query(
+        r#"
+        INSERT INTO split_tunnel_state (
+            id, last_refresh_at, content_hash, degraded, degraded_reason, updated_at
+        )
+        VALUES (1, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            last_refresh_at = COALESCE(excluded.last_refresh_at, split_tunnel_state.last_refresh_at),
+            content_hash = COALESCE(excluded.content_hash, split_tunnel_state.content_hash),
+            degraded = excluded.degraded,
+            degraded_reason = excluded.degraded_reason,
+            updated_at = excluded.updated_at
+        "#,
+    )
+    .bind(last_refresh_at)
+    .bind(content_hash)
+    .bind(bool_i64(degraded))
+    .bind(degraded_reason)
+    .bind(now)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+async fn persist_degraded_state(db: &nsp_db::Pool, reason: &str) -> Result<()> {
+    persist_state(db, None, true, Some(reason)).await
+}
+
+fn bool_i64(value: bool) -> i64 {
+    if value {
+        1
+    } else {
+        0
+    }
+}
+
+fn epoch_seconds() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|duration| duration.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use std::{
+        collections::HashSet,
+        path::PathBuf,
+        sync::{
+            atomic::{AtomicU64, AtomicUsize, Ordering},
+            Mutex as StdMutex,
+        },
+    };
+
+    use async_trait::async_trait;
+    use ipnetwork::Ipv4Network;
+    use nsp_netctl::{ListFilter, NetctlError, Result as NetctlResult, RuleSpec, StoredRule};
+
+    static DB_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum IpSetCall {
+        Create(String),
+        AddBatch(String, usize),
+        Swap(String, String),
+        Destroy(String),
+    }
+
+    #[derive(Default)]
+    struct MockIpSetManager {
+        calls: StdMutex<Vec<IpSetCall>>,
+    }
+
+    impl MockIpSetManager {
+        fn calls(&self) -> Vec<IpSetCall> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl ipset::IpSetManager for MockIpSetManager {
+        async fn create(
+            &self,
+            name: &str,
+            _opts: &IpSetCreateOpts,
+        ) -> std::result::Result<(), ipset::IpSetError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(IpSetCall::Create(name.to_owned()));
+            Ok(())
+        }
+
+        async fn add_batch(
+            &self,
+            name: &str,
+            cidrs: &[Ipv4Network],
+        ) -> std::result::Result<(), ipset::IpSetError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(IpSetCall::AddBatch(name.to_owned(), cidrs.len()));
+            Ok(())
+        }
+
+        async fn swap(
+            &self,
+            name_a: &str,
+            name_b: &str,
+        ) -> std::result::Result<(), ipset::IpSetError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(IpSetCall::Swap(name_a.to_owned(), name_b.to_owned()));
+            Ok(())
+        }
+
+        async fn destroy(&self, name: &str) -> std::result::Result<(), ipset::IpSetError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(IpSetCall::Destroy(name.to_owned()));
+            Ok(())
+        }
+
+        async fn exists(&self, _name: &str) -> std::result::Result<bool, ipset::IpSetError> {
+            Ok(false)
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum PolicyCall {
+        EnsureRtTables,
+        AddRule(u32),
+        DelRule(u32),
+        AddRoute(String),
+        DelRoute(String),
+    }
+
+    #[derive(Default)]
+    struct MockPolicyManager {
+        calls: StdMutex<Vec<PolicyCall>>,
+        rules: StdMutex<Vec<DesiredRule>>,
+        routes: StdMutex<Vec<DesiredRoute>>,
+    }
+
+    impl MockPolicyManager {
+        fn calls(&self) -> Vec<PolicyCall> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    #[async_trait]
+    impl policy::PolicyManager for MockPolicyManager {
+        async fn ensure_rt_tables_file(&self) -> std::result::Result<bool, policy::PolicyError> {
+            self.calls.lock().unwrap().push(PolicyCall::EnsureRtTables);
+            Ok(true)
+        }
+
+        async fn add_rule(
+            &self,
+            rule: DesiredRule,
+        ) -> std::result::Result<(), policy::PolicyError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(PolicyCall::AddRule(rule.fwmark));
+            self.rules.lock().unwrap().push(rule);
+            Ok(())
+        }
+
+        async fn del_rule(
+            &self,
+            rule: DesiredRule,
+        ) -> std::result::Result<(), policy::PolicyError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(PolicyCall::DelRule(rule.fwmark));
+            self.rules.lock().unwrap().retain(|live| live != &rule);
+            Ok(())
+        }
+
+        async fn list_nsp_rules(
+            &self,
+        ) -> std::result::Result<Vec<DesiredRule>, policy::PolicyError> {
+            Ok(self.rules.lock().unwrap().clone())
+        }
+
+        async fn add_route(
+            &self,
+            route: DesiredRoute,
+        ) -> std::result::Result<(), policy::PolicyError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(PolicyCall::AddRoute(route.table.to_owned()));
+            self.routes.lock().unwrap().push(route);
+            Ok(())
+        }
+
+        async fn del_route(
+            &self,
+            route: DesiredRoute,
+        ) -> std::result::Result<(), policy::PolicyError> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(PolicyCall::DelRoute(route.table.to_owned()));
+            self.routes.lock().unwrap().retain(|live| live != &route);
+            Ok(())
+        }
+
+        async fn list_nsp_routes(
+            &self,
+        ) -> std::result::Result<Vec<DesiredRoute>, policy::PolicyError> {
+            Ok(self.routes.lock().unwrap().clone())
+        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum IptablesCall {
+        Register(IptablesSource, usize),
+        Remove(IptablesSource),
+    }
+
+    #[derive(Default)]
+    struct MockIptablesManager {
+        calls: StdMutex<Vec<IptablesCall>>,
+        rows: StdMutex<Vec<StoredRule>>,
+        next_id: AtomicUsize,
+        fail_next_register: AtomicBool,
+        panic_next_register: AtomicBool,
+    }
+
+    impl MockIptablesManager {
+        fn calls(&self) -> Vec<IptablesCall> {
+            self.calls.lock().unwrap().clone()
+        }
+
+        fn fail_next_register(&self) {
+            self.fail_next_register.store(true, Ordering::SeqCst);
+        }
+
+        fn panic_next_register(&self) {
+            self.panic_next_register.store(true, Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl IptablesManager for MockIptablesManager {
+        async fn register(
+            &self,
+            source: IptablesSource,
+            rules: Vec<RuleSpec>,
+            _opts: RegisterOptions,
+        ) -> NetctlResult<Vec<StoredRule>> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(IptablesCall::Register(source, rules.len()));
+            assert!(
+                !self.panic_next_register.swap(false, Ordering::SeqCst),
+                "mock register panic"
+            );
+            if self.fail_next_register.swap(false, Ordering::SeqCst) {
+                return Err(NetctlError::Rejected("mock register failure".to_owned()));
+            }
+            let mut rows = self.rows.lock().unwrap();
+            let now = self.next_id.load(Ordering::SeqCst) as i64;
+            let stored = rules
+                .into_iter()
+                .map(|rule| {
+                    let id = format!("mock-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
+                    StoredRule {
+                        id,
+                        source,
+                        priority: rule.priority,
+                        table: rule.table,
+                        chain: rule.chain,
+                        spec: rule.spec,
+                        comment: rule.comment,
+                        created_at: now,
+                        updated_at: now,
+                    }
+                })
+                .collect::<Vec<_>>();
+            rows.extend(stored.clone());
+            Ok(stored)
+        }
+
+        async fn remove_by_source(&self, source: IptablesSource) -> NetctlResult<usize> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(IptablesCall::Remove(source));
+            let mut rows = self.rows.lock().unwrap();
+            let before = rows.len();
+            rows.retain(|row| row.source != source);
+            Ok(before - rows.len())
+        }
+
+        async fn remove_user_rule(&self, _id: &str) -> NetctlResult<()> {
+            Err(NetctlError::Forbidden("not used".to_owned()))
+        }
+
+        async fn remove_control_rule(&self, _id: &str) -> NetctlResult<()> {
+            Err(NetctlError::Forbidden("not used".to_owned()))
+        }
+
+        async fn list(&self, filter: ListFilter) -> NetctlResult<Vec<StoredRule>> {
+            let rows = self.rows.lock().unwrap();
+            Ok(rows
+                .iter()
+                .filter(|row| filter.source.is_none_or(|source| row.source == source))
+                .cloned()
+                .collect())
+        }
+
+        async fn verify(&self, _spec: &RuleSpec, _opts: RegisterOptions) -> NetctlResult<()> {
+            Ok(())
+        }
+
+        async fn reconcile(&self) -> NetctlResult<nsp_netctl::ReconcileReport> {
+            Ok(nsp_netctl::ReconcileReport::default())
+        }
+    }
+
+    struct MockSourceFetcher {
+        snapshot: SourceSnapshot,
+        calls: AtomicUsize,
+        active: AtomicUsize,
+        max_active: AtomicUsize,
+        delay_ms: AtomicU64,
+    }
+
+    impl MockSourceFetcher {
+        fn calls(&self) -> usize {
+            self.calls.load(Ordering::SeqCst)
+        }
+
+        fn set_delay_ms(&self, delay_ms: u64) {
+            self.delay_ms.store(delay_ms, Ordering::SeqCst);
+        }
+
+        fn max_active(&self) -> usize {
+            self.max_active.load(Ordering::SeqCst)
+        }
+    }
+
+    #[async_trait]
+    impl source::SourceFetcher for MockSourceFetcher {
+        async fn fetch(
+            &self,
+            _source: &source::Source,
+        ) -> std::result::Result<SourceSnapshot, source::SourceError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let active = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max_active.fetch_max(active, Ordering::SeqCst);
+            let delay_ms = self.delay_ms.load(Ordering::SeqCst);
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
+            self.active.fetch_sub(1, Ordering::SeqCst);
+            Ok(self.snapshot.clone())
+        }
+    }
+
+    struct DriverParts {
+        driver: Arc<SplitDriver>,
+        ipset: Arc<MockIpSetManager>,
+        policy: Arc<MockPolicyManager>,
+        iptables: Arc<MockIptablesManager>,
+        source: Arc<MockSourceFetcher>,
+        rollback_trace: Arc<StdMutex<Vec<&'static str>>>,
+    }
+
+    async fn test_driver(mut cfg: SplitTunnelConfig, cidrs: Vec<Ipv4Network>) -> DriverParts {
+        if cfg.interface_cn.is_empty() {
+            cfg.interface_cn = "cn0".to_owned();
+        }
+        if cfg.interface_default.is_empty() {
+            cfg.interface_default = "eth0".to_owned();
+        }
+        cfg.source = SplitTunnelSource::File(PathBuf::from("/tmp/cn.txt"));
+        let ipset = Arc::new(MockIpSetManager::default());
+        let policy = Arc::new(MockPolicyManager::default());
+        let iptables = Arc::new(MockIptablesManager::default());
+        let (marker, marker_state) = IpSetBackedMarker::new(cfg.mark_cn, cfg.mark_default);
+        let source = Arc::new(MockSourceFetcher {
+            snapshot: snapshot(cidrs),
+            calls: AtomicUsize::new(0),
+            active: AtomicUsize::new(0),
+            max_active: AtomicUsize::new(0),
+            delay_ms: AtomicU64::new(0),
+        });
+        let rollback_trace = Arc::new(StdMutex::new(Vec::new()));
+        let driver = Arc::new(SplitDriver {
+            cfg: RwLock::new(cfg),
+            ipset_mgr: ipset.clone(),
+            policy_mgr: policy.clone(),
+            iptables: iptables.clone(),
+            source: source.clone(),
+            marker,
+            marker_state,
+            db: test_db().await,
+            apply_lock: Arc::new(Mutex::new(())),
+            refresh_task: Mutex::new(None),
+            cancel: CancellationToken::new(),
+            entry_count: AtomicUsize::new(0),
+            userspace_wg_mangle_skipped: AtomicBool::new(false),
+            wg_interface: RwLock::new(None),
+            wireguard_wan_interface: None,
+            is_kernel_wg_backend: AtomicBool::new(true),
+            rollback_trace: Some(rollback_trace.clone()),
+        });
+        DriverParts {
+            driver,
+            ipset,
+            policy,
+            iptables,
+            source,
+            rollback_trace,
+        }
+    }
+
+    async fn test_db() -> nsp_db::Pool {
+        let seq = DB_SEQ.fetch_add(1, Ordering::SeqCst);
+        let dir = std::env::temp_dir().join(format!("nsp-split-driver-test-{seq}"));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        nsp_db::open(&dir.join("test.db")).await.unwrap()
+    }
+
+    fn snapshot(cidrs: Vec<Ipv4Network>) -> SourceSnapshot {
+        SourceSnapshot {
+            cidrs,
+            content_hash: "blake3:test".to_owned(),
+            fetched_at: 123,
+        }
+    }
+
+    fn cidr(value: &str) -> Ipv4Network {
+        value.parse().unwrap()
+    }
+
+    fn reload_cfg(mark_cn: u32, interface_cn: &str) -> SplitTunnelConfig {
+        SplitTunnelConfig {
+            enabled: true,
+            interface_cn: interface_cn.to_owned(),
+            interface_default: "eth0".to_owned(),
+            source: SplitTunnelSource::File(PathBuf::from("/tmp/cn.txt")),
+            refresh_interval_secs: 86_400,
+            mark_outbound_proxies: true,
+            mark_cn,
+            mark_default: mark_cn + 1,
+        }
+    }
+
+    fn rollback_trace(parts: &DriverParts) -> Vec<&'static str> {
+        parts.rollback_trace.lock().unwrap().clone()
+    }
+
+    async fn wait_for_rollback_trace(parts: &DriverParts, expected: &[&'static str]) {
+        for _ in 0..100 {
+            if rollback_trace(parts) == expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(rollback_trace(parts), expected);
+    }
+
+    async fn fail_settings_save_for_interface(db: &nsp_db::Pool, interface_cn: &str) {
+        let interface_cn = interface_cn.replace('\'', "''");
+        sqlx::query(&format!(
+            r#"
+            CREATE TRIGGER fail_split_settings_save
+            BEFORE INSERT ON split_tunnel_settings
+            WHEN NEW.interface_cn = '{interface_cn}'
+            BEGIN
+                SELECT RAISE(FAIL, 'mock settings failure');
+            END
+            "#,
+        ))
+        .execute(db)
+        .await
+        .unwrap();
+        sqlx::query(&format!(
+            r#"
+            CREATE TRIGGER fail_split_settings_update
+            BEFORE UPDATE ON split_tunnel_settings
+            WHEN NEW.interface_cn = '{interface_cn}'
+            BEGIN
+                SELECT RAISE(FAIL, 'mock settings failure');
+            END
+            "#,
+        ))
+        .execute(db)
+        .await
+        .unwrap();
+    }
+
+    async fn started_parts() -> DriverParts {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: true,
+                ..SplitTunnelConfig::default()
+            },
+            vec![cidr("1.2.3.0/24")],
+        )
+        .await;
+        parts.driver.start("wg0").await.unwrap();
+        parts
+    }
+
+    #[tokio::test]
+    async fn start_is_noop_when_disabled() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: false,
+                ..SplitTunnelConfig::default()
+            },
+            vec![cidr("1.2.3.0/24")],
+        )
+        .await;
+
+        parts.driver.start("wg0").await.unwrap();
+
+        assert!(parts.ipset.calls().is_empty());
+        assert!(parts.policy.calls().is_empty());
+        assert!(parts.iptables.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn start_applies_policy_mangle_and_ipset_when_enabled() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: true,
+                ..SplitTunnelConfig::default()
+            },
+            vec![cidr("1.2.3.0/24"), cidr("10.0.0.0/8"), cidr("8.8.8.0/24")],
+        )
+        .await;
+
+        parts.driver.start("wg0").await.unwrap();
+
+        let ipset_calls = parts.ipset.calls();
+        assert!(ipset_calls.contains(&IpSetCall::Create("nsp_cn".to_owned())));
+        assert!(ipset_calls.contains(&IpSetCall::AddBatch("nsp_cn_new".to_owned(), 3)));
+        assert!(ipset_calls.contains(&IpSetCall::Swap(
+            "nsp_cn".to_owned(),
+            "nsp_cn_new".to_owned()
+        )));
+        assert!(ipset_calls.contains(&IpSetCall::Destroy("nsp_cn_new".to_owned())));
+
+        let policy_calls = parts.policy.calls();
+        assert!(policy_calls.contains(&PolicyCall::AddRule(0x100)));
+        assert!(policy_calls.contains(&PolicyCall::AddRule(0x101)));
+        assert!(parts
+            .iptables
+            .calls()
+            .contains(&IptablesCall::Register(IptablesSource::SplitDriver, 2)));
+
+        parts.driver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stop_removes_owned_rows() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: true,
+                ..SplitTunnelConfig::default()
+            },
+            vec![cidr("1.2.3.0/24")],
+        )
+        .await;
+
+        parts.driver.start("wg0").await.unwrap();
+        parts.driver.stop().await.unwrap();
+
+        assert!(parts
+            .iptables
+            .calls()
+            .contains(&IptablesCall::Remove(IptablesSource::SplitDriver)));
+        let policy_calls = parts.policy.calls();
+        assert!(policy_calls.contains(&PolicyCall::DelRule(0x100)));
+        assert!(policy_calls.contains(&PolicyCall::DelRule(0x101)));
+        assert!(policy_calls.contains(&PolicyCall::DelRoute(policy::TABLE_NSP_CN.to_owned())));
+        assert!(policy_calls.contains(&PolicyCall::DelRoute(policy::TABLE_NSP_DEFAULT.to_owned())));
+        assert!(parts
+            .ipset
+            .calls()
+            .contains(&IpSetCall::Destroy("nsp_cn".to_owned())));
+    }
+
+    #[tokio::test]
+    async fn userspace_start_skips_mangle_install_only() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: true,
+                ..SplitTunnelConfig::default()
+            },
+            vec![cidr("1.2.3.0/24")],
+        )
+        .await;
+
+        parts
+            .driver
+            .start_with_kernel_wg_backend("wg0", false)
+            .await
+            .unwrap();
+
+        assert!(parts.ipset.calls().contains(&IpSetCall::Swap(
+            "nsp_cn".to_owned(),
+            "nsp_cn_new".to_owned()
+        )));
+        assert!(parts.policy.calls().contains(&PolicyCall::AddRule(0x100)));
+        assert!(parts
+            .iptables
+            .calls()
+            .contains(&IptablesCall::Remove(IptablesSource::SplitDriver)));
+        assert!(!parts
+            .iptables
+            .calls()
+            .iter()
+            .any(|call| matches!(call, IptablesCall::Register(_, _))));
+
+        parts.driver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_now_reloads_marker() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: true,
+                ..SplitTunnelConfig::default()
+            },
+            vec![cidr("1.2.3.0/24")],
+        )
+        .await;
+
+        parts.driver.refresh_now().await.unwrap();
+        let marker = parts.driver.marker_handle();
+
+        assert_eq!(
+            marker.mark_for("1.2.3.4".parse().unwrap()),
+            Some(parts.driver.cfg_snapshot().mark_cn)
+        );
+        assert_eq!(
+            marker.mark_for("8.8.8.8".parse().unwrap()),
+            Some(parts.driver.cfg_snapshot().mark_default)
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_now_rechecks_enabled_after_waiting_for_apply_lock() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: true,
+                ..SplitTunnelConfig::default()
+            },
+            vec![cidr("1.2.3.0/24")],
+        )
+        .await;
+        let guard = parts.driver.apply_lock.lock().await;
+        let driver = parts.driver.clone();
+        let refresh = tokio::spawn(async move { driver.refresh_now().await });
+        tokio::task::yield_now().await;
+
+        parts.driver.replace_cfg(SplitTunnelConfig {
+            enabled: false,
+            ..SplitTunnelConfig::default()
+        });
+        drop(guard);
+
+        let err = refresh.await.unwrap().unwrap_err();
+        assert!(matches!(err, SplitError::Disabled));
+        assert_eq!(parts.source.calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn start_then_refresh_then_stop_lifecycle() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: true,
+                ..SplitTunnelConfig::default()
+            },
+            vec![
+                cidr("1.2.3.0/24"),
+                cidr("10.0.0.0/8"),
+                cidr("203.0.113.0/24"),
+            ],
+        )
+        .await;
+
+        parts.driver.start("wg0").await.unwrap();
+        parts.driver.refresh_now().await.unwrap();
+        parts.driver.stop().await.unwrap();
+
+        assert_eq!(parts.driver.status_snapshot().entries_count, 0);
+        assert!(parts.driver.refresh_task.lock().await.is_none());
+        assert_eq!(
+            parts
+                .driver
+                .marker_handle()
+                .mark_for("1.2.3.4".parse().unwrap()),
+            None
+        );
+        assert!(parts.policy.rules.lock().unwrap().is_empty());
+        assert!(parts.policy.routes.lock().unwrap().is_empty());
+        assert!(parts.source.calls() >= 2);
+        assert!(parts
+            .ipset
+            .calls()
+            .contains(&IpSetCall::Destroy("nsp_cn".to_owned())));
+    }
+
+    #[tokio::test]
+    async fn reload_from_db_picks_up_setting_changes() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: true,
+                ..SplitTunnelConfig::default()
+            },
+            vec![cidr("1.2.3.0/24")],
+        )
+        .await;
+        parts.driver.start("wg0").await.unwrap();
+        let cfg = SplitTunnelConfig {
+            enabled: true,
+            interface_cn: "cn0".to_owned(),
+            interface_default: "eth0".to_owned(),
+            source: SplitTunnelSource::File(PathBuf::from("/tmp/cn.txt")),
+            refresh_interval_secs: 86_400,
+            mark_outbound_proxies: true,
+            mark_cn: 0x200,
+            mark_default: 0x201,
+        };
+        save_settings_to_db(&parts.driver.db, &cfg).await.unwrap();
+
+        parts.driver.clone().reload_from_db().await.unwrap();
+
+        assert_eq!(
+            parts
+                .driver
+                .marker_handle()
+                .mark_for("1.2.3.4".parse().unwrap()),
+            Some(0x200)
+        );
+    }
+
+    #[tokio::test]
+    async fn marker_handle_survives_outbound_marking_toggle() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: true,
+                mark_outbound_proxies: false,
+                ..SplitTunnelConfig::default()
+            },
+            vec![cidr("1.2.3.0/24")],
+        )
+        .await;
+        parts.driver.start("wg0").await.unwrap();
+        let marker = parts.driver.marker_handle();
+        assert_eq!(marker.mark_for("1.2.3.4".parse().unwrap()), None);
+
+        let cfg = SplitTunnelConfig {
+            enabled: true,
+            interface_cn: "cn0".to_owned(),
+            interface_default: "eth0".to_owned(),
+            source: SplitTunnelSource::File(PathBuf::from("/tmp/cn.txt")),
+            refresh_interval_secs: 86_400,
+            mark_outbound_proxies: true,
+            mark_cn: 0x200,
+            mark_default: 0x201,
+        };
+        save_settings_to_db(&parts.driver.db, &cfg).await.unwrap();
+
+        parts.driver.clone().reload_from_db().await.unwrap();
+
+        assert_eq!(marker.mark_for("1.2.3.4".parse().unwrap()), Some(0x200));
+        assert_eq!(marker.mark_for("8.8.8.8".parse().unwrap()), Some(0x201));
+    }
+
+    #[tokio::test]
+    async fn reload_succeeds_commits_all_layers_no_rollback() {
+        let parts = started_parts().await;
+        let cfg = reload_cfg(0x200, "cn1");
+
+        parts
+            .driver
+            .clone()
+            .apply_settings(cfg.clone())
+            .await
+            .unwrap();
+
+        assert!(rollback_trace(&parts).is_empty());
+        assert_eq!(parts.driver.cfg_snapshot().mark_cn, 0x200);
+        let stored = load_settings_from_db(&parts.driver.db).await.unwrap();
+        assert_eq!(
+            (stored.interface_cn, stored.mark_cn),
+            (cfg.interface_cn, 0x200)
+        );
+    }
+
+    #[tokio::test]
+    async fn reload_fails_at_layer_1_in_memory_nothing_to_roll_back() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: true,
+                ..SplitTunnelConfig::default()
+            },
+            vec![cidr("1.2.3.0/24")],
+        )
+        .await;
+        let prior = parts.driver.cfg_snapshot();
+        let _guard = parts.driver.apply_lock.lock().await;
+        let mut tx = ReloadTransaction::begin(parts.driver.clone())
+            .await
+            .unwrap();
+
+        let err = tx
+            .apply_in_memory_result(Err(SplitError::InvalidConfig("layer 1".to_owned())))
+            .unwrap_err();
+        tx.rollback_now().await.unwrap();
+
+        assert!(err.to_string().contains("layer 1"));
+        assert!(rollback_trace(&parts).is_empty());
+        assert_eq!(parts.driver.cfg_snapshot().mark_cn, prior.mark_cn);
+    }
+
+    #[tokio::test]
+    async fn reload_fails_at_layer_2_kernel_rolls_back_layer_1() {
+        let parts = started_parts().await;
+        let old_cfg = parts.driver.cfg_snapshot();
+        parts.iptables.fail_next_register();
+
+        let err = parts
+            .driver
+            .clone()
+            .apply_settings(reload_cfg(0x200, "cn1"))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("mock register failure"));
+        assert_eq!(rollback_trace(&parts), vec!["runtime", "in_memory"]);
+        assert_eq!(parts.driver.cfg_snapshot().mark_cn, old_cfg.mark_cn);
+    }
+
+    #[tokio::test]
+    async fn reload_fails_at_layer_3_db_rolls_back_layer_2_then_layer_1() {
+        let parts = started_parts().await;
+        let old_cfg = parts.driver.cfg_snapshot();
+        fail_settings_save_for_interface(&parts.driver.db, "db-fail-cn0").await;
+
+        let err = parts
+            .driver
+            .clone()
+            .apply_settings(reload_cfg(0x200, "db-fail-cn0"))
+            .await
+            .unwrap_err();
+
+        assert!(err.to_string().contains("mock settings failure"));
+        assert_eq!(rollback_trace(&parts), vec!["db", "runtime", "in_memory"]);
+        assert_eq!(parts.driver.cfg_snapshot().mark_cn, old_cfg.mark_cn);
+        let stored = load_settings_from_db(&parts.driver.db).await.unwrap();
+        assert_eq!(stored.mark_cn, old_cfg.mark_cn);
+    }
+
+    #[tokio::test]
+    async fn reload_panic_mid_flight_raii_drop_runs_rollback() {
+        let parts = started_parts().await;
+        let old_cfg = parts.driver.cfg_snapshot();
+        parts.iptables.panic_next_register();
+        let driver = parts.driver.clone();
+
+        let panic =
+            tokio::spawn(async move { driver.apply_settings(reload_cfg(0x200, "cn1")).await })
+                .await
+                .unwrap_err();
+
+        assert!(panic.is_panic());
+        wait_for_rollback_trace(&parts, &["runtime", "in_memory"]).await;
+        assert_eq!(parts.driver.cfg_snapshot().mark_cn, old_cfg.mark_cn);
+    }
+
+    #[tokio::test]
+    async fn reload_concurrency_serializer_holds_no_interleaving() {
+        let parts = started_parts().await;
+        parts.source.set_delay_ms(50);
+        fail_settings_save_for_interface(&parts.driver.db, "fail-cn0").await;
+
+        let first_driver = parts.driver.clone();
+        let first = tokio::spawn(async move {
+            first_driver
+                .apply_settings(reload_cfg(0x200, "fail-cn0"))
+                .await
+        });
+        tokio::task::yield_now().await;
+        let second_driver = parts.driver.clone();
+        let second = tokio::spawn(async move {
+            second_driver
+                .apply_settings(reload_cfg(0x300, "ok-cn0"))
+                .await
+        });
+
+        assert!(first.await.unwrap().is_err());
+        second.await.unwrap().unwrap();
+
+        assert_eq!(parts.source.max_active(), 1);
+        assert_eq!(rollback_trace(&parts), vec!["db", "runtime", "in_memory"]);
+        assert_eq!(parts.driver.cfg_snapshot().mark_cn, 0x300);
+        let stored = load_settings_from_db(&parts.driver.db).await.unwrap();
+        assert_eq!(stored.mark_cn, 0x300);
+        assert_eq!(stored.interface_cn, "ok-cn0");
+    }
+
+    #[tokio::test]
+    async fn hydrate_from_db_prefers_existing_settings_over_constructor_cfg() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: false,
+                ..SplitTunnelConfig::default()
+            },
+            vec![cidr("1.2.3.0/24")],
+        )
+        .await;
+        let stored = SplitTunnelConfig {
+            enabled: true,
+            interface_cn: "wan-cn".to_owned(),
+            interface_default: "wan-default".to_owned(),
+            source: SplitTunnelSource::File(PathBuf::from("/tmp/cn.txt")),
+            refresh_interval_secs: 3600,
+            mark_outbound_proxies: true,
+            mark_cn: 0x300,
+            mark_default: 0x301,
+        };
+        save_settings_to_db(&parts.driver.db, &stored)
+            .await
+            .unwrap();
+
+        assert!(parts.driver.hydrate_from_db().await.unwrap());
+
+        let got = parts.driver.cfg_snapshot();
+        assert!(got.enabled);
+        assert_eq!(got.interface_cn, "wan-cn");
+        assert_eq!(got.mark_cn, 0x300);
+    }
+
+    #[tokio::test]
+    async fn startup_uses_db_persisted_enabled_when_present_overriding_toml_disabled() {
+        let db = test_db().await;
+        let toml = SplitTunnelConfig {
+            enabled: false,
+            interface_cn: "toml-cn".to_owned(),
+            interface_default: "toml-default".to_owned(),
+            mark_cn: 0x200,
+            mark_default: 0x201,
+            ..SplitTunnelConfig::default()
+        };
+        let stored = SplitTunnelConfig {
+            enabled: true,
+            interface_cn: "db-cn".to_owned(),
+            interface_default: "db-default".to_owned(),
+            source: SplitTunnelSource::File(PathBuf::from("/tmp/db-cn.txt")),
+            refresh_interval_secs: 3600,
+            mark_outbound_proxies: false,
+            mark_cn: 0x300,
+            mark_default: 0x301,
+        };
+        save_settings_to_db(&db, &stored).await.unwrap();
+
+        let effective = load_effective_settings_from_db(&db, &toml).await.unwrap();
+
+        assert!(effective.enabled);
+        assert_eq!(effective.interface_cn, "db-cn");
+        assert_eq!(effective.interface_default, "db-default");
+        assert_eq!(effective.mark_cn, 0x300);
+        assert!(!effective.mark_outbound_proxies);
+    }
+
+    #[tokio::test]
+    async fn startup_falls_back_to_toml_when_no_db_row() {
+        let db = test_db().await;
+        let toml = SplitTunnelConfig {
+            enabled: true,
+            interface_cn: "toml-cn".to_owned(),
+            interface_default: "toml-default".to_owned(),
+            source: SplitTunnelSource::File(PathBuf::from("/tmp/toml-cn.txt")),
+            refresh_interval_secs: 7200,
+            mark_outbound_proxies: false,
+            mark_cn: 0x400,
+            mark_default: 0x401,
+        };
+
+        let effective = load_effective_settings_from_db(&db, &toml).await.unwrap();
+
+        assert!(effective.enabled);
+        assert_eq!(effective.interface_cn, "toml-cn");
+        assert_eq!(effective.interface_default, "toml-default");
+        assert_eq!(effective.mark_cn, 0x400);
+        assert_eq!(effective.refresh_interval_secs, 7200);
+        assert!(!effective.mark_outbound_proxies);
+    }
+
+    #[tokio::test]
+    async fn save_settings_to_db_marks_row_initialized() {
+        let db = test_db().await;
+        save_settings_to_db(&db, &SplitTunnelConfig::default())
+            .await
+            .unwrap();
+
+        let row: (i64,) =
+            sqlx::query_as("SELECT initialized FROM split_tunnel_settings WHERE id = 1")
+                .fetch_one(&db)
+                .await
+                .unwrap();
+        assert_eq!(row.0, 1);
+    }
+
+    #[tokio::test]
+    async fn refresh_task_respects_cancellation() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: true,
+                ..SplitTunnelConfig::default()
+            },
+            vec![cidr("1.2.3.0/24")],
+        )
+        .await;
+        let handle =
+            spawn_refresh_task_with_period(parts.driver.clone(), Duration::from_millis(100));
+
+        parts.driver.cancel.cancel();
+
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_task_persists_state_row_on_each_tick() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: true,
+                ..SplitTunnelConfig::default()
+            },
+            vec![cidr("1.2.3.0/24")],
+        )
+        .await;
+        sqlx::query("CREATE TABLE split_state_writes (id INTEGER PRIMARY KEY AUTOINCREMENT)")
+            .execute(&parts.driver.db)
+            .await
+            .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER split_state_writes_insert AFTER INSERT ON split_tunnel_state \
+             BEGIN INSERT INTO split_state_writes (id) VALUES (NULL); END",
+        )
+        .execute(&parts.driver.db)
+        .await
+        .unwrap();
+        sqlx::query(
+            "CREATE TRIGGER split_state_writes_update AFTER UPDATE ON split_tunnel_state \
+             BEGIN INSERT INTO split_state_writes (id) VALUES (NULL); END",
+        )
+        .execute(&parts.driver.db)
+        .await
+        .unwrap();
+        let handle =
+            spawn_refresh_task_with_period(parts.driver.clone(), Duration::from_millis(10));
+
+        tokio::task::yield_now().await;
+        wait_for_state_writes(&parts.driver.db, 1).await;
+        tokio::task::yield_now().await;
+        wait_for_state_writes(&parts.driver.db, 2).await;
+        parts.driver.cancel.cancel();
+        handle.await.unwrap();
+
+        let writes = state_write_count(&parts.driver.db).await;
+        assert!(
+            writes >= 2,
+            "expected at least two state writes, got {}",
+            writes
+        );
+        assert!(parts.source.calls() >= 2);
+    }
+
+    async fn wait_for_state_writes(db: &nsp_db::Pool, expected: i64) {
+        for _ in 0..200 {
+            if state_write_count(db).await >= expected {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        panic!("timed out waiting for {expected} split_tunnel_state writes");
+    }
+
+    async fn state_write_count(db: &nsp_db::Pool) -> i64 {
+        let writes: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM split_state_writes")
+            .fetch_one(db)
+            .await
+            .unwrap();
+        writes.0
+    }
+
+    fn route_cfg(interface_cn: &str, interface_default: &str) -> SplitTunnelConfig {
+        SplitTunnelConfig {
+            interface_cn: interface_cn.to_owned(),
+            interface_default: interface_default.to_owned(),
+            ..SplitTunnelConfig::default()
+        }
+    }
+
+    fn route_for_table<'a>(routes: &'a [DesiredRoute], table: &str) -> &'a DesiredRoute {
+        routes
+            .iter()
+            .find(|route| route.table == table)
+            .expect("route table should be present")
+    }
+
+    #[test]
+    fn route_gateway_populated_when_main_table_has_default() {
+        let cfg = route_cfg("cn0", "eth0");
+        let main_defaults = parse_main_default_routes(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             cn0\t00000000\t0100400A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n\
+             eth0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000000\t0\t0\t0\n",
+        );
+
+        let routes = desired_routes_with_main_defaults(&cfg, None, &main_defaults).unwrap();
+
+        assert_eq!(
+            route_for_table(&routes, policy::TABLE_NSP_CN).gateway,
+            Some(IpAddr::V4(Ipv4Addr::new(10, 64, 0, 1)))
+        );
+        assert_eq!(
+            route_for_table(&routes, policy::TABLE_NSP_DEFAULT).gateway,
+            Some(IpAddr::V4(Ipv4Addr::new(192, 168, 1, 1)))
+        );
+    }
+
+    #[test]
+    fn route_gateway_none_when_no_main_default() {
+        let cfg = route_cfg("ppp0", "");
+        let main_defaults = parse_main_default_routes(
+            "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+             ppp0\t00000000\t00000000\t0001\t0\t0\t0\t00000000\t0\t0\t0\n",
+        );
+
+        let routes = desired_routes_with_main_defaults(&cfg, None, &main_defaults).unwrap();
+
+        let cn_route = route_for_table(&routes, policy::TABLE_NSP_CN);
+        let default_route = route_for_table(&routes, policy::TABLE_NSP_DEFAULT);
+        assert_eq!(cn_route.dev, "ppp0");
+        assert_eq!(default_route.dev, "ppp0");
+        assert_eq!(cn_route.gateway, None);
+        assert_eq!(default_route.gateway, None);
+    }
+
+    #[test]
+    fn interface_default_prefers_explicit_override_over_wg_wan() {
+        let cfg = route_cfg("cn0", " explicit0 ");
+        let main_defaults = vec![MainDefaultRoute {
+            interface: "proc0".to_owned(),
+            gateway: None,
+        }];
+
+        let routes =
+            desired_routes_with_main_defaults(&cfg, Some("wg-wan0"), &main_defaults).unwrap();
+
+        assert_eq!(
+            route_for_table(&routes, policy::TABLE_NSP_DEFAULT).dev,
+            "explicit0"
+        );
+    }
+
+    #[test]
+    fn interface_default_falls_back_to_wg_wan_when_no_override() {
+        let cfg = route_cfg("cn0", "");
+        let main_defaults = vec![MainDefaultRoute {
+            interface: "proc0".to_owned(),
+            gateway: None,
+        }];
+
+        let routes =
+            desired_routes_with_main_defaults(&cfg, Some(" wg-wan0 "), &main_defaults).unwrap();
+
+        assert_eq!(
+            route_for_table(&routes, policy::TABLE_NSP_DEFAULT).dev,
+            "wg-wan0"
+        );
+    }
+
+    #[test]
+    fn interface_default_falls_back_to_proc_route_when_neither_set() {
+        let cfg = route_cfg("cn0", "");
+        let main_defaults = vec![MainDefaultRoute {
+            interface: "proc0".to_owned(),
+            gateway: None,
+        }];
+
+        let routes = desired_routes_with_main_defaults(&cfg, None, &main_defaults).unwrap();
+
+        assert_eq!(
+            route_for_table(&routes, policy::TABLE_NSP_DEFAULT).dev,
+            "proc0"
+        );
+    }
+
+    #[test]
+    fn desired_rule_priorities_are_unique() {
+        let rules = desired_rules(&SplitTunnelConfig::default());
+        let priorities = rules
+            .iter()
+            .map(|rule| rule.priority)
+            .collect::<HashSet<_>>();
+        assert_eq!(priorities.len(), rules.len());
+    }
+}

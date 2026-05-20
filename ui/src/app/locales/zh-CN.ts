@@ -43,6 +43,7 @@ export const zhCN: EnResources = {
       services: '服务',
       iptables: '防火墙',
       dns: 'DNS',
+      splitTunnel: '分流',
     },
     protocolStrip: {
       shadowsocks: 'Shadowsocks',
@@ -487,6 +488,80 @@ export const zhCN: EnResources = {
     },
   },
 
+  splitTunnel: {
+    heading: '分流',
+    subtitle:
+      '将访问中国大陆的流量标记到一张出口网卡,其余流量走另一张。驱动会维护一个 CN CIDR ipset,并在 WG 入口设置 mangle 规则。',
+    splitTunnelEnable: '启用分流',
+    splitTunnelEnableHelp: '关闭时不下发任何 mark,流量按默认路由走。',
+    interfaces: {
+      title: '出口网卡',
+      subtitle: '分别用于中国流量和默认流量的出口网卡。',
+    },
+    splitTunnelInterfaceCn: 'CN 出口网卡',
+    splitTunnelInterfaceCnPlaceholder: 'eth1',
+    splitTunnelInterfaceDefault: '默认出口网卡',
+    splitTunnelInterfaceDefaultHelp: '留空时自动取自 WireGuard 的 WAN 接口或运行时默认路由。',
+    source: {
+      title: 'CN CIDR 数据源',
+      subtitle: '驱动获取中国大陆前缀列表的方式。',
+    },
+    splitTunnelSourceKind: '数据源',
+    splitTunnelSourceKindAuto: '自动(APNIC)',
+    splitTunnelSourceKindFile: '本地文件',
+    splitTunnelSourceFilePath: '文件路径',
+    splitTunnelSourceFilePathPlaceholder: '/var/lib/nsp/china.txt',
+    splitTunnelIpsetStateTitle: '当前 ipset',
+    splitTunnelIpsetEntries: '条目数',
+    splitTunnelIpsetHash: '内容哈希',
+    splitTunnelIpsetAge: '最近刷新',
+    splitTunnelIpsetNever: '从未刷新',
+    splitTunnelIpsetStale: '超过 30 天',
+    splitTunnelRefreshNow: '立即刷新',
+    splitTunnelRefreshing: '刷新中…',
+    splitTunnelRefreshQueued: '刷新已下发',
+    splitTunnelRefreshFailed: '刷新失败',
+    refresh: {
+      title: '刷新计划',
+      subtitle: '自动数据源的重新拉取频率,文件数据源忽略。',
+    },
+    splitTunnelRefreshIntervalSecs: '刷新间隔(秒)',
+    splitTunnelRefreshIntervalHelp: '自动数据源至少 60 秒,默认 86400(1 天)。',
+    marks: {
+      title: '防火墙 mark',
+      subtitle: '在策略路由前,分别给 CN 流量与默认流量打的 fwmark。',
+    },
+    splitTunnelMarkCn: 'CN mark',
+    splitTunnelMarkDefault: '默认 mark',
+    splitTunnelMarkOutboundProxies: '对出站代理流量也应用 mark',
+    status: {
+      title: '运行状态',
+      subtitle: '来自驱动内存快照的实时状态。',
+    },
+    splitTunnelDegradedBadge: '降级',
+    splitTunnelDegradedDefaultReason: '分流驱动报告了降级状态。',
+    splitTunnelUserspaceWgSkippedBadge: '已跳过 userspace WG mangle',
+    splitTunnelUserspaceWgSkippedTooltip:
+      '当前 WireGuard 使用用户态后端,因此拦截 WG 入口的 mangle 规则被跳过。出站 TCP 仍走 SO_MARK 通道,但从 WG 子网进入的 TCP 不会被重定向。',
+    errors: {
+      enabledWithoutInterfaceCn: '启用分流时,必须填写 CN 出口网卡。',
+      interfaceCnEqualsDefault:
+        'CN 出口网卡和默认出口网卡不能相同,或将默认出口留空以自动推导。',
+      refreshIntervalTooShort: '刷新间隔不能小于 60 秒。',
+      marksZero: 'mark 不能为 0。',
+      marksEqual: 'CN mark 与默认 mark 不能相同。',
+      sourceFilePathEmpty: '选择文件数据源时,路径不能为空。',
+    },
+    save: '保存',
+    saving: '保存中…',
+    discard: '撤销修改',
+    toasts: {
+      saved: '已保存',
+      saveFailed: '保存失败',
+      reloadFailed: '驱动重载失败',
+    },
+  },
+
   iptables: {
     heading: '防火墙规则',
     subtitle: '用户自定义的防火墙规则以及驱动自带的基线规则。UI 仅允许删除用户规则。',
@@ -504,10 +579,12 @@ export const zhCN: EnResources = {
       all: '全部',
       user: '用户',
       wgDriver: 'WireGuard 驱动',
+      splitDriver: 'Split driver',
     },
     sources: {
       user: '用户',
       wgDriver: 'wg-driver',
+      splitDriver: 'split-driver',
     },
     table: {
       heading: '受管规则',

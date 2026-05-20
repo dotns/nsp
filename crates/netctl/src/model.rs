@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 pub enum Source {
     User,
     WgDriver,
+    SplitDriver,
     Control,
 }
 
@@ -20,6 +21,7 @@ impl Source {
         match self {
             Self::User => "user",
             Self::WgDriver => "wg-driver",
+            Self::SplitDriver => "split-driver",
             Self::Control => "control",
         }
     }
@@ -28,6 +30,7 @@ impl Source {
         match tag {
             "user" => Some(Self::User),
             "wg-driver" => Some(Self::WgDriver),
+            "split-driver" => Some(Self::SplitDriver),
             "control" => Some(Self::Control),
             _ => None,
         }
@@ -112,4 +115,15 @@ pub struct ReconcileReport {
     pub pruned: usize,
     /// Rules already present with matching comment tag (no change).
     pub kept: usize,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Source;
+
+    #[test]
+    fn split_driver_source_tag_round_trips() {
+        assert_eq!(Source::SplitDriver.as_tag(), "split-driver");
+        assert_eq!(Source::from_tag("split-driver"), Some(Source::SplitDriver));
+    }
 }

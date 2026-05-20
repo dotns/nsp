@@ -12,6 +12,7 @@ import { Route as rootRouteImport } from './routes/__root'
 import { Route as LoginRouteImport } from './routes/login'
 import { Route as AuthRouteImport } from './routes/_auth'
 import { Route as AuthIndexRouteImport } from './routes/_auth.index'
+import { Route as AuthSplitTunnelRouteImport } from './routes/_auth.split-tunnel'
 import { Route as AuthSettingsRouteImport } from './routes/_auth.settings'
 import { Route as AuthIptablesRouteImport } from './routes/_auth.iptables'
 import { Route as AuthDnsRouteImport } from './routes/_auth.dns'
@@ -38,6 +39,11 @@ const AuthIndexRoute = AuthIndexRouteImport.update({
 const AuthSettingsRoute = AuthSettingsRouteImport.update({
   id: '/settings',
   path: '/settings',
+  getParentRoute: () => AuthRoute,
+} as any)
+const AuthSplitTunnelRoute = AuthSplitTunnelRouteImport.update({
+  id: '/split-tunnel',
+  path: '/split-tunnel',
   getParentRoute: () => AuthRoute,
 } as any)
 const AuthIptablesRoute = AuthIptablesRouteImport.update({
@@ -83,6 +89,7 @@ export interface FileRoutesByFullPath {
   '/dns': typeof AuthDnsRoute
   '/iptables': typeof AuthIptablesRoute
   '/settings': typeof AuthSettingsRoute
+  '/split-tunnel': typeof AuthSplitTunnelRoute
   '/services/$id': typeof AuthServicesIdRoute
   '/users/$name': typeof AuthUsersNameRoute
   '/services/': typeof AuthServicesIndexRoute
@@ -94,6 +101,7 @@ export interface FileRoutesByTo {
   '/dns': typeof AuthDnsRoute
   '/iptables': typeof AuthIptablesRoute
   '/settings': typeof AuthSettingsRoute
+  '/split-tunnel': typeof AuthSplitTunnelRoute
   '/': typeof AuthIndexRoute
   '/services/$id': typeof AuthServicesIdRoute
   '/users/$name': typeof AuthUsersNameRoute
@@ -108,6 +116,7 @@ export interface FileRoutesById {
   '/_auth/dns': typeof AuthDnsRoute
   '/_auth/iptables': typeof AuthIptablesRoute
   '/_auth/settings': typeof AuthSettingsRoute
+  '/_auth/split-tunnel': typeof AuthSplitTunnelRoute
   '/_auth/': typeof AuthIndexRoute
   '/_auth/services/$id': typeof AuthServicesIdRoute
   '/_auth/users/$name': typeof AuthUsersNameRoute
@@ -123,6 +132,7 @@ export interface FileRouteTypes {
     | '/dns'
     | '/iptables'
     | '/settings'
+    | '/split-tunnel'
     | '/services/$id'
     | '/users/$name'
     | '/services/'
@@ -134,6 +144,7 @@ export interface FileRouteTypes {
     | '/dns'
     | '/iptables'
     | '/settings'
+    | '/split-tunnel'
     | '/'
     | '/services/$id'
     | '/users/$name'
@@ -147,6 +158,7 @@ export interface FileRouteTypes {
     | '/_auth/dns'
     | '/_auth/iptables'
     | '/_auth/settings'
+    | '/_auth/split-tunnel'
     | '/_auth/'
     | '/_auth/services/$id'
     | '/_auth/users/$name'
@@ -187,6 +199,13 @@ declare module '@tanstack/react-router' {
       path: '/settings'
       fullPath: '/settings'
       preLoaderRoute: typeof AuthSettingsRouteImport
+      parentRoute: typeof AuthRoute
+    }
+    '/_auth/split-tunnel': {
+      id: '/_auth/split-tunnel'
+      path: '/split-tunnel'
+      fullPath: '/split-tunnel'
+      preLoaderRoute: typeof AuthSplitTunnelRouteImport
       parentRoute: typeof AuthRoute
     }
     '/_auth/iptables': {
@@ -246,6 +265,7 @@ interface AuthRouteChildren {
   AuthDnsRoute: typeof AuthDnsRoute
   AuthIptablesRoute: typeof AuthIptablesRoute
   AuthSettingsRoute: typeof AuthSettingsRoute
+  AuthSplitTunnelRoute: typeof AuthSplitTunnelRoute
   AuthIndexRoute: typeof AuthIndexRoute
   AuthServicesIdRoute: typeof AuthServicesIdRoute
   AuthUsersNameRoute: typeof AuthUsersNameRoute
@@ -258,6 +278,7 @@ const AuthRouteChildren: AuthRouteChildren = {
   AuthDnsRoute: AuthDnsRoute,
   AuthIptablesRoute: AuthIptablesRoute,
   AuthSettingsRoute: AuthSettingsRoute,
+  AuthSplitTunnelRoute: AuthSplitTunnelRoute,
   AuthIndexRoute: AuthIndexRoute,
   AuthServicesIdRoute: AuthServicesIdRoute,
   AuthUsersNameRoute: AuthUsersNameRoute,

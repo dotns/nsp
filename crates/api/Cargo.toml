@@ -16,6 +16,7 @@ nsp-core = { path = "../core" }
 nsp-db = { path = "../db" }
 nsp-netctl = { path = "../netctl" }
 nsp-proxy-driver = { path = "../proxy-driver" }
+nsp-split-driver = { path = "../split-driver" }
 nsp-ss-driver = { path = "../ss-driver" }
 nsp-wg-driver = { path = "../wg-driver" }
 dns-driver = { path = "../dns-driver" }
@@ -31,6 +32,7 @@ rust-embed = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
 tower = { workspace = true }

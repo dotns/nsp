@@ -9,7 +9,9 @@
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    io,
     net::{IpAddr, SocketAddr},
+    os::fd::AsFd,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
@@ -37,18 +39,27 @@ use nsp_core::{
     Result as CoreResult,
 };
 use nsp_db::{Pool, ServerConfigRepo, SsRepo, SsTrafficRepo, SsTrafficSample, SsTrafficSummary};
+use nsp_split_driver::{apply_so_mark, NoopMarker, SplitMarker};
 use rand::{rngs::OsRng, RngCore};
 use shadowsocks_service::{
     config::{Config as SsServiceConfig, ConfigType, ServerInstanceConfig},
-    net::FlowStat,
+    net::{FlowStat, MonProxyStream},
+    server::{context::ServiceContext, ServerBuilder},
     shadowsocks::{
-        config::{ServerConfig, ServerUser, ServerUserManager},
+        config::{Mode, ServerConfig, ServerUser, ServerUserManager},
         crypto::CipherKind,
+        net::AcceptOpts,
+        relay::{
+            socks5::Address,
+            tcprelay::{
+                proxy_stream::ProxyServerStream, utils::copy_encrypted_bidirectional, ProxyListener,
+            },
+        },
     },
 };
-#[cfg(not(test))]
-use shadowsocks_service::{server::ServerBuilder, shadowsocks::net::AcceptOpts};
+use tokio::net::TcpStream as TokioTcpStream;
 use tokio::{
+    net::TcpSocket,
     sync::{mpsc, oneshot, Mutex, Notify, RwLock},
     task::JoinHandle,
 };
@@ -81,8 +92,9 @@ const TRAFFIC_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
 /// keepalive, so we mirror that default to keep the inbound socket
 /// behaviour byte-for-byte identical to the working `run_server`
 /// code path.
-#[cfg(not(test))]
 const SERVER_DEFAULT_KEEPALIVE: Duration = Duration::from_secs(15);
+const UDP_DISABLED_BY_SPLIT_MARKER_REASON: &str =
+    "UDP disabled because split outbound marking is available and the embedded UDP relay cannot apply per-destination SO_MARK";
 
 /// Bounded retry budget for the post-cancel rebind in `do_swap`. The
 /// upstream `Server::run()` spawns the TCP accept task via
@@ -158,6 +170,8 @@ pub struct SsSnapshot {
     pub users: u64,
     pub reload_count: u64,
     pub last_swap_ms: u64,
+    pub udp_enabled: bool,
+    pub udp_disabled_reason: Option<String>,
 }
 
 /// Client material returned for display / download.
@@ -212,6 +226,7 @@ struct Inner {
     metrics: Metrics,
     availability_cache: RwLock<Option<(Instant, Availability)>>,
     reconcile_notify: RwLock<Option<Arc<Notify>>>,
+    marker: Arc<dyn SplitMarker>,
 }
 
 /// One apply tick. Carries an optional `done` oneshot so callers that
@@ -261,6 +276,7 @@ pub(crate) struct ActiveUser {
 struct AppliedSlotState {
     bind: IpAddr,
     port: u16,
+    disable_udp_for_marker: bool,
     server_psk: [u8; PSK_LEN],
     /// Sorted by `(name, psk)` so equality compares two stable
     /// representations of the same set without depending on DB row
@@ -272,6 +288,7 @@ struct AppliedSlotState {
 struct SlotDesired {
     port: u16,
     bind: IpAddr,
+    disable_udp_for_marker: bool,
     server_psk: [u8; PSK_LEN],
     users: Vec<(String, [u8; PSK_LEN])>,
 }
@@ -284,6 +301,7 @@ impl SlotDesired {
         AppliedSlotState {
             bind: self.bind,
             port: self.port,
+            disable_udp_for_marker: self.disable_udp_for_marker,
             server_psk: self.server_psk,
             users: self.users.clone(),
         }
@@ -307,6 +325,7 @@ struct RunState {
     slots: HashMap<u16, ServerSlot>,
     apply_task: Option<JoinHandle<()>>,
     traffic_task: Option<JoinHandle<()>>,
+    marker_watch_task: Option<JoinHandle<()>>,
     running: bool,
     active_users: u64,
     /// Last cumulative rx/tx observed off the live FlowStat. Reset
@@ -334,6 +353,15 @@ impl std::fmt::Debug for SsDriver {
 
 impl SsDriver {
     pub fn new(config: SsDriverConfig, db: Pool, master_key: Arc<MasterKey>) -> Self {
+        Self::with_marker(config, db, master_key, Arc::new(NoopMarker))
+    }
+
+    pub fn with_marker(
+        config: SsDriverConfig,
+        db: Pool,
+        master_key: Arc<MasterKey>,
+        marker: Arc<dyn SplitMarker>,
+    ) -> Self {
         let inner = Arc::new(Inner {
             db,
             master_key,
@@ -351,6 +379,7 @@ impl SsDriver {
             metrics: Metrics::default(),
             availability_cache: RwLock::new(None),
             reconcile_notify: RwLock::new(None),
+            marker,
         });
         Self { inner }
     }
@@ -609,6 +638,7 @@ impl SsDriver {
         }
         self.spawn_apply_loop().await?;
         self.spawn_traffic_flusher().await?;
+        self.spawn_marker_udp_mode_watcher().await;
         // Prime the loop so the server comes up even with zero users.
         // Block so `start()` returns only after the listener is bound;
         // this matches the prior contract that `is_running() == true`
@@ -794,6 +824,12 @@ impl SsDriver {
             users,
             reload_count: self.inner.metrics.reload_count.load(Ordering::Relaxed),
             last_swap_ms: self.inner.metrics.last_swap_ms.load(Ordering::Relaxed),
+            udp_enabled: !self.inner.marker.may_mark_outbound(),
+            udp_disabled_reason: self
+                .inner
+                .marker
+                .may_mark_outbound()
+                .then(|| UDP_DISABLED_BY_SPLIT_MARKER_REASON.to_owned()),
         }
     }
 
@@ -854,7 +890,7 @@ impl SsDriver {
     /// Cancel the running server task and drop the apply loop. Idempotent:
     /// repeated calls on an already-stopped driver are a no-op.
     pub async fn stop(&self) -> Result<(), SsError> {
-        let (slots, apply_task, traffic_task) = {
+        let (slots, apply_task, traffic_task, marker_watch_task) = {
             let mut s = self.inner.state.write().await;
             s.running = false;
             s.active_users = 0;
@@ -868,6 +904,7 @@ impl SsDriver {
                 s.slots.drain().map(|(_, slot)| slot).collect::<Vec<_>>(),
                 s.apply_task.take(),
                 s.traffic_task.take(),
+                s.marker_watch_task.take(),
             )
         };
         for slot in &slots {
@@ -882,6 +919,10 @@ impl SsDriver {
             let _ = t.await;
         }
         if let Some(t) = traffic_task {
+            t.abort();
+            let _ = t.await;
+        }
+        if let Some(t) = marker_watch_task {
             t.abort();
             let _ = t.await;
         }
@@ -975,6 +1016,31 @@ impl SsDriver {
         Ok(())
     }
 
+    async fn spawn_marker_udp_mode_watcher(&self) {
+        let Some(mut changes) = self.inner.marker.subscribe_udp_mode_changes() else {
+            return;
+        };
+        let inner = self.inner.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                if changes.changed().await.is_err() {
+                    break;
+                }
+                let tx = { inner.apply_ch.read().await.tx.clone() };
+                if tx
+                    .send(ApplyTick {
+                        done: None,
+                        previous_listen: None,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.inner.state.write().await.marker_watch_task = Some(handle);
+    }
+
     async fn load_or_generate_server_psk(&self) -> Result<[u8; PSK_LEN], SsError> {
         let repo = ServerConfigRepo::new(&self.inner.db);
         let dk = self.inner.master_key.data_key();
@@ -1029,7 +1095,9 @@ async fn do_swap_with_previous_listen(
     let repo = SsRepo::new(&inner.db);
     let rows = repo.list_with_ports().await?;
     let listen = inner.listen.read().await.clone();
-    let (desired, desired_active_users) = build_desired_slots(rows, &dk, &listen, server_psk)?;
+    let disable_udp_for_marker = inner.marker.may_mark_outbound();
+    let (desired, desired_active_users) =
+        build_desired_slots(rows, &dk, &listen, server_psk, disable_udp_for_marker)?;
     let desired_user_count = desired_active_users
         .values()
         .map(|users| users.len() as u64)
@@ -1044,7 +1112,14 @@ async fn do_swap_with_previous_listen(
     for port in desired_ports.difference(&current_ports).copied() {
         let desired_slot = desired.get(&port).expect("desired port exists");
         let active_users = desired_active_users.get(&port).cloned().unwrap_or_default();
-        let slot = match spawn_slot(inner.method, desired_slot, active_users).await {
+        let slot = match spawn_slot(
+            inner.method,
+            desired_slot,
+            active_users,
+            inner.marker.clone(),
+        )
+        .await
+        {
             Ok(slot) => slot,
             Err(err) => {
                 tracing::warn!(
@@ -1121,7 +1196,14 @@ async fn do_swap_with_previous_listen(
         tokio::task::yield_now().await;
 
         let active_users = desired_active_users.get(&port).cloned().unwrap_or_default();
-        match spawn_slot(inner.method, desired_slot, active_users).await {
+        match spawn_slot(
+            inner.method,
+            desired_slot,
+            active_users,
+            inner.marker.clone(),
+        )
+        .await
+        {
             Ok(slot) => {
                 state.slots.insert(port, slot);
                 changed = true;
@@ -1135,7 +1217,14 @@ async fn do_swap_with_previous_listen(
                     error = %err,
                     "ss slot rebuild failed; restoring previous slot"
                 );
-                match restore_previous_server(inner.method, previous, previous_users).await {
+                match restore_previous_server(
+                    inner.method,
+                    previous,
+                    previous_users,
+                    inner.marker.clone(),
+                )
+                .await
+                {
                     Ok(restored) => {
                         let restored_applied = restored.applied.clone();
                         state.slots.insert(port, restored);
@@ -1206,6 +1295,7 @@ fn build_desired_slots(
     dk: &nsp_core::crypto::DataKey,
     listen: &Listen,
     server_psk: [u8; PSK_LEN],
+    disable_udp_for_marker: bool,
 ) -> Result<(DesiredSlots, ActiveUsersByPort), SsError> {
     let mut desired: DesiredSlots = BTreeMap::new();
     let mut active_users: ActiveUsersByPort = BTreeMap::new();
@@ -1222,6 +1312,7 @@ fn build_desired_slots(
             .or_insert_with(|| SlotDesired {
                 port,
                 bind: listen.bind,
+                disable_udp_for_marker,
                 server_psk,
                 users: Vec::new(),
             })
@@ -1243,6 +1334,7 @@ fn build_desired_slots(
             SlotDesired {
                 port: listen.port,
                 bind: listen.bind,
+                disable_udp_for_marker,
                 server_psk,
                 users: Vec::new(),
             },
@@ -1322,20 +1414,23 @@ async fn restore_previous_server(
     method: CipherKind,
     previous: AppliedSlotState,
     previous_user_set: Vec<ActiveUser>,
+    marker: Arc<dyn SplitMarker>,
 ) -> Result<ServerSlot, SsError> {
     let desired = SlotDesired {
         port: previous.port,
         bind: previous.bind,
+        disable_udp_for_marker: marker.may_mark_outbound(),
         server_psk: previous.server_psk,
         users: previous.users,
     };
-    spawn_slot(method, &desired, previous_user_set).await
+    spawn_slot(method, &desired, previous_user_set, marker).await
 }
 
 async fn spawn_slot(
     method: CipherKind,
     desired: &SlotDesired,
     users: Vec<ActiveUser>,
+    marker: Arc<dyn SplitMarker>,
 ) -> Result<ServerSlot, SsError> {
     let config = build_service_config(
         desired.bind,
@@ -1344,7 +1439,7 @@ async fn spawn_slot(
         &desired.server_psk,
         desired.users.clone(),
     )?;
-    let spawned = spawn_server_from_config(config).await?;
+    let spawned = spawn_server_from_config(config, marker).await?;
     Ok(ServerSlot {
         port: desired.port,
         task: spawned.task,
@@ -1403,8 +1498,11 @@ struct SpawnedServer {
 }
 
 #[cfg(not(test))]
-async fn spawn_server_from_config(config: SsServiceConfig) -> Result<SpawnedServer, SsError> {
-    let (flow_stat, server) = build_single_server_with_retry(config).await?;
+async fn spawn_server_from_config(
+    config: SsServiceConfig,
+    marker: Arc<dyn SplitMarker>,
+) -> Result<SpawnedServer, SsError> {
+    let (flow_stat, server) = build_single_server_with_retry(config, marker).await?;
     let cancel = CancellationToken::new();
     let child = cancel.clone();
     let task = tokio::spawn(async move {
@@ -1421,54 +1519,372 @@ async fn spawn_server_from_config(config: SsServiceConfig) -> Result<SpawnedServ
 }
 
 #[cfg(test)]
-async fn spawn_server_from_config(config: SsServiceConfig) -> Result<SpawnedServer, SsError> {
+async fn spawn_server_from_config(
+    config: SsServiceConfig,
+    _marker: Arc<dyn SplitMarker>,
+) -> Result<SpawnedServer, SsError> {
     tests::spawn_server_from_config(config).await
+}
+
+#[cfg_attr(test, allow(dead_code))]
+struct MarkedServer {
+    tcp: Option<MarkedTcpServer>,
+    udp: Option<shadowsocks_service::server::Server>,
+}
+
+#[cfg_attr(test, allow(dead_code))]
+impl MarkedServer {
+    async fn run(self) -> io::Result<()> {
+        match (self.tcp, self.udp) {
+            (Some(tcp), Some(udp)) => {
+                tokio::select! {
+                    res = tcp.run() => res,
+                    res = udp.run() => res,
+                }
+            }
+            (Some(tcp), None) => tcp.run().await,
+            (None, Some(udp)) => udp.run().await,
+            (None, None) => Err(io::Error::other("ss server has no enabled protocol")),
+        }
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+struct MarkedTcpServer {
+    context: Arc<ServiceContext>,
+    svr_cfg: ServerConfig,
+    listener: ProxyListener,
+    marker: Arc<dyn SplitMarker>,
+}
+
+#[cfg_attr(test, allow(dead_code))]
+impl MarkedTcpServer {
+    async fn new(
+        context: Arc<ServiceContext>,
+        svr_cfg: ServerConfig,
+        accept_opts: AcceptOpts,
+        marker: Arc<dyn SplitMarker>,
+    ) -> io::Result<Self> {
+        let listener =
+            ProxyListener::bind_with_opts(context.context(), &svr_cfg, accept_opts).await?;
+        Ok(Self {
+            context,
+            svr_cfg,
+            listener,
+            marker,
+        })
+    }
+
+    async fn run(self) -> io::Result<()> {
+        tracing::info!(
+            target: "nsp::ss",
+            listen = %self.listener.local_addr().expect("listener.local_addr"),
+            inbound = %self.svr_cfg.addr(),
+            "shadowsocks tcp server listening"
+        );
+
+        loop {
+            let flow_stat = self.context.flow_stat();
+            let (local_stream, peer_addr) = match self
+                .listener
+                .accept_map(|s| MonProxyStream::from_stream(s, flow_stat))
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    tracing::warn!(target: "nsp::ss", %err, "ss tcp accept failed");
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
+                }
+            };
+
+            if self.context.check_client_blocked(&peer_addr) {
+                tracing::warn!(
+                    target: "nsp::ss",
+                    %peer_addr,
+                    "ss client blocked by ACL rules"
+                );
+                continue;
+            }
+
+            let client = MarkedTcpServerClient {
+                context: self.context.clone(),
+                method: self.svr_cfg.method(),
+                peer_addr,
+                stream: local_stream,
+                timeout: self.svr_cfg.timeout(),
+                marker: self.marker.clone(),
+            };
+
+            tokio::spawn(async move {
+                if let Err(err) = client.serve().await {
+                    tracing::debug!(target: "nsp::ss", %err, "ss tcp stream aborted");
+                }
+            });
+        }
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+struct MarkedTcpServerClient {
+    context: Arc<ServiceContext>,
+    method: CipherKind,
+    peer_addr: SocketAddr,
+    stream: ProxyServerStream<MonProxyStream<TokioTcpStream>>,
+    timeout: Option<Duration>,
+    marker: Arc<dyn SplitMarker>,
+}
+
+#[cfg_attr(test, allow(dead_code))]
+async fn timeout_fut<F, R>(duration: Option<Duration>, f: F) -> io::Result<R>
+where
+    F: std::future::Future<Output = io::Result<R>>,
+{
+    match duration {
+        None => f.await,
+        Some(d) => match tokio::time::timeout(d, f).await {
+            Ok(result) => result,
+            Err(_) => Err(io::ErrorKind::TimedOut.into()),
+        },
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+impl MarkedTcpServerClient {
+    async fn serve(mut self) -> io::Result<()> {
+        let target_addr = match timeout_fut(self.timeout, self.stream.handshake()).await {
+            Ok(a) => a,
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => {
+                tracing::debug!(
+                    target: "nsp::ss",
+                    peer = %self.peer_addr,
+                    "ss tcp handshake ended before target address"
+                );
+                return Ok(());
+            }
+            Err(err) if err.kind() == io::ErrorKind::TimedOut => {
+                tracing::debug!(
+                    target: "nsp::ss",
+                    peer = %self.peer_addr,
+                    "ss tcp handshake timed out before target address"
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                tracing::warn!(
+                    target: "nsp::ss",
+                    peer = %self.peer_addr,
+                    %err,
+                    "ss tcp handshake failed"
+                );
+                return Ok(());
+            }
+        };
+
+        if self.context.check_outbound_blocked(&target_addr).await {
+            tracing::warn!(
+                target: "nsp::ss",
+                peer = %self.peer_addr,
+                outbound = %target_addr,
+                "ss outbound blocked by ACL rules"
+            );
+            return Ok(());
+        }
+
+        let mut remote_stream = match timeout_fut(
+            self.timeout,
+            connect_ss_remote_with_marker(&self.context, &target_addr, self.marker.as_ref()),
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(
+                    target: "nsp::ss",
+                    peer = %self.peer_addr,
+                    outbound = %target_addr,
+                    %err,
+                    "ss outbound connect failed"
+                );
+                return Err(err);
+            }
+        };
+
+        tracing::debug!(
+            target: "nsp::ss",
+            peer = %self.peer_addr,
+            outbound = %target_addr,
+            "ss tcp tunnel established"
+        );
+
+        match copy_encrypted_bidirectional(self.method, &mut self.stream, &mut remote_stream).await
+        {
+            Ok((rn, wn)) => {
+                tracing::trace!(
+                    target: "nsp::ss",
+                    peer = %self.peer_addr,
+                    outbound = %target_addr,
+                    l2r = rn,
+                    r2l = wn,
+                    "ss tcp tunnel closed"
+                );
+            }
+            Err(err) => {
+                tracing::trace!(
+                    target: "nsp::ss",
+                    peer = %self.peer_addr,
+                    outbound = %target_addr,
+                    %err,
+                    "ss tcp tunnel closed with error"
+                );
+            }
+        }
+
+        Ok(())
+    }
+}
+
+#[cfg_attr(test, allow(dead_code))]
+async fn connect_ss_remote_with_marker(
+    context: &ServiceContext,
+    target_addr: &Address,
+    marker: &dyn SplitMarker,
+) -> io::Result<TokioTcpStream> {
+    let addrs: Vec<SocketAddr> = match target_addr {
+        Address::SocketAddress(addr) => vec![*addr],
+        Address::DomainNameAddress(domain, port) => context
+            .context_ref()
+            .dns_resolve(domain, *port)
+            .await?
+            .collect(),
+    };
+    if addrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no addresses for {target_addr}"),
+        ));
+    }
+
+    let mut last_err = None;
+    for addr in addrs {
+        match connect_ss_addr_with_marker(addr, marker).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::other("unknown connect failure")))
+}
+
+#[cfg_attr(test, allow(dead_code))]
+async fn connect_ss_addr_with_marker(
+    addr: SocketAddr,
+    marker: &dyn SplitMarker,
+) -> io::Result<TokioTcpStream> {
+    let socket = match addr {
+        SocketAddr::V4(..) => TcpSocket::new_v4()?,
+        SocketAddr::V6(..) => TcpSocket::new_v6()?,
+    };
+    apply_ss_socket_mark_for_connect(&socket, addr.ip(), marker)?;
+    socket.connect(addr).await
+}
+
+pub(crate) fn apply_ss_socket_mark_for_connect(
+    socket: &TcpSocket,
+    dst: IpAddr,
+    marker: &dyn SplitMarker,
+) -> io::Result<()> {
+    let Some(mark) = marker.mark_for(dst) else {
+        return Ok(());
+    };
+    match apply_so_mark(socket.as_fd(), mark) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            tracing::warn!(
+                target: "nsp::ss",
+                %dst,
+                mark,
+                error = %err,
+                "SO_MARK denied; continuing without fwmark"
+            );
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Thin reimplementation of the single-server branch of
 /// `shadowsocks_service::server::run`. We accept exactly one server
 /// instance, pull the `ServerConfig` out of it (with `user_manager`
-/// intact), feed it through `ServerBuilder`, and return both the
-/// captured `FlowStat` and the built `Server`.
+/// intact), run TCP locally so the outbound connect path can apply a
+/// per-destination mark, and keep UDP on the upstream server path.
 ///
-/// Apart from `flow_stat()` capture, the only deviation from a default
-/// `ServerBuilder` is the `AcceptOpts.tcp.keepalive = Some(15s)` that
-/// upstream's `run` applies when no explicit value is configured. nsp
-/// does not configure any other accept/connect option, ACL, DNS
-/// resolver, manager address, plugin, or security override, so the
-/// remaining fields match upstream's defaults trivially.
+/// Apart from `flow_stat()` capture and the marked TCP connect path,
+/// the only deviation from a default `ServerBuilder` is the
+/// `AcceptOpts.tcp.keepalive = Some(15s)` that upstream's `run`
+/// applies when no explicit value is configured.
 ///
 /// Returns the raw `io::Error` on failure so the caller can pattern
 /// match on `ErrorKind::AddrInUse` (see
 /// [`build_single_server_with_retry`]).
-#[cfg(not(test))]
-async fn build_single_server(
+async fn build_single_server_with_marker(
     config: SsServiceConfig,
-) -> std::io::Result<(Arc<FlowStat>, shadowsocks_service::server::Server)> {
+    marker: Arc<dyn SplitMarker>,
+) -> io::Result<(Arc<FlowStat>, MarkedServer)> {
     debug_assert_eq!(config.config_type, ConfigType::Server);
     let inst = config.server.into_iter().next().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
             "ss service config has zero server instances",
         )
     })?;
     let svr_cfg = inst.config; // carries `ServerUserManager` when EIH is configured
 
-    let mut builder = ServerBuilder::new(svr_cfg);
     let mut accept_opts = AcceptOpts::default();
     accept_opts.tcp.keepalive = Some(SERVER_DEFAULT_KEEPALIVE);
-    builder.set_accept_opts(accept_opts);
 
-    let flow_stat = builder.flow_stat();
-    let server = builder.build().await?;
-    Ok((flow_stat, server))
+    let context = Arc::new(ServiceContext::new());
+    let flow_stat = context.flow_stat();
+    let mode = svr_cfg.mode();
+    let disable_udp_for_marker = marker.may_mark_outbound();
+
+    let tcp = if mode.enable_tcp() {
+        Some(
+            MarkedTcpServer::new(
+                context,
+                svr_cfg.clone(),
+                accept_opts.clone(),
+                marker.clone(),
+            )
+            .await?,
+        )
+    } else {
+        None
+    };
+
+    let udp = if mode.enable_udp() && disable_udp_for_marker {
+        tracing::info!(
+            target: "nsp::ss",
+            "ss udp listener disabled because split outbound marking is available and the embedded UDP relay cannot apply per-destination SO_MARK"
+        );
+        None
+    } else if mode.enable_udp() {
+        let mut udp_svr_cfg = svr_cfg;
+        udp_svr_cfg.set_mode(Mode::UdpOnly);
+        let mut builder = ServerBuilder::new(udp_svr_cfg);
+        builder.set_accept_opts(accept_opts);
+        Some(builder.build().await?)
+    } else {
+        None
+    };
+
+    Ok((flow_stat, MarkedServer { tcp, udp }))
 }
 
-/// Bind retry shell over [`build_single_server`]. Only retries on
-/// `EADDRINUSE`; any other build error is surfaced immediately. The
-/// retry budget ([`REBIND_RETRY_ATTEMPTS`] × [`REBIND_RETRY_BACKOFF`])
-/// is sized to ride out the post-cancel listener drop race documented
-/// at the top of this file.
+/// Bind retry shell over the marked single-server builder. Only retries
+/// on `EADDRINUSE`; any other build error is surfaced immediately. The
+/// retry budget ([`REBIND_RETRY_ATTEMPTS`] × [`REBIND_RETRY_BACKOFF`]) is
+/// sized to ride out the post-cancel listener drop race documented at
+/// the top of this file.
 ///
 /// `ServerConfig` is `Clone` (the `ServerUserManager` lives behind an
 /// `Arc` internally) so a fresh `SsServiceConfig` can be assembled
@@ -1476,7 +1892,8 @@ async fn build_single_server(
 #[cfg(not(test))]
 async fn build_single_server_with_retry(
     config: SsServiceConfig,
-) -> Result<(Arc<FlowStat>, shadowsocks_service::server::Server), SsError> {
+    marker: Arc<dyn SplitMarker>,
+) -> Result<(Arc<FlowStat>, MarkedServer), SsError> {
     let svr_cfg = config
         .server
         .into_iter()
@@ -1491,7 +1908,7 @@ async fn build_single_server_with_retry(
         attempt_cfg
             .server
             .push(ServerInstanceConfig::with_server_config(svr_cfg.clone()));
-        match build_single_server(attempt_cfg).await {
+        match build_single_server_with_marker(attempt_cfg, marker.clone()).await {
             Ok(pair) => {
                 if attempt > 0 {
                     tracing::info!(
@@ -1726,6 +2143,7 @@ impl Driver for SsDriver {
 mod tests {
     use super::*;
     use std::collections::BTreeMap;
+    use std::net::IpAddr;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex, OnceLock};
     use std::time::Duration;
@@ -2493,6 +2911,80 @@ mod tests {
             assert_eq!(state.last_tx, 0);
         }
         driver.stop().await.expect("stop");
+    }
+
+    #[test]
+    fn ss_driver_consults_marker_on_connect() {
+        struct MockMarker {
+            called: AtomicUsize,
+        }
+
+        impl SplitMarker for MockMarker {
+            fn mark_for(&self, dst: IpAddr) -> Option<u32> {
+                assert_eq!(dst, IpAddr::V4("1.2.3.4".parse().unwrap()));
+                self.called.fetch_add(1, Ordering::Relaxed);
+                Some(0x100)
+            }
+        }
+
+        let marker = MockMarker {
+            called: AtomicUsize::new(0),
+        };
+        let socket = TcpSocket::new_v4().unwrap();
+        apply_ss_socket_mark_for_connect(&socket, IpAddr::V4("1.2.3.4".parse().unwrap()), &marker)
+            .unwrap();
+
+        assert_eq!(marker.called.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn marked_server_disables_udp_when_marker_can_mark() {
+        struct MarkingMarker;
+
+        impl SplitMarker for MarkingMarker {
+            fn mark_for(&self, _dst: IpAddr) -> Option<u32> {
+                Some(0x100)
+            }
+        }
+
+        let method: CipherKind = "2022-blake3-aes-128-gcm".parse().unwrap();
+        let psk = [1u8; PSK_LEN];
+        let cfg = build_service_config(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+            method,
+            &psk,
+            Vec::new(),
+        )
+        .unwrap();
+
+        let (_flow, server) = build_single_server_with_marker(cfg, Arc::new(MarkingMarker))
+            .await
+            .unwrap();
+
+        assert!(server.tcp.is_some());
+        assert!(server.udp.is_none());
+    }
+
+    #[tokio::test]
+    async fn marked_server_keeps_udp_for_noop_marker() {
+        let method: CipherKind = "2022-blake3-aes-128-gcm".parse().unwrap();
+        let psk = [1u8; PSK_LEN];
+        let cfg = build_service_config(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+            method,
+            &psk,
+            Vec::new(),
+        )
+        .unwrap();
+
+        let (_flow, server) = build_single_server_with_marker(cfg, Arc::new(NoopMarker))
+            .await
+            .unwrap();
+
+        assert!(server.tcp.is_some());
+        assert!(server.udp.is_some());
     }
 
     #[test]

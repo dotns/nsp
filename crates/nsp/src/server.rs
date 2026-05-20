@@ -1,24 +1,27 @@
 //! Axum server with graceful-shutdown on SIGINT/SIGTERM.
 
-use std::net::SocketAddr;
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::Router;
 use axum_server::Handle;
 use nsp_core::driver::Driver;
 use nsp_db::Pool;
 use nsp_proxy_driver::ProxyDriver;
+use nsp_split_driver::SplitDriver;
 use nsp_ss_driver::SsDriver;
 use nsp_wg_driver::WgDriver;
 use tokio::signal;
 
 use crate::tls::Acceptor;
 
+#[allow(clippy::too_many_arguments)]
 pub async fn serve(
     addr: SocketAddr,
     acceptor: Acceptor,
     router: Router,
     pool: Pool,
     ss: Option<SsDriver>,
+    split: Option<Arc<SplitDriver>>,
     wg: Option<WgDriver>,
     proxy: Option<ProxyDriver>,
 ) -> anyhow::Result<()> {
@@ -38,7 +41,7 @@ pub async fn serve(
     tracing::info!(%addr, kind = acceptor.kind(), protocol = acceptor.protocol(), "listening");
     let result = crate::tls::serve(addr, acceptor, handle, router).await;
 
-    shutdown_runtime(pool, ss, wg, proxy).await;
+    shutdown_runtime(pool, ss, split, wg, proxy).await;
     result
 }
 
@@ -51,6 +54,7 @@ pub async fn serve(
 pub async fn wait_for_shutdown_signal(
     pool: Pool,
     ss: Option<SsDriver>,
+    split: Option<Arc<SplitDriver>>,
     wg: Option<WgDriver>,
     proxy: Option<ProxyDriver>,
 ) -> anyhow::Result<()> {
@@ -59,13 +63,14 @@ pub async fn wait_for_shutdown_signal(
     } else {
         tracing::info!("shutdown signal received; tearing down headless node");
     }
-    shutdown_runtime(pool, ss, wg, proxy).await;
+    shutdown_runtime(pool, ss, split, wg, proxy).await;
     Ok(())
 }
 
 async fn shutdown_runtime(
     pool: Pool,
     ss: Option<SsDriver>,
+    split: Option<Arc<SplitDriver>>,
     wg: Option<WgDriver>,
     proxy: Option<ProxyDriver>,
 ) {
@@ -73,6 +78,11 @@ async fn shutdown_runtime(
     if let Some(ss) = ss {
         if let Err(err) = ss.shutdown().await {
             tracing::warn!(?err, "ss shutdown");
+        }
+    }
+    if let Some(split) = split {
+        if let Err(err) = split.stop().await {
+            tracing::warn!(?err, "split shutdown");
         }
     }
     if let Some(wg) = wg {

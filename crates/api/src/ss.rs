@@ -65,6 +65,9 @@ pub struct StatusResponse {
     pub reload_count: u64,
     pub last_swap_ms: u64,
     pub slots: Vec<StatusSlot>,
+    pub udp_enabled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub udp_disabled_reason: Option<String>,
     /// Preflight availability (cached briefly). `false` when the driver
     /// cannot be (re)started right now.
     pub available: bool,
@@ -89,6 +92,8 @@ impl From<SsSnapshot> for StatusResponse {
             reload_count: s.reload_count,
             last_swap_ms: s.last_swap_ms,
             slots: Vec::new(),
+            udp_enabled: s.udp_enabled,
+            udp_disabled_reason: s.udp_disabled_reason,
             available: true,
             reason: None,
         }
@@ -316,6 +321,8 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
             reload_count: 0,
             last_swap_ms: 0,
             slots: Vec::new(),
+            udp_enabled: false,
+            udp_disabled_reason: None,
             available: false,
             reason: Some("shadowsocks disabled in configuration".to_owned()),
         });

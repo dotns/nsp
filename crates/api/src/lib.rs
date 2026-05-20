@@ -24,6 +24,7 @@ pub mod proxy;
 pub mod routes;
 pub mod settings;
 pub mod spa;
+pub mod split_tunnel;
 pub mod ss;
 pub mod state;
 pub mod users;
@@ -53,6 +54,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(dns::protected_router(state.clone()))
         .merge(settings::protected_router(state.clone()))
         .merge(ss::protected_admin_router(state.clone()))
+        .merge(split_tunnel::protected_router(state.clone()))
         .nest("/api/protocol/ss", ss::protected_router(state.clone()))
         .nest("/api/protocol/wg", wg::protected_router(state.clone()))
         .nest(

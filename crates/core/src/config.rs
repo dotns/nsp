@@ -13,7 +13,7 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
 /// Fully resolved configuration after figment merging.
-#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct ProxyConfig {
     /// HTTP / TLS listener binding.
     #[serde(default)]
@@ -33,6 +33,9 @@ pub struct ProxyConfig {
     /// WireGuard data plane (stub in M1).
     #[serde(default)]
     pub wireguard: WireguardConfig,
+    /// Split-tunnel policy-routing data plane.
+    #[serde(default)]
+    pub split_tunnel: SplitTunnelConfig,
     /// DNS forwarder data plane.
     #[serde(default)]
     pub dns: DnsConfig,
@@ -57,6 +60,63 @@ pub struct ProxyConfig {
     /// and reconciles them into the local SQLite database.
     #[serde(default)]
     pub control: ControlConfig,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ProxyConfigUnchecked {
+    http: HttpConfig,
+    tls: TlsConfig,
+    storage: StorageConfig,
+    security: SecurityConfig,
+    shadowsocks: ShadowsocksConfig,
+    wireguard: WireguardConfig,
+    split_tunnel: SplitTunnelConfig,
+    dns: DnsConfig,
+    proxy: ProxyServerConfig,
+    logging: LoggingConfig,
+    metrics: MetricsConfig,
+    backup: BackupConfig,
+    expiry: ExpiryConfig,
+    control: ControlConfig,
+}
+
+impl From<ProxyConfigUnchecked> for ProxyConfig {
+    fn from(value: ProxyConfigUnchecked) -> Self {
+        Self {
+            http: value.http,
+            tls: value.tls,
+            storage: value.storage,
+            security: value.security,
+            shadowsocks: value.shadowsocks,
+            wireguard: value.wireguard,
+            split_tunnel: value.split_tunnel,
+            dns: value.dns,
+            proxy: value.proxy,
+            logging: value.logging,
+            metrics: value.metrics,
+            backup: value.backup,
+            expiry: value.expiry,
+            control: value.control,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProxyConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let config = Self::from(ProxyConfigUnchecked::deserialize(deserializer)?);
+        config.validate().map_err(serde::de::Error::custom)?;
+        Ok(config)
+    }
+}
+
+impl ProxyConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        self.split_tunnel.validate()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -439,6 +499,172 @@ impl Default for WireguardConfig {
 
 fn default_wg_backend() -> String {
     "kernel".to_owned()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SplitTunnelConfig {
+    /// Master switch. Defaults off so existing installs are unaffected.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Interface used for China-routed traffic. Required when enabled.
+    #[serde(default)]
+    pub interface_cn: String,
+    /// Interface used for default-routed traffic. Empty means derive from
+    /// `wireguard.wan_interface` or the runtime default-route auto-detect.
+    #[serde(default)]
+    pub interface_default: String,
+    /// CIDR source for China route material.
+    #[serde(default)]
+    pub source: SplitTunnelSource,
+    /// Refresh interval for automatic source updates. Ignored for file sources.
+    #[serde(default = "default_split_tunnel_refresh_interval_secs")]
+    pub refresh_interval_secs: u64,
+    /// When true, outbound proxy traffic receives split-tunnel marks.
+    #[serde(default = "default_split_tunnel_mark_outbound_proxies")]
+    pub mark_outbound_proxies: bool,
+    /// fwmark used for China-routed packets.
+    #[serde(default = "default_split_tunnel_mark_cn")]
+    pub mark_cn: u32,
+    /// fwmark used for default-routed packets.
+    #[serde(default = "default_split_tunnel_mark_default")]
+    pub mark_default: u32,
+}
+
+impl Default for SplitTunnelConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interface_cn: String::new(),
+            interface_default: String::new(),
+            source: SplitTunnelSource::default(),
+            refresh_interval_secs: default_split_tunnel_refresh_interval_secs(),
+            mark_outbound_proxies: default_split_tunnel_mark_outbound_proxies(),
+            mark_cn: default_split_tunnel_mark_cn(),
+            mark_default: default_split_tunnel_mark_default(),
+        }
+    }
+}
+
+impl SplitTunnelConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.enabled && self.interface_cn.trim().is_empty() {
+            return Err(
+                "split_tunnel.interface_cn is required when split_tunnel.enabled is true"
+                    .to_owned(),
+            );
+        }
+        if self.mark_cn == 0 {
+            return Err("split_tunnel.mark_cn must be non-zero".to_owned());
+        }
+        if self.mark_default == 0 {
+            return Err("split_tunnel.mark_default must be non-zero".to_owned());
+        }
+        if self.mark_cn == self.mark_default {
+            return Err(
+                "split_tunnel.mark_cn and split_tunnel.mark_default must be distinct".to_owned(),
+            );
+        }
+        if matches!(self.source, SplitTunnelSource::Auto) && self.refresh_interval_secs < 60 {
+            return Err(
+                "split_tunnel.refresh_interval_secs must be at least 60 when split_tunnel.source is auto"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    }
+}
+
+fn default_split_tunnel_refresh_interval_secs() -> u64 {
+    86_400
+}
+
+fn default_split_tunnel_mark_outbound_proxies() -> bool {
+    true
+}
+
+fn default_split_tunnel_mark_cn() -> u32 {
+    0x100
+}
+
+fn default_split_tunnel_mark_default() -> u32 {
+    0x101
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SplitTunnelSource {
+    Auto,
+    File(PathBuf),
+}
+
+impl Default for SplitTunnelSource {
+    fn default() -> Self {
+        Self::Auto
+    }
+}
+
+impl SplitTunnelSource {
+    fn parse(value: &str) -> Result<Self, String> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Err("split_tunnel.source must not be empty".to_owned());
+        }
+        if value == "auto" {
+            return Ok(Self::Auto);
+        }
+        if let Some(path) = value.strip_prefix("file://") {
+            if path.is_empty() {
+                return Err("split_tunnel.source file path must not be empty".to_owned());
+            }
+            return Ok(Self::File(PathBuf::from(path)));
+        }
+        if let Some(scheme) = uri_scheme(value) {
+            return Err(format!(
+                "unsupported split_tunnel.source scheme `{scheme}://`; expected `auto`, `file://...`, or a bare file path"
+            ));
+        }
+        Ok(Self::File(PathBuf::from(value)))
+    }
+}
+
+impl<'de> Deserialize<'de> for SplitTunnelSource {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = String::deserialize(deserializer)?;
+        Self::parse(&value).map_err(serde::de::Error::custom)
+    }
+}
+
+impl Serialize for SplitTunnelSource {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        match self {
+            Self::Auto => serializer.serialize_str("auto"),
+            Self::File(path) => {
+                let path = path.to_str().ok_or_else(|| {
+                    serde::ser::Error::custom("split_tunnel.source file path is not valid UTF-8")
+                })?;
+                serializer.serialize_str(path)
+            }
+        }
+    }
+}
+
+fn uri_scheme(value: &str) -> Option<&str> {
+    let (scheme, _) = value.split_once("://")?;
+    let mut chars = scheme.chars();
+    let first = chars.next()?;
+    if !first.is_ascii_alphabetic() {
+        return None;
+    }
+    if chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')) {
+        Some(scheme)
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -892,6 +1118,18 @@ mod tests {
         );
     }
 
+    fn parse_proxy_config(input: &str) -> Result<ProxyConfig, Box<figment::Error>> {
+        use figment::{
+            providers::{Format, Serialized, Toml},
+            Figment,
+        };
+
+        Figment::from(Serialized::defaults(&ProxyConfig::default()))
+            .merge(Toml::string(input))
+            .extract()
+            .map_err(Box::new)
+    }
+
     #[test]
     fn api_mode_default_is_enabled() {
         assert_eq!(ApiMode::default(), ApiMode::Enabled);
@@ -953,5 +1191,134 @@ mod tests {
             assert_eq!(cfg.security.api, api);
             assert_eq!(cfg.control.enabled, ctl);
         }
+    }
+
+    #[test]
+    fn split_tunnel_empty_block_deserializes_defaults() {
+        let cfg = parse_proxy_config("[split_tunnel]\n").expect("config parses");
+        assert!(!cfg.split_tunnel.enabled);
+        assert_eq!(cfg.split_tunnel.interface_cn, "");
+        assert_eq!(cfg.split_tunnel.interface_default, "");
+        assert_eq!(cfg.split_tunnel.source, SplitTunnelSource::Auto);
+        assert_eq!(cfg.split_tunnel.refresh_interval_secs, 86_400);
+        assert!(cfg.split_tunnel.mark_outbound_proxies);
+        assert_eq!(cfg.split_tunnel.mark_cn, 0x100);
+        assert_eq!(cfg.split_tunnel.mark_default, 0x101);
+    }
+
+    #[test]
+    fn split_tunnel_hex_marks_parse() {
+        let cfg = parse_proxy_config(
+            r#"
+            [split_tunnel]
+            mark_cn = 0x100
+            mark_default = 0x101
+            "#,
+        )
+        .expect("config parses");
+
+        assert_eq!(cfg.split_tunnel.mark_cn, 256);
+        assert_eq!(cfg.split_tunnel.mark_default, 257);
+    }
+
+    #[test]
+    fn split_tunnel_source_parses_strings() {
+        let cfg = parse_proxy_config(
+            r#"
+            [split_tunnel]
+            source = "auto"
+            "#,
+        )
+        .expect("auto source parses");
+        assert_eq!(cfg.split_tunnel.source, SplitTunnelSource::Auto);
+
+        let cfg = parse_proxy_config(
+            r#"
+            [split_tunnel]
+            source = "file:///work/data/cn.list"
+            "#,
+        )
+        .expect("file URI source parses");
+        assert_eq!(
+            cfg.split_tunnel.source,
+            SplitTunnelSource::File(PathBuf::from("/work/data/cn.list"))
+        );
+
+        let cfg = parse_proxy_config(
+            r#"
+            [split_tunnel]
+            source = "/work/data/cn.list"
+            "#,
+        )
+        .expect("bare path source parses");
+        assert_eq!(
+            cfg.split_tunnel.source,
+            SplitTunnelSource::File(PathBuf::from("/work/data/cn.list"))
+        );
+    }
+
+    #[test]
+    fn split_tunnel_source_rejects_empty_and_unknown_scheme() {
+        assert!(parse_proxy_config(
+            r#"
+            [split_tunnel]
+            source = ""
+            "#
+        )
+        .is_err());
+        assert!(parse_proxy_config(
+            r#"
+            [split_tunnel]
+            source = "http://example.com/cn.list"
+            "#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn split_tunnel_validation_rejects_invalid_values() {
+        let err = SplitTunnelConfig {
+            enabled: true,
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("enabled split tunnel requires interface_cn");
+        assert!(err.contains("interface_cn"));
+
+        let err = SplitTunnelConfig {
+            mark_cn: 0x100,
+            mark_default: 0x100,
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("marks must be distinct");
+        assert!(err.contains("distinct"));
+
+        let err = SplitTunnelConfig {
+            mark_cn: 0,
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("mark_cn must be non-zero");
+        assert!(err.contains("mark_cn"));
+
+        let err = SplitTunnelConfig {
+            refresh_interval_secs: 0,
+            ..Default::default()
+        }
+        .validate()
+        .expect_err("auto source refresh interval must be at least 60");
+        assert!(err.contains("refresh_interval_secs"));
+    }
+
+    #[test]
+    fn proxy_config_deserialization_validates_split_tunnel() {
+        assert!(parse_proxy_config(
+            r#"
+            [split_tunnel]
+            refresh_interval_secs = 0
+            "#
+        )
+        .is_err());
     }
 }

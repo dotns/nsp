@@ -78,7 +78,7 @@ impl From<StoredRule> for RuleDto {
 
 #[derive(Debug, Deserialize)]
 struct ListParams {
-    /// Filter by source tag (`user`, `wg-driver`). Missing => all rows.
+    /// Filter by source tag (`user`, `wg-driver`, `split-driver`). Missing => all rows.
     #[serde(default)]
     source: Option<String>,
 }

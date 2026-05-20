@@ -13,6 +13,7 @@ use std::{
 };
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use nsp_split_driver::SplitMarker;
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{self, AsyncReadExt, AsyncWriteExt},
@@ -36,6 +37,7 @@ pub(crate) async fn run_http_listener(
     auth: AuthMap,
     inflight: Arc<Semaphore>,
     policy: DestinationPolicy,
+    marker: Arc<dyn SplitMarker>,
     traffic_tx: TrafficSender,
     cancel: CancellationToken,
 ) {
@@ -61,11 +63,12 @@ pub(crate) async fn run_http_listener(
                         };
                         let auth = auth.clone();
                         let cancel = cancel.clone();
+                        let marker = marker.clone();
                         let traffic_tx = traffic_tx.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             if let Err(err) =
-                                handle_http(stream, auth, policy, traffic_tx, cancel).await
+                                handle_http(stream, auth, policy, marker, traffic_tx, cancel).await
                             {
                                 tracing::debug!(
                                     target: "nsp::proxy",
@@ -90,6 +93,7 @@ async fn handle_http(
     mut stream: TcpStream,
     auth: AuthMap,
     policy: DestinationPolicy,
+    marker: Arc<dyn SplitMarker>,
     traffic_tx: TrafficSender,
     cancel: CancellationToken,
 ) -> io::Result<()> {
@@ -124,7 +128,7 @@ async fn handle_http(
 
     let (host, port) = parse_target(&target).ok_or_else(|| io_other("malformed CONNECT target"))?;
 
-    let mut upstream = match resolve_and_connect(&host, port, policy).await {
+    let mut upstream = match resolve_and_connect(&host, port, policy, marker.as_ref()).await {
         Ok(s) => s,
         Err(err) => {
             let status = match err.kind() {

@@ -26,6 +26,7 @@ use nsp_core::{
 use nsp_db::{
     Pool, ProxyRepo, ProxyTrafficRepo, ProxyTrafficSample, ProxyTrafficSummary, UsersRepo,
 };
+use nsp_split_driver::{NoopMarker, SplitMarker};
 use rand::{rngs::OsRng, RngCore};
 use tokio::{
     net::TcpListener,
@@ -264,6 +265,7 @@ struct Inner {
     inflight: Arc<Semaphore>,
     /// Destination filter applied to every CONNECT target.
     destination_policy: DestinationPolicy,
+    marker: Arc<dyn SplitMarker>,
     /// In-memory traffic-sample channel. Sample channel ends with the
     /// running driver; on stop the receiver is dropped and the senders
     /// no-op for the lifetime of the connection.
@@ -370,6 +372,15 @@ impl std::fmt::Debug for ProxyDriver {
 
 impl ProxyDriver {
     pub fn new(config: ProxyDriverConfig, db: Pool, master_key: Arc<MasterKey>) -> Self {
+        Self::with_marker(config, db, master_key, Arc::new(NoopMarker))
+    }
+
+    pub fn with_marker(
+        config: ProxyDriverConfig,
+        db: Pool,
+        master_key: Arc<MasterKey>,
+        marker: Arc<dyn SplitMarker>,
+    ) -> Self {
         let inner = Arc::new(Inner {
             db,
             master_key,
@@ -396,6 +407,7 @@ impl ProxyDriver {
                 allow_loopback: config.allow_loopback_destinations,
                 block_private: config.block_private_destinations,
             },
+            marker,
             traffic_ch: RwLock::new(TrafficChannel::fresh()),
         });
         Self { inner }
@@ -987,6 +999,8 @@ impl ProxyDriver {
         let http_inflight = self.inner.inflight.clone();
         let socks5_policy = self.inner.destination_policy;
         let http_policy = self.inner.destination_policy;
+        let socks5_marker = self.inner.marker.clone();
+        let http_marker = self.inner.marker.clone();
         let socks5_traffic_tx = self.inner.traffic_ch.read().await.tx.clone();
         let http_traffic_tx = self.inner.traffic_ch.read().await.tx.clone();
 
@@ -996,6 +1010,7 @@ impl ProxyDriver {
                 socks5_auth,
                 socks5_inflight,
                 socks5_policy,
+                socks5_marker,
                 socks5_traffic_tx,
                 socks5_cancel,
             )
@@ -1007,6 +1022,7 @@ impl ProxyDriver {
                 http_auth,
                 http_inflight,
                 http_policy,
+                http_marker,
                 http_traffic_tx,
                 http_cancel,
             )
@@ -1403,5 +1419,37 @@ mod tests {
         // Public still allowed.
         assert!(!policy.blocks("1.1.1.1".parse().unwrap()));
         assert!(!policy.blocks("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn proxy_driver_consults_marker_on_connect() {
+        use std::net::IpAddr;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpSocket;
+
+        struct MockMarker {
+            called: AtomicUsize,
+        }
+
+        impl SplitMarker for MockMarker {
+            fn mark_for(&self, dst: IpAddr) -> Option<u32> {
+                assert_eq!(dst, IpAddr::V4("1.2.3.4".parse().unwrap()));
+                self.called.fetch_add(1, Ordering::Relaxed);
+                Some(0x100)
+            }
+        }
+
+        let marker = MockMarker {
+            called: AtomicUsize::new(0),
+        };
+        let socket = TcpSocket::new_v4().unwrap();
+        crate::socks5::apply_socket_mark_for_connect(
+            &socket,
+            IpAddr::V4("1.2.3.4".parse().unwrap()),
+            &marker,
+        )
+        .unwrap();
+
+        assert_eq!(marker.called.load(Ordering::Relaxed), 1);
     }
 }

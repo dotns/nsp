@@ -41,6 +41,7 @@ export const en = {
       services: 'Services',
       iptables: 'Firewall',
       dns: 'DNS',
+      splitTunnel: 'Split tunnel',
     },
     protocolStrip: {
       shadowsocks: 'Shadowsocks',
@@ -497,6 +498,84 @@ export const en = {
     },
   },
 
+  splitTunnel: {
+    heading: 'Split tunnel',
+    subtitle:
+      'Mark CN-routed traffic into one egress interface and the rest into another. The driver maintains an ipset of CN CIDRs and a mangle rule on WG ingress.',
+    splitTunnelEnable: 'Enable split tunneling',
+    splitTunnelEnableHelp:
+      'When off, no marks are applied and traffic follows the default route normally.',
+    interfaces: {
+      title: 'Egress interfaces',
+      subtitle: 'Outbound NIC for the China-routed and the default-routed buckets.',
+    },
+    splitTunnelInterfaceCn: 'CN egress interface',
+    splitTunnelInterfaceCnPlaceholder: 'eth1',
+    splitTunnelInterfaceDefault: 'Default egress interface',
+    splitTunnelInterfaceDefaultHelp:
+      'Leave empty to auto-derive from the WireGuard WAN interface or the runtime default route.',
+    source: {
+      title: 'CN CIDR source',
+      subtitle: 'How the driver fetches the China prefix list.',
+    },
+    splitTunnelSourceKind: 'Source',
+    splitTunnelSourceKindAuto: 'auto (APNIC)',
+    splitTunnelSourceKindFile: 'file',
+    splitTunnelSourceFilePath: 'File path',
+    splitTunnelSourceFilePathPlaceholder: '/var/lib/nsp/china.txt',
+    splitTunnelIpsetStateTitle: 'Current ipset',
+    splitTunnelIpsetEntries: 'Entries',
+    splitTunnelIpsetHash: 'Content hash',
+    splitTunnelIpsetAge: 'Last refresh',
+    splitTunnelIpsetNever: 'never',
+    splitTunnelIpsetStale: 'Older than 30 days',
+    splitTunnelRefreshNow: 'Refresh now',
+    splitTunnelRefreshing: 'Refreshing…',
+    splitTunnelRefreshQueued: 'Refresh queued',
+    splitTunnelRefreshFailed: 'Refresh failed',
+    refresh: {
+      title: 'Refresh schedule',
+      subtitle: 'How often the auto-source is re-fetched. Ignored when the source is a file.',
+    },
+    splitTunnelRefreshIntervalSecs: 'Refresh interval (seconds)',
+    splitTunnelRefreshIntervalHelp:
+      'Minimum 60 seconds when the source is auto. Defaults to 86400 (1 day).',
+    marks: {
+      title: 'Firewall marks',
+      subtitle: 'fwmark values applied to CN and default traffic before policy routing.',
+    },
+    splitTunnelMarkCn: 'CN mark',
+    splitTunnelMarkDefault: 'Default mark',
+    splitTunnelMarkOutboundProxies: 'Apply marks to outbound proxy traffic',
+    status: {
+      title: 'Runtime status',
+      subtitle: 'Live driver state from the in-memory snapshot.',
+    },
+    splitTunnelDegradedBadge: 'Degraded',
+    splitTunnelDegradedDefaultReason:
+      'The split-tunnel driver reported a degraded state.',
+    splitTunnelUserspaceWgSkippedBadge: 'Userspace WG mangle skipped',
+    splitTunnelUserspaceWgSkippedTooltip:
+      'The kernel mangle rule that intercepts WG ingress was skipped because the WireGuard backend is userspace. CN routing still works via SO_MARK on outbound TCP, but TCP from inside the WG subnet is not redirected.',
+    errors: {
+      enabledWithoutInterfaceCn: 'CN egress interface is required when split tunneling is enabled.',
+      interfaceCnEqualsDefault:
+        'CN and default egress interfaces must be different, or leave the default empty to auto-derive.',
+      refreshIntervalTooShort: 'Refresh interval must be at least 60 seconds.',
+      marksZero: 'Marks must be non-zero.',
+      marksEqual: 'CN and default marks must be distinct.',
+      sourceFilePathEmpty: 'File source requires a non-empty path.',
+    },
+    save: 'Save',
+    saving: 'Saving…',
+    discard: 'Discard',
+    toasts: {
+      saved: 'Saved',
+      saveFailed: 'Save failed',
+      reloadFailed: 'Driver reload failed',
+    },
+  },
+
   iptables: {
     heading: 'Firewall rules',
     subtitle:
@@ -517,10 +596,12 @@ export const en = {
       all: 'All',
       user: 'User',
       wgDriver: 'WireGuard driver',
+      splitDriver: 'Split driver',
     },
     sources: {
       user: 'user',
       wgDriver: 'wg-driver',
+      splitDriver: 'split-driver',
     },
     table: {
       heading: 'Managed rules',

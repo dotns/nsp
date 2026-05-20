@@ -13,6 +13,7 @@ export const queryKeys = {
   proxyStatus: ['protocol', 'proxy', 'status'] as const,
   settings: ['settings'] as const,
   dns: ['dns'] as const,
+  splitTunnel: ['split-tunnel'] as const,
   audit: ['audit'] as const,
   iptables: (source?: IptablesSource) =>
     source ? (['iptables', source] as const) : (['iptables'] as const),

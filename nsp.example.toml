@@ -50,6 +50,37 @@ interface = "wg0"
 # `kernel` when its preconditions are met and otherwise falls back.
 backend = "kernel"
 
+[split_tunnel]
+# Off by default. Enabling adds policy-routing tables, ip rules in
+# the 30000..30099 priority band, and a CN-CIDR ipset that re-marks
+# tunnelled-client packets at mangle PREROUTING for fwmark-based route
+# selection. Both interfaces below must be UP before enabling.
+enabled = false
+
+# Egress interface for destinations in the CN ipset.
+interface_cn = "eth1"
+
+# Egress interface for everything else. Empty = derive from
+# wireguard.wan_interface auto-detect.
+interface_default = ""
+
+# CN CIDR source. "auto" downloads APNIC delegated stats once a day;
+# "file:///work/data/cn.list" reads a local file.
+source = "auto"
+
+# Refresh interval for source = "auto". Ignored for file sources. Must be >= 60.
+refresh_interval_secs = 86400
+
+# When true, SS / SOCKS5 / HTTP-CONNECT outbound sockets also receive
+# the per-connection fwmark. Set false to leave proxy traffic on the
+# default route.
+mark_outbound_proxies = true
+
+# fwmark values. Must be non-zero and distinct. Defaults sit outside
+# common operator bands; override if your firewall already uses 0x100/0x101.
+mark_cn = 0x100
+mark_default = 0x101
+
 [shadowsocks]
 enabled = false
 bind = "0.0.0.0"

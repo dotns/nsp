@@ -130,6 +130,8 @@ export interface SsStatus {
   users: number;
   reload_count: number;
   last_swap_ms: number;
+  udp_enabled: boolean;
+  udp_disabled_reason?: string | null;
   available: boolean;
   reason?: string | null;
   /**
@@ -270,9 +272,61 @@ export interface DnsConfig {
   secondary_upstreams: DnsUpstream[];
 }
 
+// ---- Split tunnel ----
+
+/**
+ * `GET /api/split-tunnel/status` response. Mirrors
+ * `SplitTunnelStatusResponse` in `crates/api/src/split_tunnel.rs`.
+ */
+export interface SplitTunnelStatus {
+  enabled: boolean;
+  interface_cn: string;
+  interface_default: string;
+  source: string;
+  refresh_interval_secs: number;
+  mark_cn: number;
+  mark_default: number;
+  mark_outbound_proxies: boolean;
+  ipset: SplitTunnelIpSetStatus | null;
+  userspace_wg_mangle_skipped: boolean;
+  degraded: boolean;
+  degraded_reason: string | null;
+}
+
+export interface SplitTunnelIpSetStatus {
+  name: string;
+  entries: number;
+  content_hash: string | null;
+  age_secs: number | null;
+  last_refresh_at: number | null;
+}
+
+/**
+ * Wire shape for `PUT /api/split-tunnel`. The server accepts the full
+ * `SplitTunnelConfig` (see `crates/core/src/config.rs`) and re-validates
+ * it before persisting. `source` is a string: `"auto"` for the APNIC
+ * fetcher, otherwise a file path (with or without the `file://` prefix).
+ */
+export interface SplitTunnelSettings {
+  enabled: boolean;
+  interface_cn: string;
+  interface_default: string;
+  source: string;
+  refresh_interval_secs: number;
+  mark_outbound_proxies: boolean;
+  mark_cn: number;
+  mark_default: number;
+}
+
+export interface SplitTunnelRefreshResponse {
+  content_hash: string;
+  fetched_at: number;
+  entries_count: number;
+}
+
 // ---- Iptables ----
 
-export type IptablesSource = 'user' | 'wg-driver';
+export type IptablesSource = 'user' | 'wg-driver' | 'split-driver';
 
 export interface IptablesRule {
   id: string;

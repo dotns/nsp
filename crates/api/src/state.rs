@@ -9,6 +9,7 @@ use nsp_core::ReconcilerHandle;
 use nsp_db::Pool;
 use nsp_netctl::IptablesManager;
 use nsp_proxy_driver::ProxyDriver;
+use nsp_split_driver::SplitDriverHandle;
 use nsp_ss_driver::SsDriver;
 use nsp_wg_driver::WgDriver;
 
@@ -36,6 +37,9 @@ pub struct AppState {
     /// binary or the necessary capabilities; the `/api/iptables/*` routes
     /// return 503 in that case.
     pub iptables: Option<Arc<dyn IptablesManager>>,
+    /// Optional split-tunnel runtime. `None` when no split driver was
+    /// constructed for this process.
+    pub split_driver: Option<Arc<dyn SplitDriverHandle>>,
     /// Handle to the background reconciler. API writers poke it after a
     /// successful DB update so the convergence loop runs without waiting
     /// for the periodic tick. `None` during tests or bootstrap.
@@ -71,6 +75,7 @@ impl AppState {
             proxy: None,
             dns_driver: None,
             iptables: None,
+            split_driver: None,
             reconciler: None,
             api_mode: ApiMode::default(),
             dns_put_lock: tokio::sync::Mutex::new(()),
@@ -104,6 +109,11 @@ impl AppState {
 
     pub fn with_iptables(mut self, mgr: Arc<dyn IptablesManager>) -> Self {
         self.iptables = Some(mgr);
+        self
+    }
+
+    pub fn with_split_driver(mut self, driver: Arc<dyn SplitDriverHandle>) -> Self {
+        self.split_driver = Some(driver);
         self
     }
 

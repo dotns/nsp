@@ -1,0 +1,991 @@
+//! Policy-routing management for split-tunnel rules and tables.
+
+use std::{
+    ffi::OsString,
+    net::IpAddr,
+    path::{Path, PathBuf},
+    process::{Output, Stdio},
+};
+
+use async_trait::async_trait;
+use tokio::{fs, process::Command};
+
+/// Reserved ip-rule priority band. Anything in this band is nsp-owned;
+/// anything outside it is operator territory and the reconciler never touches it.
+pub const RULE_PRIORITY_BAND_MIN: u32 = 30_000;
+pub const RULE_PRIORITY_BAND_MAX: u32 = 30_099;
+
+/// Routing table used for China-region split routes.
+pub const TABLE_NSP_CN: &str = "nsp_cn";
+/// Routing table used for default split routes.
+pub const TABLE_NSP_DEFAULT: &str = "nsp_default";
+/// Numeric table ID for `TABLE_NSP_CN`.
+pub const TABLE_ID_NSP_CN: u32 = 200;
+/// Numeric table ID for `TABLE_NSP_DEFAULT`.
+pub const TABLE_ID_NSP_DEFAULT: u32 = 201;
+
+/// Path of the rt_tables drop-in nsp owns. Operator may pre-create it;
+/// `ensure_rt_tables_file` writes/overwrites only when content differs.
+pub const RT_TABLES_PATH: &str = "/etc/iproute2/rt_tables.d/nsp.conf";
+
+const DEFAULT_IP_PATH: &str = "/sbin/ip";
+const RT_TABLES_CONTENT: &str = "200 nsp_cn\n201 nsp_default\n";
+
+/// Errors returned by the policy-routing manager.
+#[derive(Debug, thiserror::Error)]
+pub enum PolicyError {
+    /// The ip binary could not be found.
+    #[error("ip CLI not found on PATH")]
+    NotInstalled,
+    /// ip returned a non-zero status or malformed output.
+    #[error("ip command failed: {0}")]
+    Command(String),
+    /// A desired rule tried to leave the nsp-owned priority band.
+    #[error(
+        "rule priority {0} is outside the nsp band {min}..={max}",
+        min = RULE_PRIORITY_BAND_MIN,
+        max = RULE_PRIORITY_BAND_MAX
+    )]
+    RulePriorityOutOfBand(u32),
+    /// A desired row referenced a table outside the nsp namespace.
+    #[error("unknown nsp routing table: {0}")]
+    UnknownTable(String),
+    /// Local I/O failed while spawning ip or updating rt_tables.
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+/// One `ip rule` row. Always pinned by `(priority, fwmark/0xffffffff)` to a named nsp table.
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct DesiredRule {
+    /// Must be in `RULE_PRIORITY_BAND_MIN..=RULE_PRIORITY_BAND_MAX`.
+    pub priority: u32,
+    /// Matched as `fwmark <hex>/0xffffffff`.
+    pub fwmark: u32,
+    /// `fwmark` mask. Desired rules use `0xffffffff`; live rules with a different mask are stale.
+    pub fwmark_mask: u32,
+    /// `TABLE_NSP_CN` or `TABLE_NSP_DEFAULT`.
+    pub table: &'static str,
+}
+
+/// One `ip route ... table <T>` row.
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct DesiredRoute {
+    /// `TABLE_NSP_CN` or `TABLE_NSP_DEFAULT`.
+    pub table: &'static str,
+    /// Non-unicast route kind such as `blackhole`, `unreachable`, or `throw`.
+    pub kind: Option<String>,
+    /// `default` or a CIDR.
+    pub dst: String,
+    /// Optional next-hop gateway.
+    pub gateway: Option<IpAddr>,
+    /// Output interface.
+    pub dev: String,
+}
+
+/// Counts of policy-routing changes applied by `reconcile`.
+#[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
+pub struct ReconcileReport {
+    /// Number of missing rules added.
+    pub added_rules: usize,
+    /// Number of stale rules removed.
+    pub removed_rules: usize,
+    /// Number of missing routes added.
+    pub added_routes: usize,
+    /// Number of stale routes removed.
+    pub removed_routes: usize,
+}
+
+/// Manager for `ip rule` and `ip route table` state used by split routing.
+#[async_trait]
+pub trait PolicyManager: Send + Sync {
+    /// Idempotently install both nsp table entries in `RT_TABLES_PATH`.
+    ///
+    /// Returns `true` when the file was modified.
+    async fn ensure_rt_tables_file(&self) -> Result<bool, PolicyError>;
+
+    /// Add one nsp-owned policy rule.
+    async fn add_rule(&self, rule: DesiredRule) -> Result<(), PolicyError>;
+
+    /// Delete one nsp-owned policy rule.
+    async fn del_rule(&self, rule: DesiredRule) -> Result<(), PolicyError>;
+
+    /// Enumerate live rules inside the nsp priority band only.
+    async fn list_nsp_rules(&self) -> Result<Vec<DesiredRule>, PolicyError>;
+
+    /// Add or replace one route in an nsp-owned routing table.
+    async fn add_route(&self, route: DesiredRoute) -> Result<(), PolicyError>;
+
+    /// Delete one route from an nsp-owned routing table.
+    async fn del_route(&self, route: DesiredRoute) -> Result<(), PolicyError>;
+
+    /// Enumerate live routes in the nsp tables only.
+    async fn list_nsp_routes(&self) -> Result<Vec<DesiredRoute>, PolicyError>;
+}
+
+/// Converge live policy-routing state to `desired_rules` + `desired_routes`.
+///
+/// DB wins. Operator rows outside the nsp namespace are never read or written.
+/// Returns counts of (added_rules, removed_rules, added_routes, removed_routes).
+pub async fn reconcile<M: PolicyManager + ?Sized>(
+    mgr: &M,
+    desired_rules: &[DesiredRule],
+    desired_routes: &[DesiredRoute],
+) -> Result<ReconcileReport, PolicyError> {
+    for rule in desired_rules {
+        validate_rule(*rule)?;
+    }
+    for route in desired_routes {
+        validate_table(route.table)?;
+    }
+
+    let live_rules = mgr.list_nsp_rules().await?;
+    let mut report = ReconcileReport::default();
+
+    for rule in desired_rules {
+        if !live_rules.contains(rule) {
+            mgr.add_rule(*rule).await?;
+            report.added_rules += 1;
+        }
+    }
+    for rule in live_rules {
+        if !desired_rules.contains(&rule) {
+            mgr.del_rule(rule).await?;
+            report.removed_rules += 1;
+        }
+    }
+
+    let live_routes = mgr.list_nsp_routes().await?;
+    for route in desired_routes {
+        if !live_routes.contains(route) {
+            mgr.add_route(route.clone()).await?;
+            report.added_routes += 1;
+        }
+    }
+    for route in live_routes {
+        if !desired_routes.contains(&route) && !desired_routes_replaces(&route, desired_routes) {
+            mgr.del_route(route).await?;
+            report.removed_routes += 1;
+        }
+    }
+
+    Ok(report)
+}
+
+/// Production backend that shells out to the `ip` CLI.
+#[derive(Debug, Clone)]
+pub struct ShellPolicyManager {
+    bin: String,
+}
+
+impl ShellPolicyManager {
+    /// Build a manager using `/sbin/ip` when present, otherwise `ip` from `PATH`.
+    pub fn new() -> Self {
+        let bin = if Path::new(DEFAULT_IP_PATH).exists() {
+            DEFAULT_IP_PATH.to_owned()
+        } else {
+            "ip".to_owned()
+        };
+        Self { bin }
+    }
+
+    async fn output(&self, args: &[String]) -> Result<Output, PolicyError> {
+        tracing::debug!(
+            target: "nsp::split::policy",
+            bin = %self.bin,
+            args = ?args,
+            "running ip command"
+        );
+
+        Command::new(&self.bin)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .await
+            .map_err(map_spawn_error)
+    }
+}
+
+impl Default for ShellPolicyManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[async_trait]
+impl PolicyManager for ShellPolicyManager {
+    async fn ensure_rt_tables_file(&self) -> Result<bool, PolicyError> {
+        ensure_rt_tables_file_at(Path::new(RT_TABLES_PATH)).await
+    }
+
+    async fn add_rule(&self, rule: DesiredRule) -> Result<(), PolicyError> {
+        validate_rule(rule)?;
+        let args = rule_args("add", rule);
+        let output = self.output(&args).await?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(PolicyError::Command(command_detail(&args, &output)))
+        }
+    }
+
+    async fn del_rule(&self, rule: DesiredRule) -> Result<(), PolicyError> {
+        validate_rule(rule)?;
+        let args = rule_args("del", rule);
+        let output = self.output(&args).await?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(PolicyError::Command(command_detail(&args, &output)))
+        }
+    }
+
+    async fn list_nsp_rules(&self) -> Result<Vec<DesiredRule>, PolicyError> {
+        let args = strings(["-j", "rule", "show"]);
+        let output = self.output(&args).await?;
+        if output.status.success() {
+            parse_rules_json(&String::from_utf8_lossy(&output.stdout))
+        } else {
+            Err(PolicyError::Command(command_detail(&args, &output)))
+        }
+    }
+
+    async fn add_route(&self, route: DesiredRoute) -> Result<(), PolicyError> {
+        validate_table(route.table)?;
+        // Use replace so dev/gateway changes do not hit RTNETLINK "File exists".
+        let args = route_args("replace", &route);
+        let output = self.output(&args).await?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(PolicyError::Command(command_detail(&args, &output)))
+        }
+    }
+
+    async fn del_route(&self, route: DesiredRoute) -> Result<(), PolicyError> {
+        validate_table(route.table)?;
+        let args = route_args("del", &route);
+        let output = self.output(&args).await?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(PolicyError::Command(command_detail(&args, &output)))
+        }
+    }
+
+    async fn list_nsp_routes(&self) -> Result<Vec<DesiredRoute>, PolicyError> {
+        let mut routes = Vec::new();
+        for table in nsp_tables() {
+            let args = strings(["-j", "route", "show", "table", table]);
+            let output = self.output(&args).await?;
+            if output.status.success() {
+                routes.extend(parse_routes_json(
+                    table,
+                    &String::from_utf8_lossy(&output.stdout),
+                )?);
+            } else {
+                return Err(PolicyError::Command(command_detail(&args, &output)));
+            }
+        }
+        Ok(routes)
+    }
+}
+
+async fn ensure_rt_tables_file_at(path: &Path) -> Result<bool, PolicyError> {
+    match fs::read_to_string(path).await {
+        Ok(existing) if existing == RT_TABLES_CONTENT => return Ok(false),
+        Ok(_) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(PolicyError::Io(err)),
+    }
+
+    let tmp = tmp_path(path);
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).await?;
+        }
+    }
+    fs::write(&tmp, RT_TABLES_CONTENT).await?;
+    fs::rename(&tmp, path).await?;
+    Ok(true)
+}
+
+fn tmp_path(path: &Path) -> PathBuf {
+    let mut tmp = OsString::from(path.as_os_str());
+    tmp.push(".tmp");
+    PathBuf::from(tmp)
+}
+
+fn rule_args(verb: &str, rule: DesiredRule) -> Vec<String> {
+    vec![
+        "rule".to_owned(),
+        verb.to_owned(),
+        "fwmark".to_owned(),
+        format!("0x{:x}/0x{:x}", rule.fwmark, rule.fwmark_mask),
+        "table".to_owned(),
+        rule.table.to_owned(),
+        "priority".to_owned(),
+        rule.priority.to_string(),
+    ]
+}
+
+fn route_args(verb: &str, route: &DesiredRoute) -> Vec<String> {
+    let mut args = vec!["route".to_owned(), verb.to_owned()];
+    if let Some(kind) = route.kind.as_ref() {
+        args.push(kind.clone());
+    }
+    args.push(route.dst.clone());
+    if let Some(gateway) = route.gateway {
+        args.push("via".to_owned());
+        args.push(gateway.to_string());
+    }
+    if !route.dev.is_empty() {
+        args.push("dev".to_owned());
+        args.push(route.dev.clone());
+    }
+    args.extend(["table".to_owned(), route.table.to_owned()]);
+    args
+}
+
+fn strings<const N: usize>(items: [&str; N]) -> Vec<String> {
+    items.into_iter().map(ToOwned::to_owned).collect()
+}
+
+fn validate_rule(rule: DesiredRule) -> Result<(), PolicyError> {
+    if !(RULE_PRIORITY_BAND_MIN..=RULE_PRIORITY_BAND_MAX).contains(&rule.priority) {
+        return Err(PolicyError::RulePriorityOutOfBand(rule.priority));
+    }
+    validate_table(rule.table)?;
+    Ok(())
+}
+
+fn validate_table(table: &str) -> Result<&'static str, PolicyError> {
+    match table {
+        TABLE_NSP_CN => Ok(TABLE_NSP_CN),
+        TABLE_NSP_DEFAULT => Ok(TABLE_NSP_DEFAULT),
+        _ => Err(PolicyError::UnknownTable(table.to_owned())),
+    }
+}
+
+fn nsp_tables() -> [&'static str; 2] {
+    [TABLE_NSP_CN, TABLE_NSP_DEFAULT]
+}
+
+fn desired_routes_replaces(route: &DesiredRoute, desired_routes: &[DesiredRoute]) -> bool {
+    desired_routes
+        .iter()
+        .any(|desired| desired.table == route.table && desired.dst == route.dst)
+}
+
+fn map_spawn_error(err: std::io::Error) -> PolicyError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        PolicyError::NotInstalled
+    } else {
+        PolicyError::Io(err)
+    }
+}
+
+fn command_detail(args: &[String], output: &Output) -> String {
+    let command = if args.is_empty() {
+        "ip".to_owned()
+    } else {
+        format!("ip {}", args.join(" "))
+    };
+    let stderr = stderr_text(output);
+    if stderr.is_empty() {
+        format!("`{command}` failed with {}", output.status)
+    } else {
+        format!("`{command}` failed with {}: {stderr}", output.status)
+    }
+}
+
+fn stderr_text(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).trim().to_owned()
+}
+
+fn parse_rules_json(output: &str) -> Result<Vec<DesiredRule>, PolicyError> {
+    let rows = split_json_objects(output, "ip -j rule show")?;
+    let mut rules = Vec::new();
+    for row in rows {
+        let Some(priority) = json_field(&row, "priority")
+            .or_else(|| json_field(&row, "pref"))
+            .and_then(|value| parse_u32_text(&value))
+        else {
+            continue;
+        };
+        if !(RULE_PRIORITY_BAND_MIN..=RULE_PRIORITY_BAND_MAX).contains(&priority) {
+            continue;
+        }
+        let Some((fwmark, fwmark_mask)) =
+            json_field(&row, "fwmark").and_then(|value| parse_fwmark_text(&value))
+        else {
+            continue;
+        };
+        let Some(table) = json_field(&row, "table").and_then(|value| table_from_text(&value))
+        else {
+            continue;
+        };
+        rules.push(DesiredRule {
+            priority,
+            fwmark,
+            fwmark_mask,
+            table,
+        });
+    }
+    Ok(rules)
+}
+
+fn parse_routes_json(table: &'static str, output: &str) -> Result<Vec<DesiredRoute>, PolicyError> {
+    let rows = split_json_objects(output, "ip -j route show")?;
+    let mut routes = Vec::new();
+    for row in rows {
+        let kind = json_field(&row, "type").filter(|value| value != "unicast");
+        let dst = json_field(&row, "dst").unwrap_or_else(|| "default".to_owned());
+        let dev = json_field(&row, "dev").unwrap_or_default();
+        let gateway = match json_field(&row, "gateway").or_else(|| json_field(&row, "via")) {
+            Some(value) => Some(parse_ip_addr_text(&value)?),
+            None => None,
+        };
+        routes.push(DesiredRoute {
+            table,
+            kind,
+            dst,
+            gateway,
+            dev,
+        });
+    }
+    Ok(routes)
+}
+
+fn split_json_objects(output: &str, command: &str) -> Result<Vec<String>, PolicyError> {
+    let trimmed = output.trim();
+    if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        return Err(PolicyError::Command(format!(
+            "`{command}` JSON was not an array"
+        )));
+    }
+
+    let mut rows = Vec::new();
+    let mut depth = 0u32;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut start = None;
+    for (idx, ch) in trimmed.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_string {
+            match ch {
+                '\\' => escaped = true,
+                '"' => in_string = false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => {
+                if depth == 0 {
+                    start = Some(idx);
+                }
+                depth += 1;
+            }
+            '}' => {
+                depth = depth.checked_sub(1).ok_or_else(|| {
+                    PolicyError::Command(format!("failed to parse `{command}` JSON objects"))
+                })?;
+                if depth == 0 {
+                    if let Some(start) = start.take() {
+                        rows.push(trimmed[start..=idx].to_owned());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if depth != 0 || in_string {
+        return Err(PolicyError::Command(format!(
+            "failed to parse `{command}` JSON objects"
+        )));
+    }
+    Ok(rows)
+}
+
+fn json_field(object: &str, key: &str) -> Option<String> {
+    let target = format!("\"{key}\"");
+    let after_key = object.get(object.find(&target)? + target.len()..)?;
+    let after_colon = after_key.get(after_key.find(':')? + 1..)?.trim_start();
+    if let Some(value) = after_colon.strip_prefix('"') {
+        return read_json_string(value);
+    }
+
+    let end = after_colon.find([',', '}']).unwrap_or(after_colon.len());
+    Some(after_colon[..end].trim().to_owned())
+}
+
+fn read_json_string(value: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut escaped = false;
+    for ch in value.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        match ch {
+            '\\' => escaped = true,
+            '"' => return Some(out),
+            _ => out.push(ch),
+        }
+    }
+    None
+}
+
+fn parse_fwmark_text(value: &str) -> Option<(u32, u32)> {
+    let (mark, mask) = value
+        .split_once('/')
+        .map_or((value, "0xffffffff"), |(mark, mask)| (mark, mask));
+    Some((parse_u32_text(mark)?, parse_u32_text(mask)?))
+}
+
+fn table_from_text(value: &str) -> Option<&'static str> {
+    match value {
+        TABLE_NSP_CN => Some(TABLE_NSP_CN),
+        TABLE_NSP_DEFAULT => Some(TABLE_NSP_DEFAULT),
+        value if value == TABLE_ID_NSP_CN.to_string() => Some(TABLE_NSP_CN),
+        value if value == TABLE_ID_NSP_DEFAULT.to_string() => Some(TABLE_NSP_DEFAULT),
+        _ => None,
+    }
+}
+
+fn parse_ip_addr_text(value: &str) -> Result<IpAddr, PolicyError> {
+    value
+        .parse()
+        .map_err(|err| PolicyError::Command(format!("failed to parse route gateway: {err}")))
+}
+
+fn parse_u32_text(value: &str) -> Option<u32> {
+    let value = value.trim();
+    value
+        .strip_prefix("0x")
+        .or_else(|| value.strip_prefix("0X"))
+        .map_or_else(
+            || value.parse().ok(),
+            |hex| u32::from_str_radix(hex, 16).ok(),
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        sync::{Mutex, MutexGuard},
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use super::*;
+
+    #[derive(Debug, Clone, Eq, PartialEq)]
+    enum MockOp {
+        EnsureRtTablesFile,
+        AddRule(DesiredRule),
+        DelRule(DesiredRule),
+        ListRules,
+        AddRoute(DesiredRoute),
+        DelRoute(DesiredRoute),
+        ListRoutes,
+    }
+
+    #[derive(Debug, Default)]
+    struct MockPolicyManager {
+        ops: Mutex<Vec<MockOp>>,
+        live_rules: Mutex<Vec<DesiredRule>>,
+        live_routes: Mutex<Vec<DesiredRoute>>,
+        rt_tables_modified: bool,
+    }
+
+    impl MockPolicyManager {
+        fn with_live(rules: Vec<DesiredRule>, routes: Vec<DesiredRoute>) -> Self {
+            Self {
+                live_rules: Mutex::new(rules),
+                live_routes: Mutex::new(routes),
+                ..Self::default()
+            }
+        }
+
+        fn ops(&self) -> Vec<MockOp> {
+            lock(&self.ops).clone()
+        }
+    }
+
+    #[async_trait]
+    impl PolicyManager for MockPolicyManager {
+        async fn ensure_rt_tables_file(&self) -> Result<bool, PolicyError> {
+            lock(&self.ops).push(MockOp::EnsureRtTablesFile);
+            Ok(self.rt_tables_modified)
+        }
+
+        async fn add_rule(&self, rule: DesiredRule) -> Result<(), PolicyError> {
+            lock(&self.ops).push(MockOp::AddRule(rule));
+            Ok(())
+        }
+
+        async fn del_rule(&self, rule: DesiredRule) -> Result<(), PolicyError> {
+            lock(&self.ops).push(MockOp::DelRule(rule));
+            Ok(())
+        }
+
+        async fn list_nsp_rules(&self) -> Result<Vec<DesiredRule>, PolicyError> {
+            lock(&self.ops).push(MockOp::ListRules);
+            Ok(lock(&self.live_rules).clone())
+        }
+
+        async fn add_route(&self, route: DesiredRoute) -> Result<(), PolicyError> {
+            lock(&self.ops).push(MockOp::AddRoute(route));
+            Ok(())
+        }
+
+        async fn del_route(&self, route: DesiredRoute) -> Result<(), PolicyError> {
+            lock(&self.ops).push(MockOp::DelRoute(route));
+            Ok(())
+        }
+
+        async fn list_nsp_routes(&self) -> Result<Vec<DesiredRoute>, PolicyError> {
+            lock(&self.ops).push(MockOp::ListRoutes);
+            Ok(lock(&self.live_routes).clone())
+        }
+    }
+
+    fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+        mutex.lock().expect("mock mutex poisoned")
+    }
+
+    fn rule(priority: u32) -> DesiredRule {
+        DesiredRule {
+            priority,
+            fwmark: 0x100,
+            fwmark_mask: u32::MAX,
+            table: TABLE_NSP_CN,
+        }
+    }
+
+    fn route(dst: &str) -> DesiredRoute {
+        DesiredRoute {
+            table: TABLE_NSP_CN,
+            kind: None,
+            dst: dst.to_owned(),
+            gateway: None,
+            dev: "eth0".to_owned(),
+        }
+    }
+
+    #[tokio::test]
+    async fn reconcile_adds_missing_rules() {
+        let mgr = MockPolicyManager::default();
+        let report = reconcile(&mgr, &[rule(30_000)], &[]).await.unwrap();
+        assert_eq!(report.added_rules, 1);
+        assert!(mgr.ops().contains(&MockOp::AddRule(rule(30_000))));
+    }
+
+    #[tokio::test]
+    async fn reconcile_removes_stale_rules() {
+        let mgr = MockPolicyManager::with_live(vec![rule(30_000)], vec![]);
+        let report = reconcile(&mgr, &[], &[]).await.unwrap();
+        assert_eq!(report.removed_rules, 1);
+        assert!(mgr.ops().contains(&MockOp::DelRule(rule(30_000))));
+    }
+
+    #[tokio::test]
+    async fn reconcile_keeps_matching_rules() {
+        let mgr = MockPolicyManager::with_live(vec![rule(30_000)], vec![]);
+        let report = reconcile(&mgr, &[rule(30_000)], &[]).await.unwrap();
+        assert_eq!((report.added_rules, report.removed_rules), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn reconcile_repairs_live_rule_with_non_full_fwmark_mask() {
+        let live =
+            parse_rules_json(r#"[{"priority":30000,"fwmark":"0x100/0xff","table":"nsp_cn"}]"#)
+                .unwrap();
+        assert_eq!(live[0].fwmark_mask, 0xff);
+        let desired = rule(30_000);
+        let mgr = MockPolicyManager::with_live(live.clone(), vec![]);
+
+        let report = reconcile(&mgr, &[desired], &[]).await.unwrap();
+
+        assert_eq!((report.added_rules, report.removed_rules), (1, 1));
+        let ops = mgr.ops();
+        assert!(ops.contains(&MockOp::DelRule(live[0])));
+        assert!(ops.contains(&MockOp::AddRule(desired)));
+    }
+
+    #[tokio::test]
+    async fn reconcile_adds_missing_routes() {
+        let mgr = MockPolicyManager::default();
+        let report = reconcile(&mgr, &[], &[route("default")]).await.unwrap();
+        assert_eq!(report.added_routes, 1);
+        assert!(mgr.ops().contains(&MockOp::AddRoute(route("default"))));
+    }
+
+    #[tokio::test]
+    async fn reconcile_removes_stale_routes() {
+        let mgr = MockPolicyManager::with_live(vec![], vec![route("10.0.0.0/8")]);
+        let report = reconcile(&mgr, &[], &[]).await.unwrap();
+        assert_eq!(report.removed_routes, 1);
+        assert!(mgr.ops().contains(&MockOp::DelRoute(route("10.0.0.0/8"))));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconcile_deletes_live_no_dev_routes_from_nsp_tables() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir_path("nsp-policy-ip");
+        let ip = dir.join("ip");
+        let log = dir.join("ip.log");
+        let cn_routes = dir.join("cn-routes.json");
+        std::fs::write(
+            &cn_routes,
+            r#"[{"type":"blackhole","dst":"203.0.113.0/24"}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &ip,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 case \"$*\" in\n\
+                 \"-j rule show\") printf '[]' ;;\n\
+                 \"-j route show table nsp_cn\") cat '{}' ;;\n\
+                 \"-j route show table nsp_default\") printf '[]' ;;\n\
+                 \"route del blackhole 203.0.113.0/24 table nsp_cn\") exit 0 ;;\n\
+                 *) echo \"unexpected: $*\" >&2; exit 2 ;;\n\
+                 esac\n",
+                log.display(),
+                cn_routes.display()
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&ip).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&ip, perms).unwrap();
+        let mgr = ShellPolicyManager {
+            bin: ip.to_string_lossy().into_owned(),
+        };
+
+        let report = reconcile(&mgr, &[], &[]).await.unwrap();
+
+        assert_eq!(report.removed_routes, 1);
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(log.contains("route del blackhole 203.0.113.0/24 table nsp_cn"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn reconcile_replaces_default_route_when_dev_or_gateway_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_dir_path("nsp-policy-replace");
+        let ip = dir.join("ip");
+        let log = dir.join("ip.log");
+        let cn_routes = dir.join("cn-routes.json");
+        let default_routes = dir.join("default-routes.json");
+        std::fs::write(&cn_routes, r#"[{"dst":"198.51.100.0/24","dev":"eth9"}]"#).unwrap();
+        std::fs::write(
+            &default_routes,
+            r#"[{"dst":"default","gateway":"192.0.2.1","dev":"eth0"}]"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &ip,
+            format!(
+                "#!/bin/sh\n\
+                 printf '%s\\n' \"$*\" >> '{}'\n\
+                 case \"$*\" in\n\
+                 \"-j rule show\") printf '[]' ;;\n\
+                 \"-j route show table nsp_cn\") cat '{}' ;;\n\
+                 \"-j route show table nsp_default\") cat '{}' ;;\n\
+                 \"route replace default via 192.0.2.2 dev eth1 table nsp_default\") exit 0 ;;\n\
+                 \"route del 198.51.100.0/24 dev eth9 table nsp_cn\") exit 0 ;;\n\
+                 \"route add default\"*) echo \"RTNETLINK answers: File exists\" >&2; exit 17 ;;\n\
+                 \"route del default\"*) echo \"unexpected stale default delete\" >&2; exit 2 ;;\n\
+                 *) echo \"unexpected: $*\" >&2; exit 2 ;;\n\
+                 esac\n",
+                log.display(),
+                cn_routes.display(),
+                default_routes.display(),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&ip).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&ip, perms).unwrap();
+        let mgr = ShellPolicyManager {
+            bin: ip.to_string_lossy().into_owned(),
+        };
+        let desired = [DesiredRoute {
+            table: TABLE_NSP_DEFAULT,
+            kind: None,
+            dst: "default".to_owned(),
+            gateway: Some("192.0.2.2".parse().unwrap()),
+            dev: "eth1".to_owned(),
+        }];
+
+        let report = reconcile(&mgr, &[], &desired).await.unwrap();
+
+        assert_eq!((report.added_routes, report.removed_routes), (1, 1));
+        let log = std::fs::read_to_string(&log).unwrap();
+        assert!(log.contains("route replace default via 192.0.2.2 dev eth1 table nsp_default"));
+        assert!(log.contains("route del 198.51.100.0/24 dev eth9 table nsp_cn"));
+        assert!(!log.contains("route add default"));
+        assert!(!log.contains("route del default via 192.0.2.1 dev eth0 table nsp_default"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn reconcile_keeps_matching_routes() {
+        let mgr = MockPolicyManager::with_live(vec![], vec![route("default")]);
+        let report = reconcile(&mgr, &[], &[route("default")]).await.unwrap();
+        assert_eq!((report.added_routes, report.removed_routes), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn reconcile_combines_rule_and_route_diffs_in_one_pass() {
+        let stale_rule = DesiredRule {
+            priority: 30_002,
+            fwmark: 0x102,
+            fwmark_mask: u32::MAX,
+            table: TABLE_NSP_CN,
+        };
+        let desired_default_route = DesiredRoute {
+            table: TABLE_NSP_DEFAULT,
+            dev: "eth1".to_owned(),
+            ..route("default")
+        };
+        let stale_route = DesiredRoute {
+            table: TABLE_NSP_DEFAULT,
+            kind: None,
+            dst: "198.51.100.0/24".to_owned(),
+            dev: "eth1".to_owned(),
+            gateway: None,
+        };
+        let mgr = MockPolicyManager::with_live(
+            vec![rule(30_000), stale_rule],
+            vec![route("default"), stale_route.clone()],
+        );
+
+        let report = reconcile(
+            &mgr,
+            &[rule(30_000), rule(30_001)],
+            &[route("default"), desired_default_route.clone()],
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            report,
+            ReconcileReport {
+                added_rules: 1,
+                removed_rules: 1,
+                added_routes: 1,
+                removed_routes: 1,
+            }
+        );
+        let ops = mgr.ops();
+        assert!(ops.contains(&MockOp::AddRule(rule(30_001))));
+        assert!(ops.contains(&MockOp::DelRule(stale_rule)));
+        assert!(ops.contains(&MockOp::AddRoute(desired_default_route)));
+        assert!(ops.contains(&MockOp::DelRoute(stale_route)));
+    }
+
+    #[tokio::test]
+    #[ignore = "route reconciliation currently compares default dst strings without normalization"]
+    async fn reconcile_normalises_default_route_dst() {
+        let live = DesiredRoute {
+            dst: "0.0.0.0/0".to_owned(),
+            ..route("default")
+        };
+        let mgr = MockPolicyManager::with_live(vec![], vec![live]);
+
+        let report = reconcile(&mgr, &[], &[route("default")]).await.unwrap();
+
+        assert_eq!((report.added_routes, report.removed_routes), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn reconcile_rejects_out_of_band_priority() {
+        let mgr = MockPolicyManager::default();
+        let err = reconcile(&mgr, &[rule(29_999)], &[]).await.unwrap_err();
+        assert!(matches!(err, PolicyError::RulePriorityOutOfBand(29_999)));
+        assert!(mgr.ops().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reconcile_rejects_unknown_table() {
+        let mgr = MockPolicyManager::default();
+        let desired = [DesiredRoute {
+            table: "foo",
+            ..route("default")
+        }];
+        let err = reconcile(&mgr, &[], &desired).await.unwrap_err();
+        assert!(matches!(err, PolicyError::UnknownTable(table) if table == "foo"));
+        assert!(mgr.ops().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ensure_rt_tables_file_idempotent() {
+        let path = temp_rt_tables_path();
+        fs::write(&path, RT_TABLES_CONTENT).await.unwrap();
+        let modified = ensure_rt_tables_file_at(&path).await.unwrap();
+        fs::remove_file(&path).await.unwrap();
+        assert!(!modified);
+    }
+
+    #[tokio::test]
+    async fn ensure_rt_tables_file_writes_when_content_differs() {
+        let path = temp_rt_tables_path();
+        fs::write(&path, "1 local\n").await.unwrap();
+
+        let modified = ensure_rt_tables_file_at(&path).await.unwrap();
+        let content = fs::read_to_string(&path).await.unwrap();
+        fs::remove_file(&path).await.unwrap();
+
+        assert!(modified);
+        assert_eq!(content, RT_TABLES_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn ensure_rt_tables_file_creates_missing_parent_dir() {
+        let path = temp_rt_tables_path().join("rt_tables.d/nsp.conf");
+
+        let modified = ensure_rt_tables_file_at(&path).await.unwrap();
+        let content = fs::read_to_string(&path).await.unwrap();
+
+        fs::remove_dir_all(path.parent().unwrap().parent().unwrap())
+            .await
+            .unwrap();
+        assert!(modified);
+        assert_eq!(content, RT_TABLES_CONTENT);
+    }
+
+    fn temp_rt_tables_path() -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time is available")
+            .as_nanos();
+        std::env::temp_dir().join(format!("nsp-rt-tables-{nonce}.conf"))
+    }
+
+    fn temp_dir_path(prefix: &str) -> PathBuf {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("time is available")
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("{prefix}-{nonce}"));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+}

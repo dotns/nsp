@@ -1,0 +1,32 @@
+[package]
+name = "nsp-split-driver"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[lib]
+name = "nsp_split_driver"
+path = "src/lib.rs"
+
+[dependencies]
+async-trait = { workspace = true }
+blake3 = "1"
+ipnetwork = { workspace = true }
+libc = "0.2"
+nsp-core = { path = "../core" }
+nsp-db = { path = "../db" }
+nsp-netctl = { path = "../netctl" }
+reqwest = { workspace = true, features = ["stream"] }
+sqlx = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["process", "io-util", "macros", "fs"] }
+tokio-util = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+rustls = { workspace = true }
+tempfile = "3"
+tokio = { workspace = true, features = ["test-util"] }

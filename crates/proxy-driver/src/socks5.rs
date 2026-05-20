@@ -7,14 +7,17 @@
 //! shared in-memory auth map.
 
 use std::{
+    net::{IpAddr, SocketAddr},
+    os::fd::AsFd,
     sync::{atomic::Ordering, Arc},
     time::Duration,
 };
 
+use nsp_split_driver::{apply_so_mark, SplitMarker};
 use subtle::ConstantTimeEq;
 use tokio::{
     io::{self, AsyncReadExt, AsyncWriteExt},
-    net::{lookup_host, TcpListener, TcpStream},
+    net::{lookup_host, TcpListener, TcpSocket, TcpStream},
     sync::Semaphore,
     time::timeout,
 };
@@ -51,6 +54,7 @@ pub(crate) async fn run_socks5_listener(
     auth: AuthMap,
     inflight: Arc<Semaphore>,
     policy: DestinationPolicy,
+    marker: Arc<dyn SplitMarker>,
     traffic_tx: TrafficSender,
     cancel: CancellationToken,
 ) {
@@ -79,11 +83,12 @@ pub(crate) async fn run_socks5_listener(
                         };
                         let auth = auth.clone();
                         let cancel = cancel.clone();
+                        let marker = marker.clone();
                         let traffic_tx = traffic_tx.clone();
                         tokio::spawn(async move {
                             let _permit = permit;
                             if let Err(err) =
-                                handle_socks5(stream, auth, policy, traffic_tx, cancel).await
+                                handle_socks5(stream, auth, policy, marker, traffic_tx, cancel).await
                             {
                                 tracing::debug!(
                                     target: "nsp::proxy",
@@ -108,6 +113,7 @@ async fn handle_socks5(
     mut stream: TcpStream,
     auth: AuthMap,
     policy: DestinationPolicy,
+    marker: Arc<dyn SplitMarker>,
     traffic_tx: TrafficSender,
     cancel: CancellationToken,
 ) -> io::Result<()> {
@@ -120,7 +126,7 @@ async fn handle_socks5(
     // Resolve + filter + connect outside the handshake timeout: target
     // latency depends on the upstream, not the client. Resolution-first
     // prevents DNS rebinding (a public name pointing at 127.0.0.1).
-    let mut upstream = match resolve_and_connect(&host, port, policy).await {
+    let mut upstream = match resolve_and_connect(&host, port, policy, marker.as_ref()).await {
         Ok(s) => s,
         Err(err) => {
             let rep = match err.kind() {
@@ -284,6 +290,7 @@ pub(crate) async fn resolve_and_connect(
     host: &str,
     port: u16,
     policy: DestinationPolicy,
+    marker: &dyn SplitMarker,
 ) -> io::Result<TcpStream> {
     let target = format!("{host}:{port}");
     let addrs = lookup_host(target.as_str())
@@ -310,13 +317,46 @@ pub(crate) async fn resolve_and_connect(
     // Try each survivor in turn; bail on the first success.
     let mut last_err: Option<io::Error> = None;
     for addr in addrs {
-        match timeout(CONNECT_TIMEOUT, TcpStream::connect(addr)).await {
+        match timeout(CONNECT_TIMEOUT, connect_with_marker(addr, marker)).await {
             Ok(Ok(s)) => return Ok(s),
             Ok(Err(e)) => last_err = Some(e),
             Err(_) => last_err = Some(io::Error::new(io::ErrorKind::TimedOut, "connect timeout")),
         }
     }
     Err(last_err.unwrap_or_else(|| io::Error::other("unknown connect failure")))
+}
+
+async fn connect_with_marker(addr: SocketAddr, marker: &dyn SplitMarker) -> io::Result<TcpStream> {
+    let socket = match addr {
+        SocketAddr::V4(..) => TcpSocket::new_v4()?,
+        SocketAddr::V6(..) => TcpSocket::new_v6()?,
+    };
+    apply_socket_mark_for_connect(&socket, addr.ip(), marker)?;
+    socket.connect(addr).await
+}
+
+pub(crate) fn apply_socket_mark_for_connect(
+    socket: &TcpSocket,
+    dst: IpAddr,
+    marker: &dyn SplitMarker,
+) -> io::Result<()> {
+    let Some(mark) = marker.mark_for(dst) else {
+        return Ok(());
+    };
+    match apply_so_mark(socket.as_fd(), mark) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+            tracing::warn!(
+                target: "nsp::proxy",
+                %dst,
+                mark,
+                error = %err,
+                "SO_MARK denied; continuing without fwmark"
+            );
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]

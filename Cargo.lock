@@ -2467,6 +2467,7 @@ dependencies = [
  "nsp-db",
  "nsp-netctl",
  "nsp-proxy-driver",
+ "nsp-split-driver",
  "nsp-ss-driver",
  "nsp-wg-driver",
  "rcgen",
@@ -2507,12 +2508,14 @@ dependencies = [
  "nsp-db",
  "nsp-netctl",
  "nsp-proxy-driver",
+ "nsp-split-driver",
  "nsp-ss-driver",
  "nsp-wg-driver",
  "rust-embed",
  "secrecy",
  "serde",
  "serde_json",
+ "sqlx",
  "thiserror 1.0.69",
  "tokio",
  "tower",
@@ -2589,6 +2592,7 @@ dependencies = [
  "metrics",
  "nsp-core",
  "nsp-db",
+ "nsp-split-driver",
  "pin-project",
  "rand 0.8.6",
  "serde",
@@ -2603,6 +2607,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "nsp-split-driver"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "ipnetwork",
+ "libc",
+ "nsp-core",
+ "nsp-db",
+ "nsp-netctl",
+ "reqwest",
+ "rustls",
+ "sqlx",
+ "tempfile",
+ "thiserror 1.0.69",
+ "tokio",
+ "tokio-util",
+ "tracing",
+]
+
+[[package]]
 name = "nsp-ss-driver"
 version = "0.1.0"
 dependencies = [
@@ -2614,6 +2639,7 @@ dependencies = [
  "metrics",
  "nsp-core",
  "nsp-db",
+ "nsp-split-driver",
  "percent-encoding",
  "pin-project",
  "png 0.17.16",
@@ -3258,6 +3284,7 @@ dependencies = [
  "base64",
  "bytes",
  "futures-core",
+ "futures-util",
  "h2",
  "http",
  "http-body",
@@ -3277,12 +3304,14 @@ dependencies = [
  "sync_wrapper",
  "tokio",
  "tokio-rustls",
+ "tokio-util",
  "tower",
  "tower-http",
  "tower-service",
  "url",
  "wasm-bindgen",
  "wasm-bindgen-futures",
+ "wasm-streams",
  "web-sys",
  "webpki-roots 1.0.7",
 ]
@@ -4964,6 +4993,19 @@ dependencies = [
  "indexmap",
  "wasm-encoder",
  "wasmparser",
+]
+
+[[package]]
+name = "wasm-streams"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15053d8d85c7eccdbefef60f06769760a563c7f0a9d6902a13d35c7800b0ad65"
+dependencies = [
+ "futures-util",
+ "js-sys",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

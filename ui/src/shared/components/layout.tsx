@@ -5,6 +5,7 @@ import {
   Github,
   Globe2,
   LogOut,
+  Route as RouteIcon,
   Server,
   Settings,
   ShieldAlert,
@@ -58,6 +59,11 @@ export function Layout() {
               label={t('common.nav.dns')}
             />
             <NavTab
+              to="/split-tunnel"
+              icon={<RouteIcon className="h-4 w-4" />}
+              label={t('common.nav.splitTunnel')}
+            />
+            <NavTab
               to="/audit"
               icon={<FileClock className="h-4 w-4" />}
               label={t('common.nav.audit')}
@@ -107,7 +113,7 @@ export function Layout() {
 }
 
 interface NavTabProps {
-  to: '/users' | '/services' | '/iptables' | '/dns' | '/audit' | '/settings';
+  to: '/users' | '/services' | '/iptables' | '/dns' | '/split-tunnel' | '/audit' | '/settings';
   icon: ReactNode;
   label: string;
 }
