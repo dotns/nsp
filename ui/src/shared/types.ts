@@ -182,6 +182,12 @@ export interface WgPeer {
   id: string;
   user_id?: string | null;
   name?: string | null;
+  /**
+   * Optional operator-set label, distinct from `name` (which mirrors the
+   * user's display name). Trimmed and capped at 64 chars server-side;
+   * blank submissions are persisted as null.
+   */
+  label?: string | null;
   public_key: string; // base64
   allowed_ip: string;
   endpoint?: string | null;
@@ -192,6 +198,39 @@ export interface WgPeer {
   rx_bytes: number;
   tx_bytes: number;
   last_handshake_secs?: number | null;
+}
+
+/** Body for POST /api/users/:id/wg/peers (and the existing /wg enable). */
+export interface UserWgPeerCreate {
+  /** Optional base64 (44-char) public key paste; omit to let the server generate one. */
+  public_key?: string;
+  /** Optional human label, trimmed and length-capped server-side. */
+  label?: string;
+}
+
+/** Body for PUT /api/users/:id/wg/peers/:peerId/rate. */
+export interface WgPeerRateUpdate {
+  /** 0 = unlimited, clamped server-side to 1_000_000. */
+  kbps: number;
+}
+
+/** Per-peer traffic response from `/api/users/:id/wg/peers/:peerId/traffic`. */
+export interface WgPeerTrafficSample {
+  bucket_ts: number;
+  rx_bytes: number;
+  tx_bytes: number;
+}
+
+export interface WgPeerTraffic {
+  user_id: string;
+  peer_id: string;
+  total_rx_bytes: number;
+  total_tx_bytes: number;
+  last_rx_seen: number;
+  last_tx_seen: number;
+  last_handshake_at?: number | null;
+  updated_at: number;
+  samples: WgPeerTrafficSample[];
 }
 
 /**

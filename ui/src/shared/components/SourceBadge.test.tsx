@@ -32,7 +32,7 @@ function renderBadge(source: 'user' | 'wg-driver' | 'split-driver') {
   );
 }
 
-describe('SourceBadge', () => {
+describe('sourceBadge', () => {
   it('renders split-driver distinctly', () => {
     renderBadge('split-driver');
 

@@ -10,26 +10,21 @@ import {
   useDeleteUserMutation,
   useDisableUserProxyMutation,
   useDisableUserSsMutation,
-  useDisableUserWgMutation,
   useEnableUserProxyMutation,
   useEnableUserSsMutation,
-  useEnableUserWgMutation,
   useRotateUserProxyMutation,
   useRotateUserSsMutation,
-  useRotateUserWgMutation,
   useSsPortPreflightMutation,
   useUpdateUserMutation,
   useUpdateUserSsPortMutation,
   useUpdateUserSsRateMutation,
-  useUpdateUserWgRateMutation,
   useUserProxyDetailQuery,
   useUsersQuery,
   useUserSsDetailQuery,
   useUserSsRateQuery,
-  useUserWgDetailQuery,
-  useUserWgRateQuery,
 } from '@/features/users/api';
 import { SecretReveal } from '@/features/users/components/secret-reveal';
+import { WgPeerCard } from '@/features/users/components/wg-peer-card';
 import { Badge } from '@/shared/components/ui/badge';
 import { Button, buttonVariants } from '@/shared/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/shared/components/ui/card';
@@ -37,7 +32,7 @@ import { Input } from '@/shared/components/ui/input';
 import { Label } from '@/shared/components/ui/label';
 import { Switch } from '@/shared/components/ui/switch';
 import { useToaster } from '@/shared/components/ui/toast';
-import { formatBytes, formatRelativeSeconds, formatTimestamp } from '@/shared/lib/utils';
+import { formatTimestamp } from '@/shared/lib/utils';
 
 export function UserDetailPage() {
   const { name } = useParams({ from: '/_auth/users/$name' });
@@ -53,7 +48,6 @@ export function UserDetailPage() {
   const user = useMemo(() => users.data?.find((u) => u.name === decoded), [users.data, decoded]);
 
   const ssDetail = useUserSsDetailQuery(user?.id ?? '', { enabled: !!user?.ss_enabled });
-  const wgDetail = useUserWgDetailQuery(user?.id ?? '', { enabled: !!user?.wg_enabled });
   const proxyDetail = useUserProxyDetailQuery(user?.id ?? '', {
     enabled: !!user?.proxy_enabled,
   });
@@ -61,9 +55,6 @@ export function UserDetailPage() {
   const enableSs = useEnableUserSsMutation();
   const disableSs = useDisableUserSsMutation();
   const rotateSs = useRotateUserSsMutation();
-  const enableWg = useEnableUserWgMutation();
-  const disableWg = useDisableUserWgMutation();
-  const rotateWg = useRotateUserWgMutation();
   const enableProxy = useEnableUserProxyMutation();
   const disableProxy = useDisableUserProxyMutation();
   const rotateProxy = useRotateUserProxyMutation();
@@ -228,7 +219,7 @@ export function UserDetailPage() {
         </div>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
+      <div className="grid gap-4 lg:grid-cols-2">
         <ProtocolCard
           title={t('userDetail.shadowsocks.title')}
           subtitle={t('userDetail.shadowsocks.subtitle')}
@@ -295,75 +286,6 @@ export function UserDetailPage() {
         />
 
         <ProtocolCard
-          title={t('userDetail.wireguard.title')}
-          subtitle={t('userDetail.wireguard.subtitle')}
-          enabled={user.wg_enabled}
-          metaRows={
-            user.wg_enabled
-              ? [
-                  [t('userDetail.wireguard.meta.peerId'), wgDetail.data?.id ?? '—'],
-                  [t('userDetail.wireguard.meta.allowedIp'), wgDetail.data?.allowed_ip ?? '—'],
-                  [t('userDetail.wireguard.meta.endpoint'), wgDetail.data?.endpoint ?? '—'],
-                  [t('userDetail.wireguard.meta.publicKey'), wgDetail.data?.public_key ?? '—'],
-                  [
-                    t('userDetail.wireguard.meta.lastHandshake'),
-                    formatRelativeSeconds(wgDetail.data?.last_handshake_secs ?? null),
-                  ],
-                  [
-                    t('userDetail.wireguard.meta.traffic'),
-                    `${formatBytes(wgDetail.data?.rx_bytes ?? 0)} ↓ / ${formatBytes(wgDetail.data?.tx_bytes ?? 0)} ↑`,
-                  ],
-                ]
-              : []
-          }
-          footer={
-            user.wg_enabled
-              ? (
-                  <WgRateRow userId={user.id} disabled={wgUnavailable} />
-                )
-              : null
-          }
-          actionLabel={
-            user.wg_enabled ? t('userDetail.wireguard.rotate') : t('userDetail.wireguard.enable')
-          }
-          onToggle={(next) => {
-            if (next && !user.wg_enabled) {
-              enableWg.mutate(
-                { id: user.id },
-                {
-                  onSuccess: (m) => showWg(m, 'created'),
-                  onError: (e) => toaster.error(t('userDetail.toasts.enableWgFailed'), e.message),
-                },
-              );
-            }
-            else if (!next && user.wg_enabled) {
-              if (!window.confirm(t('userDetail.wireguard.confirmDisable')))
-                return;
-              disableWg.mutate(user.id, {
-                onError: (e) => toaster.error(t('userDetail.toasts.disableWgFailed'), e.message),
-              });
-            }
-          }}
-          onAction={() => {
-            if (!user.wg_enabled)
-              return;
-            if (!window.confirm(t('userDetail.wireguard.confirmRotate')))
-              return;
-            rotateWg.mutate(
-              { id: user.id },
-              {
-                onSuccess: (m) => showWg(m, 'rotated'),
-                onError: (e) => toaster.error(t('userDetail.toasts.rotateFailed'), e.message),
-              },
-            );
-          }}
-          actionPending={enableWg.isPending || rotateWg.isPending}
-          togglePending={wgUnavailable || enableWg.isPending || disableWg.isPending}
-          actionDisabled={wgUnavailable}
-          pausedNotice={wgPaused ? t('userDetail.paused') : undefined}
-        />
-
-        <ProtocolCard
           title={t('userDetail.proxy.title')}
           subtitle={t('userDetail.proxy.subtitle')}
           enabled={user.proxy_enabled}
@@ -412,22 +334,14 @@ export function UserDetailPage() {
         />
       </div>
 
-      {!user.wg_enabled && !wgUnavailable
-        ? (
-            <ImportWgKeyCard
-              userId={user.id}
-              pending={enableWg.isPending}
-              onSubmit={(public_key) =>
-                enableWg.mutate(
-                  { id: user.id, body: { public_key } },
-                  {
-                    onSuccess: (m) => showWg(m, 'created'),
-                    onError: (e) => toaster.error(t('userDetail.toasts.enableWgFailed'), e.message),
-                  },
-                )}
-            />
-          )
-        : null}
+      <WgPeerCard
+        userId={user.id}
+        wgEnabled={user.wg_enabled}
+        unavailable={wgUnavailable}
+        paused={wgPaused}
+        onPeerCreated={(m) => showWg(m, 'created')}
+        onPeerRotated={(m) => showWg(m, 'rotated')}
+      />
 
       <ExpiryCard userId={user.id} expiresAt={user.expires_at ?? null} readOnly={user.source === 'control'} />
 
@@ -968,126 +882,6 @@ function parseRate(input: string): number | null {
   return value;
 }
 
-interface WgRateRowProps {
-  userId: string;
-  /** WG driver is absent or otherwise unavailable on the server. */
-  disabled: boolean;
-}
-
-/**
- * Per-user WireGuard rate row inside the WG protocol card.
- *
- * Mirrors `SsRateRow`: reads the persisted rate via GET /api/users/:id/wg/rate
- * (0 = unlimited) and writes it back via PUT with `{ kbps }`. Range is
- * hard-clamped at the server to `0..=1_000_000`; the same range surfaces
- * here as inline validation so the operator gets feedback before submit.
- *
- * Exported so component-level Vitest cases can mount it without the
- * full UserDetailPage harness.
- */
-export function WgRateRow({ userId, disabled }: WgRateRowProps) {
-  const { t } = useTranslation();
-  const toaster = useToaster();
-  const rateQuery = useUserWgRateQuery(userId);
-  const saveRate = useUpdateUserWgRateMutation();
-
-  const persisted = rateQuery.data?.kbps ?? 0;
-  const [draft, setDraft] = useState<string>(() => String(persisted));
-  const [touched, setTouched] = useState(false);
-
-  /* eslint-disable react/set-state-in-effect */
-  useEffect(() => {
-    if (!touched)
-      setDraft(String(persisted));
-  }, [persisted, touched]);
-  /* eslint-enable react/set-state-in-effect */
-
-  const draftKbps = parseRate(draft);
-  const invalid = draft.trim() !== '' && draftKbps === null;
-  const inFlight = saveRate.isPending;
-  const inputId = `wg-rate-${userId}`;
-  const dirty = draftKbps !== null && draftKbps !== persisted;
-
-  const onSave = () => {
-    if (draftKbps === null)
-      return;
-    saveRate.mutate(
-      { id: userId, kbps: draftKbps },
-      {
-        onSuccess: () => {
-          toaster.success(t('userDetail.wireguard.wgRateSaved'));
-          setTouched(false);
-        },
-        onError: (err) =>
-          toaster.error(
-            t('userDetail.wireguard.wgRateSaveFailed'),
-            err.code ?? err.message,
-          ),
-      },
-    );
-  };
-
-  const display = persisted === 0
-    ? t('userDetail.wireguard.wgRateUnlimitedWithSentinel')
-    : String(persisted);
-
-  return (
-    <div
-      data-testid="wg-rate-row"
-      className="grid gap-2 rounded-md border border-border/60 bg-muted/30 p-3"
-    >
-      <div className="grid gap-0.5">
-        <span className="text-xs uppercase tracking-wide text-muted-foreground">
-          {t('userDetail.wireguard.wgRateLabel')}
-        </span>
-        <span className="font-mono text-sm text-foreground/90">{display}</span>
-      </div>
-      <div className="grid gap-2">
-        <Label htmlFor={inputId} className="sr-only">
-          {t('userDetail.wireguard.wgRateInputAria')}
-        </Label>
-        <div className="flex flex-wrap items-center gap-2">
-          <Input
-            id={inputId}
-            type="number"
-            inputMode="numeric"
-            min={0}
-            max={1000000}
-            step={1}
-            value={draft}
-            className="w-32 font-mono"
-            aria-label={t('userDetail.wireguard.wgRateInputAria')}
-            disabled={disabled || inFlight}
-            onChange={(e) => {
-              setDraft(e.target.value);
-              setTouched(true);
-            }}
-          />
-          <Button
-            type="button"
-            size="sm"
-            disabled={disabled || inFlight || invalid || !dirty}
-            onClick={onSave}
-          >
-            {inFlight ? t('userDetail.working') : t('userDetail.wireguard.wgRateSave')}
-          </Button>
-        </div>
-        {invalid
-          ? (
-              <p className="text-xs text-destructive" role="alert">
-                {t('userDetail.wireguard.wgRateInvalidInput')}
-              </p>
-            )
-          : (
-              <p className="text-xs text-muted-foreground">
-                {t('userDetail.wireguard.wgRateInputHint')}
-              </p>
-            )}
-      </div>
-    </div>
-  );
-}
-
 type PortStatus
   = | { kind: 'idle' }
     | { kind: 'ok' }
@@ -1322,75 +1116,6 @@ function endOfDayEpoch(date: string): number | null {
     return null;
   const eod = new Date(y, m - 1, d, 23, 59, 59, 999);
   return Math.floor(eod.getTime() / 1000);
-}
-
-// Validate a base64-encoded WireGuard public key. WG keys are 32 raw
-// bytes, which encodes to exactly 44 base64 characters with one
-// trailing `=`. Allow either standard or URL-safe alphabet so users can
-// paste output from `wg pubkey`, `wg-quick`, etc. without trimming.
-function isValidBase64Wgkey(raw: string): boolean {
-  const trimmed = raw.trim();
-  if (trimmed.length !== 44 || !trimmed.endsWith('='))
-    return false;
-  return /^[\w+/-]{43}=$/.test(trimmed);
-}
-
-interface ImportWgKeyCardProps {
-  userId: string;
-  pending: boolean;
-  onSubmit: (publicKey: string) => void;
-}
-
-function ImportWgKeyCard({ userId, pending, onSubmit }: ImportWgKeyCardProps) {
-  const { t } = useTranslation();
-  const [value, setValue] = useState('');
-  const isValid = isValidBase64Wgkey(value);
-  const inputId = `wg-import-${userId}`;
-
-  return (
-    <Card>
-      <CardHeader>
-        <CardTitle className="text-base">{t('userDetail.wireguard.importKey.title')}</CardTitle>
-        <CardDescription>{t('userDetail.wireguard.importKey.description')}</CardDescription>
-      </CardHeader>
-      <CardContent className="grid gap-3">
-        <div className="grid gap-2">
-          <Label htmlFor={inputId}>{t('userDetail.wireguard.meta.publicKey')}</Label>
-          <Input
-            id={inputId}
-            value={value}
-            onChange={(e) => setValue(e.target.value)}
-            placeholder={t('userDetail.wireguard.importKey.placeholder')}
-            className="font-mono"
-            spellCheck={false}
-            autoComplete="off"
-          />
-          {value && !isValid
-            ? (
-                <p className="text-xs text-destructive">
-                  {t('userDetail.wireguard.importKey.invalid')}
-                </p>
-              )
-            : null}
-        </div>
-        <Button
-          type="button"
-          size="sm"
-          variant="outline"
-          disabled={!isValid || pending}
-          onClick={() => {
-            if (!isValid)
-              return;
-            onSubmit(value.trim());
-            setValue('');
-          }}
-          className="justify-self-start"
-        >
-          {pending ? t('userDetail.working') : t('userDetail.wireguard.importKey.submit')}
-        </Button>
-      </CardContent>
-    </Card>
-  );
 }
 
 function slug(s: string): string {

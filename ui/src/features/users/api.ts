@@ -18,7 +18,9 @@ import type {
   UserUpdateRequest,
   UserWgEnabled,
   UserWgEnableRequest,
+  UserWgPeerCreate,
   WgPeer,
+  WgPeerTraffic,
 } from '@/shared/types';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiRequest } from '@/shared/lib/http';
@@ -300,6 +302,172 @@ export function useUpdateUserWgRateMutation() {
       qc.invalidateQueries({ queryKey: queryKeys.wgStatus });
       qc.invalidateQueries({ queryKey: queryKeys.status });
     },
+  });
+}
+
+// ---- per-user WG peer collection (WG-002 S3) ----
+//
+// The peer-collection routes (`POST /api/users/:id/wg/peers`,
+// `DELETE …/peers/:peerId`, etc.) are the admin surface for users
+// that own more than one device. The legacy single-peer hooks above
+// still work for first-peer summaries; for adding/rotating/deleting
+// peers the admin SPA goes through these.
+
+export function useUserWgPeersQuery(
+  id: string,
+  opts?: Partial<UseQueryOptions<WgPeer[], ApiError>>,
+) {
+  return useQuery<WgPeer[], ApiError>({
+    queryKey: queryKeys.userWgPeers(id),
+    queryFn: () => apiRequest<WgPeer[]>(`/api/users/${encodeURIComponent(id)}/wg/peers`),
+    enabled: !!id,
+    ...opts,
+  });
+}
+
+export function useUserWgPeerDetailQuery(
+  id: string,
+  peerId: string,
+  opts?: Partial<UseQueryOptions<WgPeer, ApiError>>,
+) {
+  return useQuery<WgPeer, ApiError>({
+    queryKey: queryKeys.userWgPeer(id, peerId),
+    queryFn: () =>
+      apiRequest<WgPeer>(
+        `/api/users/${encodeURIComponent(id)}/wg/peers/${encodeURIComponent(peerId)}`,
+      ),
+    enabled: !!id && !!peerId,
+    ...opts,
+  });
+}
+
+export function useAddUserWgPeerMutation() {
+  const qc = useQueryClient();
+  return useMutation<UserWgEnabled, ApiError, { id: string; body?: UserWgPeerCreate }>({
+    mutationFn: ({ id, body }) =>
+      apiRequest<UserWgEnabled>(`/api/users/${encodeURIComponent(id)}/wg/peers`, {
+        method: 'POST',
+        body: body ?? {},
+      }),
+    onSuccess: (_data, { id }) => {
+      qc.invalidateQueries({ queryKey: queryKeys.users });
+      qc.invalidateQueries({ queryKey: queryKeys.user(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.userWg(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.userWgPeers(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.wgStatus });
+      qc.invalidateQueries({ queryKey: queryKeys.status });
+    },
+  });
+}
+
+export function useDeleteUserWgPeerMutation() {
+  const qc = useQueryClient();
+  return useMutation<void, ApiError, { id: string; peerId: string }>({
+    mutationFn: ({ id, peerId }) =>
+      apiRequest<void>(
+        `/api/users/${encodeURIComponent(id)}/wg/peers/${encodeURIComponent(peerId)}`,
+        { method: 'DELETE' },
+      ),
+    onSuccess: (_data, { id, peerId }) => {
+      qc.invalidateQueries({ queryKey: queryKeys.users });
+      qc.invalidateQueries({ queryKey: queryKeys.user(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.userWg(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.userWgPeers(id) });
+      qc.removeQueries({ queryKey: queryKeys.userWgPeer(id, peerId) });
+      qc.removeQueries({ queryKey: queryKeys.userWgPeerRate(id, peerId) });
+      qc.invalidateQueries({ queryKey: queryKeys.wgStatus });
+      qc.invalidateQueries({ queryKey: queryKeys.status });
+    },
+  });
+}
+
+export function useRotateUserWgPeerMutation() {
+  const qc = useQueryClient();
+  return useMutation<
+    UserWgEnabled,
+    ApiError,
+    { id: string; peerId: string; body?: UserWgPeerCreate }
+  >({
+    mutationFn: ({ id, peerId, body }) =>
+      apiRequest<UserWgEnabled>(
+        `/api/users/${encodeURIComponent(id)}/wg/peers/${encodeURIComponent(peerId)}/rotate`,
+        { method: 'POST', body: body ?? {} },
+      ),
+    onSuccess: (_data, { id, peerId }) => {
+      qc.invalidateQueries({ queryKey: queryKeys.userWg(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.userWgPeers(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.userWgPeer(id, peerId) });
+    },
+  });
+}
+
+export function useUpdateUserWgPeerLabelMutation() {
+  const qc = useQueryClient();
+  return useMutation<void, ApiError, { id: string; peerId: string; label: string | null }>({
+    mutationFn: ({ id, peerId, label }) =>
+      apiRequest<void>(
+        `/api/users/${encodeURIComponent(id)}/wg/peers/${encodeURIComponent(peerId)}`,
+        { method: 'PATCH', body: { label } },
+      ),
+    onSuccess: (_data, { id, peerId }) => {
+      qc.invalidateQueries({ queryKey: queryKeys.userWgPeers(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.userWgPeer(id, peerId) });
+    },
+  });
+}
+
+export function useUserWgPeerRateQuery(
+  id: string,
+  peerId: string,
+  opts?: Partial<UseQueryOptions<{ kbps: number }, ApiError>>,
+) {
+  return useQuery<{ kbps: number }, ApiError>({
+    queryKey: queryKeys.userWgPeerRate(id, peerId),
+    queryFn: () =>
+      apiRequest<{ kbps: number }>(
+        `/api/users/${encodeURIComponent(id)}/wg/peers/${encodeURIComponent(peerId)}/rate`,
+      ),
+    enabled: !!id && !!peerId,
+    ...opts,
+  });
+}
+
+export function useUpdateUserWgPeerRateMutation() {
+  const qc = useQueryClient();
+  return useMutation<void, ApiError, { id: string; peerId: string; kbps: number }>({
+    mutationFn: ({ id, peerId, kbps }) =>
+      apiRequest<void>(
+        `/api/users/${encodeURIComponent(id)}/wg/peers/${encodeURIComponent(peerId)}/rate`,
+        { method: 'PUT', body: { kbps } },
+      ),
+    onSuccess: (_data, { id, peerId }) => {
+      qc.invalidateQueries({ queryKey: queryKeys.userWg(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.userWgRate(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.userWgPeers(id) });
+      qc.invalidateQueries({ queryKey: queryKeys.userWgPeer(id, peerId) });
+      qc.invalidateQueries({ queryKey: queryKeys.userWgPeerRate(id, peerId) });
+      qc.invalidateQueries({ queryKey: queryKeys.wgStatus });
+      qc.invalidateQueries({ queryKey: queryKeys.status });
+    },
+  });
+}
+
+export function useUserWgPeerTrafficQuery(
+  id: string,
+  peerId: string,
+  since?: number,
+  limit?: number,
+  opts?: Partial<UseQueryOptions<WgPeerTraffic, ApiError>>,
+) {
+  return useQuery<WgPeerTraffic, ApiError>({
+    queryKey: queryKeys.userWgPeerTraffic(id, peerId, since, limit),
+    queryFn: () =>
+      apiRequest<WgPeerTraffic>(
+        `/api/users/${encodeURIComponent(id)}/wg/peers/${encodeURIComponent(peerId)}/traffic`,
+        { query: { since, limit } },
+      ),
+    enabled: !!id && !!peerId,
+    ...opts,
   });
 }
 
