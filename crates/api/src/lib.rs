@@ -681,7 +681,7 @@ mod tests {
             None,
         )
         .await;
-        assert_eq!(response.status(), StatusCode::CREATED);
+        assert_eq!(response.status(), StatusCode::OK);
         let v = body_json(response).await;
         assert_eq!(v["pending"], true);
         assert!(v["secrets"].is_null());

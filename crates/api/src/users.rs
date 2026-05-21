@@ -21,10 +21,12 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use nsp_db::{DbError, UserRow, UserSource, UsersRepo, WgRepo};
+use nsp_db::{DbError, UserRow, UserSource, UsersRepo, WgPeerRow, WgRepo};
 use nsp_proxy_driver::{ProxyDriver, ProxyTrafficSample, ProxyTrafficSummary};
 use nsp_ss_driver::{SsDriver, SsTrafficSample, SsTrafficSummary};
-use nsp_wg_driver::{PeerSecrets, PeerView, WgDriver, WgError, WgTrafficSample, WgTrafficSummary};
+use nsp_wg_driver::{
+    PeerSecrets, PeerView, UserPeerCreate, WgDriver, WgError, WgTrafficSample, WgTrafficSummary,
+};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -45,6 +47,17 @@ pub fn router() -> Router<Arc<AppState>> {
             "/:id/wg",
             get(get_wg_detail).post(enable_wg).delete(disable_wg),
         )
+        .route("/:id/wg/peers", get(list_wg_peers).post(create_wg_peer))
+        .route(
+            "/:id/wg/peers/:peer_id",
+            get(get_wg_peer).delete(delete_wg_peer).patch(patch_wg_peer),
+        )
+        .route(
+            "/:id/wg/peers/:peer_id/rate",
+            get(get_wg_peer_rate).put(put_wg_peer_rate),
+        )
+        .route("/:id/wg/peers/:peer_id/rotate", post(rotate_wg_peer))
+        .route("/:id/wg/peers/:peer_id/traffic", get(wg_peer_traffic))
         .route("/:id/wg/rate", get(get_wg_rate).put(put_wg_rate))
         .route("/:id/wg/rotate", post(rotate_wg))
         .route("/:id/wg/traffic", get(wg_traffic))
@@ -194,6 +207,8 @@ pub struct WgPeerDto {
     pub user_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
     pub public_key: String,
     pub allowed_ip: String,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -223,6 +238,7 @@ impl From<PeerView> for WgPeerDto {
             id: p.id,
             user_id: p.user_id,
             name: p.name,
+            label: p.label,
             public_key: B64.encode(p.public_key.to_bytes()),
             allowed_ip: p.allowed_ip.to_string(),
             endpoint: p.endpoint.map(|a| a.to_string()),
@@ -326,6 +342,15 @@ impl From<PeerSecrets> for WgPeerSecretsDto {
 pub struct WgEnableRequest {
     #[serde(default)]
     pub public_key: Option<String>,
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WgPeerLabelRequest {
+    #[serde(default)]
+    label: Option<String>,
 }
 
 const MAX_WG_RATE_KBPS: u32 = 1_000_000;
@@ -373,6 +398,33 @@ fn map_wg_rate_db_error(err: DbError) -> WgRateApiError {
     }
 }
 
+async fn load_wg_peer_row_for_rate(
+    state: &AppState,
+    user_id: &str,
+    peer_id: &str,
+) -> Result<WgPeerRow, WgRateApiError> {
+    if UsersRepo::new(&state.db)
+        .get(user_id)
+        .await
+        .map_err(map_wg_rate_db_error)?
+        .is_none()
+    {
+        return Err(wg_rate_error(StatusCode::NOT_FOUND, "user not found"));
+    }
+    let peer = WgRepo::new(&state.db)
+        .get(peer_id)
+        .await
+        .map_err(map_wg_rate_db_error)?
+        .ok_or_else(|| wg_rate_error(StatusCode::NOT_FOUND, "wireguard peer not found"))?;
+    if peer.user_id.as_deref() != Some(user_id) {
+        return Err(wg_rate_error(
+            StatusCode::NOT_FOUND,
+            "wireguard peer not found",
+        ));
+    }
+    Ok(peer)
+}
+
 fn validate_wg_rate(kbps: u32) -> Result<(), WgRateApiError> {
     if kbps > MAX_WG_RATE_KBPS {
         return Err(wg_rate_error(StatusCode::BAD_REQUEST, WG_RATE_OUT_OF_RANGE));
@@ -418,6 +470,39 @@ fn parse_wg_public_key(raw: Option<String>) -> Result<Option<[u8; 32]>, ApiError
     <[u8; 32]>::try_from(bytes.as_slice())
         .map(Some)
         .map_err(|_| ApiError::BadRequest("public_key must decode to exactly 32 bytes".into()))
+}
+
+async fn ensure_user_exists(state: &AppState, user_id: &str) -> Result<UserRow, ApiError> {
+    UsersRepo::new(&state.db)
+        .get(user_id)
+        .await?
+        .ok_or(ApiError::NotFound)
+}
+
+async fn wg_peer_dto(state: &AppState, peer: PeerView) -> Result<WgPeerDto, ApiError> {
+    let rate_kbps = WgRepo::new(&state.db).get_rate(&peer.id).await?;
+    Ok(WgPeerDto::from(peer).with_rate_kbps(rate_kbps))
+}
+
+async fn wg_peer_rate_map(
+    state: &AppState,
+    user_id: &str,
+) -> Result<std::collections::HashMap<String, u32>, ApiError> {
+    Ok(WgRepo::new(&state.db)
+        .list_by_user(user_id)
+        .await?
+        .into_iter()
+        .map(|row| (row.id, row.rate_kbps))
+        .collect())
+}
+
+fn latest_epoch(current: Option<i64>, next: Option<i64>) -> Option<i64> {
+    match (current, next) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
 }
 
 // ---------- handlers ----------
@@ -706,22 +791,47 @@ async fn get_wg_detail(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<WgPeerDto>, ApiError> {
-    let users = UsersRepo::new(&state.db);
-    let user = users.get(&id).await?.ok_or(ApiError::NotFound)?;
+    let user = ensure_user_exists(&state, &id).await?;
     if !user.wg_enabled {
         return Err(ApiError::NotFound);
     }
-    let row = WgRepo::new(&state.db)
-        .get_by_user(&id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
     let d = wg_driver(&state)?;
-    let peers = d.list_peers().await?;
-    let peer = peers
+    let peer = d
+        .list_user_peers(&id)
+        .await?
         .into_iter()
-        .find(|p| p.id == row.id)
+        .next()
         .ok_or(ApiError::NotFound)?;
-    Ok(Json(WgPeerDto::from(peer).with_rate_kbps(row.rate_kbps)))
+    Ok(Json(wg_peer_dto(&state, peer).await?))
+}
+
+async fn list_wg_peers(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> Result<Json<Vec<WgPeerDto>>, ApiError> {
+    ensure_user_exists(&state, &id).await?;
+    let d = wg_driver(&state)?;
+    let rates = wg_peer_rate_map(&state, &id).await?;
+    let peers = d
+        .list_user_peers(&id)
+        .await?
+        .into_iter()
+        .map(|peer| {
+            let rate_kbps = rates.get(&peer.id).copied().unwrap_or(0);
+            WgPeerDto::from(peer).with_rate_kbps(rate_kbps)
+        })
+        .collect();
+    Ok(Json(peers))
+}
+
+async fn get_wg_peer(
+    State(state): State<Arc<AppState>>,
+    Path((id, peer_id)): Path<(String, String)>,
+) -> Result<Json<WgPeerDto>, ApiError> {
+    ensure_user_exists(&state, &id).await?;
+    let d = wg_driver(&state)?;
+    let peer = d.get_user_peer(&id, &peer_id).await?;
+    Ok(Json(wg_peer_dto(&state, peer).await?))
 }
 
 async fn get_wg_rate(
@@ -735,6 +845,16 @@ async fn get_wg_rate(
         .map(|peer| peer.rate_kbps)
         .unwrap_or(0);
     Ok(Json(WgRateResponse { kbps }))
+}
+
+async fn get_wg_peer_rate(
+    State(state): State<Arc<AppState>>,
+    Path((id, peer_id)): Path<(String, String)>,
+) -> Result<Json<WgRateResponse>, WgRateApiError> {
+    let peer = load_wg_peer_row_for_rate(&state, &id, &peer_id).await?;
+    Ok(Json(WgRateResponse {
+        kbps: peer.rate_kbps,
+    }))
 }
 
 async fn put_wg_rate(
@@ -804,31 +924,121 @@ async fn put_wg_rate(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn put_wg_peer_rate(
+    State(state): State<Arc<AppState>>,
+    Path((id, peer_id)): Path<(String, String)>,
+    req: Result<Json<WgRateRequest>, JsonRejection>,
+) -> Result<StatusCode, WgRateApiError> {
+    let Json(req) = req.map_err(map_wg_rate_json_rejection)?;
+    validate_wg_rate(req.kbps)?;
+
+    let d = state
+        .wg
+        .as_ref()
+        .ok_or_else(|| wg_rate_error(StatusCode::SERVICE_UNAVAILABLE, "wireguard disabled"))?;
+    let peer = load_wg_peer_row_for_rate(&state, &id, &peer_id).await?;
+    let old_rate = peer.rate_kbps;
+    let repo = WgRepo::new(&state.db);
+    repo.set_rate(&peer.id, req.kbps)
+        .await
+        .map_err(map_wg_rate_db_error)?;
+    if let Err(err) = sync_wg_rate_update(d, &id, req.kbps).await {
+        match repo.get(&peer.id).await {
+            Ok(Some(current))
+                if current.user_id.as_deref() == Some(id.as_str())
+                    && current.rate_kbps == req.kbps =>
+            {
+                match repo.set_rate(&peer.id, old_rate).await {
+                    Ok(()) => {
+                        if let Err(resync_err) = sync_wg_rate_update(d, &id, old_rate).await {
+                            tracing::error!(
+                                user_id = %id,
+                                peer_id = %peer.id,
+                                error = ?resync_err,
+                                "wg peer rate rollback resync failed"
+                            );
+                        }
+                    }
+                    Err(rollback_err) => {
+                        tracing::error!(
+                            user_id = %id,
+                            peer_id = %peer.id,
+                            error = %rollback_err,
+                            "wg peer rate rollback failed"
+                        );
+                    }
+                }
+            }
+            Ok(_) => {
+                tracing::warn!(user_id = %id, peer_id = %peer.id, "wg peer rate rollback skipped: peer changed");
+            }
+            Err(read_err) => {
+                tracing::error!(user_id = %id, peer_id = %peer.id, error = %read_err, "wg peer rate rollback read failed");
+            }
+        }
+        return Err(err);
+    }
+    state.notify_reconciler();
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn enable_wg(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     body: Option<Json<WgEnableRequest>>,
 ) -> Result<(StatusCode, Json<WgEnableResponse>), ApiError> {
-    // Verify the user exists up-front so 404 beats any driver-level state.
-    let users = UsersRepo::new(&state.db);
-    if users.get(&id).await?.is_none() {
-        return Err(ApiError::NotFound);
-    }
+    ensure_user_exists(&state, &id).await?;
 
     let req = body.map(|Json(r)| r).unwrap_or_default();
     let public_key = parse_wg_public_key(req.public_key)?;
 
     let d = wg_driver(&state)?;
     let (view, secrets) = d.enable_user_wg(&id, public_key).await?;
-    let rate_kbps = WgRepo::new(&state.db).get_rate(&view.id).await?;
+    state.notify_reconciler();
+    let pending = !d.is_running().await;
+    let status = if secrets.is_some() {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((
+        status,
+        Json(WgEnableResponse {
+            user_id: id,
+            peer: wg_peer_dto(&state, view).await?,
+            secrets: secrets.map(WgPeerSecretsDto::from),
+            pending,
+        }),
+    ))
+}
+
+async fn create_wg_peer(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    body: Option<Json<WgEnableRequest>>,
+) -> Result<(StatusCode, Json<WgEnableResponse>), ApiError> {
+    ensure_user_exists(&state, &id).await?;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let public_key = parse_wg_public_key(req.public_key)?;
+
+    let d = wg_driver(&state)?;
+    let (view, secrets) = d
+        .add_user_peer(
+            &id,
+            UserPeerCreate {
+                public_key,
+                label: req.label,
+            },
+        )
+        .await?;
     state.notify_reconciler();
     let pending = !d.is_running().await;
     Ok((
         StatusCode::CREATED,
         Json(WgEnableResponse {
             user_id: id,
-            peer: WgPeerDto::from(view).with_rate_kbps(rate_kbps),
-            secrets: secrets.map(WgPeerSecretsDto::from),
+            peer: wg_peer_dto(&state, view).await?,
+            secrets: Some(WgPeerSecretsDto::from(secrets)),
             pending,
         }),
     ))
@@ -838,10 +1048,7 @@ async fn disable_wg(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> Result<Json<AckResponse>, ApiError> {
-    let users = UsersRepo::new(&state.db);
-    if users.get(&id).await?.is_none() {
-        return Err(ApiError::NotFound);
-    }
+    ensure_user_exists(&state, &id).await?;
     let d = wg_driver(&state)?;
     d.disable_user_wg(&id).await?;
     state.notify_reconciler();
@@ -849,30 +1056,78 @@ async fn disable_wg(
     Ok(Json(AckResponse { pending }))
 }
 
+async fn delete_wg_peer(
+    State(state): State<Arc<AppState>>,
+    Path((id, peer_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    ensure_user_exists(&state, &id).await?;
+    let d = wg_driver(&state)?;
+    d.delete_user_peer(&id, &peer_id).await?;
+    state.notify_reconciler();
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn wg_traffic(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
     axum::extract::Query(q): axum::extract::Query<TrafficQuery>,
 ) -> Result<Json<WgTrafficResponse>, ApiError> {
-    let users = UsersRepo::new(&state.db);
-    if users.get(&id).await?.is_none() {
-        return Err(ApiError::NotFound);
-    }
-    let peer = WgRepo::new(&state.db)
-        .get_by_user(&id)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    ensure_user_exists(&state, &id).await?;
     let d = wg_driver(&state)?;
-    let summary = d
-        .traffic_summary(&peer.id)
-        .await?
-        .unwrap_or_else(|| empty_summary(&peer.id));
+    let peers = d.list_user_peers(&id).await?;
+    let oldest = peers.first().ok_or(ApiError::NotFound)?;
+    let mut total_rx_bytes = 0u64;
+    let mut total_tx_bytes = 0u64;
+    let mut last_rx_seen = 0u64;
+    let mut last_tx_seen = 0u64;
+    let mut last_handshake_at = None;
+    let mut updated_at = 0i64;
+    for peer in &peers {
+        let summary = d
+            .traffic_summary(&peer.id)
+            .await?
+            .unwrap_or_else(|| empty_summary(&peer.id));
+        total_rx_bytes = total_rx_bytes.saturating_add(summary.total_rx_bytes);
+        total_tx_bytes = total_tx_bytes.saturating_add(summary.total_tx_bytes);
+        last_rx_seen = last_rx_seen.max(summary.last_rx_seen);
+        last_tx_seen = last_tx_seen.max(summary.last_tx_seen);
+        last_handshake_at = latest_epoch(last_handshake_at, summary.last_handshake_at);
+        updated_at = updated_at.max(summary.updated_at);
+    }
     let samples = d
-        .traffic_samples(&peer.id, q.since.unwrap_or(0), q.limit.unwrap_or(168))
+        .traffic_samples(&oldest.id, q.since.unwrap_or(0), q.limit.unwrap_or(168))
         .await?;
     Ok(Json(WgTrafficResponse {
         user_id: id,
-        peer_id: peer.id,
+        peer_id: oldest.id.clone(),
+        total_rx_bytes,
+        total_tx_bytes,
+        last_rx_seen,
+        last_tx_seen,
+        last_handshake_at,
+        updated_at,
+        samples: samples.into_iter().map(WgTrafficSampleDto::from).collect(),
+    }))
+}
+
+async fn wg_peer_traffic(
+    State(state): State<Arc<AppState>>,
+    Path((id, peer_id)): Path<(String, String)>,
+    axum::extract::Query(q): axum::extract::Query<TrafficQuery>,
+) -> Result<Json<WgTrafficResponse>, ApiError> {
+    ensure_user_exists(&state, &id).await?;
+    let d = wg_driver(&state)?;
+    d.get_user_peer(&id, &peer_id).await?;
+    let summary = d
+        .traffic_summary(&peer_id)
+        .await?
+        .unwrap_or_else(|| empty_summary(&peer_id));
+    let samples = d
+        .traffic_samples(&peer_id, q.since.unwrap_or(0), q.limit.unwrap_or(168))
+        .await?;
+    Ok(Json(WgTrafficResponse {
+        user_id: id,
+        peer_id,
         total_rx_bytes: summary.total_rx_bytes,
         total_tx_bytes: summary.total_tx_bytes,
         last_rx_seen: summary.last_rx_seen,
@@ -888,8 +1143,7 @@ async fn rotate_wg(
     Path(id): Path<String>,
     body: Option<Json<WgEnableRequest>>,
 ) -> Result<Json<WgEnableResponse>, ApiError> {
-    let users = UsersRepo::new(&state.db);
-    let user = users.get(&id).await?.ok_or(ApiError::NotFound)?;
+    let user = ensure_user_exists(&state, &id).await?;
     if !user.wg_enabled {
         return Err(ApiError::NotFound);
     }
@@ -898,15 +1152,52 @@ async fn rotate_wg(
 
     let d = wg_driver(&state)?;
     let (view, secrets) = d.rotate_user_wg(&id, public_key).await?;
-    let rate_kbps = WgRepo::new(&state.db).get_rate(&view.id).await?;
     state.notify_reconciler();
     let pending = !d.is_running().await;
     Ok(Json(WgEnableResponse {
         user_id: id,
-        peer: WgPeerDto::from(view).with_rate_kbps(rate_kbps),
+        peer: wg_peer_dto(&state, view).await?,
         secrets: Some(WgPeerSecretsDto::from(secrets)),
         pending,
     }))
+}
+
+async fn rotate_wg_peer(
+    State(state): State<Arc<AppState>>,
+    Path((id, peer_id)): Path<(String, String)>,
+    body: Option<Json<WgEnableRequest>>,
+) -> Result<Json<WgEnableResponse>, ApiError> {
+    let user = ensure_user_exists(&state, &id).await?;
+    if !user.wg_enabled {
+        return Err(ApiError::NotFound);
+    }
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let public_key = parse_wg_public_key(req.public_key)?;
+
+    let d = wg_driver(&state)?;
+    d.get_user_peer(&id, &peer_id).await?;
+    let (view, secrets) = d.rotate_peer(&peer_id, public_key).await?;
+    state.notify_reconciler();
+    let pending = !d.is_running().await;
+    Ok(Json(WgEnableResponse {
+        user_id: id,
+        peer: wg_peer_dto(&state, view).await?,
+        secrets: Some(WgPeerSecretsDto::from(secrets)),
+        pending,
+    }))
+}
+
+async fn patch_wg_peer(
+    State(state): State<Arc<AppState>>,
+    Path((id, peer_id)): Path<(String, String)>,
+    body: Option<Json<WgPeerLabelRequest>>,
+) -> Result<StatusCode, ApiError> {
+    ensure_user_exists(&state, &id).await?;
+    let req = body.map(|Json(r)| r).unwrap_or_default();
+    let d = wg_driver(&state)?;
+    d.update_user_peer_label(&id, &peer_id, req.label).await?;
+    state.notify_reconciler();
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------- Proxy per-user ----------
@@ -1035,8 +1326,9 @@ mod tests {
 
     use super::*;
 
+    use axum::body::to_bytes;
     use nsp_core::crypto::MasterKey;
-    use nsp_db::WgPeerInsert;
+    use nsp_db::{WgPeerInsert, WgTrafficRepo};
     use nsp_wg_driver::{BackendKind, WgConfig};
     use secrecy::SecretString;
     use std::sync::{Arc, Mutex, OnceLock};
@@ -1124,18 +1416,31 @@ mod tests {
     }
 
     async fn test_state() -> Arc<AppState> {
+        test_state_with_cap(5).await
+    }
+
+    async fn test_state_with_cap(max_peers_per_user: u32) -> Arc<AppState> {
         let db = pool().await;
         let master_key = master_key();
-        let wg = WgDriver::new(wg_config(), db.clone(), master_key.clone());
+        let wg = WgDriver::new_with_max_peers_per_user(
+            wg_config(),
+            db.clone(),
+            master_key.clone(),
+            max_peers_per_user,
+        );
         wg.prepare().await.expect("prepare wg");
         Arc::new(AppState::new(db, master_key, 60, "test").with_wg(wg))
     }
 
-    async fn seed_peer(state: &AppState) {
+    async fn seed_user(state: &AppState, id: &str, name: &str) {
         UsersRepo::new(&state.db)
-            .create("u1", "alice", None, None)
+            .create(id, name, None, None)
             .await
             .expect("create user");
+    }
+
+    async fn seed_peer(state: &AppState) {
+        seed_user(state, "u1", "alice").await;
         WgRepo::new(&state.db)
             .enable_user(
                 "u1",
@@ -1155,6 +1460,40 @@ mod tests {
             .expect("seed wg peer");
     }
 
+    async fn add_wg_peer_for_test(
+        state: Arc<AppState>,
+        user_id: &str,
+        label: Option<&str>,
+    ) -> WgEnableResponse {
+        let body = label.map(|label| {
+            Json(WgEnableRequest {
+                public_key: None,
+                label: Some(label.to_owned()),
+            })
+        });
+        let (status, Json(response)) = create_wg_peer(State(state), Path(user_id.to_owned()), body)
+            .await
+            .expect("create wg peer");
+        assert_eq!(status, StatusCode::CREATED);
+        response
+    }
+
+    async fn api_error_code(err: ApiError) -> (StatusCode, String) {
+        let response = err.into_response();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        (
+            status,
+            body.get("code")
+                .and_then(serde_json::Value::as_str)
+                .expect("code")
+                .to_owned(),
+        )
+    }
+
     async fn put_rate(
         state: Arc<AppState>,
         user_id: &str,
@@ -1166,6 +1505,224 @@ mod tests {
             Ok(Json(WgRateRequest { kbps })),
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn create_wg_peers_enforces_cap_without_extra_row() {
+        let state = test_state_with_cap(2).await;
+        seed_user(&state, "u1", "alice").await;
+
+        add_wg_peer_for_test(state.clone(), "u1", Some("phone")).await;
+        add_wg_peer_for_test(state.clone(), "u1", Some("laptop")).await;
+        let err = create_wg_peer(State(state.clone()), Path("u1".to_owned()), None)
+            .await
+            .expect_err("third peer exceeds cap");
+        let (status, code) = api_error_code(err).await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(code, "wg-max-peers-exceeded");
+        let Json(peers) = list_wg_peers(State(state), Path("u1".to_owned()))
+            .await
+            .expect("list peers");
+        assert_eq!(peers.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn list_wg_peers_returns_creation_order() {
+        let state = test_state().await;
+        seed_user(&state, "u1", "alice").await;
+
+        let first = add_wg_peer_for_test(state.clone(), "u1", Some("phone")).await;
+        let second = add_wg_peer_for_test(state.clone(), "u1", Some("laptop")).await;
+        let Json(peers) = list_wg_peers(State(state), Path("u1".to_owned()))
+            .await
+            .expect("list peers");
+
+        assert_eq!(
+            peers.into_iter().map(|p| p.id).collect::<Vec<_>>(),
+            vec![first.peer.id, second.peer.id]
+        );
+    }
+
+    #[tokio::test]
+    async fn get_wg_peer_returns_404_for_cross_user_peer() {
+        let state = test_state().await;
+        seed_user(&state, "u1", "alice").await;
+        seed_user(&state, "u2", "bob").await;
+        let peer = add_wg_peer_for_test(state.clone(), "u2", None).await;
+
+        let err = get_wg_peer(
+            State(state),
+            Path(("u1".to_owned(), peer.peer.id.to_owned())),
+        )
+        .await
+        .expect_err("cross-user peer must 404");
+
+        assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn delete_wg_peer_updates_user_enabled_only_for_last_peer() {
+        let state = test_state().await;
+        seed_user(&state, "u1", "alice").await;
+        let first = add_wg_peer_for_test(state.clone(), "u1", Some("phone")).await;
+        let second = add_wg_peer_for_test(state.clone(), "u1", Some("laptop")).await;
+
+        assert_eq!(
+            delete_wg_peer(
+                State(state.clone()),
+                Path(("u1".to_owned(), first.peer.id.to_owned())),
+            )
+            .await
+            .expect("delete first"),
+            StatusCode::NO_CONTENT
+        );
+        let Json(user) = get_user(State(state.clone()), Path("u1".to_owned()))
+            .await
+            .expect("get user");
+        assert!(user.wg_enabled);
+
+        assert_eq!(
+            delete_wg_peer(
+                State(state.clone()),
+                Path(("u1".to_owned(), second.peer.id.to_owned())),
+            )
+            .await
+            .expect("delete second"),
+            StatusCode::NO_CONTENT
+        );
+        let Json(user) = get_user(State(state), Path("u1".to_owned()))
+            .await
+            .expect("get user");
+        assert!(!user.wg_enabled);
+    }
+
+    #[tokio::test]
+    async fn rotate_wg_requires_peer_id_when_user_has_multiple_peers() {
+        let state = test_state().await;
+        seed_user(&state, "u1", "alice").await;
+        add_wg_peer_for_test(state.clone(), "u1", None).await;
+        add_wg_peer_for_test(state.clone(), "u1", None).await;
+
+        let err = rotate_wg(State(state), Path("u1".to_owned()), None)
+            .await
+            .expect_err("multi-peer rotate needs peer id");
+        let (status, code) = api_error_code(err).await;
+
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(code, "wg-multi-peer-needs-peer-id");
+    }
+
+    #[tokio::test]
+    async fn patch_wg_peer_label_sets_and_clears_label() {
+        let state = test_state().await;
+        seed_user(&state, "u1", "alice").await;
+        let peer = add_wg_peer_for_test(state.clone(), "u1", None).await;
+
+        assert_eq!(
+            patch_wg_peer(
+                State(state.clone()),
+                Path(("u1".to_owned(), peer.peer.id.to_owned())),
+                Some(Json(WgPeerLabelRequest {
+                    label: Some("phone".to_owned()),
+                })),
+            )
+            .await
+            .expect("patch label"),
+            StatusCode::NO_CONTENT
+        );
+        let Json(detail) = get_wg_peer(
+            State(state.clone()),
+            Path(("u1".to_owned(), peer.peer.id.to_owned())),
+        )
+        .await
+        .expect("get peer");
+        assert_eq!(detail.label.as_deref(), Some("phone"));
+
+        assert_eq!(
+            patch_wg_peer(
+                State(state.clone()),
+                Path(("u1".to_owned(), peer.peer.id.to_owned())),
+                Some(Json(WgPeerLabelRequest {
+                    label: Some(String::new()),
+                })),
+            )
+            .await
+            .expect("clear label"),
+            StatusCode::NO_CONTENT
+        );
+        let Json(detail) = get_wg_peer(
+            State(state),
+            Path(("u1".to_owned(), peer.peer.id.to_owned())),
+        )
+        .await
+        .expect("get peer");
+        assert!(detail.label.is_none());
+    }
+
+    #[tokio::test]
+    async fn put_wg_peer_rate_updates_only_target_peer() {
+        let state = test_state().await;
+        seed_user(&state, "u1", "alice").await;
+        let first = add_wg_peer_for_test(state.clone(), "u1", None).await;
+        let second = add_wg_peer_for_test(state.clone(), "u1", None).await;
+
+        assert_eq!(
+            put_wg_peer_rate(
+                State(state.clone()),
+                Path(("u1".to_owned(), first.peer.id.to_owned())),
+                Ok(Json(WgRateRequest { kbps: 2048 })),
+            )
+            .await
+            .expect("put peer rate"),
+            StatusCode::NO_CONTENT
+        );
+
+        let repo = WgRepo::new(&state.db);
+        assert_eq!(
+            repo.get_rate(&first.peer.id).await.expect("first rate"),
+            2048
+        );
+        assert_eq!(
+            repo.get_rate(&second.peer.id).await.expect("second rate"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn wg_traffic_sums_peers_and_uses_latest_handshake() {
+        let state = test_state().await;
+        seed_user(&state, "u1", "alice").await;
+        let first = add_wg_peer_for_test(state.clone(), "u1", None).await;
+        let second = add_wg_peer_for_test(state.clone(), "u1", None).await;
+        let traffic = WgTrafficRepo::new(&state.db);
+        traffic
+            .record(&first.peer.id, 100, 200, Some(1_700_000_010), 1_700_000_100)
+            .await
+            .expect("record first traffic");
+        traffic
+            .record(&second.peer.id, 50, 75, Some(1_700_000_020), 1_700_000_100)
+            .await
+            .expect("record second traffic");
+
+        let Json(body) = wg_traffic(
+            State(state),
+            Path("u1".to_owned()),
+            axum::extract::Query(TrafficQuery {
+                since: Some(0),
+                limit: Some(10),
+            }),
+        )
+        .await
+        .expect("wg traffic");
+
+        assert_eq!(body.peer_id, first.peer.id);
+        assert_eq!(body.total_rx_bytes, 150);
+        assert_eq!(body.total_tx_bytes, 275);
+        assert_eq!(body.last_handshake_at, Some(1_700_000_020));
+        assert_eq!(body.samples.len(), 1);
+        assert_eq!(body.samples[0].rx_bytes, 100);
+        assert_eq!(body.samples[0].tx_bytes, 200);
     }
 
     #[tokio::test]
@@ -1189,6 +1746,55 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn enable_wg_is_idempotent_under_concurrent_first_enables() {
+        let state = test_state().await;
+        seed_user(&state, "u1", "alice").await;
+
+        let barrier = Arc::new(tokio::sync::Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let state = Arc::clone(&state);
+            let barrier = Arc::clone(&barrier);
+            handles.push(tokio::spawn(async move {
+                barrier.wait().await;
+                let (status, Json(response)) = enable_wg(State(state), Path("u1".to_owned()), None)
+                    .await
+                    .expect("enable wg");
+                (status, response)
+            }));
+        }
+
+        let mut responses = Vec::new();
+        for handle in handles {
+            responses.push(handle.await.expect("enable task"));
+        }
+
+        assert_eq!(
+            WgRepo::new(&state.db)
+                .count_by_user("u1")
+                .await
+                .expect("peer count"),
+            1
+        );
+        let created = responses
+            .iter()
+            .filter(|(status, response)| {
+                *status == StatusCode::CREATED && response.secrets.is_some()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(created.len(), 1);
+        let created_peer_id = created[0].1.peer.id.as_str();
+        let existing = responses
+            .iter()
+            .filter(|(status, response)| *status == StatusCode::OK && response.secrets.is_none())
+            .collect::<Vec<_>>();
+        assert_eq!(existing.len(), 3);
+        assert!(existing
+            .iter()
+            .all(|(_, response)| response.peer.id == created_peer_id));
+    }
+
+    #[tokio::test]
     async fn enable_wg_response_includes_existing_rate() {
         let state = test_state().await;
         seed_peer(&state).await;
@@ -1201,7 +1807,7 @@ mod tests {
             .await
             .expect("enable wg");
 
-        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(status, StatusCode::OK);
         assert_eq!(response.peer.rate_kbps, 768);
         assert!(response.secrets.is_none());
     }

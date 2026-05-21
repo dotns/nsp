@@ -32,6 +32,12 @@ pub enum ApiError {
     #[error("conflict: {0}")]
     Conflict(String),
 
+    #[error("{code}")]
+    Code {
+        code: &'static str,
+        status: StatusCode,
+    },
+
     #[error("forbidden: {0}")]
     Forbidden(String),
 
@@ -104,6 +110,21 @@ impl From<WgError> for ApiError {
     fn from(err: WgError) -> Self {
         match err {
             WgError::NotFound(id) => Self::NotFoundDetail(id),
+            WgError::Conflict(msg) if msg == "wg-max-peers-exceeded" => Self::Code {
+                code: "wg-max-peers-exceeded",
+                status: StatusCode::CONFLICT,
+            },
+            WgError::Conflict(msg) => Self::Conflict(msg),
+            WgError::Invalid(msg) if msg == "user has multiple peers; specify peer_id" => {
+                Self::Code {
+                    code: "wg-multi-peer-needs-peer-id",
+                    status: StatusCode::CONFLICT,
+                }
+            }
+            WgError::Invalid(msg) if msg.contains("invalid-label") => Self::Code {
+                code: "wg-invalid-label",
+                status: StatusCode::BAD_REQUEST,
+            },
             WgError::Invalid(msg) => Self::BadRequest(msg),
             WgError::NotStarted => Self::Unavailable("wireguard driver not started".into()),
             WgError::Ipam(e) => Self::Conflict(e.to_string()),
@@ -151,6 +172,7 @@ impl ApiError {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::NotFound | Self::NotFoundDetail(_) => StatusCode::NOT_FOUND,
+            Self::Code { status, .. } => *status,
             // SSH guard overloads 409 because the UI needs a retry-with-force
             // affordance; plain Conflict renders the default error dialog.
             Self::Conflict(_) | Self::SshGuard(_) | Self::SubnetConflict(_) => StatusCode::CONFLICT,
@@ -170,6 +192,7 @@ impl ApiError {
             Self::Unauthorized => "about:blank#unauthorized",
             Self::BadRequest(_) => "about:blank#bad-request",
             Self::NotFound | Self::NotFoundDetail(_) => "about:blank#not-found",
+            Self::Code { code, .. } => code,
             Self::Conflict(_) => "about:blank#conflict",
             Self::SubnetConflict(_) => "about:blank#wg-subnet-conflict",
             Self::Forbidden(_) => "about:blank#forbidden",
@@ -187,6 +210,7 @@ impl ApiError {
             Self::Unauthorized => "Unauthorized",
             Self::BadRequest(_) => "Bad Request",
             Self::NotFound | Self::NotFoundDetail(_) => "Not Found",
+            Self::Code { .. } => "WireGuard Error",
             Self::Conflict(_) => "Conflict",
             Self::SubnetConflict(_) => "WG Subnet Conflict",
             Self::Forbidden(_) => "Forbidden",
@@ -295,9 +319,22 @@ struct SubnetConflictBody<'a> {
     conflicts: &'a [String],
 }
 
+#[derive(Debug, Serialize)]
+struct CodeBody<'a> {
+    code: &'a str,
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status();
+        if let Self::Code { code, .. } = &self {
+            return (
+                status,
+                [(header::CONTENT_TYPE, "application/json")],
+                Json(CodeBody { code }),
+            )
+                .into_response();
+        }
         if let Self::SshGuard(reason) = &self {
             // Dedicated shape so the UI can match on `{code: "ssh-guard"}`
             // and surface a force-retry affordance rather than the generic

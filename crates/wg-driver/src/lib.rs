@@ -91,6 +91,7 @@ pub type Transports = backend::userspace::Transports;
 
 const SERVER_PRIVATE_KEY: &str = "wg_server_private_key";
 const SERVER_PUBLIC_KEY: &str = "wg_server_public_key";
+pub const DEFAULT_MAX_PEERS_PER_USER: u32 = 5;
 
 /// Static configuration for the driver. Only the bits that cannot change
 /// at runtime live here (interface name, UDP port, WAN override). The
@@ -208,6 +209,7 @@ struct WgDriverInner {
     /// in `stop`. The cancel token and join handle are kept together
     /// so a stop can both signal and await the loop.
     traffic_sampler: Mutex<Option<TrafficSampler>>,
+    max_peers_per_user: u32,
 }
 
 struct TrafficSampler {
@@ -246,6 +248,16 @@ impl WgDriver {
     /// even with hundreds of thousands of registered users — only the
     /// actively-handshaking subset stays resident on the device.
     pub fn new(cfg: WgConfig, db: Pool, master_key: Arc<MasterKey>) -> Self {
+        Self::new_with_max_peers_per_user(cfg, db, master_key, DEFAULT_MAX_PEERS_PER_USER)
+    }
+
+    /// Build a driver handle with an explicit per-user peer cap.
+    pub fn new_with_max_peers_per_user(
+        cfg: WgConfig,
+        db: Pool,
+        master_key: Arc<MasterKey>,
+        max_peers_per_user: u32,
+    ) -> Self {
         let peer_state = Arc::new(Mutex::new(()));
         let resolver: Arc<dyn PeerResolver> = Arc::new(DbPeerResolver::new(
             db.clone(),
@@ -253,7 +265,15 @@ impl WgDriver {
             Arc::clone(&peer_state),
         ));
         let (backend, picked) = backend::build(cfg.backend, Some(resolver));
-        Self::with_backend_and_peer_state(cfg, db, master_key, backend, picked, peer_state)
+        Self::with_backend_and_peer_state(
+            cfg,
+            db,
+            master_key,
+            backend,
+            picked,
+            peer_state,
+            max_peers_per_user,
+        )
     }
 
     /// Construct with an explicit backend instance. Mostly useful in tests
@@ -272,6 +292,7 @@ impl WgDriver {
             backend,
             resolved,
             Arc::new(Mutex::new(())),
+            DEFAULT_MAX_PEERS_PER_USER,
         )
     }
 
@@ -282,6 +303,7 @@ impl WgDriver {
         backend: Arc<dyn WgBackend>,
         resolved: ResolvedBackend,
         peer_state: Arc<Mutex<()>>,
+        max_peers_per_user: u32,
     ) -> Self {
         let subnet = cfg.subnet;
         let endpoint_host = cfg.endpoint_host.clone();
@@ -306,6 +328,7 @@ impl WgDriver {
                 wg_class_ids: Mutex::new(WgClassIdAllocator::default()),
                 reconcile_notify: RwLock::new(None),
                 traffic_sampler: Mutex::new(None),
+                max_peers_per_user,
             }),
         }
     }
@@ -925,6 +948,50 @@ impl WgDriver {
         row_into_view(row, &stats, &totals)
     }
 
+    /// List peers attached to one user in creation order.
+    #[tracing::instrument(skip(self))]
+    pub async fn list_user_peers(&self, user_id: &str) -> Result<Vec<PeerView>> {
+        Ok(self
+            .list_peers()
+            .await?
+            .into_iter()
+            .filter(|peer| peer.user_id.as_deref() == Some(user_id))
+            .collect())
+    }
+
+    /// Fetch one user-owned peer, returning `NotFound` for cross-user ids.
+    #[tracing::instrument(skip(self))]
+    pub async fn get_user_peer(&self, user_id: &str, peer_id: &str) -> Result<PeerView> {
+        let peer = self.get_peer(peer_id).await?;
+        if peer.user_id.as_deref() != Some(user_id) {
+            return Err(WgError::NotFound(peer_id.to_owned()));
+        }
+        Ok(peer)
+    }
+
+    /// Update a user-owned peer label. `None` or a blank value clears it.
+    #[tracing::instrument(skip(self))]
+    pub async fn update_user_peer_label(
+        &self,
+        user_id: &str,
+        peer_id: &str,
+        label: Option<String>,
+    ) -> Result<()> {
+        let label = normalize_user_peer_label(label)?;
+        let _guard = self.inner.peer_state.lock().await;
+        let repo = WgRepo::new(&self.inner.db);
+        let Some(row) = repo.get(peer_id).await? else {
+            return Err(WgError::NotFound(peer_id.to_owned()));
+        };
+        if row.user_id.as_deref() != Some(user_id) {
+            return Err(WgError::NotFound(peer_id.to_owned()));
+        }
+        if !repo.update_label(peer_id, label.as_deref()).await? {
+            return Err(WgError::NotFound(peer_id.to_owned()));
+        }
+        Ok(())
+    }
+
     /// Create a new peer — generate keypair, allocate (or accept) an IP,
     /// persist, and (if the device is live) install it.
     ///
@@ -1100,8 +1167,15 @@ impl WgDriver {
         req: UserPeerCreate,
     ) -> Result<(PeerView, PeerSecrets)> {
         let _guard = self.inner.peer_state.lock().await;
+        let user_name = self.validate_user_peer_add_locked(user_id).await?;
+        let UserPeerCreate { public_key, label } = req;
+        let req = UserPeerCreate {
+            public_key,
+            label: normalize_user_peer_label(label)?,
+        };
         let ip = self.allocate_user_peer_ip_locked().await?;
-        self.add_user_peer_after_ip_locked(user_id, ip, req).await
+        self.add_user_peer_after_ip_locked(user_id, user_name, ip, req)
+            .await
     }
 
     /// Enable WG for `user_id`: ensure the user has at least one peer.
@@ -1124,7 +1198,12 @@ impl WgDriver {
     ) -> Result<(PeerView, Option<PeerSecrets>)> {
         let _guard = self.inner.peer_state.lock().await;
         let repo = WgRepo::new(&self.inner.db);
-        if repo.count_by_user(user_id).await? > 0 {
+        let user = nsp_db::UsersRepo::new(&self.inner.db)
+            .get(user_id)
+            .await?
+            .ok_or_else(|| WgError::NotFound(user_id.to_owned()))?;
+        let count = repo.count_by_user(user_id).await?;
+        if count > 0 {
             let row = repo
                 .get_by_user(user_id)
                 .await?
@@ -1139,6 +1218,7 @@ impl WgDriver {
 
         self.add_user_peer_after_ip_locked(
             user_id,
+            user.name,
             ip,
             UserPeerCreate {
                 public_key: client_public_key,
@@ -1147,6 +1227,18 @@ impl WgDriver {
         )
         .await
         .map(|(v, s)| (v, Some(s)))
+    }
+
+    async fn validate_user_peer_add_locked(&self, user_id: &str) -> Result<String> {
+        let user = nsp_db::UsersRepo::new(&self.inner.db)
+            .get(user_id)
+            .await?
+            .ok_or_else(|| WgError::NotFound(user_id.to_owned()))?;
+        let count = WgRepo::new(&self.inner.db).count_by_user(user_id).await?;
+        if count >= i64::from(self.inner.max_peers_per_user) {
+            return Err(WgError::Conflict("wg-max-peers-exceeded".to_owned()));
+        }
+        Ok(user.name)
     }
 
     async fn allocate_user_peer_ip_locked(&self) -> Result<Ipv4Addr> {
@@ -1160,20 +1252,10 @@ impl WgDriver {
     async fn add_user_peer_after_ip_locked(
         &self,
         user_id: &str,
+        user_name: String,
         ip: Ipv4Addr,
         req: UserPeerCreate,
     ) -> Result<(PeerView, PeerSecrets)> {
-        let user = match nsp_db::UsersRepo::new(&self.inner.db).get(user_id).await {
-            Ok(Some(user)) => user,
-            Ok(None) => {
-                self.release_ip_locked(ip).await;
-                return Err(WgError::NotFound(user_id.to_owned()));
-            }
-            Err(err) => {
-                self.release_ip_locked(ip).await;
-                return Err(err.into());
-            }
-        };
         let (public_key_bytes, client_private) = match resolve_client_keypair(req.public_key) {
             Ok(keypair) => keypair,
             Err(err) => {
@@ -1197,7 +1279,7 @@ impl WgDriver {
         let insert = WgPeerInsert {
             id: Uuid::now_v7().to_string(),
             user_id: Some(user_id.to_owned()),
-            name: Some(user.name),
+            name: Some(user_name),
             label: req.label,
             public_key: public_key_bytes,
             preshared_key_enc,
@@ -1908,6 +1990,20 @@ fn row_into_view(
     })
 }
 
+fn normalize_user_peer_label(label: Option<String>) -> Result<Option<String>> {
+    let Some(label) = label else {
+        return Ok(None);
+    };
+    let label = label.trim();
+    if label.is_empty() {
+        return Ok(None);
+    }
+    if label.chars().count() > 64 {
+        return Err(WgError::Invalid("wg-invalid-label".to_owned()));
+    }
+    Ok(Some(label.to_owned()))
+}
+
 /// SQLite-backed [`PeerResolver`] that the userspace backend uses to
 /// fetch peers on demand. Holds an `Arc<MasterKey>` so the cached
 /// `DataKey` stays bound to the live key rotation, and a clone of the
@@ -2398,6 +2494,33 @@ mod tests {
         driver.spawn_real().await.expect("spawn");
 
         assert!(!driver.wg_tc_available().await);
+    }
+
+    #[test]
+    fn normalize_user_peer_label_counts_chars_not_bytes() {
+        let cjk = "你".repeat(64);
+        assert!(cjk.len() > 64);
+        assert_eq!(
+            normalize_user_peer_label(Some(cjk.clone()))
+                .unwrap()
+                .as_deref(),
+            Some(cjk.as_str())
+        );
+
+        let err = normalize_user_peer_label(Some("a".repeat(65))).expect_err("65 chars must fail");
+        assert!(matches!(
+            err,
+            WgError::Invalid(msg) if msg == "wg-invalid-label"
+        ));
+        assert_eq!(
+            normalize_user_peer_label(Some("x".to_owned()))
+                .unwrap()
+                .as_deref(),
+            Some("x")
+        );
+        assert!(normalize_user_peer_label(Some(" \t\n ".to_owned()))
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

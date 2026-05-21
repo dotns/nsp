@@ -116,6 +116,7 @@ impl<'de> Deserialize<'de> for ProxyConfig {
 
 impl ProxyConfig {
     pub fn validate(&self) -> Result<(), String> {
+        self.wireguard.validate()?;
         self.split_tunnel.validate()
     }
 }
@@ -511,6 +512,8 @@ pub struct WireguardConfig {
     /// userspace when its preconditions are missing).
     #[serde(default = "default_wg_backend")]
     pub backend: String,
+    #[serde(default = "default_wg_max_peers_per_user")]
+    pub max_peers_per_user: u32,
 }
 
 impl Default for WireguardConfig {
@@ -522,12 +525,26 @@ impl Default for WireguardConfig {
             interface: "wg0".to_owned(),
             wan_interface: None,
             backend: default_wg_backend(),
+            max_peers_per_user: default_wg_max_peers_per_user(),
         }
     }
 }
 
 fn default_wg_backend() -> String {
     "kernel".to_owned()
+}
+
+fn default_wg_max_peers_per_user() -> u32 {
+    5
+}
+
+impl WireguardConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if !(1..=64).contains(&self.max_peers_per_user) {
+            return Err("wireguard.max_peers_per_user must be between 1 and 64".to_owned());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
