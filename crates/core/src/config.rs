@@ -34,6 +34,9 @@ pub struct ProxyConfig {
     /// WireGuard data plane (stub in M1).
     #[serde(default)]
     pub wireguard: WireguardConfig,
+    /// QUIC/TLS obfuscation gateway in front of WireGuard.
+    #[serde(default)]
+    pub obfuscation: ObfuscationConfig,
     /// Split-tunnel policy-routing data plane.
     #[serde(default)]
     pub split_tunnel: SplitTunnelConfig,
@@ -72,6 +75,7 @@ struct ProxyConfigUnchecked {
     security: SecurityConfig,
     shadowsocks: ShadowsocksConfig,
     wireguard: WireguardConfig,
+    obfuscation: ObfuscationConfig,
     split_tunnel: SplitTunnelConfig,
     dns: DnsConfig,
     proxy: ProxyServerConfig,
@@ -91,6 +95,7 @@ impl From<ProxyConfigUnchecked> for ProxyConfig {
             security: value.security,
             shadowsocks: value.shadowsocks,
             wireguard: value.wireguard,
+            obfuscation: value.obfuscation,
             split_tunnel: value.split_tunnel,
             dns: value.dns,
             proxy: value.proxy,
@@ -117,6 +122,7 @@ impl<'de> Deserialize<'de> for ProxyConfig {
 impl ProxyConfig {
     pub fn validate(&self) -> Result<(), String> {
         self.wireguard.validate()?;
+        self.obfuscation.validate()?;
         self.split_tunnel.validate()
     }
 }
@@ -542,6 +548,61 @@ impl WireguardConfig {
     pub fn validate(&self) -> Result<(), String> {
         if !(1..=64).contains(&self.max_peers_per_user) {
             return Err("wireguard.max_peers_per_user must be between 1 and 64".to_owned());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+#[clap(rename_all = "lowercase")]
+pub enum ObfuscationMode {
+    #[default]
+    Auto,
+    Datagram,
+    Stream,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ObfuscationConfig {
+    pub enabled: bool,
+    pub listen: SocketAddr,
+    pub upstream: SocketAddr,
+    #[serde(default)]
+    pub mode: ObfuscationMode,
+    pub max_conns: u32,
+    pub idle_timeout_secs: u32,
+    pub max_streams_per_conn: u32,
+    pub hello_rate_per_ip_per_min: u32,
+    pub hello_rate_global_per_min: u32,
+}
+
+impl Default for ObfuscationConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: SocketAddr::from(([0, 0, 0, 0], 443)),
+            upstream: SocketAddr::from(([127, 0, 0, 1], 51820)),
+            mode: ObfuscationMode::Auto,
+            max_conns: 1024,
+            idle_timeout_secs: 60,
+            max_streams_per_conn: 4,
+            hello_rate_per_ip_per_min: 30,
+            hello_rate_global_per_min: 600,
+        }
+    }
+}
+
+impl ObfuscationConfig {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.enabled && self.max_conns == 0 {
+            return Err("obfuscation.max_conns must be at least 1".to_owned());
+        }
+        if self.enabled && self.idle_timeout_secs == 0 {
+            return Err("obfuscation.idle_timeout_secs must be at least 1".to_owned());
+        }
+        if self.enabled && self.max_streams_per_conn == 0 {
+            return Err("obfuscation.max_streams_per_conn must be at least 1".to_owned());
         }
         Ok(())
     }

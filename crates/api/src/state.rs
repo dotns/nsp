@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use dns_driver::DnsDriver;
-use nsp_core::config::ApiMode;
+use nsp_core::config::{ApiMode, ObfuscationMode};
 use nsp_core::crypto::{JwtKey, MasterKey};
 use nsp_core::ReconcilerHandle;
 use nsp_db::Pool;
@@ -54,6 +54,28 @@ pub struct AppState {
     /// Held ONLY for the duration of one PUT request; reads and every
     /// other handler are unaffected.
     pub dns_put_lock: tokio::sync::Mutex<()>,
+    pub obfuscation: ObfuscationApiState,
+}
+
+#[derive(Debug, Clone)]
+pub struct ObfuscationApiState {
+    pub enabled: bool,
+    pub listen: std::net::SocketAddr,
+    pub upstream: std::net::SocketAddr,
+    pub mode: ObfuscationMode,
+    pub cert_source: &'static str,
+}
+
+impl Default for ObfuscationApiState {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: std::net::SocketAddr::from(([0, 0, 0, 0], 443)),
+            upstream: std::net::SocketAddr::from(([127, 0, 0, 1], 51820)),
+            mode: ObfuscationMode::Auto,
+            cert_source: "disabled",
+        }
+    }
 }
 
 impl AppState {
@@ -79,6 +101,7 @@ impl AppState {
             reconciler: None,
             api_mode: ApiMode::default(),
             dns_put_lock: tokio::sync::Mutex::new(()),
+            obfuscation: ObfuscationApiState::default(),
         }
     }
 
@@ -119,6 +142,11 @@ impl AppState {
 
     pub fn with_reconciler(mut self, handle: ReconcilerHandle) -> Self {
         self.reconciler = Some(handle);
+        self
+    }
+
+    pub fn with_obfuscation(mut self, state: ObfuscationApiState) -> Self {
+        self.obfuscation = state;
         self
     }
 

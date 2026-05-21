@@ -13,7 +13,10 @@
 use anyhow::{anyhow, Context};
 use axum_server::tls_rustls::RustlsConfig;
 use nsp_core::config::{HttpConfig, TlsConfig};
+use nsp_quic_tun::tls::build_quic_server_config;
+use rustls::server::ResolvesServerCert;
 use rustls_acme::axum::AxumAcceptor;
+use std::sync::Arc;
 use tokio::task::JoinHandle;
 
 pub mod acme;
@@ -31,6 +34,33 @@ pub enum Acceptor {
     /// .acceptor(acc)`; the `JoinHandle` keeps the renewal loop alive for as
     /// long as the server runs.
     Acme(AxumAcceptor, JoinHandle<()>),
+}
+
+pub struct TlsBundle {
+    pub acceptor: Acceptor,
+    pub tls_quic: Option<Arc<rustls::ServerConfig>>,
+    pub cert_source: CertSource,
+    pub pin: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CertSource {
+    Plain,
+    Acme,
+    Static,
+    SelfSigned,
+}
+
+impl CertSource {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Plain => "plain",
+            Self::Acme => "acme",
+            Self::Static => "static",
+            Self::SelfSigned => "self-signed",
+        }
+    }
 }
 
 impl Acceptor {
@@ -58,44 +88,77 @@ pub fn install_default_crypto_provider() {
 }
 
 /// Build the TLS acceptor from config.
-pub async fn build(http: &HttpConfig, tls: &TlsConfig) -> anyhow::Result<Acceptor> {
+pub async fn build(http: &HttpConfig, tls: &TlsConfig) -> anyhow::Result<TlsBundle> {
     if !tls.enabled {
         if tls.acme.enabled || tls.cert_path.is_some() || tls.key_path.is_some() {
             return Err(anyhow!(
                 "tls.enabled=false cannot be combined with ACME or static TLS certs"
             ));
         }
-        return Ok(Acceptor::Plain);
+        return Ok(TlsBundle {
+            acceptor: Acceptor::Plain,
+            tls_quic: None,
+            cert_source: CertSource::Plain,
+            pin: None,
+        });
     }
 
     install_default_crypto_provider();
 
     if tls.acme.enabled {
-        let acceptor = acme::start(http, &tls.acme)
+        let started = acme::start(http, &tls.acme)
             .await
             .context("start ACME acceptor")?;
-        return Ok(acceptor);
+        let tls_quic =
+            build_quic_server_config(started.resolver).context("build ACME QUIC TLS config")?;
+        return Ok(TlsBundle {
+            acceptor: Acceptor::Acme(started.acceptor, started.renewal),
+            tls_quic: Some(Arc::new(tls_quic)),
+            cert_source: CertSource::Acme,
+            pin: None,
+        });
     }
 
     // Static PEM takes priority over self-signed when configured.
-    match (&tls.cert_path, &tls.key_path) {
+    let (resolver, cert_source, pin) = match (&tls.cert_path, &tls.key_path) {
         (Some(cert), Some(key)) => {
             tracing::info!(
                 cert = %cert.display(),
                 key  = %key.display(),
                 "using static TLS cert"
             );
-            let cfg = static_pem::load(cert, key).await?;
-            Ok(Acceptor::Static(cfg))
+            let loaded = static_pem::load_resolver(cert, key).await?;
+            (loaded.resolver, CertSource::Static, Some(loaded.pin))
         }
-        (Some(_), None) | (None, Some(_)) => Err(anyhow!(
-            "tls.cert_path and tls.key_path must be set together"
-        )),
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(anyhow!(
+                "tls.cert_path and tls.key_path must be set together"
+            ));
+        }
         (None, None) => {
-            let cfg = static_pem::self_signed(http).await?;
-            Ok(Acceptor::Static(cfg))
+            let loaded = static_pem::self_signed_resolver(http).await?;
+            (loaded.resolver, CertSource::SelfSigned, Some(loaded.pin))
         }
-    }
+    };
+    let tcp = Arc::new(build_tcp_server_config(resolver.clone()));
+    let quic = Arc::new(build_quic_server_config(resolver).context("build QUIC TLS config")?);
+    Ok(TlsBundle {
+        acceptor: Acceptor::Static(RustlsConfig::from_config(tcp)),
+        tls_quic: Some(quic),
+        cert_source,
+        pin,
+    })
+}
+
+pub(super) fn build_tcp_server_config(
+    resolver: Arc<dyn ResolvesServerCert>,
+) -> rustls::ServerConfig {
+    install_default_crypto_provider();
+    let mut config = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_cert_resolver(resolver);
+    config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    config
 }
 
 /// Small convenience wrapper used by server.rs to bind the listener.
@@ -123,5 +186,33 @@ pub async fn serve(
             .serve(router.into_make_service())
             .await
             .context("http server (ACME)"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustls::{server::ClientHello, sign::CertifiedKey};
+
+    #[derive(Debug)]
+    struct EmptyResolver;
+
+    impl ResolvesServerCert for EmptyResolver {
+        fn resolve(&self, _client_hello: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+            None
+        }
+    }
+
+    #[test]
+    fn tcp_and_quic_alpn_lists_are_separate_and_pinned() {
+        let resolver: Arc<dyn ResolvesServerCert> = Arc::new(EmptyResolver);
+        let tcp = build_tcp_server_config(resolver.clone());
+        let quic = build_quic_server_config(resolver).expect("quic tls config");
+
+        assert_eq!(
+            tcp.alpn_protocols,
+            vec![b"h2".to_vec(), b"http/1.1".to_vec()]
+        );
+        assert_eq!(quic.alpn_protocols, vec![b"nspwg/1".to_vec()]);
     }
 }

@@ -52,7 +52,8 @@ async fn test_state() -> Arc<AppState> {
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let db = nsp_db::open(&dir.join("test.db")).await.expect("open db");
     let master_key = master_key();
-    let wg = WgDriver::new_with_max_peers_per_user(wg_config(), db.clone(), master_key.clone(), 5);
+    let wg =
+        WgDriver::new_with_max_peers_per_user(wg_config(), db.clone(), master_key.clone(), 5, None);
     wg.prepare().await.expect("prepare wg");
     Arc::new(AppState::new(db, master_key, 60, "test").with_wg(wg))
 }

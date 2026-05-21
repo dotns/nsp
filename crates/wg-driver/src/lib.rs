@@ -34,6 +34,7 @@ pub mod backend;
 pub mod error;
 pub mod ipam;
 pub mod model;
+pub mod quic_psk;
 pub mod tc_desired;
 pub mod traffic;
 
@@ -68,8 +69,9 @@ pub use nsp_db::{WgTrafficSample, WgTrafficSummary};
 use nsp_netctl::{
     DesiredClass, Direction, FilterSpec, IptablesManager, RuleSpec, Source, TcManager, TcOwner,
 };
+use nsp_quic_tun::{BridgeReap, BridgeReapReason, BridgeSlotKey};
 use rand::RngCore as _;
-use tokio::sync::{Mutex, Notify, RwLock};
+use tokio::sync::{mpsc, Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -84,7 +86,10 @@ pub use backend::{
 };
 pub use error::{Result, WgError};
 pub use ipam::{Ipam, IpamError};
-pub use model::{PeerCreate, PeerSecrets, PeerView, UserPeerCreate, WgStatus};
+pub use model::{
+    PeerCreate, PeerSecrets, PeerView, TunnelSecrets, TunnelStatus, UserPeerCreate, WgStatus,
+};
+pub use quic_psk::SqlitePskResolver;
 
 /// Backwards-compatible alias for the userspace gotatun transport stack.
 pub type Transports = backend::userspace::Transports;
@@ -170,6 +175,7 @@ struct WgDriverInner {
     /// Live endpoint host. Seeded from `cfg.endpoint_host`; mutated via
     /// [`WgDriver::set_endpoint_host`].
     endpoint_host: RwLock<Option<String>>,
+    tunnel_cert: RwLock<TunnelCertMetadata>,
     /// Serializes peer DB rows, live backend peer mutations, and IPAM
     /// mutations.
     ///
@@ -210,11 +216,18 @@ struct WgDriverInner {
     /// so a stop can both signal and await the loop.
     traffic_sampler: Mutex<Option<TrafficSampler>>,
     max_peers_per_user: u32,
+    tunnel_reap_tx: Option<mpsc::Sender<BridgeReap>>,
 }
 
 struct TrafficSampler {
     cancel: CancellationToken,
     handle: JoinHandle<()>,
+}
+
+#[derive(Debug, Clone)]
+struct TunnelCertMetadata {
+    cert_source: String,
+    pin: Option<String>,
 }
 
 /// Preflight precondition report. `available == false` means at least one
@@ -247,8 +260,19 @@ impl WgDriver {
     /// to install the peer on the fly. This keeps memory bounded
     /// even with hundreds of thousands of registered users — only the
     /// actively-handshaking subset stays resident on the device.
-    pub fn new(cfg: WgConfig, db: Pool, master_key: Arc<MasterKey>) -> Self {
-        Self::new_with_max_peers_per_user(cfg, db, master_key, DEFAULT_MAX_PEERS_PER_USER)
+    pub fn new(
+        cfg: WgConfig,
+        db: Pool,
+        master_key: Arc<MasterKey>,
+        tunnel_reap_tx: Option<mpsc::Sender<BridgeReap>>,
+    ) -> Self {
+        Self::new_with_max_peers_per_user(
+            cfg,
+            db,
+            master_key,
+            DEFAULT_MAX_PEERS_PER_USER,
+            tunnel_reap_tx,
+        )
     }
 
     /// Build a driver handle with an explicit per-user peer cap.
@@ -257,6 +281,7 @@ impl WgDriver {
         db: Pool,
         master_key: Arc<MasterKey>,
         max_peers_per_user: u32,
+        tunnel_reap_tx: Option<mpsc::Sender<BridgeReap>>,
     ) -> Self {
         let peer_state = Arc::new(Mutex::new(()));
         let resolver: Arc<dyn PeerResolver> = Arc::new(DbPeerResolver::new(
@@ -273,6 +298,7 @@ impl WgDriver {
             picked,
             peer_state,
             max_peers_per_user,
+            tunnel_reap_tx,
         )
     }
 
@@ -293,9 +319,11 @@ impl WgDriver {
             resolved,
             Arc::new(Mutex::new(())),
             DEFAULT_MAX_PEERS_PER_USER,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_backend_and_peer_state(
         cfg: WgConfig,
         db: Pool,
@@ -304,6 +332,7 @@ impl WgDriver {
         resolved: ResolvedBackend,
         peer_state: Arc<Mutex<()>>,
         max_peers_per_user: u32,
+        tunnel_reap_tx: Option<mpsc::Sender<BridgeReap>>,
     ) -> Self {
         let subnet = cfg.subnet;
         let endpoint_host = cfg.endpoint_host.clone();
@@ -317,6 +346,10 @@ impl WgDriver {
                 started: RwLock::new(false),
                 subnet: RwLock::new(subnet),
                 endpoint_host: RwLock::new(endpoint_host),
+                tunnel_cert: RwLock::new(TunnelCertMetadata {
+                    cert_source: "disabled".to_owned(),
+                    pin: None,
+                }),
                 peer_state,
                 ipam: Mutex::new(None),
                 restorable_dns_secondary: StdMutex::new(None),
@@ -329,6 +362,7 @@ impl WgDriver {
                 reconcile_notify: RwLock::new(None),
                 traffic_sampler: Mutex::new(None),
                 max_peers_per_user,
+                tunnel_reap_tx,
             }),
         }
     }
@@ -376,11 +410,88 @@ impl WgDriver {
         self.inner.endpoint_host.read().await.clone()
     }
 
+    pub async fn tunnel_status(&self) -> TunnelStatus {
+        let cert = self.inner.tunnel_cert.read().await.clone();
+        TunnelStatus {
+            obfuscation_endpoint_host: self.endpoint_host().await,
+            cert_source: cert.cert_source,
+            pin: cert.pin,
+        }
+    }
+
+    pub async fn set_tunnel_cert_metadata(
+        &self,
+        cert_source: impl Into<String>,
+        pin: Option<String>,
+    ) {
+        *self.inner.tunnel_cert.write().await = TunnelCertMetadata {
+            cert_source: cert_source.into(),
+            pin,
+        };
+    }
+
     /// Update the live public endpoint host. Subsequent client-config
     /// exports use the new value.
     pub async fn set_endpoint_host(&self, host: Option<String>) {
         let trimmed = host.map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
         *self.inner.endpoint_host.write().await = trimmed;
+    }
+
+    #[tracing::instrument(skip(self))]
+    pub async fn enable_peer_tunnel(&self, peer_id: &str) -> Result<TunnelSecrets> {
+        let _guard = self.inner.peer_state.lock().await;
+        let repo = WgRepo::with_data_key(&self.inner.db, self.data_key());
+        let mut psk = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut psk);
+        let old_hash = repo.enable_tunnel(peer_id, &psk).await?;
+        if let Some(hash) = old_hash {
+            self.try_notify_tunnel_reap(hash, BridgeReapReason::Rotated);
+        }
+        Ok(TunnelSecrets { psk })
+    }
+
+    #[tracing::instrument(skip(self))]
+    pub async fn disable_peer_tunnel(&self, peer_id: &str) -> Result<()> {
+        let _guard = self.inner.peer_state.lock().await;
+        let repo = WgRepo::with_data_key(&self.inner.db, self.data_key());
+        let old_hash = repo.tunnel_lookup_hash_for_peer(peer_id).await?;
+        repo.disable_tunnel(peer_id).await?;
+        if let Some(hash) = old_hash {
+            self.try_notify_tunnel_reap(hash, BridgeReapReason::Disabled);
+        }
+        Ok(())
+    }
+
+    #[tracing::instrument(skip(self))]
+    pub async fn rotate_peer_tunnel(&self, peer_id: &str) -> Result<TunnelSecrets> {
+        let _guard = self.inner.peer_state.lock().await;
+        let repo = WgRepo::with_data_key(&self.inner.db, self.data_key());
+        let mut psk = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut psk);
+        let old_hash = repo.enable_tunnel(peer_id, &psk).await?;
+        if let Some(hash) = old_hash {
+            self.try_notify_tunnel_reap(hash, BridgeReapReason::Rotated);
+        }
+        Ok(TunnelSecrets { psk })
+    }
+
+    fn try_notify_tunnel_reap(&self, bridge_slot_key: [u8; 32], reason: BridgeReapReason) {
+        let Some(tx) = self.inner.tunnel_reap_tx.as_ref() else {
+            return;
+        };
+        let reap = BridgeReap {
+            bridge_slot_key: BridgeSlotKey(bridge_slot_key),
+            reason,
+        };
+        match tx.try_send(reap) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                tracing::warn!(target: "nsp::wg", ?reason, "tunnel bridge reap channel full; dropping notification");
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                tracing::warn!(target: "nsp::wg", ?reason, "tunnel bridge reap channel closed; dropping notification");
+            }
+        }
     }
 
     /// Update the live subnet and rebuild IPAM from the current DB
@@ -2235,6 +2346,117 @@ mod tests {
         }
     }
 
+    async fn seed_tunnel_peer(driver: &WgDriver, user_id: &str) -> PeerView {
+        nsp_db::UsersRepo::new(&driver.inner.db)
+            .create(user_id, user_id, None, None)
+            .await
+            .expect("create user");
+        driver
+            .add_user_peer(user_id, UserPeerCreate::default())
+            .await
+            .expect("add peer")
+            .0
+    }
+
+    #[tokio::test]
+    async fn disable_peer_tunnel_sends_reap_before_clearing_hash() {
+        let pool = pool().await;
+        let mk = master_key();
+        let (tx, mut rx) = mpsc::channel(64);
+        let driver = WgDriver::new(cfg(), pool.clone(), mk, Some(tx));
+        driver.prepare().await.unwrap();
+        let peer = seed_tunnel_peer(&driver, "u-tunnel-disable").await;
+
+        driver
+            .enable_peer_tunnel(&peer.id)
+            .await
+            .expect("enable tunnel");
+        let old_hash = WgRepo::new(&pool)
+            .tunnel_lookup_hash_for_peer(&peer.id)
+            .await
+            .expect("read hash")
+            .expect("hash");
+        driver
+            .disable_peer_tunnel(&peer.id)
+            .await
+            .expect("disable tunnel");
+
+        let reap = rx.recv().await.expect("reap notification");
+        assert_eq!(reap.bridge_slot_key, BridgeSlotKey(old_hash));
+        assert_eq!(reap.reason, BridgeReapReason::Disabled);
+        assert!(WgRepo::new(&pool)
+            .tunnel_lookup_hash_for_peer(&peer.id)
+            .await
+            .expect("read cleared hash")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn enable_peer_tunnel_reaps_prior_bridge_when_already_enabled() {
+        let pool = pool().await;
+        let mk = master_key();
+        let (tx, mut rx) = mpsc::channel(64);
+        let driver = WgDriver::new(cfg(), pool.clone(), mk, Some(tx));
+        driver.prepare().await.unwrap();
+        let peer = seed_tunnel_peer(&driver, "u-tunnel-enable-again").await;
+
+        driver
+            .enable_peer_tunnel(&peer.id)
+            .await
+            .expect("enable tunnel");
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        let old_hash = WgRepo::new(&pool)
+            .tunnel_lookup_hash_for_peer(&peer.id)
+            .await
+            .expect("read old hash")
+            .expect("old hash");
+
+        let refreshed = driver
+            .enable_peer_tunnel(&peer.id)
+            .await
+            .expect("re-enable tunnel");
+        assert_ne!(refreshed.psk, [0; 32]);
+
+        let reap = rx.recv().await.expect("reap notification");
+        assert_eq!(reap.bridge_slot_key, BridgeSlotKey(old_hash));
+        assert_eq!(reap.reason, BridgeReapReason::Rotated);
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test]
+    async fn rotate_peer_tunnel_drops_reap_when_channel_is_full() {
+        let pool = pool().await;
+        let mk = master_key();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(BridgeReap {
+            bridge_slot_key: BridgeSlotKey([9; 32]),
+            reason: BridgeReapReason::AdminClose,
+        })
+        .expect("fill channel");
+        let driver = WgDriver::new(cfg(), pool, mk, Some(tx));
+        driver.prepare().await.unwrap();
+        let peer = seed_tunnel_peer(&driver, "u-tunnel-rotate").await;
+        driver
+            .enable_peer_tunnel(&peer.id)
+            .await
+            .expect("enable tunnel");
+
+        let rotated = driver
+            .rotate_peer_tunnel(&peer.id)
+            .await
+            .expect("rotate tunnel");
+        assert_ne!(rotated.psk, [0; 32]);
+        let only = rx.try_recv().expect("pre-filled reap remains");
+        assert_eq!(only.bridge_slot_key, BridgeSlotKey([9; 32]));
+        assert!(rx.try_recv().is_err());
+    }
+
     #[derive(Default)]
     struct MockTcManager {
         applies: tokio::sync::Mutex<Vec<(TcOwner, Vec<DesiredClass>)>>,
@@ -2324,7 +2546,7 @@ mod tests {
         let pool = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
-        let driver = WgDriver::new(cfg_for_backend(BackendKind::Kernel), pool, mk)
+        let driver = WgDriver::new(cfg_for_backend(BackendKind::Kernel), pool, mk, None)
             .with_tc_manager(tc.clone());
 
         driver.install_baseline_tc().await;
@@ -2339,7 +2561,7 @@ mod tests {
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
         tc.set_dev_root_available("wg-test", false);
-        let driver = WgDriver::new(cfg_for_backend(BackendKind::Kernel), pool, mk)
+        let driver = WgDriver::new(cfg_for_backend(BackendKind::Kernel), pool, mk, None)
             .with_tc_manager(tc.clone());
         *driver.inner.wg_tc_available.write().await = true;
 
@@ -2355,7 +2577,7 @@ mod tests {
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
         tc.set_dev_root_available("nsp-ifb-wg-test", false);
-        let driver = WgDriver::new(cfg_for_backend(BackendKind::Kernel), pool, mk)
+        let driver = WgDriver::new(cfg_for_backend(BackendKind::Kernel), pool, mk, None)
             .with_tc_manager(tc.clone());
         *driver.inner.wg_tc_available.write().await = true;
 
@@ -2411,7 +2633,7 @@ mod tests {
     async fn spawn_real_applies_persisted_rates_synchronously_before_returning() {
         let pool = pool().await;
         let mk = master_key();
-        let seed_driver = WgDriver::new(cfg(), pool.clone(), Arc::clone(&mk));
+        let seed_driver = WgDriver::new(cfg(), pool.clone(), Arc::clone(&mk), None);
         seed_driver.prepare().await.unwrap();
         let (peer, _) = seed_driver.add_peer(PeerCreate::default()).await.unwrap();
         WgRepo::new(&pool).set_rate(&peer.id, 1_500).await.unwrap();
@@ -2448,7 +2670,7 @@ mod tests {
     async fn spawn_real_degrades_when_persisted_rate_apply_fails() {
         let pool = pool().await;
         let mk = master_key();
-        let seed_driver = WgDriver::new(cfg(), pool.clone(), Arc::clone(&mk));
+        let seed_driver = WgDriver::new(cfg(), pool.clone(), Arc::clone(&mk), None);
         seed_driver.prepare().await.unwrap();
         let (peer, _) = seed_driver.add_peer(PeerCreate::default()).await.unwrap();
         WgRepo::new(&pool).set_rate(&peer.id, 1_500).await.unwrap();
@@ -2530,7 +2752,7 @@ mod tests {
         let pool = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
-        let driver = WgDriver::new(cfg(), pool.clone(), mk).with_tc_manager(tc.clone());
+        let driver = WgDriver::new(cfg(), pool.clone(), mk, None).with_tc_manager(tc.clone());
         driver.prepare().await.unwrap();
         *driver.inner.wg_tc_available.write().await = true;
 
@@ -2576,7 +2798,7 @@ mod tests {
         let pool = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
-        let driver = WgDriver::new(cfg(), pool, mk).with_tc_manager(tc.clone());
+        let driver = WgDriver::new(cfg(), pool, mk, None).with_tc_manager(tc.clone());
         driver.prepare().await.unwrap();
         *driver.inner.wg_tc_available.write().await = true;
 
@@ -2593,7 +2815,7 @@ mod tests {
         let pool = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
-        let driver = WgDriver::new(cfg(), pool.clone(), mk).with_tc_manager(tc.clone());
+        let driver = WgDriver::new(cfg(), pool.clone(), mk, None).with_tc_manager(tc.clone());
         driver.prepare().await.unwrap();
         *driver.inner.wg_tc_available.write().await = true;
 
@@ -2628,7 +2850,7 @@ mod tests {
         let pool = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
-        let driver = WgDriver::new(cfg(), pool.clone(), mk).with_tc_manager(tc.clone());
+        let driver = WgDriver::new(cfg(), pool.clone(), mk, None).with_tc_manager(tc.clone());
         driver.prepare().await.unwrap();
         *driver.inner.wg_tc_available.write().await = true;
 
@@ -2663,7 +2885,7 @@ mod tests {
         let pool = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
-        let driver = WgDriver::new(cfg(), pool.clone(), mk).with_tc_manager(tc.clone());
+        let driver = WgDriver::new(cfg(), pool.clone(), mk, None).with_tc_manager(tc.clone());
         driver.prepare().await.unwrap();
         *driver.inner.wg_tc_available.write().await = true;
 
@@ -2780,7 +3002,7 @@ mod tests {
         let pool = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
-        let driver = WgDriver::new(cfg(), pool.clone(), mk).with_tc_manager(tc.clone());
+        let driver = WgDriver::new(cfg(), pool.clone(), mk, None).with_tc_manager(tc.clone());
         driver.prepare().await.unwrap();
         *driver.inner.wg_tc_available.write().await = true;
 
@@ -2891,7 +3113,7 @@ mod tests {
         let pool = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
-        let driver = WgDriver::new(cfg(), pool.clone(), mk).with_tc_manager(tc.clone());
+        let driver = WgDriver::new(cfg(), pool.clone(), mk, None).with_tc_manager(tc.clone());
         driver.prepare().await.unwrap();
 
         let (peer, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
@@ -2930,7 +3152,7 @@ mod tests {
     async fn prepare_generates_server_key_once() {
         let pool = pool().await;
         let mk = master_key();
-        let driver = WgDriver::new(cfg(), pool, mk);
+        let driver = WgDriver::new(cfg(), pool, mk, None);
 
         driver.prepare().await.expect("prepare");
         let first = driver.status_view().await.expect("status");
@@ -2948,7 +3170,7 @@ mod tests {
     async fn add_and_remove_peer_roundtrip_through_db() {
         let pool = pool().await;
         let mk = master_key();
-        let driver = WgDriver::new(cfg(), pool, mk);
+        let driver = WgDriver::new(cfg(), pool, mk, None);
         driver.prepare().await.unwrap();
 
         let (view, secrets) = driver
@@ -2982,7 +3204,7 @@ mod tests {
     async fn add_peer_with_caller_public_key_omits_private_key() {
         let pool = pool().await;
         let mk = master_key();
-        let driver = WgDriver::new(cfg(), pool, mk);
+        let driver = WgDriver::new(cfg(), pool, mk, None);
         driver.prepare().await.unwrap();
 
         let caller_pub = [7u8; 32];
@@ -3002,7 +3224,7 @@ mod tests {
     async fn rotate_user_wg_changes_public_key_keeps_ip() {
         let pool = pool().await;
         let mk = master_key();
-        let driver = WgDriver::new(cfg(), pool.clone(), mk);
+        let driver = WgDriver::new(cfg(), pool.clone(), mk, None);
         driver.prepare().await.unwrap();
 
         let users = nsp_db::UsersRepo::new(&pool);
@@ -3024,7 +3246,7 @@ mod tests {
     async fn rotate_user_wg_accepts_caller_public_key() {
         let pool = pool().await;
         let mk = master_key();
-        let driver = WgDriver::new(cfg(), pool.clone(), mk);
+        let driver = WgDriver::new(cfg(), pool.clone(), mk, None);
         driver.prepare().await.unwrap();
 
         let users = nsp_db::UsersRepo::new(&pool);
@@ -3239,7 +3461,7 @@ mod tests {
     async fn remove_of_unknown_peer_is_not_found() {
         let pool = pool().await;
         let mk = master_key();
-        let driver = WgDriver::new(cfg(), pool, mk);
+        let driver = WgDriver::new(cfg(), pool, mk, None);
         driver.prepare().await.unwrap();
         let err = driver.remove_peer("nope").await.unwrap_err();
         assert!(matches!(err, WgError::NotFound(_)));
@@ -3249,7 +3471,7 @@ mod tests {
     async fn stop_is_idempotent_without_spawn() {
         let pool = pool().await;
         let mk = master_key();
-        let driver = WgDriver::new(cfg(), pool, mk);
+        let driver = WgDriver::new(cfg(), pool, mk, None);
 
         assert!(!driver.is_running().await);
         driver.stop().await.expect("first stop is a no-op");
@@ -3261,7 +3483,7 @@ mod tests {
     async fn hybrid_mode_requires_explicit_ip() {
         let pool = pool().await;
         let mk = master_key();
-        let driver = WgDriver::new(cfg_no_subnet(), pool, mk);
+        let driver = WgDriver::new(cfg_no_subnet(), pool, mk, None);
         driver.prepare().await.unwrap();
 
         // Auto-allocation is disabled -> error.
@@ -3303,7 +3525,7 @@ mod tests {
     async fn explicit_ip_in_subnet_consumes_ipam_slot() {
         let pool = pool().await;
         let mk = master_key();
-        let driver = WgDriver::new(cfg(), pool, mk);
+        let driver = WgDriver::new(cfg(), pool, mk, None);
         driver.prepare().await.unwrap();
 
         driver
@@ -3324,7 +3546,7 @@ mod tests {
     async fn peers_outside_subnet_reports_conflicts() {
         let pool = pool().await;
         let mk = master_key();
-        let driver = WgDriver::new(cfg_no_subnet(), pool, mk);
+        let driver = WgDriver::new(cfg_no_subnet(), pool, mk, None);
         driver.prepare().await.unwrap();
 
         let (keeper, _) = driver
@@ -3356,7 +3578,7 @@ mod tests {
     async fn set_subnet_rebuilds_ipam() {
         let pool = pool().await;
         let mk = master_key();
-        let driver = WgDriver::new(cfg(), pool, mk);
+        let driver = WgDriver::new(cfg(), pool, mk, None);
         driver.prepare().await.unwrap();
 
         // With the default /24 subnet auto-allocate lands at .2 / .3.
@@ -3384,7 +3606,7 @@ mod tests {
     async fn set_subnet_re_reserves_dns_secondary_when_still_in_subnet() {
         let pool = pool().await;
         let mk = master_key();
-        let driver = WgDriver::new(cfg(), pool, mk);
+        let driver = WgDriver::new(cfg(), pool, mk, None);
         driver.prepare().await.unwrap();
 
         let dns_secondary: Ipv4Addr = "10.66.66.2".parse().unwrap();
@@ -3408,7 +3630,7 @@ mod tests {
     async fn set_endpoint_host_updates_status_view() {
         let pool = pool().await;
         let mk = master_key();
-        let driver = WgDriver::new(cfg(), pool, mk);
+        let driver = WgDriver::new(cfg(), pool, mk, None);
         driver.prepare().await.unwrap();
 
         driver
@@ -3799,7 +4021,7 @@ mod tests {
     async fn userspace_default_is_lazy_and_skips_eager_seed() {
         let pool = pool().await;
         let mk = master_key();
-        let driver = WgDriver::new(cfg(), pool, mk);
+        let driver = WgDriver::new(cfg(), pool, mk, None);
         // The lazy userspace backend must opt out of eager peer
         // seeding so spawn_real avoids the up-front DB scan.
         assert!(!driver.inner.backend.eager_seed_peers());
@@ -3810,7 +4032,7 @@ mod tests {
     async fn db_peer_resolver_round_trips_inserted_peer() {
         let pool = pool().await;
         let mk = master_key();
-        let driver = WgDriver::new(cfg(), pool.clone(), Arc::clone(&mk));
+        let driver = WgDriver::new(cfg(), pool.clone(), Arc::clone(&mk), None);
         driver.prepare().await.unwrap();
 
         // Persist a peer through the normal API; the row will land in

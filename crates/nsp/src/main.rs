@@ -20,9 +20,10 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context};
 use clap::Parser as _;
 use dns_driver::DnsDriver;
+use nsp_api::state::ObfuscationApiState;
 use nsp_core::{
     auth,
-    config::{DnsConfig, DnsUpstream, ProxyConfig},
+    config::{DnsConfig, DnsUpstream, ProxyConfig, TlsConfig},
     crypto::MasterKey,
     driver::Driver,
     reconciler::{ReconcileTarget, ReconcilerConfig},
@@ -34,7 +35,7 @@ use nsp_split_driver::{
     driver::load_effective_settings_from_db, IpSetBackedMarker, SplitDriver, SplitMarker,
 };
 use nsp_ss_driver::{SsDriver, SsDriverConfig};
-use nsp_wg_driver::{BackendKind, WgConfig, WgDriver};
+use nsp_wg_driver::{BackendKind, SqlitePskResolver, WgConfig, WgDriver};
 use secrecy::{ExposeSecret, SecretString};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -78,7 +79,8 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     // Install the Prometheus recorder as early as possible so subsequent
     // metric calls (e.g. driver start-up counters) find a recorder.
     let mut obs =
-        observability::Observability::install(&config.metrics).context("install metrics")?;
+        observability::Observability::install(&config.metrics, config.obfuscation.enabled)
+            .context("install metrics")?;
     observability::note_config_reload("startup");
 
     let master_key = Arc::new(
@@ -115,6 +117,8 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     // has edited /api/settings the DB row takes precedence over toml; the
     // toml still provides defaults for fields the user hasn't set.
     hydrate_config_from_settings(&pool, &mut config).await?;
+    server::validate_obfuscation_config(&config.obfuscation, &config.wireguard)
+        .context("validate obfuscation config")?;
 
     // Split API settings must be effective before dependency gates decide startup.
     config.split_tunnel = load_effective_settings_from_db(&pool, &config.split_tunnel)
@@ -139,6 +143,13 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     };
     let tc_manager = Arc::new(ShellTcManager::new(pool.clone()));
 
+    let (tunnel_reap_tx, tunnel_reap_rx) = if config.obfuscation.enabled {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+
     let wg: Option<WgDriver> = if config.wireguard.enabled {
         let wg_cfg = WgConfig::from_core(&config.wireguard, config.http.domain.clone())
             .context("build wg config")?;
@@ -147,6 +158,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             pool.clone(),
             master_key.clone(),
             config.wireguard.max_peers_per_user,
+            tunnel_reap_tx.clone(),
         )
         .with_tc_manager(tc_manager.clone());
         if let Some(mgr) = iptables.clone() {
@@ -279,7 +291,14 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         config.security.jwt_ttl_secs,
         VERSION,
     )
-    .with_api_mode(config.security.api);
+    .with_api_mode(config.security.api)
+    .with_obfuscation(ObfuscationApiState {
+        enabled: config.obfuscation.enabled,
+        listen: config.obfuscation.listen,
+        upstream: config.obfuscation.upstream,
+        mode: config.obfuscation.mode,
+        cert_source: cert_source_for_config(&config.tls),
+    });
     if let Some(wg) = wg.clone() {
         app_state = app_state.with_wg(wg);
     }
@@ -324,8 +343,12 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         );
         proxy_cfg.block_private_destinations = config.proxy.block_private_destinations;
         proxy_cfg.max_inflight = config.proxy.max_inflight;
-        let proxy =
-            ProxyDriver::with_marker(proxy_cfg, pool.clone(), master_key, split_marker.clone());
+        let proxy = ProxyDriver::with_marker(
+            proxy_cfg,
+            pool.clone(),
+            master_key.clone(),
+            split_marker.clone(),
+        );
         match proxy.start().await {
             Ok(()) => tracing::info!("proxy driver up"),
             Err(err) => {
@@ -377,8 +400,13 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     // either way; the `/metrics` route is only attached below when
     // we're actually binding a listener to expose it.
     if obs.enabled {
-        obs.spawn_refresher(pool.clone(), ss_driver.clone(), wg.clone())
-            .context("spawn metrics refresher")?;
+        obs.spawn_refresher(
+            pool.clone(),
+            ss_driver.clone(),
+            wg.clone(),
+            config.obfuscation.enabled,
+        )
+        .context("spawn metrics refresher")?;
     }
 
     // Hourly SQLite backup.
@@ -433,6 +461,44 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         wg.clone(),
     );
 
+    let mut tls_bundle = if bind_listener || config.obfuscation.enabled {
+        Some(
+            tls::build(&config.http, &config.tls)
+                .await
+                .context("listener setup")?,
+        )
+    } else {
+        None
+    };
+
+    if config.obfuscation.enabled {
+        let bundle = tls_bundle
+            .as_ref()
+            .ok_or_else(|| anyhow!("obfuscation TLS bundle missing"))?;
+        if let Some(wg_driver) = wg.as_ref() {
+            wg_driver
+                .set_tunnel_cert_metadata(bundle.cert_source.as_str(), bundle.pin.clone())
+                .await;
+        }
+    }
+
+    let obfuscation_gateway = if config.obfuscation.enabled {
+        let bridge_reap =
+            tunnel_reap_rx.ok_or_else(|| anyhow!("obfuscation bridge reap receiver missing"))?;
+        let tls_quic = tls_bundle
+            .as_ref()
+            .and_then(|bundle| bundle.tls_quic.clone())
+            .ok_or_else(|| anyhow!("obfuscation.enabled requires tls.enabled=true"))?;
+        Some(server::ObfuscationGateway {
+            config: config.obfuscation.clone(),
+            tls_quic,
+            psk_resolver: Arc::new(SqlitePskResolver::new(pool.clone(), master_key.clone())),
+            bridge_reap,
+        })
+    } else {
+        None
+    };
+
     let result = if bind_listener {
         // Build the router only when we'll actually bind a
         // listener. In `Disabled` mode the entire router (and the
@@ -451,9 +517,10 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             router
         };
 
-        let acceptor = tls::build(&config.http, &config.tls)
-            .await
-            .context("listener setup")?;
+        let tls_bundle = tls_bundle
+            .take()
+            .ok_or_else(|| anyhow!("listener TLS bundle missing"))?;
+        let acceptor = tls_bundle.acceptor;
         tracing::info!(
             mode = acceptor.kind(),
             protocol = acceptor.protocol(),
@@ -469,6 +536,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             split_driver,
             wg,
             proxy_driver,
+            obfuscation_gateway,
         )
         .await
     } else {
@@ -482,7 +550,15 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         // `NSP_API=disabled` runs as a passive data plane with no
         // admin channel at all (legitimate, if unusual).
         tracing::info!("api=disabled — listener not bound; admin port is not present on this host");
-        server::wait_for_shutdown_signal(pool, ss_driver, split_driver, wg, proxy_driver).await
+        server::wait_for_shutdown_signal(
+            pool,
+            ss_driver,
+            split_driver,
+            wg,
+            proxy_driver,
+            obfuscation_gateway,
+        )
+        .await
     };
 
     if let Some(d) = dns_driver {
@@ -551,6 +627,18 @@ fn dns_upstreams_equal(left: &[DnsUpstream], right: &[DnsUpstream]) -> bool {
                 && left.tls_insecure == right.tls_insecure
                 && left.tls_server_name == right.tls_server_name
         })
+}
+
+fn cert_source_for_config(tls: &TlsConfig) -> &'static str {
+    if !tls.enabled {
+        "plain"
+    } else if tls.acme.enabled {
+        "acme"
+    } else if tls.cert_path.is_some() && tls.key_path.is_some() {
+        "static"
+    } else {
+        "self-signed"
+    }
 }
 
 /// Overlay persisted settings onto `config`. Any field the user has set in

@@ -18,8 +18,9 @@ pub mod traffic;
 
 pub use iptables::{IptablesRepo, IptablesRuleInsert, IptablesRuleRow};
 pub use repo::{
-    AuditLogRow, AuditRepo, ExpireSweep, ProxyCredentialRow, ProxyRepo, ServerConfigRepo, SsRepo,
-    SsUserRow, UserRow, UserSource, UsersRepo, WgPeerInsert, WgPeerRow, WgRepo,
+    tunnel_psk_lookup_hash, AuditLogRow, AuditRepo, ExpireSweep, ProxyCredentialRow, ProxyRepo,
+    ServerConfigRepo, SsRepo, SsUserRow, TunnelLookup, UserRow, UserSource, UsersRepo,
+    WgPeerInsert, WgPeerRow, WgRepo,
 };
 pub use settings::{
     SettingsPatch, SettingsPatchOptions, SettingsRepo, SettingsRow, SS_LISTEN_PORT_IN_USE,

@@ -116,12 +116,28 @@ pub struct ServerArgs {
     pub psk_resolver: Arc<dyn PskResolver>,
     pub limits: TunnelLimits,
     pub hello_rate: HelloRateLimits,
+    pub mode_override: ModeOverride,
     pub metrics: MetricsHandle,
     pub bridge_reap: mpsc::Receiver<BridgeReap>,
     pub cancel: CancellationToken,
     /// Test seam for deterministic PMTU downgrade coverage; production callers pass `None`.
     #[doc(hidden)]
     pub datagram_size_override: Option<Arc<dyn Fn() -> Option<usize> + Send + Sync>>,
+}
+
+/// Initial transport-mode preference for the server HelloAck.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ModeOverride {
+    /// Preserve the existing behavior: pick datagram only when QUIC reports
+    /// an initial datagram size of at least 1280 bytes.
+    #[default]
+    Auto,
+    /// Start in datagram mode. Runtime PMTU shrinkage can still trigger the
+    /// existing datagram-to-stream downgrade path for this connection.
+    ForceDatagram,
+    /// Start in stream mode, so the datagram PMTU downgrade path is never
+    /// entered for this connection.
+    ForceStream,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -228,6 +244,7 @@ struct ServerState {
     limits: TunnelLimits,
     hello_limiter: HelloRateLimiter,
     metrics: MetricsHandle,
+    mode_override: ModeOverride,
     slots: DashMap<BridgeSlotKey, Arc<BridgeSlot>>,
     next_conn_id: AtomicU64,
     active_conns: AtomicUsize,
@@ -416,6 +433,7 @@ pub async fn run(mut args: ServerArgs) -> Result<(), ServerError> {
         limits: args.limits,
         hello_limiter: HelloRateLimiter::new(args.hello_rate)?,
         metrics: args.metrics,
+        mode_override: args.mode_override,
         slots: DashMap::new(),
         next_conn_id: AtomicU64::new(1),
         active_conns: AtomicUsize::new(0),
@@ -724,9 +742,13 @@ fn datagram_size(state: &ServerState, conn: &Connection) -> Option<usize> {
 }
 
 fn initial_mode(state: &ServerState, conn: &Connection) -> ProtoMode {
-    match datagram_size(state, conn) {
-        Some(size) if size >= MIN_DATAGRAM_SIZE => ProtoMode::Datagram,
-        _ => ProtoMode::Stream,
+    match state.mode_override {
+        ModeOverride::Auto => match datagram_size(state, conn) {
+            Some(size) if size >= MIN_DATAGRAM_SIZE => ProtoMode::Datagram,
+            _ => ProtoMode::Stream,
+        },
+        ModeOverride::ForceDatagram => ProtoMode::Datagram,
+        ModeOverride::ForceStream => ProtoMode::Stream,
     }
 }
 

@@ -87,6 +87,19 @@ pub struct PeerSecrets {
     pub preshared_key: Option<[u8; 32]>,
 }
 
+#[derive(Debug, Clone)]
+pub struct TunnelSecrets {
+    pub psk: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TunnelStatus {
+    pub obfuscation_endpoint_host: Option<String>,
+    pub cert_source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+}
+
 /// Driver status for `/api/wg/status`.
 #[derive(Debug, Clone, Serialize)]
 pub struct WgStatus {

@@ -53,7 +53,7 @@ async fn build_driver(port: u16, subnet: &str) -> (WgDriver, TempDir) {
         wan_interface: None,
         backend: BackendKind::Userspace,
     };
-    (WgDriver::new(cfg, pool, master_key), dir)
+    (WgDriver::new(cfg, pool, master_key, None), dir)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -11,13 +11,18 @@ use std::path::PathBuf;
 use anyhow::{anyhow, Context};
 use futures::StreamExt;
 use nsp_core::config::{AcmeConfig, HttpConfig};
-use rustls_acme::{caches::DirCache, AcmeConfig as AcmeCfg};
+use rustls::server::ResolvesServerCert;
+use rustls_acme::{axum::AxumAcceptor, caches::DirCache, AcmeConfig as AcmeCfg};
 use tokio::task::JoinHandle;
 
-use super::Acceptor;
+pub struct AcmeStarted {
+    pub acceptor: AxumAcceptor,
+    pub renewal: JoinHandle<()>,
+    pub resolver: std::sync::Arc<dyn ResolvesServerCert>,
+}
 
-/// Start the ACME client; return an [`Acceptor::Acme`].
-pub async fn start(http: &HttpConfig, cfg: &AcmeConfig) -> anyhow::Result<Acceptor> {
+/// Start the ACME client and return the TCP acceptor plus the shared resolver.
+pub async fn start(http: &HttpConfig, cfg: &AcmeConfig) -> anyhow::Result<AcmeStarted> {
     let domains = resolve_domains(http, cfg)?;
     let email = cfg
         .email
@@ -40,8 +45,9 @@ pub async fn start(http: &HttpConfig, cfg: &AcmeConfig) -> anyhow::Result<Accept
         .directory_lets_encrypt(cfg.production)
         .state();
 
-    let rustls_server_cfg = state.default_rustls_config();
-    let acceptor = state.axum_acceptor(rustls_server_cfg);
+    let resolver: std::sync::Arc<dyn ResolvesServerCert> = state.resolver();
+    let tcp_config = std::sync::Arc::new(super::build_tcp_server_config(resolver.clone()));
+    let acceptor = state.axum_acceptor(tcp_config);
 
     // Renewal task: rustls-acme drives itself when polled. We spawn a task
     // that forever drains the event stream and surfaces events as tracing.
@@ -54,7 +60,11 @@ pub async fn start(http: &HttpConfig, cfg: &AcmeConfig) -> anyhow::Result<Accept
         }
     });
 
-    Ok(Acceptor::Acme(acceptor, renewal))
+    Ok(AcmeStarted {
+        acceptor,
+        renewal,
+        resolver,
+    })
 }
 
 fn resolve_domains(http: &HttpConfig, cfg: &AcmeConfig) -> anyhow::Result<Vec<String>> {

@@ -21,6 +21,7 @@ nsp-split-driver = { path = "../split-driver" }
 nsp-proxy-driver = { path = "../proxy-driver" }
 nsp-ss-driver = { path = "../ss-driver" }
 nsp-wg-driver = { path = "../wg-driver" }
+nsp-quic-tun = { path = "../quic-tun" }
 dns-driver = { path = "../dns-driver" }
 
 anyhow = { workspace = true }

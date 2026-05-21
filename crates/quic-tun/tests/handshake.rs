@@ -1,12 +1,13 @@
 mod common;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use common::{
-    dial_with_psk, identity, psk, reserve_udp_addr, resolver, shutdown, spawn_server, test_tls,
-    TestResult,
+    dial_with_psk, identity, psk, reserve_udp_addr, resolver, shutdown, spawn_server,
+    spawn_server_with_mode_override, test_tls, TestResult,
 };
 use nsp_quic_tun::proto::{write_control_preamble, ControlMsg, DenyReason, ProtoMode, ALPN_NSPWG};
+use nsp_quic_tun::ModeOverride;
 use quinn::{ConnectionError, Endpoint, VarInt};
 use tokio::net::UdpSocket;
 
@@ -24,6 +25,50 @@ async fn valid_psk_receives_hello_ack() -> TestResult<()> {
     );
 
     let client = dial_with_psk(server_addr, tls.1, psk(9)).await?;
+    assert_eq!(client.4, ProtoMode::Datagram);
+
+    drop(client);
+    shutdown(server).await
+}
+
+#[tokio::test]
+async fn forced_stream_overrides_available_datagrams_in_hello_ack() -> TestResult<()> {
+    let tls = test_tls(vec![ALPN_NSPWG.to_vec()])?;
+    let server_addr = reserve_udp_addr()?;
+    let upstream = UdpSocket::bind("127.0.0.1:0").await?;
+    let upstream_addr = upstream.local_addr()?;
+    let server = spawn_server_with_mode_override(
+        server_addr,
+        upstream_addr,
+        tls.0,
+        resolver(vec![(psk(5), identity(5))]),
+        ModeOverride::ForceStream,
+        Arc::new(|| Some(1500)),
+    );
+
+    let client = dial_with_psk(server_addr, tls.1, psk(5)).await?;
+    assert_eq!(client.4, ProtoMode::Stream);
+
+    drop(client);
+    shutdown(server).await
+}
+
+#[tokio::test]
+async fn forced_datagram_overrides_small_initial_datagram_size() -> TestResult<()> {
+    let tls = test_tls(vec![ALPN_NSPWG.to_vec()])?;
+    let server_addr = reserve_udp_addr()?;
+    let upstream = UdpSocket::bind("127.0.0.1:0").await?;
+    let upstream_addr = upstream.local_addr()?;
+    let server = spawn_server_with_mode_override(
+        server_addr,
+        upstream_addr,
+        tls.0,
+        resolver(vec![(psk(6), identity(6))]),
+        ModeOverride::ForceDatagram,
+        Arc::new(|| Some(64)),
+    );
+
+    let client = dial_with_psk(server_addr, tls.1, psk(6)).await?;
     assert_eq!(client.4, ProtoMode::Datagram);
 
     drop(client);

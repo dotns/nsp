@@ -1,6 +1,9 @@
 //! Repository stubs. Each struct wraps a `&Pool` borrow for per-request use.
 
 use crate::Pool;
+use nsp_core::crypto::DataKey;
+use rand::RngCore as _;
+use sha2::{Digest, Sha256};
 
 pub struct UsersRepo<'a> {
     pub pool: &'a Pool,
@@ -12,6 +15,7 @@ pub struct SsRepo<'a> {
 
 pub struct WgRepo<'a> {
     pub pool: &'a Pool,
+    data_key: Option<DataKey>,
 }
 
 pub struct ProxyRepo<'a> {
@@ -262,6 +266,26 @@ impl<'a> ServerConfigRepo<'a> {
         .execute(self.pool)
         .await?;
         Ok(())
+    }
+
+    pub async fn tunnel_lookup_pepper_or_init(&self) -> crate::Result<[u8; 32]> {
+        const KEY: &str = "tunnel.lookup_pepper";
+        if let Some(value) = self.get(KEY).await? {
+            return fixed_32(value, KEY);
+        }
+
+        let mut pepper = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut pepper);
+        sqlx::query("INSERT OR IGNORE INTO server_config(key, value) VALUES (?, ?)")
+            .bind(KEY)
+            .bind(pepper.as_slice())
+            .execute(self.pool)
+            .await?;
+
+        let value = self.get(KEY).await?.ok_or_else(|| {
+            crate::DbError::Invalid("tunnel.lookup_pepper init failed".to_owned())
+        })?;
+        fixed_32(value, KEY)
     }
 }
 
@@ -1162,7 +1186,25 @@ impl<'a> WgRepo<'a> {
     const MAX_RATE_KBPS: u32 = 1_000_000;
 
     pub fn new(pool: &'a Pool) -> Self {
-        Self { pool }
+        Self {
+            pool,
+            data_key: None,
+        }
+    }
+
+    pub fn with_data_key(pool: &'a Pool, data_key: DataKey) -> Self {
+        Self {
+            pool,
+            data_key: Some(data_key),
+        }
+    }
+
+    fn data_key(&self) -> crate::Result<&DataKey> {
+        self.data_key.as_ref().ok_or_else(|| {
+            crate::DbError::Invalid(
+                "WgRepo tunnel PSK writes require WgRepo::with_data_key".to_owned(),
+            )
+        })
     }
 
     /// List every persisted peer in creation order.
@@ -1499,6 +1541,160 @@ impl<'a> WgRepo<'a> {
             .await?;
         Ok(())
     }
+
+    pub async fn enable_tunnel(
+        &self,
+        peer_id: &str,
+        psk: &[u8; 32],
+    ) -> crate::Result<Option<[u8; 32]>> {
+        let key = self.data_key()?;
+        let pepper = ServerConfigRepo::new(self.pool)
+            .tunnel_lookup_pepper_or_init()
+            .await?;
+        let sealed = key
+            .seal(psk)
+            .map_err(|e| crate::DbError::Invalid(format!("seal tunnel PSK: {e}")))?;
+        let hash = tunnel_psk_lookup_hash(&pepper, psk);
+        self.write_tunnel_psk(peer_id, &sealed, &hash).await
+    }
+
+    pub async fn disable_tunnel(&self, peer_id: &str) -> crate::Result<()> {
+        let now = chrono::Utc::now().timestamp();
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query(
+            "UPDATE wg_peers
+                SET tunnel_psk_enc = NULL,
+                    tunnel_psk_lookup_hash = NULL,
+                    tunnel_enabled = 0,
+                    updated_at = ?
+              WHERE id = ?",
+        )
+        .bind(now)
+        .bind(peer_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        if result.rows_affected() == 0 {
+            return Err(crate::DbError::NotFound);
+        }
+        Ok(())
+    }
+
+    pub async fn rotate_tunnel_psk(&self, peer_id: &str) -> crate::Result<[u8; 32]> {
+        let mut psk = [0u8; 32];
+        rand::thread_rng().fill_bytes(&mut psk);
+        let _ = self.enable_tunnel(peer_id, &psk).await?;
+        Ok(psk)
+    }
+
+    pub async fn lookup_peer_by_tunnel_psk_hash(
+        &self,
+        hash: &[u8; 32],
+    ) -> crate::Result<Option<TunnelLookup>> {
+        let row: Option<(String, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT id, tunnel_psk_enc, tunnel_psk_lookup_hash
+               FROM wg_peers
+              WHERE tunnel_enabled = 1
+                AND tunnel_psk_lookup_hash = ?
+                AND tunnel_psk_enc IS NOT NULL
+              LIMIT 1",
+        )
+        .bind(hash.as_slice())
+        .fetch_optional(self.pool)
+        .await?;
+
+        row.map(|(peer_id, tunnel_psk_enc, raw_hash)| {
+            let tunnel_psk_lookup_hash =
+                <[u8; 32]>::try_from(raw_hash.as_slice()).map_err(|_| {
+                    crate::DbError::Invalid("wg_peers.tunnel_psk_lookup_hash length".into())
+                })?;
+            Ok(TunnelLookup {
+                peer_id,
+                tunnel_psk_enc,
+                tunnel_psk_lookup_hash,
+            })
+        })
+        .transpose()
+    }
+
+    pub async fn tunnel_lookup_hash_for_peer(
+        &self,
+        peer_id: &str,
+    ) -> crate::Result<Option<[u8; 32]>> {
+        let row: Option<(Option<Vec<u8>>,)> =
+            sqlx::query_as("SELECT tunnel_psk_lookup_hash FROM wg_peers WHERE id = ?")
+                .bind(peer_id)
+                .fetch_optional(self.pool)
+                .await?;
+        let Some((Some(hash),)) = row else {
+            return Ok(None);
+        };
+        fixed_32(hash, "wg_peers.tunnel_psk_lookup_hash").map(Some)
+    }
+
+    pub async fn count_tunnel_enabled(&self) -> crate::Result<i64> {
+        let (count,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM wg_peers WHERE tunnel_enabled = 1")
+                .fetch_one(self.pool)
+                .await?;
+        Ok(count)
+    }
+
+    async fn write_tunnel_psk(
+        &self,
+        peer_id: &str,
+        sealed: &[u8],
+        hash: &[u8; 32],
+    ) -> crate::Result<Option<[u8; 32]>> {
+        let now = chrono::Utc::now().timestamp();
+        let mut tx = self.pool.begin().await?;
+        let prior_hash: Option<(Vec<u8>,)> = sqlx::query_as(
+            "SELECT tunnel_psk_lookup_hash
+               FROM wg_peers
+              WHERE id = ?
+                AND tunnel_enabled = 1
+                AND tunnel_psk_lookup_hash IS NOT NULL",
+        )
+        .bind(peer_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let prior_hash = prior_hash
+            .map(|(hash,)| fixed_32(hash, "wg_peers.tunnel_psk_lookup_hash"))
+            .transpose()?;
+        let result = sqlx::query(
+            "UPDATE wg_peers
+                SET tunnel_psk_enc = ?,
+                    tunnel_psk_lookup_hash = ?,
+                    tunnel_enabled = 1,
+                    updated_at = ?
+              WHERE id = ?",
+        )
+        .bind(sealed)
+        .bind(hash.as_slice())
+        .bind(now)
+        .bind(peer_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| {
+            if is_unique_violation(&e) {
+                crate::DbError::Invalid("wg peer tunnel PSK lookup conflict".into())
+            } else {
+                crate::DbError::Sqlx(e)
+            }
+        })?;
+        tx.commit().await?;
+        if result.rows_affected() == 0 {
+            return Err(crate::DbError::NotFound);
+        }
+        Ok(prior_hash)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct TunnelLookup {
+    pub peer_id: String,
+    pub tunnel_psk_enc: Vec<u8>,
+    pub tunnel_psk_lookup_hash: [u8; 32],
 }
 
 fn row_into_peer(row: WgPeerTuple) -> crate::Result<WgPeerRow> {
@@ -1532,6 +1728,35 @@ fn row_into_peer(row: WgPeerTuple) -> crate::Result<WgPeerRow> {
         updated_at,
         rate_kbps: db_wg_rate_to_u32(rate_kbps)?,
     })
+}
+
+pub fn tunnel_psk_lookup_hash(pepper: &[u8; 32], psk: &[u8; 32]) -> [u8; 32] {
+    let mut key_block = [0u8; 64];
+    key_block[..pepper.len()].copy_from_slice(pepper);
+
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for (dst, key) in ipad.iter_mut().zip(key_block) {
+        *dst ^= key;
+    }
+    for (dst, key) in opad.iter_mut().zip(key_block) {
+        *dst ^= key;
+    }
+
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(psk);
+    let inner = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner);
+    outer.finalize().into()
+}
+
+fn fixed_32(value: Vec<u8>, name: &str) -> crate::Result<[u8; 32]> {
+    <[u8; 32]>::try_from(value.as_slice())
+        .map_err(|_| crate::DbError::Invalid(format!("{name} must be exactly 32 bytes")))
 }
 
 fn db_wg_rate_to_u32(rate_kbps: i64) -> crate::Result<u32> {

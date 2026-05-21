@@ -11,6 +11,7 @@ use nsp_quic_tun::{
     proto::ALPN_NSPWG,
     server::{HelloRateLimits, ServerArgs, ServerError, TunnelLimits},
     tls::build_quic_server_config,
+    ModeOverride,
 };
 use quinn::Endpoint;
 use tokio::{net::UdpSocket, sync::mpsc};
@@ -69,6 +70,7 @@ async fn run_rejects_mutated_quic_alpn_config() -> TestResult<()> {
         psk_resolver: resolver(vec![(psk(4), identity(4))]),
         limits: TunnelLimits::default(),
         hello_rate: HelloRateLimits::default(),
+        mode_override: ModeOverride::Auto,
         metrics: noop_metrics(),
         bridge_reap,
         cancel: CancellationToken::new(),

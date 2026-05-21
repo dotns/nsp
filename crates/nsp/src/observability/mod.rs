@@ -49,11 +49,11 @@ impl Observability {
     /// `PrometheusHandle` but do not overwrite the global recorder. Gauges
     /// / counters created elsewhere (`metrics::counter!`, `metrics::gauge!`)
     /// are registered lazily against this recorder.
-    pub fn install(cfg: &MetricsConfig) -> anyhow::Result<Self> {
+    pub fn install(cfg: &MetricsConfig, obfuscation_enabled: bool) -> anyhow::Result<Self> {
         let handle = PrometheusBuilder::new()
             .install_recorder()
             .context("install prometheus recorder")?;
-        describe_all();
+        describe_all(obfuscation_enabled);
         Ok(Self {
             handle,
             auth: MetricsAuth::from_cfg(cfg),
@@ -70,11 +70,12 @@ impl Observability {
         pool: Pool,
         ss: Option<SsDriver>,
         wg: Option<WgDriver>,
+        obfuscation_enabled: bool,
     ) -> anyhow::Result<()> {
         if self._refresher.is_some() {
             return Err(anyhow!("metrics refresher already running"));
         }
-        let handle = collectors::spawn_refresher(self.refresh, pool, ss, wg);
+        let handle = collectors::spawn_refresher(self.refresh, pool, ss, wg, obfuscation_enabled);
         self._refresher = Some(handle);
         Ok(())
     }
@@ -100,7 +101,7 @@ impl MetricsAuth {
 
 /// Register all static metric descriptions. Must be called after the
 /// recorder is installed.
-fn describe_all() {
+fn describe_all(obfuscation_enabled: bool) {
     use metrics::{describe_counter, describe_gauge, Unit};
 
     describe_counter!(
@@ -157,6 +158,43 @@ fn describe_all() {
         METRIC_WG_LAST_HANDSHAKE_AGE,
         Unit::Seconds,
         "Seconds elapsed since each WireGuard peer's last successful handshake; absent when never seen."
+    );
+    describe_counter!(
+        METRIC_WG_QUIC_CONNECTIONS,
+        Unit::Count,
+        "WireGuard QUIC obfuscation connections by result."
+    );
+    describe_gauge!(
+        METRIC_WG_QUIC_ACTIVE_CONNECTIONS,
+        Unit::Count,
+        "Active WireGuard QUIC obfuscation connections."
+    );
+    if obfuscation_enabled {
+        describe_gauge!(
+            METRIC_WG_QUIC_ACTIVE_SLOTS,
+            Unit::Count,
+            "Enabled WireGuard QUIC obfuscation bridge slots."
+        );
+    }
+    describe_counter!(
+        METRIC_WG_QUIC_BYTES,
+        Unit::Bytes,
+        "WireGuard QUIC obfuscation bytes by direction."
+    );
+    describe_counter!(
+        METRIC_WG_QUIC_DATAGRAM_DROPS,
+        Unit::Count,
+        "WireGuard QUIC obfuscation datagram drops by reason."
+    );
+    describe_counter!(
+        METRIC_WG_QUIC_IDLE_CLOSES,
+        Unit::Count,
+        "WireGuard QUIC obfuscation idle closes."
+    );
+    describe_counter!(
+        METRIC_WG_QUIC_HANDSHAKE_FAILURES,
+        Unit::Count,
+        "WireGuard QUIC obfuscation handshake failures by kind."
     );
     describe_gauge!(
         METRIC_DB_POOL_IDLE,
@@ -216,6 +254,13 @@ pub const METRIC_WG_TX_BYTES: &str = "nsp_wg_tx_bytes_total";
 pub use nsp_proxy_driver::{METRIC_PROXY_RX_BYTES, METRIC_PROXY_TX_BYTES};
 pub use nsp_ss_driver::{METRIC_SS_ACTIVE_USERS, METRIC_SS_RX_BYTES, METRIC_SS_TX_BYTES};
 pub const METRIC_WG_LAST_HANDSHAKE_AGE: &str = "nsp_wg_last_handshake_age_seconds";
+pub const METRIC_WG_QUIC_CONNECTIONS: &str = "nsp_wg_quic_connections_total";
+pub const METRIC_WG_QUIC_ACTIVE_CONNECTIONS: &str = "nsp_wg_quic_active_connections";
+pub const METRIC_WG_QUIC_ACTIVE_SLOTS: &str = "nsp_wg_quic_active_slots";
+pub const METRIC_WG_QUIC_BYTES: &str = "nsp_wg_quic_bytes_total";
+pub const METRIC_WG_QUIC_DATAGRAM_DROPS: &str = "nsp_wg_quic_datagram_drops_total";
+pub const METRIC_WG_QUIC_IDLE_CLOSES: &str = "nsp_wg_quic_idle_closes_total";
+pub const METRIC_WG_QUIC_HANDSHAKE_FAILURES: &str = "nsp_wg_quic_handshake_failures_total";
 pub const METRIC_DB_POOL_IDLE: &str = "nsp_db_pool_idle";
 pub const METRIC_DB_POOL_SIZE: &str = "nsp_db_pool_size";
 pub const METRIC_CONFIG_RELOAD: &str = "nsp_config_reload_total";

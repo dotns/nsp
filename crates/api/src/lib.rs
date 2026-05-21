@@ -20,6 +20,7 @@ pub mod audit;
 pub mod dns;
 pub mod error;
 pub mod iptables;
+pub mod obfuscation;
 pub mod proxy;
 pub mod routes;
 pub mod settings;
@@ -53,6 +54,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(audit::protected_router(state.clone()))
         .merge(dns::protected_router(state.clone()))
         .merge(settings::protected_router(state.clone()))
+        .merge(obfuscation::protected_router(state.clone()))
         .merge(ss::protected_admin_router(state.clone()))
         .merge(wg::protected_admin_router(state.clone()))
         .merge(split_tunnel::protected_router(state.clone()))
@@ -152,7 +154,7 @@ mod tests {
         let master_key = master_key();
         let mut state = AppState::new(db.clone(), master_key.clone(), 60, "test");
         if with_wg {
-            let wg = WgDriver::new(wg_config(), db, master_key);
+            let wg = WgDriver::new(wg_config(), db, master_key, None);
             wg.prepare().await.expect("prepare wg");
             state = state.with_wg(wg);
         }
@@ -182,7 +184,7 @@ mod tests {
         let db = pool().await;
         let master_key = master_key();
         let mut state = AppState::new(db.clone(), master_key.clone(), 60, "test");
-        let wg = WgDriver::new(wg_config(), db.clone(), master_key.clone());
+        let wg = WgDriver::new(wg_config(), db.clone(), master_key.clone(), None);
         wg.prepare().await.expect("prepare wg");
         state = state.with_wg(wg);
         let ss_cfg = SsDriverConfig::new(

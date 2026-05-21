@@ -7,6 +7,6 @@ pub mod tls;
 pub use server::{
     noop_metrics, BridgeReap, BridgeReapReason, BridgeSlotKey, DatagramDropReason, DenyResult,
     Direction, HandshakeFailureKind, HelloRateLimits, InMemoryPskResolver, MetricsHandle,
-    PskIdentity, PskResolveError, PskResolver, ServerArgs, ServerError, TunnelLimits,
+    ModeOverride, PskIdentity, PskResolveError, PskResolver, ServerArgs, ServerError, TunnelLimits,
 };
 pub use tls::{build_quic_server_config, install_ring_provider_once, TlsError};

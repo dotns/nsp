@@ -11,7 +11,7 @@ use figment::{
     providers::{Format, Serialized, Toml},
     Figment,
 };
-use nsp_core::config::{ApiMode, ConflictPolicy, ProxyConfig};
+use nsp_core::config::{ApiMode, ConflictPolicy, ObfuscationMode, ProxyConfig};
 use secrecy::SecretString;
 
 #[derive(Debug, Parser)]
@@ -130,6 +130,42 @@ pub struct ServeArgs {
     /// `kernel`, `auto`. Defaults to `userspace`.
     #[arg(long, env = "NSP_WG_BACKEND")]
     pub wireguard_backend: Option<String>,
+
+    /// Override `obfuscation.enabled`.
+    #[arg(long, env = "NSP_OBFUSCATION")]
+    pub obfuscation_enabled: Option<bool>,
+
+    /// Override `obfuscation.listen`.
+    #[arg(long, env = "NSP_OBFUSCATION_LISTEN")]
+    pub obfuscation_listen: Option<SocketAddr>,
+
+    /// Override `obfuscation.upstream`.
+    #[arg(long, env = "NSP_OBFUSCATION_UPSTREAM")]
+    pub obfuscation_upstream: Option<SocketAddr>,
+
+    /// Override `obfuscation.mode`.
+    #[arg(long, env = "NSP_OBFUSCATION_MODE", value_enum)]
+    pub obfuscation_mode: Option<ObfuscationMode>,
+
+    /// Override `obfuscation.max_conns`.
+    #[arg(long, env = "NSP_OBFUSCATION_MAX_CONNS")]
+    pub obfuscation_max_conns: Option<u32>,
+
+    /// Override `obfuscation.idle_timeout_secs`.
+    #[arg(long, env = "NSP_OBFUSCATION_IDLE_TIMEOUT_SECS")]
+    pub obfuscation_idle_timeout_secs: Option<u32>,
+
+    /// Override `obfuscation.max_streams_per_conn`.
+    #[arg(long, env = "NSP_OBFUSCATION_MAX_STREAMS_PER_CONN")]
+    pub obfuscation_max_streams_per_conn: Option<u32>,
+
+    /// Override `obfuscation.hello_rate_per_ip_per_min`.
+    #[arg(long, env = "NSP_OBFUSCATION_HELLO_RATE_PER_IP_PER_MIN")]
+    pub obfuscation_hello_rate_per_ip_per_min: Option<u32>,
+
+    /// Override `obfuscation.hello_rate_global_per_min`.
+    #[arg(long, env = "NSP_OBFUSCATION_HELLO_RATE_GLOBAL_PER_MIN")]
+    pub obfuscation_hello_rate_global_per_min: Option<u32>,
 
     /// Override `shadowsocks.enabled`.
     #[arg(long, env = "NSP_SS")]
@@ -337,6 +373,33 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
     if let Some(ref backend) = args.wireguard_backend {
         cfg.wireguard.backend.clone_from(backend);
     }
+    if let Some(enabled) = args.obfuscation_enabled {
+        cfg.obfuscation.enabled = enabled;
+    }
+    if let Some(listen) = args.obfuscation_listen {
+        cfg.obfuscation.listen = listen;
+    }
+    if let Some(upstream) = args.obfuscation_upstream {
+        cfg.obfuscation.upstream = upstream;
+    }
+    if let Some(mode) = args.obfuscation_mode {
+        cfg.obfuscation.mode = mode;
+    }
+    if let Some(max_conns) = args.obfuscation_max_conns {
+        cfg.obfuscation.max_conns = max_conns;
+    }
+    if let Some(secs) = args.obfuscation_idle_timeout_secs {
+        cfg.obfuscation.idle_timeout_secs = secs;
+    }
+    if let Some(max_streams) = args.obfuscation_max_streams_per_conn {
+        cfg.obfuscation.max_streams_per_conn = max_streams;
+    }
+    if let Some(rate) = args.obfuscation_hello_rate_per_ip_per_min {
+        cfg.obfuscation.hello_rate_per_ip_per_min = rate;
+    }
+    if let Some(rate) = args.obfuscation_hello_rate_global_per_min {
+        cfg.obfuscation.hello_rate_global_per_min = rate;
+    }
     if let Some(enabled) = args.shadowsocks_enabled {
         cfg.shadowsocks.enabled = enabled;
     }
@@ -430,6 +493,7 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
     cfg.shadowsocks
         .validate_port_in_range()
         .map_err(anyhow::Error::msg)?;
+    cfg.obfuscation.validate().map_err(anyhow::Error::msg)?;
     Ok(cfg)
 }
 

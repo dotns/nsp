@@ -53,6 +53,14 @@ pub fn router() -> Router<Arc<AppState>> {
             get(get_wg_peer).delete(delete_wg_peer).patch(patch_wg_peer),
         )
         .route(
+            "/:id/wg/peers/:peer_id/tunnel",
+            post(enable_wg_tunnel).delete(disable_wg_tunnel),
+        )
+        .route(
+            "/:id/wg/peers/:peer_id/tunnel/rotate",
+            post(rotate_wg_tunnel),
+        )
+        .route(
             "/:id/wg/peers/:peer_id/rate",
             get(get_wg_peer_rate).put(put_wg_peer_rate),
         )
@@ -330,6 +338,25 @@ impl From<PeerSecrets> for WgPeerSecretsDto {
             preshared_key: s.preshared_key.map(|k| B64.encode(k)),
         }
     }
+}
+
+#[derive(Debug, Serialize)]
+pub struct WgTunnelResponse {
+    pub psk: String,
+    pub profile: WgTunnelProfile,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WgTunnelProfile {
+    pub endpoint: String,
+    pub sni: String,
+    pub alpn: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin: Option<String>,
+    pub psk: String,
+    pub mode: String,
+    pub local: String,
+    pub wg_quick: String,
 }
 
 /// Optional request body for `POST /api/users/:id/wg[/rotate]`. The
@@ -1207,6 +1234,94 @@ async fn patch_wg_peer(
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn enable_wg_tunnel(
+    State(state): State<Arc<AppState>>,
+    Path((id, peer_id)): Path<(String, String)>,
+) -> Result<(StatusCode, Json<WgTunnelResponse>), ApiError> {
+    ensure_obfuscation_enabled(&state)?;
+    let d = wg_driver(&state)?;
+    let peer = d.get_user_peer(&id, &peer_id).await?;
+    let secrets = d.enable_peer_tunnel(&peer_id).await?;
+    let response = tunnel_response(&state, d, &peer, secrets.psk).await?;
+    Ok((StatusCode::CREATED, Json(response)))
+}
+
+async fn disable_wg_tunnel(
+    State(state): State<Arc<AppState>>,
+    Path((id, peer_id)): Path<(String, String)>,
+) -> Result<StatusCode, ApiError> {
+    ensure_obfuscation_enabled(&state)?;
+    let d = wg_driver(&state)?;
+    d.get_user_peer(&id, &peer_id).await?;
+    d.disable_peer_tunnel(&peer_id).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn rotate_wg_tunnel(
+    State(state): State<Arc<AppState>>,
+    Path((id, peer_id)): Path<(String, String)>,
+) -> Result<Json<WgTunnelResponse>, ApiError> {
+    ensure_obfuscation_enabled(&state)?;
+    let d = wg_driver(&state)?;
+    let peer = d.get_user_peer(&id, &peer_id).await?;
+    let secrets = d.rotate_peer_tunnel(&peer_id).await?;
+    Ok(Json(tunnel_response(&state, d, &peer, secrets.psk).await?))
+}
+
+fn ensure_obfuscation_enabled(state: &AppState) -> Result<(), ApiError> {
+    if !state.obfuscation.enabled {
+        return Err(ApiError::Unavailable(
+            "wireguard QUIC obfuscation disabled".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn tunnel_response(
+    state: &AppState,
+    d: &WgDriver,
+    peer: &PeerView,
+    psk: [u8; 32],
+) -> Result<WgTunnelResponse, ApiError> {
+    let psk = B64.encode(psk);
+    let profile = tunnel_profile(state, d, peer, &psk).await?;
+    Ok(WgTunnelResponse { psk, profile })
+}
+
+async fn tunnel_profile(
+    state: &AppState,
+    d: &WgDriver,
+    peer: &PeerView,
+    psk: &str,
+) -> Result<WgTunnelProfile, ApiError> {
+    let tunnel_status = d.tunnel_status().await;
+    let host = tunnel_status
+        .obfuscation_endpoint_host
+        .unwrap_or_else(|| state.obfuscation.listen.ip().to_string());
+    let endpoint = format!("{host}:{}", state.obfuscation.listen.port());
+    let local = format!("127.0.0.1:{}", state.obfuscation.upstream.port());
+    let server_public_key = d.status_view().await?.server_public_key;
+    let mode = match state.obfuscation.mode {
+        nsp_core::config::ObfuscationMode::Auto => "auto",
+        nsp_core::config::ObfuscationMode::Datagram => "datagram",
+        nsp_core::config::ObfuscationMode::Stream => "stream",
+    };
+    let wg_quick = format!(
+        "[Interface]\nPrivateKey = <client-private-key>\nAddress = {}/32\nMTU = 1280\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {}\nPersistentKeepalive = 25\n",
+        peer.allowed_ip, server_public_key, local
+    );
+    Ok(WgTunnelProfile {
+        endpoint,
+        sni: host,
+        alpn: "nspwg/1",
+        pin: tunnel_status.pin,
+        psk: psk.to_owned(),
+        mode: mode.to_owned(),
+        local,
+        wg_quick,
+    })
+}
+
 // ---------- Proxy per-user ----------
 
 #[derive(Debug, Serialize)]
@@ -1434,9 +1549,34 @@ mod tests {
             db.clone(),
             master_key.clone(),
             max_peers_per_user,
+            None,
         );
         wg.prepare().await.expect("prepare wg");
         Arc::new(AppState::new(db, master_key, 60, "test").with_wg(wg))
+    }
+
+    async fn test_state_with_obfuscation(enabled: bool) -> Arc<AppState> {
+        const TEST_SELF_SIGNED_PIN: &str =
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let db = pool().await;
+        let master_key = master_key();
+        let wg = WgDriver::new(wg_config(), db.clone(), master_key.clone(), None);
+        wg.prepare().await.expect("prepare wg");
+        if enabled {
+            wg.set_tunnel_cert_metadata("self-signed", Some(TEST_SELF_SIGNED_PIN.to_owned()))
+                .await;
+        }
+        Arc::new(
+            AppState::new(db, master_key, 60, "test")
+                .with_wg(wg)
+                .with_obfuscation(crate::state::ObfuscationApiState {
+                    enabled,
+                    listen: "0.0.0.0:443".parse().expect("listen"),
+                    upstream: "127.0.0.1:51820".parse().expect("upstream"),
+                    mode: nsp_core::config::ObfuscationMode::Auto,
+                    cert_source: "self-signed",
+                }),
+        )
     }
 
     async fn seed_user(state: &AppState, id: &str, name: &str) {
@@ -1604,6 +1744,81 @@ mod tests {
         .expect_err("cross-user peer must 404");
 
         assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn wg_tunnel_enable_rotate_disable_roundtrip() {
+        let state = test_state_with_obfuscation(true).await;
+        seed_user(&state, "u1", "alice").await;
+        let peer = add_wg_peer_for_test(state.clone(), "u1", None).await;
+
+        let (status, Json(created)) = enable_wg_tunnel(
+            State(state.clone()),
+            Path(("u1".to_owned(), peer.peer.id.clone())),
+        )
+        .await
+        .expect("enable tunnel");
+        assert_eq!(status, StatusCode::CREATED);
+        assert_eq!(created.psk, created.profile.psk);
+        assert_eq!(created.profile.alpn, "nspwg/1");
+        assert_eq!(
+            created.profile.pin.as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+        assert!(created.profile.wg_quick.contains("MTU = 1280"));
+
+        let Json(rotated) = rotate_wg_tunnel(
+            State(state.clone()),
+            Path(("u1".to_owned(), peer.peer.id.clone())),
+        )
+        .await
+        .expect("rotate tunnel");
+        assert_ne!(created.psk, rotated.psk);
+
+        assert_eq!(
+            disable_wg_tunnel(
+                State(state.clone()),
+                Path(("u1".to_owned(), peer.peer.id.clone())),
+            )
+            .await
+            .expect("disable tunnel"),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            WgRepo::new(&state.db)
+                .count_tunnel_enabled()
+                .await
+                .expect("count tunnel enabled"),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn wg_tunnel_cross_user_peer_returns_404() {
+        let state = test_state_with_obfuscation(true).await;
+        seed_user(&state, "u1", "alice").await;
+        seed_user(&state, "u2", "bob").await;
+        let peer = add_wg_peer_for_test(state.clone(), "u2", None).await;
+
+        let err = enable_wg_tunnel(State(state), Path(("u1".to_owned(), peer.peer.id.clone())))
+            .await
+            .expect_err("cross-user peer must 404");
+        assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn wg_tunnel_mutation_returns_503_when_obfuscation_disabled() {
+        let state = test_state_with_obfuscation(false).await;
+        seed_user(&state, "u1", "alice").await;
+        let peer = add_wg_peer_for_test(state.clone(), "u1", None).await;
+
+        let err = enable_wg_tunnel(State(state), Path(("u1".to_owned(), peer.peer.id.clone())))
+            .await
+            .expect_err("disabled obfuscation must reject mutations");
+        assert_eq!(
+            err.into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
     }
 
     #[tokio::test]

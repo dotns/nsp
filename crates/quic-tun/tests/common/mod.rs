@@ -9,6 +9,7 @@ use nsp_quic_tun::{
         BridgeReap, BridgeSlotKey, HelloRateLimits, InMemoryPskResolver, PskIdentity, ServerArgs,
         TunnelLimits,
     },
+    ModeOverride,
 };
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig};
 use rustls::{
@@ -128,7 +129,15 @@ pub fn spawn_server(
     psk_resolver: Arc<InMemoryPskResolver>,
 ) -> TestServer {
     let (_bridge_reap_tx, bridge_reap_rx) = mpsc::channel(8);
-    spawn_server_inner(listen, upstream, tls, psk_resolver, bridge_reap_rx, None)
+    spawn_server_inner(
+        listen,
+        upstream,
+        tls,
+        psk_resolver,
+        bridge_reap_rx,
+        ModeOverride::Auto,
+        None,
+    )
 }
 
 pub fn spawn_server_with_reap(
@@ -139,7 +148,15 @@ pub fn spawn_server_with_reap(
 ) -> (TestServer, mpsc::Sender<BridgeReap>) {
     let (bridge_reap_tx, bridge_reap_rx) = mpsc::channel(8);
     (
-        spawn_server_inner(listen, upstream, tls, psk_resolver, bridge_reap_rx, None),
+        spawn_server_inner(
+            listen,
+            upstream,
+            tls,
+            psk_resolver,
+            bridge_reap_rx,
+            ModeOverride::Auto,
+            None,
+        ),
         bridge_reap_tx,
     )
 }
@@ -158,6 +175,27 @@ pub fn spawn_server_with_datagram_size_override(
         tls,
         psk_resolver,
         bridge_reap_rx,
+        ModeOverride::Auto,
+        Some(datagram_size_override),
+    )
+}
+
+pub fn spawn_server_with_mode_override(
+    listen: SocketAddr,
+    upstream: SocketAddr,
+    tls: Arc<rustls::ServerConfig>,
+    psk_resolver: Arc<InMemoryPskResolver>,
+    mode_override: ModeOverride,
+    datagram_size_override: Arc<dyn Fn() -> Option<usize> + Send + Sync>,
+) -> TestServer {
+    let (_bridge_reap_tx, bridge_reap_rx) = mpsc::channel(8);
+    spawn_server_inner(
+        listen,
+        upstream,
+        tls,
+        psk_resolver,
+        bridge_reap_rx,
+        mode_override,
         Some(datagram_size_override),
     )
 }
@@ -168,6 +206,7 @@ fn spawn_server_inner(
     tls: Arc<rustls::ServerConfig>,
     psk_resolver: Arc<InMemoryPskResolver>,
     bridge_reap: mpsc::Receiver<BridgeReap>,
+    mode_override: ModeOverride,
     datagram_size_override: Option<Arc<dyn Fn() -> Option<usize> + Send + Sync>>,
 ) -> TestServer {
     let cancel = CancellationToken::new();
@@ -178,6 +217,7 @@ fn spawn_server_inner(
         psk_resolver,
         limits: TunnelLimits::default(),
         hello_rate: HelloRateLimits::default(),
+        mode_override,
         metrics: noop_metrics(),
         bridge_reap,
         cancel: cancel.clone(),

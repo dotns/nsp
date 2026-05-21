@@ -15,9 +15,11 @@ path = "src/lib.rs"
 nsp-core = { path = "../core" }
 
 chrono = { workspace = true }
+rand = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+sha2 = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
