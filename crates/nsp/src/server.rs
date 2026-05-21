@@ -69,7 +69,7 @@ pub async fn serve(
     obfuscation: Option<ObfuscationGateway>,
 ) -> anyhow::Result<()> {
     let handle = Handle::new();
-    let obfuscation = spawn_obfuscation_gateway(obfuscation)?;
+    let obfuscation = spawn_obfuscation_gateway(obfuscation).await?;
 
     // Schedule shutdown on signal.
     let shutdown_handle = handle.clone();
@@ -103,7 +103,7 @@ pub async fn wait_for_shutdown_signal(
     proxy: Option<ProxyDriver>,
     obfuscation: Option<ObfuscationGateway>,
 ) -> anyhow::Result<()> {
-    let obfuscation = spawn_obfuscation_gateway(obfuscation)?;
+    let obfuscation = spawn_obfuscation_gateway(obfuscation).await?;
     if let Err(err) = wait_for_signal().await {
         tracing::error!(?err, "signal listener failed");
     } else {
@@ -113,37 +113,45 @@ pub async fn wait_for_shutdown_signal(
     Ok(())
 }
 
-fn spawn_obfuscation_gateway(
+async fn spawn_obfuscation_gateway(
     gateway: Option<ObfuscationGateway>,
 ) -> anyhow::Result<Option<RunningObfuscationGateway>> {
     let Some(gateway) = gateway else {
         return Ok(None);
     };
     let cancel = CancellationToken::new();
-    let args = ServerArgs {
-        listen: gateway.config.listen,
-        upstream: gateway.config.upstream,
-        tls_quic: gateway.tls_quic,
-        psk_resolver: gateway.psk_resolver,
-        limits: TunnelLimits {
-            max_conns: gateway.config.max_conns as usize,
-            idle_timeout_secs: u64::from(gateway.config.idle_timeout_secs),
-            max_streams_per_conn: gateway.config.max_streams_per_conn,
-        },
-        hello_rate: HelloRateLimits {
-            per_ip_per_min: gateway.config.hello_rate_per_ip_per_min,
-            global_per_min: gateway.config.hello_rate_global_per_min,
-            ..HelloRateLimits::default()
-        },
-        mode_override: mode_override(gateway.config.mode),
-        metrics: nsp_quic_tun::noop_metrics(),
-        bridge_reap: gateway.bridge_reap,
-        cancel: cancel.clone(),
-        datagram_size_override: None,
-    };
+    let args = ServerArgs::new(
+        gateway.config.listen,
+        gateway.config.upstream,
+        gateway.tls_quic,
+        gateway.psk_resolver,
+        gateway.bridge_reap,
+        cancel.clone(),
+    )
+    .with_limits(TunnelLimits {
+        max_conns: gateway.config.max_conns as usize,
+        idle_timeout_secs: u64::from(gateway.config.idle_timeout_secs),
+        max_streams_per_conn: gateway.config.max_streams_per_conn,
+    })
+    .with_hello_rate(HelloRateLimits {
+        per_ip_per_min: gateway.config.hello_rate_per_ip_per_min,
+        global_per_min: gateway.config.hello_rate_global_per_min,
+        ..HelloRateLimits::default()
+    })
+    .with_mode_override(mode_override(gateway.config.mode))
+    .with_metrics(crate::observability::quic_metrics_handle());
+    let server = nsp_quic_tun::server::spawn(args, std::time::Duration::from_secs(5))
+        .await
+        .map_err(|err| anyhow::anyhow!("QUIC WG gateway failed to start: {err}"))?;
+    let nsp_quic_tun::server::RunningServer {
+        cancel,
+        handle: server_handle,
+    } = server;
     let handle = tokio::spawn(async move {
-        if let Err(err) = nsp_quic_tun::server::run(args).await {
-            tracing::error!(error = %err, "QUIC WG gateway stopped");
+        match server_handle.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => tracing::error!(error = %err, "QUIC WG gateway stopped"),
+            Err(err) => tracing::error!(error = %err, "QUIC WG gateway task join failed"),
         }
     });
     Ok(Some(RunningObfuscationGateway { cancel, handle }))

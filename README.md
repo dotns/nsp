@@ -9,6 +9,9 @@ hourly backups are built in.
 * **WireGuard driver** — IPAM, peer lifecycle, native netlink apply
   loop. Pluggable data plane: in-kernel `wireguard` module via
   netlink (default) or in-process userspace (gotatun + TUN) fallback.
+  Per-peer QUIC/TLS obfuscation can be enabled to carry WireGuard UDP
+  through the `nsp-quic-tun` companion; see [`docs/api.md`](./docs/api.md)
+  for the endpoint and profile reference.
 * **Shadowsocks driver** — in-process task, debounced key reloads.
 * **Proxy driver** — SOCKS5 (RFC 1928 + 1929) and HTTP CONNECT (RFC 7231 + 7235)
   on independent ports, sharing one credential set per user.

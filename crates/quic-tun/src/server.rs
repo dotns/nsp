@@ -19,7 +19,8 @@ use quinn::{Connection, Endpoint, IdleTimeout, RecvStream, SendStream, Transport
 use subtle::ConstantTimeEq;
 use tokio::{
     net::UdpSocket,
-    sync::{mpsc, Mutex as AsyncMutex},
+    sync::{mpsc, oneshot, Mutex as AsyncMutex},
+    task::JoinHandle,
     time::{self, Instant},
 };
 use tokio_util::sync::CancellationToken;
@@ -109,6 +110,7 @@ impl PskResolver for InMemoryPskResolver {
     }
 }
 
+#[non_exhaustive]
 pub struct ServerArgs {
     pub listen: SocketAddr,
     pub upstream: SocketAddr,
@@ -118,11 +120,79 @@ pub struct ServerArgs {
     pub hello_rate: HelloRateLimits,
     pub mode_override: ModeOverride,
     pub metrics: MetricsHandle,
+    pub ready: Option<oneshot::Sender<Result<(), ServerError>>>,
     pub bridge_reap: mpsc::Receiver<BridgeReap>,
     pub cancel: CancellationToken,
     /// Test seam for deterministic PMTU downgrade coverage; production callers pass `None`.
     #[doc(hidden)]
     pub datagram_size_override: Option<Arc<dyn Fn() -> Option<usize> + Send + Sync>>,
+}
+
+impl ServerArgs {
+    #[must_use]
+    pub fn new(
+        listen: SocketAddr,
+        upstream: SocketAddr,
+        tls_quic: Arc<rustls::ServerConfig>,
+        psk_resolver: Arc<dyn PskResolver>,
+        bridge_reap: mpsc::Receiver<BridgeReap>,
+        cancel: CancellationToken,
+    ) -> Self {
+        Self {
+            listen,
+            upstream,
+            tls_quic,
+            psk_resolver,
+            limits: TunnelLimits::default(),
+            hello_rate: HelloRateLimits::default(),
+            mode_override: ModeOverride::default(),
+            metrics: noop_metrics(),
+            ready: None,
+            bridge_reap,
+            cancel,
+            datagram_size_override: None,
+        }
+    }
+
+    #[must_use]
+    pub fn with_limits(mut self, value: TunnelLimits) -> Self {
+        self.limits = value;
+        self
+    }
+
+    #[must_use]
+    pub fn with_hello_rate(mut self, value: HelloRateLimits) -> Self {
+        self.hello_rate = value;
+        self
+    }
+
+    #[must_use]
+    pub fn with_mode_override(mut self, value: ModeOverride) -> Self {
+        self.mode_override = value;
+        self
+    }
+
+    #[must_use]
+    pub fn with_metrics(mut self, value: MetricsHandle) -> Self {
+        self.metrics = value;
+        self
+    }
+
+    #[must_use]
+    pub fn with_ready(mut self, tx: oneshot::Sender<Result<(), ServerError>>) -> Self {
+        self.ready = Some(tx);
+        self
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_datagram_size_override(
+        mut self,
+        value: Arc<dyn Fn() -> Option<usize> + Send + Sync>,
+    ) -> Self {
+        self.datagram_size_override = Some(value);
+        self
+    }
 }
 
 /// Initial transport-mode preference for the server HelloAck.
@@ -174,12 +244,12 @@ impl Default for HelloRateLimits {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
-pub enum DenyResult {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AcceptResult {
     Accepted,
     DeniedAuth,
     DeniedBusy,
-    DeniedRateLimited,
+    DeniedRate,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -189,9 +259,14 @@ pub enum Direction {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub enum DatagramDropReason {
+pub enum DropReason {
     TooBig,
     BufferFull,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum CloseReason {
+    Finished,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -201,22 +276,87 @@ pub enum HandshakeFailureKind {
     Proto,
 }
 
-#[derive(Clone, Copy, Default)]
-pub struct MetricsHandle;
+#[allow(deprecated)]
+#[deprecated(note = "use AcceptResult")]
+pub type DenyResult = AcceptResult;
+
+#[allow(deprecated)]
+#[deprecated(note = "use DropReason")]
+pub type DatagramDropReason = DropReason;
+
+pub trait MetricsSink: Send + Sync + 'static {
+    fn connection_accepted(&self, _result: AcceptResult) {}
+    fn connection_closed(&self, _reason: CloseReason) {}
+    fn bytes_total(&self, _direction: Direction, _n: u64) {}
+    fn datagram_drop(&self, _reason: DropReason) {}
+    fn idle_close(&self) {}
+    fn handshake_failure(&self, _kind: HandshakeFailureKind) {}
+}
+
+#[derive(Clone)]
+pub struct MetricsHandle {
+    sink: Arc<dyn MetricsSink>,
+}
 
 impl MetricsHandle {
-    pub fn record_connection(self, _: DenyResult) {}
-    pub fn inc_active_connections(self) {}
-    pub fn dec_active_connections(self) {}
-    pub fn add_bytes(self, _: Direction, _: u64) {}
-    pub fn record_datagram_drop(self, _: DatagramDropReason) {}
-    pub fn record_idle_close(self) {}
-    pub fn record_handshake_failure(self, _: HandshakeFailureKind) {}
+    pub fn from_sink(sink: impl MetricsSink) -> Self {
+        Self {
+            sink: Arc::new(sink),
+        }
+    }
+
+    pub fn connection_accepted(&self, result: AcceptResult) {
+        self.sink.connection_accepted(result);
+    }
+
+    pub fn connection_closed(&self, reason: CloseReason) {
+        self.sink.connection_closed(reason);
+    }
+
+    pub fn bytes_total(&self, direction: Direction, n: u64) {
+        self.sink.bytes_total(direction, n);
+    }
+
+    pub fn datagram_drop(&self, reason: DropReason) {
+        self.sink.datagram_drop(reason);
+    }
+
+    pub fn idle_close(&self) {
+        self.sink.idle_close();
+    }
+
+    pub fn handshake_failure(&self, kind: HandshakeFailureKind) {
+        self.sink.handshake_failure(kind);
+    }
+
+    pub fn record_connection(&self, result: AcceptResult) {
+        self.connection_accepted(result);
+    }
+
+    pub fn add_bytes(&self, direction: Direction, n: u64) {
+        self.bytes_total(direction, n);
+    }
+
+    pub fn record_datagram_drop(&self, reason: DropReason) {
+        self.datagram_drop(reason);
+    }
+
+    pub fn record_idle_close(&self) {
+        self.idle_close();
+    }
+
+    pub fn record_handshake_failure(&self, kind: HandshakeFailureKind) {
+        self.handshake_failure(kind);
+    }
 }
 
 pub fn noop_metrics() -> MetricsHandle {
-    MetricsHandle
+    MetricsHandle::from_sink(NoopMetrics)
 }
+
+struct NoopMetrics;
+
+impl MetricsSink for NoopMetrics {}
 
 #[derive(thiserror::Error, Debug)]
 pub enum ServerError {
@@ -236,6 +376,65 @@ pub enum ServerError {
     InvalidLimits(String),
     #[error("QUIC server ALPN must be exactly nspwg/1")]
     AlpnConfigMismatch,
+}
+
+pub struct RunningServer {
+    pub cancel: CancellationToken,
+    pub handle: JoinHandle<Result<(), ServerError>>,
+}
+
+#[derive(thiserror::Error, Debug)]
+pub enum ServerSpawnError {
+    #[error("server failed to start: {0}")]
+    Start(ServerError),
+    #[error("server task exited before readiness")]
+    ReadinessClosed,
+    #[error("server did not become ready within {0:?}")]
+    ReadinessTimeout(Duration),
+}
+
+/// Spawn the server and wait for the readiness signal before returning.
+///
+/// The nsp production gateway startup path and integration tests both use
+/// this wrapper so bind failures and readiness timeouts exercise the same
+/// propagation behavior.
+pub async fn spawn(
+    mut args: ServerArgs,
+    readiness_timeout: Duration,
+) -> Result<RunningServer, ServerSpawnError> {
+    let cancel = args.cancel.clone();
+    let (ready_tx, ready_rx) = oneshot::channel();
+    args.ready = Some(ready_tx);
+    let mut handle = tokio::spawn(run(args));
+
+    match time::timeout(readiness_timeout, ready_rx).await {
+        Ok(Ok(Ok(()))) => Ok(RunningServer { cancel, handle }),
+        Ok(Ok(Err(err))) => {
+            cleanup_failed_start(&cancel, &mut handle).await;
+            Err(ServerSpawnError::Start(err))
+        }
+        Ok(Err(_)) => {
+            cleanup_failed_start(&cancel, &mut handle).await;
+            Err(ServerSpawnError::ReadinessClosed)
+        }
+        Err(_) => {
+            cleanup_failed_start(&cancel, &mut handle).await;
+            Err(ServerSpawnError::ReadinessTimeout(readiness_timeout))
+        }
+    }
+}
+
+async fn cleanup_failed_start(
+    cancel: &CancellationToken,
+    handle: &mut JoinHandle<Result<(), ServerError>>,
+) {
+    cancel.cancel();
+    if time::timeout(Duration::from_secs(1), &mut *handle)
+        .await
+        .is_err()
+    {
+        handle.abort();
+    }
 }
 
 struct ServerState {
@@ -278,12 +477,21 @@ struct BridgeRun {
 
 struct ActiveConnGuard {
     state: Arc<ServerState>,
+    metrics_open: bool,
 }
 
 impl Drop for ActiveConnGuard {
     fn drop(&mut self) {
         self.state.active_conns.fetch_sub(1, Ordering::Relaxed);
-        self.state.metrics.dec_active_connections();
+        if self.metrics_open {
+            self.state.metrics.connection_closed(CloseReason::Finished);
+        }
+    }
+}
+
+impl ActiveConnGuard {
+    fn mark_metrics_open(&mut self) {
+        self.metrics_open = true;
     }
 }
 
@@ -408,12 +616,31 @@ pub async fn run(mut args: ServerArgs) -> Result<(), ServerError> {
     if args.tls_quic.alpn_protocols.len() != 1
         || args.tls_quic.alpn_protocols[0].as_slice() != ALPN_NSPWG
     {
-        return Err(ServerError::AlpnConfigMismatch);
+        let err = ServerError::AlpnConfigMismatch;
+        signal_ready_error(&mut args.ready, &err);
+        return Err(err);
     }
-    validate_limits(args.limits)?;
+    if let Err(err) = validate_limits(args.limits) {
+        signal_ready_error(&mut args.ready, &err);
+        return Err(err);
+    }
+    let hello_limiter = match HelloRateLimiter::new(args.hello_rate) {
+        Ok(limiter) => limiter,
+        Err(err) => {
+            signal_ready_error(&mut args.ready, &err);
+            return Err(err);
+        }
+    };
 
     let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from((*args.tls_quic).clone())
-        .map_err(|err| ServerError::TlsConfig(err.to_string()))?;
+        .map_err(|err| ServerError::TlsConfig(err.to_string()));
+    let quic_tls = match quic_tls {
+        Ok(config) => config,
+        Err(err) => {
+            signal_ready_error(&mut args.ready, &err);
+            return Err(err);
+        }
+    };
     let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
     let mut transport = TransportConfig::default();
     let idle_ms = u32::try_from(args.limits.idle_timeout_secs.saturating_mul(1000))
@@ -425,13 +652,27 @@ pub async fn run(mut args: ServerArgs) -> Result<(), ServerError> {
     transport.datagram_send_buffer_size(DEFAULT_DATAGRAM_BUFFER_BYTES);
     server_config.transport_config(Arc::new(transport));
 
-    let endpoint = Endpoint::server(server_config, args.listen)?;
-    let local_addr = endpoint.local_addr()?;
+    let endpoint = match Endpoint::server(server_config, args.listen) {
+        Ok(endpoint) => endpoint,
+        Err(err) => {
+            let err = ServerError::Io(err);
+            signal_ready_error(&mut args.ready, &err);
+            return Err(err);
+        }
+    };
+    let local_addr = match endpoint.local_addr() {
+        Ok(addr) => addr,
+        Err(err) => {
+            let err = ServerError::Io(err);
+            signal_ready_error(&mut args.ready, &err);
+            return Err(err);
+        }
+    };
     let state = Arc::new(ServerState {
         upstream: args.upstream,
         psk_resolver: args.psk_resolver,
         limits: args.limits,
-        hello_limiter: HelloRateLimiter::new(args.hello_rate)?,
+        hello_limiter,
         metrics: args.metrics,
         mode_override: args.mode_override,
         slots: DashMap::new(),
@@ -442,6 +683,7 @@ pub async fn run(mut args: ServerArgs) -> Result<(), ServerError> {
     });
 
     info!(listen = %local_addr, upstream = %state.upstream, "QUIC WG gateway listening");
+    signal_ready_ok(&mut args.ready);
     let reaper = tokio::spawn(reap_bridge_slots(state.clone()));
     let mut bridge_reap_closed = false;
 
@@ -468,7 +710,7 @@ pub async fn run(mut args: ServerArgs) -> Result<(), ServerError> {
                             }
                         }
                         Err(err) => {
-                            state.metrics.record_handshake_failure(HandshakeFailureKind::Tls);
+                            state.metrics.handshake_failure(HandshakeFailureKind::Tls);
                             warn!(%remote, error = ?err, "QUIC handshake failed");
                         }
                     }
@@ -484,13 +726,41 @@ pub async fn run(mut args: ServerArgs) -> Result<(), ServerError> {
     }
 }
 
+fn signal_ready_ok(ready: &mut Option<oneshot::Sender<Result<(), ServerError>>>) {
+    if let Some(tx) = ready.take() {
+        let _ = tx.send(Ok(()));
+    }
+}
+
+fn signal_ready_error(
+    ready: &mut Option<oneshot::Sender<Result<(), ServerError>>>,
+    err: &ServerError,
+) {
+    if let Some(tx) = ready.take() {
+        let _ = tx.send(Err(duplicate_ready_error(err)));
+    }
+}
+
+fn duplicate_ready_error(err: &ServerError) -> ServerError {
+    match err {
+        ServerError::Io(err) => ServerError::Io(std::io::Error::new(err.kind(), err.to_string())),
+        ServerError::TlsConfig(msg) => ServerError::TlsConfig(msg.clone()),
+        ServerError::InvalidLimits(msg) => ServerError::InvalidLimits(msg.clone()),
+        ServerError::AlpnConfigMismatch => ServerError::AlpnConfigMismatch,
+        other => ServerError::TlsConfig(other.to_string()),
+    }
+}
+
 async fn handle_connection(
     state: Arc<ServerState>,
     conn: Connection,
     remote: SocketAddr,
 ) -> Result<(), ServerError> {
     let (mut control_send, mut control_recv) = conn.accept_bi().await?;
-    read_control_preamble(&mut control_recv).await?;
+    if let Err(err) = read_control_preamble(&mut control_recv).await {
+        state.metrics.handshake_failure(HandshakeFailureKind::Proto);
+        return Err(err.into());
+    }
 
     if !reserve_connection(&state) {
         deny_and_close(
@@ -500,11 +770,12 @@ async fn handle_connection(
             SERVER_BUSY_CODE,
         )
         .await?;
-        state.metrics.record_connection(DenyResult::DeniedBusy);
+        state.metrics.connection_accepted(AcceptResult::DeniedBusy);
         return Ok(());
     }
-    let active_guard = ActiveConnGuard {
+    let mut active_guard = ActiveConnGuard {
         state: state.clone(),
+        metrics_open: false,
     };
 
     if !state.hello_limiter.check(remote.ip()) {
@@ -515,13 +786,17 @@ async fn handle_connection(
             RATE_LIMITED_CODE,
         )
         .await?;
-        state
-            .metrics
-            .record_connection(DenyResult::DeniedRateLimited);
+        state.metrics.connection_accepted(AcceptResult::DeniedRate);
         return Ok(());
     }
 
-    let hello = ControlMsg::read(&mut control_recv).await?;
+    let hello = match ControlMsg::read(&mut control_recv).await {
+        Ok(hello) => hello,
+        Err(err) => {
+            state.metrics.handshake_failure(HandshakeFailureKind::Proto);
+            return Err(err.into());
+        }
+    };
     let psk = match hello {
         ControlMsg::Hello { psk } => psk,
         _ => {
@@ -533,10 +808,8 @@ async fn handle_connection(
                 AUTH_FAILED_CODE,
             )
             .await?;
-            state
-                .metrics
-                .record_handshake_failure(HandshakeFailureKind::Proto);
-            state.metrics.record_connection(DenyResult::DeniedAuth);
+            state.metrics.handshake_failure(HandshakeFailureKind::Proto);
+            state.metrics.connection_accepted(AcceptResult::DeniedAuth);
             return Ok(());
         }
     };
@@ -549,10 +822,8 @@ async fn handle_connection(
             AUTH_FAILED_CODE,
         )
         .await?;
-        state
-            .metrics
-            .record_handshake_failure(HandshakeFailureKind::Psk);
-        state.metrics.record_connection(DenyResult::DeniedAuth);
+        state.metrics.handshake_failure(HandshakeFailureKind::Psk);
+        state.metrics.connection_accepted(AcceptResult::DeniedAuth);
         return Ok(());
     };
 
@@ -568,7 +839,8 @@ async fn handle_connection(
     }
     .write(&mut control_send)
     .await?;
-    state.metrics.record_connection(DenyResult::Accepted);
+    state.metrics.connection_accepted(AcceptResult::Accepted);
+    active_guard.mark_metrics_open();
 
     let control_send = Arc::new(AsyncMutex::new(control_send));
     let result = match mode {
@@ -613,7 +885,6 @@ fn reserve_connection(state: &ServerState) -> bool {
             .compare_exchange(current, current + 1, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
-            state.metrics.inc_active_connections();
             return true;
         }
     }
@@ -787,7 +1058,7 @@ async fn bridge_datagram(
             }
             _ = idle_tick.tick() => {
                 if unix_now_secs().saturating_sub(slot.last_traffic.load(Ordering::Relaxed)) >= idle.as_secs() as i64 {
-                    state.metrics.record_idle_close();
+                    state.metrics.idle_close();
                     conn.close(VarInt::from_u32(IDLE_CODE), b"idle");
                     return Ok(());
                 }
@@ -805,7 +1076,7 @@ async fn bridge_datagram(
                         }
                         slot.upstream_sock.send(&data).await?;
                         slot.touch();
-                        state.metrics.add_bytes(Direction::Upstream, data.len() as u64);
+                        state.metrics.bytes_total(Direction::Upstream, data.len() as u64);
                     }
                     Err(_) => return Ok(()),
                 }
@@ -816,10 +1087,10 @@ async fn bridge_datagram(
                     return Ok(());
                 }
                 slot.touch();
-                state.metrics.add_bytes(Direction::Downstream, n as u64);
+                state.metrics.bytes_total(Direction::Downstream, n as u64);
                 let max = datagram_size(&state, &conn);
                 if max.map(|size| n > size).unwrap_or(true) {
-                    state.metrics.record_datagram_drop(DatagramDropReason::TooBig);
+                    state.metrics.datagram_drop(DropReason::TooBig);
                     if pmtu_window.record_too_big(Instant::now()) {
                         let mut send = control_send.lock().await;
                         ControlMsg::ModeDowngrade { mode: ProtoMode::Stream }
@@ -844,9 +1115,11 @@ async fn bridge_datagram(
                 }
                 if let Err(err) = conn.send_datagram(Bytes::copy_from_slice(&udp_buf[..n])) {
                     warn!(error = ?err, "send QUIC datagram failed");
-                    state
-                        .metrics
-                        .record_datagram_drop(DatagramDropReason::BufferFull);
+                    let reason = match err {
+                        quinn::SendDatagramError::TooLarge => DropReason::TooBig,
+                        _ => DropReason::BufferFull,
+                    };
+                    state.metrics.datagram_drop(reason);
                 }
             }
         }
@@ -908,7 +1181,7 @@ async fn drain_buffered_quic_datagrams(
         slot.touch();
         state
             .metrics
-            .add_bytes(Direction::Upstream, data.len() as u64);
+            .bytes_total(Direction::Upstream, data.len() as u64);
     }
     Ok(())
 }
@@ -939,7 +1212,7 @@ async fn bridge_stream_with_pair(
             }
             _ = idle_tick.tick() => {
                 if unix_now_secs().saturating_sub(ctx.slot.last_traffic.load(Ordering::Relaxed)) >= idle.as_secs() as i64 {
-                    ctx.state.metrics.record_idle_close();
+                    ctx.state.metrics.idle_close();
                     ctx.conn.close(VarInt::from_u32(IDLE_CODE), b"idle");
                     return Ok(());
                 }
@@ -957,7 +1230,7 @@ async fn bridge_stream_with_pair(
                         }
                         ctx.slot.upstream_sock.send(&data).await?;
                         ctx.slot.touch();
-                        ctx.state.metrics.add_bytes(Direction::Upstream, data.len() as u64);
+                        ctx.state.metrics.bytes_total(Direction::Upstream, data.len() as u64);
                     }
                     Err(ProtoError::Io(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
                     Err(err) => return Err(err.into()),
@@ -970,7 +1243,7 @@ async fn bridge_stream_with_pair(
                 }
                 write_stream_frame(&mut stream_send, &udp_buf[..n]).await?;
                 ctx.slot.touch();
-                ctx.state.metrics.add_bytes(Direction::Downstream, n as u64);
+                ctx.state.metrics.bytes_total(Direction::Downstream, n as u64);
             }
         }
     }

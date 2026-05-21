@@ -7,11 +7,9 @@ use common::{
     spawn_server, static_resolver, test_tls, TestResult,
 };
 use nsp_quic_tun::{
-    noop_metrics,
     proto::ALPN_NSPWG,
-    server::{HelloRateLimits, ServerArgs, ServerError, TunnelLimits},
+    server::{ServerArgs, ServerError},
     tls::build_quic_server_config,
-    ModeOverride,
 };
 use quinn::Endpoint;
 use tokio::{net::UdpSocket, sync::mpsc};
@@ -63,19 +61,14 @@ async fn run_rejects_mutated_quic_alpn_config() -> TestResult<()> {
     let server_addr = reserve_udp_addr()?;
     let upstream = UdpSocket::bind("127.0.0.1:0").await?;
     let (_bridge_reap_tx, bridge_reap) = mpsc::channel(1);
-    let err = nsp_quic_tun::server::run(ServerArgs {
-        listen: server_addr,
-        upstream: upstream.local_addr()?,
-        tls_quic: std::sync::Arc::new(server_tls),
-        psk_resolver: resolver(vec![(psk(4), identity(4))]),
-        limits: TunnelLimits::default(),
-        hello_rate: HelloRateLimits::default(),
-        mode_override: ModeOverride::Auto,
-        metrics: noop_metrics(),
+    let err = nsp_quic_tun::server::run(ServerArgs::new(
+        server_addr,
+        upstream.local_addr()?,
+        std::sync::Arc::new(server_tls),
+        resolver(vec![(psk(4), identity(4))]),
         bridge_reap,
-        cancel: CancellationToken::new(),
-        datagram_size_override: None,
-    })
+        CancellationToken::new(),
+    ))
     .await
     .expect_err("mutated ALPN must be rejected before binding");
 

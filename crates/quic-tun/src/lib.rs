@@ -8,8 +8,11 @@ pub mod tls;
 
 pub use client::{ClientArgs, ClientError, ClientMode, ClientTrust};
 pub use server::{
-    noop_metrics, BridgeReap, BridgeReapReason, BridgeSlotKey, DatagramDropReason, DenyResult,
-    Direction, HandshakeFailureKind, HelloRateLimits, InMemoryPskResolver, MetricsHandle,
-    ModeOverride, PskIdentity, PskResolveError, PskResolver, ServerArgs, ServerError, TunnelLimits,
+    noop_metrics, AcceptResult, BridgeReap, BridgeReapReason, BridgeSlotKey, CloseReason,
+    Direction, DropReason, HandshakeFailureKind, HelloRateLimits, InMemoryPskResolver,
+    MetricsHandle, MetricsSink, ModeOverride, PskIdentity, PskResolveError, PskResolver,
+    ServerArgs, ServerError, TunnelLimits,
 };
+#[allow(deprecated)]
+pub use server::{DatagramDropReason, DenyResult};
 pub use tls::{build_quic_server_config, install_ring_provider_once, TlsError};

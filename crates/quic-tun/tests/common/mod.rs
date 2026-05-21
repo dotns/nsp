@@ -3,12 +3,8 @@
 use std::{collections::HashMap, error::Error, net::SocketAddr, sync::Arc, time::Duration};
 
 use nsp_quic_tun::{
-    noop_metrics,
     proto::{write_control_preamble, ControlMsg, ProtoMode, ALPN_NSPWG},
-    server::{
-        BridgeReap, BridgeSlotKey, HelloRateLimits, InMemoryPskResolver, PskIdentity, ServerArgs,
-        TunnelLimits,
-    },
+    server::{BridgeReap, BridgeSlotKey, InMemoryPskResolver, PskIdentity, ServerArgs},
     ModeOverride,
 };
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig};
@@ -228,19 +224,19 @@ fn spawn_server_inner(
     datagram_size_override: Option<Arc<dyn Fn() -> Option<usize> + Send + Sync>>,
 ) -> TestServer {
     let cancel = CancellationToken::new();
-    let task = tokio::spawn(nsp_quic_tun::server::run(ServerArgs {
+    let mut args = ServerArgs::new(
         listen,
         upstream,
-        tls_quic: tls,
+        tls,
         psk_resolver,
-        limits: TunnelLimits::default(),
-        hello_rate: HelloRateLimits::default(),
-        mode_override,
-        metrics: noop_metrics(),
         bridge_reap,
-        cancel: cancel.clone(),
-        datagram_size_override,
-    }));
+        cancel.clone(),
+    )
+    .with_mode_override(mode_override);
+    if let Some(datagram_size_override) = datagram_size_override {
+        args = args.with_datagram_size_override(datagram_size_override);
+    }
+    let task = tokio::spawn(nsp_quic_tun::server::run(args));
     (cancel, task)
 }
 

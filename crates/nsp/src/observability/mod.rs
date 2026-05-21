@@ -21,6 +21,10 @@ use anyhow::{anyhow, Context};
 use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
 use nsp_core::config::MetricsConfig;
 use nsp_db::Pool;
+use nsp_quic_tun::{
+    AcceptResult, CloseReason, Direction, DropReason, HandshakeFailureKind, MetricsHandle,
+    MetricsSink,
+};
 use nsp_ss_driver::SsDriver;
 use nsp_wg_driver::WgDriver;
 use secrecy::SecretString;
@@ -271,6 +275,88 @@ pub const METRIC_CONTROL_USERS_RECONCILED: &str = "nsp_control_users_reconciled_
 pub const METRIC_CONTROL_IPTABLES_RECONCILED: &str = "nsp_control_iptables_reconciled_total";
 pub const METRIC_CONTROL_REPORT_EVENTS: &str = "nsp_control_report_events_total";
 pub const METRIC_CONTROL_LAST_SYNC_UNIX: &str = "nsp_control_last_sync_unix_seconds";
+
+pub fn quic_metrics_handle() -> MetricsHandle {
+    MetricsHandle::from_sink(QuicMetrics)
+}
+
+struct QuicMetrics;
+
+impl MetricsSink for QuicMetrics {
+    fn connection_accepted(&self, result: AcceptResult) {
+        metrics::counter!(
+            METRIC_WG_QUIC_CONNECTIONS,
+            "result" => accept_result_label(result)
+        )
+        .increment(1);
+        if matches!(result, AcceptResult::Accepted) {
+            metrics::gauge!(METRIC_WG_QUIC_ACTIVE_CONNECTIONS).increment(1.0);
+        }
+    }
+
+    fn connection_closed(&self, _reason: CloseReason) {
+        metrics::gauge!(METRIC_WG_QUIC_ACTIVE_CONNECTIONS).decrement(1.0);
+    }
+
+    fn bytes_total(&self, direction: Direction, n: u64) {
+        metrics::counter!(
+            METRIC_WG_QUIC_BYTES,
+            "direction" => direction_label(direction)
+        )
+        .increment(n);
+    }
+
+    fn datagram_drop(&self, reason: DropReason) {
+        metrics::counter!(
+            METRIC_WG_QUIC_DATAGRAM_DROPS,
+            "reason" => drop_reason_label(reason)
+        )
+        .increment(1);
+    }
+
+    fn idle_close(&self) {
+        metrics::counter!(METRIC_WG_QUIC_IDLE_CLOSES).increment(1);
+    }
+
+    fn handshake_failure(&self, kind: HandshakeFailureKind) {
+        metrics::counter!(
+            METRIC_WG_QUIC_HANDSHAKE_FAILURES,
+            "kind" => handshake_failure_label(kind)
+        )
+        .increment(1);
+    }
+}
+
+fn accept_result_label(result: AcceptResult) -> &'static str {
+    match result {
+        AcceptResult::Accepted => "accepted",
+        AcceptResult::DeniedAuth => "denied_auth",
+        AcceptResult::DeniedBusy => "denied_busy",
+        AcceptResult::DeniedRate => "denied_rate",
+    }
+}
+
+fn direction_label(direction: Direction) -> &'static str {
+    match direction {
+        Direction::Upstream => "upstream",
+        Direction::Downstream => "downstream",
+    }
+}
+
+fn drop_reason_label(reason: DropReason) -> &'static str {
+    match reason {
+        DropReason::TooBig => "too_big",
+        DropReason::BufferFull => "buffer_full",
+    }
+}
+
+fn handshake_failure_label(kind: HandshakeFailureKind) -> &'static str {
+    match kind {
+        HandshakeFailureKind::Tls => "tls",
+        HandshakeFailureKind::Psk => "psk",
+        HandshakeFailureKind::Proto => "proto",
+    }
+}
 
 /// Emit a `nsp_config_reload_total{source="…"}` tick. Callers: the initial
 /// config load in `main.rs` and any future reload plumbing (SIGHUP, API).

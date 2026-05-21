@@ -16,6 +16,7 @@ use axum::{
 };
 use nsp_core::config::ApiMode;
 
+pub mod asset;
 pub mod audit;
 pub mod dns;
 pub mod error;
@@ -52,6 +53,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .merge(routes::public_router())
         .merge(routes::api_router(state.clone()))
         .merge(audit::protected_router(state.clone()))
+        .merge(asset::protected_router(state.clone()))
         .merge(dns::protected_router(state.clone()))
         .merge(settings::protected_router(state.clone()))
         .merge(obfuscation::protected_router(state.clone()))

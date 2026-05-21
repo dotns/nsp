@@ -1,5 +1,51 @@
 # API Reference
 
+## WireGuard QUIC obfuscation
+
+WireGuard QUIC obfuscation is disabled by default. When enabled, the
+server runs a UDP QUIC/TLS gateway in front of the WireGuard UDP socket
+and peers opt in one at a time. All endpoints require the normal admin
+JWT unless the API is globally disabled.
+
+| Method | Path | Body | Response |
+| --- | --- | --- | --- |
+| `GET` | `/api/wg/quic/status` | none | `200 { "enabled": bool, "listen": string, "mode": "auto" \| "datagram" \| "stream", "active_slots": number, "cert_source": string }` |
+| `POST` | `/api/users/:id/wg/peers/:peer_id/tunnel` | none | `201 { "psk": string, "profile": WgTunnelProfile }` |
+| `DELETE` | `/api/users/:id/wg/peers/:peer_id/tunnel` | none | `204` |
+| `POST` | `/api/users/:id/wg/peers/:peer_id/tunnel/rotate` | none | `200 { "psk": string, "profile": WgTunnelProfile }` |
+| `GET` | `/api/users/:id/wg/peers/:peer_id/profile?mode=quic` | none | `200 WgTunnelProfile` |
+| `GET` | `/api/users/:id/wg/peers/:peer_id/profile.png?mode=quic` | none | `200 image/png` QR payload for the profile JSON |
+| `GET` | `/api/assets/nsp-quic-tun?target=x86_64-unknown-linux-musl` | none | companion binary download, or `404 { "code": "not-yet-released", ... }` until the target is bundled |
+
+`target` currently accepts `x86_64-unknown-linux-musl` and
+`aarch64-unknown-linux-musl`; other values return `400`.
+
+`WgTunnelProfile`:
+
+```json
+{
+  "endpoint": "nsp.example.com:443",
+  "sni": "nsp.example.com",
+  "alpn": "nspwg/1",
+  "pin": "<sha256 leaf cert pin, omitted for public ACME trust>",
+  "psk": "<base64 PSK, present only on enable or rotate>",
+  "mode": "auto",
+  "local": "127.0.0.1:51820",
+  "wg_quick": "[Interface]\nPrivateKey = <client-private-key>\nAddress = 10.66.66.2/32\nMTU = 1280\n..."
+}
+```
+
+The PSK is returned only by enable and rotate responses. A profile read
+afterward omits it, so clients must persist the one-shot value locally.
+Generated `wg_quick` profiles point WireGuard at the companion's local
+UDP socket and set `MTU = 1280` to reduce QUIC datagram PMTU edge cases.
+
+Capacity and rate limits come from `[obfuscation]`: `max_conns` bounds
+active gateway connections, `hello_rate_per_ip_per_min` caps Hello
+attempts per source IP, and `hello_rate_global_per_min` caps aggregate
+Hello attempts. Denied attempts are surfaced through Prometheus result
+labels (`denied_busy`, `denied_rate`, `denied_auth`).
+
 ## WG-002 multi-peer per user
 
 WireGuard users can own multiple device peers. The user remains the
