@@ -11,7 +11,7 @@ import type { Dispatch, SetStateAction } from 'react';
 import type { ApiError } from '@/shared/lib/http';
 import type { UserWgEnabled, WgPeer } from '@/shared/types';
 import { KeyRound, Pencil, RefreshCw, Trash2 } from 'lucide-react';
-import { useEffect, useId, useMemo, useState } from 'react';
+import { Fragment, useEffect, useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   useAddUserWgPeerMutation,
@@ -23,6 +23,7 @@ import {
   useUserWgPeerRateQuery,
   useUserWgPeersQuery,
 } from '@/features/users/api';
+import { QuicTunnelSection } from '@/features/users/components/quic-tunnel-section';
 import { Badge } from '@/shared/components/ui/badge';
 import { Button } from '@/shared/components/ui/button';
 import {
@@ -267,13 +268,26 @@ function WgPeerTable({
           </TableHeader>
           <TableBody>
             {peers.map((peer) => (
-              <WgPeerRow
-                key={peer.id}
-                userId={userId}
-                peer={peer}
-                unavailable={unavailable}
-                onPeerRotated={onPeerRotated}
-              />
+              <Fragment key={peer.id}>
+                <WgPeerRow
+                  userId={userId}
+                  peer={peer}
+                  unavailable={unavailable}
+                  onPeerRotated={onPeerRotated}
+                />
+                <TableRow
+                  data-testid={`wg-peer-tunnel-row-${peer.id}`}
+                  className="border-t-0 bg-muted/10"
+                >
+                  <TableCell colSpan={7} className="p-2">
+                    <QuicTunnelSection
+                      userId={userId}
+                      peer={peer}
+                      unavailable={unavailable}
+                    />
+                  </TableCell>
+                </TableRow>
+              </Fragment>
             ))}
           </TableBody>
         </Table>

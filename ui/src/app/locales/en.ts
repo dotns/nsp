@@ -279,6 +279,56 @@ export const en = {
         deletePeerFailed: 'Delete device failed',
         labelUpdateFailed: 'Update label failed',
         rateUpdateFailed: 'Save rate failed',
+        tunnel: {
+          title: 'QUIC obfuscation',
+          enabled: 'enabled',
+          disabled: 'disabled',
+          enable: 'Enable tunnel',
+          disable: 'Disable tunnel',
+          rotate: 'Rotate PSK',
+          confirmRotate:
+            'Rotate this peer\'s QUIC PSK? Companion clients must reload the new profile.',
+          confirmDisable:
+            'Disable QUIC obfuscation for this peer? The companion client will stop reaching the server until re-enabled.',
+          toggleAria: 'Toggle QUIC obfuscation for {{label}}',
+          disabledSuccess: 'QUIC obfuscation disabled',
+          enableFailed: 'Enable QUIC tunnel failed',
+          disableFailed: 'Disable QUIC tunnel failed',
+          rotateFailed: 'Rotate QUIC PSK failed',
+          pskRevealTitle: 'QUIC tunnel PSK — {{label}}',
+          pskRevealRotatedTitle: 'QUIC tunnel PSK rotated — {{label}}',
+          pskRevealDescription:
+            'Hand this PSK to the companion client now. The server will not show it again.',
+          pskLabel: 'Pre-shared key (base64)',
+          endpoint: 'Endpoint',
+          modeLabel: 'Mode',
+          pin: 'Cert pin',
+          pinAcme: 'ACME (webpki)',
+          downloadProfile: 'Download profile',
+          downloadQr: 'Show QR',
+          downloadQrPng: 'Save QR as PNG',
+          downloadCompanion: 'Download companion',
+          companionPending:
+            'Companion download — pending the S4 release matrix wiring.',
+          downloadSuccess: 'Profile downloaded',
+          qrFailed: 'QR generation failed',
+          qrPreviewTitle: 'QUIC profile QR',
+          qrPreviewDescription:
+            'Scan with the companion CLI (or save to a file) to import the profile + private key locally.',
+          qrAlt: 'QR code for QUIC tunnel profile',
+          close: 'Close',
+          cancel: 'Cancel',
+          substitute: 'Substitute key',
+          loadingProfile: 'Loading profile…',
+          profileUnavailable:
+            'Profile unavailable — refresh once the server returns a 200 to the profile endpoint.',
+          clientPrivateKeyPromptTitle: 'Substitute client private key',
+          clientPrivateKeyPromptDescription:
+            'The server-generated wg-quick profile carries `<client-private-key>` as a placeholder because the server never sees the peer\'s private half. Paste the existing private key now — it stays in the browser and is dropped after the profile is rendered.',
+          clientPrivateKeyLabel: 'Peer private key (base64, 44 chars)',
+          clientPrivateKeyInvalid:
+            'Private key must be 32 bytes (44 base64 characters with trailing `=`).',
+        },
       },
     },
     notEnabled: 'Not enabled. Toggle on to issue credentials.',
@@ -443,6 +493,21 @@ export const en = {
     },
     detail: 'Details',
     detailAria: 'Open {{name}} details',
+    quicStatus: {
+      title: 'QUIC obfuscation gateway',
+      subtitle:
+        'UDP :443 tunnel that wraps WireGuard datagrams in QUIC + TLS. Defaults to off; flip a peer on to start handing out PSKs.',
+      enabled: 'enabled',
+      disabled: 'disabled',
+      listen: 'Listen',
+      mode: 'Mode',
+      activeSlots: 'Active slots',
+      activeConnections: 'Active connections',
+      certSource: 'Certificate source',
+      loading: 'Loading gateway status…',
+      unavailable:
+        'QUIC obfuscation status endpoint unavailable. Enable the gateway in `nsp.toml` or check the server logs.',
+    },
   },
 
   serviceDetail: {

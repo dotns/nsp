@@ -21,6 +21,7 @@ import type {
   UserWgPeerCreate,
   WgPeer,
   WgPeerTraffic,
+  WgQuicProfile,
 } from '@/shared/types';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiRequest } from '@/shared/lib/http';
@@ -449,6 +450,51 @@ export function useUpdateUserWgPeerRateMutation() {
       qc.invalidateQueries({ queryKey: queryKeys.wgStatus });
       qc.invalidateQueries({ queryKey: queryKeys.status });
     },
+  });
+}
+
+// ---- per-peer QUIC obfuscation tunnel ----
+//
+// Disable the per-peer QUIC tunnel and fetch the PSK-less profile JSON.
+// PSK-bearing enable / rotate responses are requested directly by the
+// tunnel component so they never enter TanStack Query's mutation cache.
+
+function invalidatePeerTunnel(
+  qc: ReturnType<typeof useQueryClient>,
+  id: string,
+  peerId: string,
+) {
+  qc.invalidateQueries({ queryKey: queryKeys.userWgPeers(id) });
+  qc.invalidateQueries({ queryKey: queryKeys.userWgPeer(id, peerId) });
+  qc.invalidateQueries({ queryKey: queryKeys.userWgQuicProfile(id, peerId) });
+}
+
+export function useDisableUserWgPeerTunnelMutation() {
+  const qc = useQueryClient();
+  return useMutation<void, ApiError, { id: string; peerId: string }>({
+    mutationFn: ({ id, peerId }) =>
+      apiRequest<void>(
+        `/api/users/${encodeURIComponent(id)}/wg/peers/${encodeURIComponent(peerId)}/tunnel`,
+        { method: 'DELETE' },
+      ),
+    onSuccess: (_data, { id, peerId }) => invalidatePeerTunnel(qc, id, peerId),
+  });
+}
+
+export function useUserWgPeerProfileQuery(
+  id: string,
+  peerId: string,
+  opts?: Partial<UseQueryOptions<WgQuicProfile, ApiError>>,
+) {
+  return useQuery<WgQuicProfile, ApiError>({
+    queryKey: queryKeys.userWgQuicProfile(id, peerId),
+    queryFn: () =>
+      apiRequest<WgQuicProfile>(
+        `/api/users/${encodeURIComponent(id)}/wg/peers/${encodeURIComponent(peerId)}/profile`,
+        { query: { mode: 'quic' } },
+      ),
+    enabled: !!id && !!peerId,
+    ...opts,
   });
 }
 

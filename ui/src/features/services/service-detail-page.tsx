@@ -15,6 +15,7 @@ import {
   useWgStatusQuery,
   useWgStopMutation,
 } from '@/features/services/api';
+import { QuicStatusCard } from '@/features/services/quic-status-card';
 import { useUsersQuery } from '@/features/users/api';
 import { Badge } from '@/shared/components/ui/badge';
 import { Button, buttonVariants } from '@/shared/components/ui/button';
@@ -194,6 +195,7 @@ function WireguardDetail() {
       fields={fields}
       users={wgUsers}
       usersLoading={users.isLoading}
+      extras={<QuicStatusCard />}
     />
   );
 }

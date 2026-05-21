@@ -4,7 +4,13 @@
 
 import type { UseQueryOptions } from '@tanstack/react-query';
 import type { ApiError } from '@/shared/lib/http';
-import type { ProxyStatus, SsStatus, StatusResponse, WgStatus } from '@/shared/types';
+import type {
+  ProxyStatus,
+  SsStatus,
+  StatusResponse,
+  WgQuicStatus,
+  WgStatus,
+} from '@/shared/types';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiRequest } from '@/shared/lib/http';
 import { queryKeys } from '@/shared/lib/query-keys';
@@ -54,6 +60,19 @@ export function useWgStatusQuery(opts?: Partial<UseQueryOptions<WgStatus, ApiErr
     queryKey: queryKeys.wgStatus,
     queryFn: () => apiRequest<WgStatus>('/api/protocol/wg/status'),
     refetchInterval: 15_000,
+    ...opts,
+  });
+}
+
+// QUIC obfuscation gateway status. Read-only widget on the services
+// page; polls at 30s — the gateway state changes slowly (cert rotation,
+// mode downgrade) and a tighter loop would burn API cycles without
+// surfacing new information.
+export function useWgQuicStatusQuery(opts?: Partial<UseQueryOptions<WgQuicStatus, ApiError>>) {
+  return useQuery<WgQuicStatus, ApiError>({
+    queryKey: queryKeys.wgQuicStatus,
+    queryFn: () => apiRequest<WgQuicStatus>('/api/wg/quic/status'),
+    refetchInterval: 30_000,
     ...opts,
   });
 }

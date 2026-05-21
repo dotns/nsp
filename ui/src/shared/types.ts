@@ -198,6 +198,61 @@ export interface WgPeer {
   rx_bytes: number;
   tx_bytes: number;
   last_handshake_secs?: number | null;
+  /**
+   * QUIC obfuscation tunnel toggle. When `true`, an operator has
+   * provisioned a per-peer PSK and the companion client can dial the
+   * QUIC gateway on UDP `:443` for this peer. Defaults to `false`
+   * server-side; older API responses may omit the field entirely.
+   */
+  tunnel_enabled?: boolean;
+}
+
+/**
+ * QUIC obfuscation profile returned by
+ * `GET /api/users/:id/wg/peers/:peerId/profile?mode=quic`. The PSK is
+ * never present in this standalone GET — it is only handed out once
+ * through the enable / rotate mutation responses. `wg_quick` carries the
+ * literal placeholder `<client-private-key>` because the server cannot
+ * reconstruct the peer's private half; the SPA substitutes it locally
+ * before rendering QR / download.
+ */
+export interface WgQuicProfile {
+  endpoint: string;
+  sni: string;
+  alpn: string;
+  /** Lowercase hex sha256 of the leaf cert; null when ACME is active. */
+  pin?: string | null;
+  mode: 'auto' | 'datagram' | 'stream';
+  /** Loopback UDP socket the companion exposes for `wg-quick`. */
+  local: string;
+  /** Rendered `wg-quick` config with `Endpoint = <local>` and `MTU = 1280`. */
+  wg_quick: string;
+}
+
+/**
+ * Response of `POST /api/users/:id/wg/peers/:peerId/tunnel` and its
+ * `/rotate` twin. The `psk` is base64-encoded and shown ONCE; the SPA
+ * holds it in ephemeral component state, never in TanStack Query cache.
+ */
+export interface UserWgPeerTunnelEnabled {
+  psk: string;
+  profile: WgQuicProfile;
+}
+
+/**
+ * Status of the QUIC obfuscation gateway, exposed by
+ * `GET /api/wg/quic/status`. Drives the admin status widget.
+ */
+export interface WgQuicStatus {
+  enabled: boolean;
+  listen: string;
+  mode: 'auto' | 'datagram' | 'stream';
+  /** Number of QUIC connections currently bridged. */
+  conns: number;
+  /** Active per-peer bridge slots (one per authenticated peer). */
+  active_slots?: number;
+  /** ACME | Static | SelfSigned. */
+  cert_source: string;
 }
 
 /** Body for POST /api/users/:id/wg/peers (and the existing /wg enable). */
