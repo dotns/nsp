@@ -28,6 +28,8 @@ chrono = { workspace = true }
 ipnetwork = { workspace = true }
 mime = { workspace = true }
 mime_guess = { workspace = true }
+image = { workspace = true }
+qrcode = { workspace = true }
 rust-embed = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }

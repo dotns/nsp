@@ -8,7 +8,7 @@ use axum::{
     http::{header, Method, Request, StatusCode},
 };
 use ipnetwork::IpNetwork;
-use nsp_api::AppState;
+use nsp_api::{state::ObfuscationApiState, AppState};
 use nsp_core::{
     auth,
     crypto::{JwtKey, MasterKey},
@@ -55,7 +55,22 @@ async fn test_state() -> Arc<AppState> {
     let wg =
         WgDriver::new_with_max_peers_per_user(wg_config(), db.clone(), master_key.clone(), 5, None);
     wg.prepare().await.expect("prepare wg");
-    Arc::new(AppState::new(db, master_key, 60, "test").with_wg(wg))
+    wg.set_tunnel_cert_metadata(
+        "self-signed",
+        Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_owned()),
+    )
+    .await;
+    Arc::new(
+        AppState::new(db, master_key, 60, "test")
+            .with_wg(wg)
+            .with_obfuscation(ObfuscationApiState {
+                enabled: true,
+                listen: "0.0.0.0:443".parse().expect("listen"),
+                upstream: "127.0.0.1:51820".parse().expect("upstream"),
+                mode: nsp_core::config::ObfuscationMode::Auto,
+                cert_source: "self-signed",
+            }),
+    )
 }
 
 async fn send(
@@ -190,6 +205,57 @@ async fn wg_user_multi_device() {
         assert!(subnet.contains(IpAddr::V4(ip)), "{ip} outside {subnet}");
         assert!(ips.insert(ip), "duplicate allowed_ip {ip}");
     }
+
+    let tunnel = send_json(
+        state.clone(),
+        Method::POST,
+        &format!(
+            "/api/users/{}/wg/peers/{}/tunnel",
+            user_id,
+            peer_id(&peers[0])
+        ),
+        &token,
+        None,
+        StatusCode::CREATED,
+    )
+    .await;
+    assert_eq!(tunnel["psk"], tunnel["profile"]["psk"]);
+    assert!(tunnel["profile"]["wg_quick"]
+        .as_str()
+        .expect("wg_quick")
+        .contains("MTU = 1280"));
+
+    let profile = send_json(
+        state.clone(),
+        Method::GET,
+        &format!(
+            "/api/users/{}/wg/peers/{}/profile?mode=quic",
+            user_id,
+            peer_id(&peers[0])
+        ),
+        &token,
+        None,
+        StatusCode::OK,
+    )
+    .await;
+    assert!(profile.get("psk").is_none());
+    assert_eq!(profile["endpoint"], "proxy.example.com:443");
+
+    let qr = send(
+        state.clone(),
+        Method::GET,
+        &format!(
+            "/api/users/{}/wg/peers/{}/profile.png?mode=quic",
+            user_id,
+            peer_id(&peers[0])
+        ),
+        &token,
+        None,
+    )
+    .await;
+    assert_eq!(qr.status(), StatusCode::OK);
+    let qr_bytes = to_bytes(qr.into_body(), usize::MAX).await.expect("qr body");
+    assert!(qr_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
 
     let rotated_peer = peers[0].clone();
     let rotated = send_json(

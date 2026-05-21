@@ -1,9 +1,12 @@
 #![forbid(unsafe_code)]
 
+pub mod cli;
+pub mod client;
 pub mod proto;
 pub mod server;
 pub mod tls;
 
+pub use client::{ClientArgs, ClientError, ClientMode, ClientTrust};
 pub use server::{
     noop_metrics, BridgeReap, BridgeReapReason, BridgeSlotKey, DatagramDropReason, DenyResult,
     Direction, HandshakeFailureKind, HelloRateLimits, InMemoryPskResolver, MetricsHandle,

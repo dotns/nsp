@@ -18,7 +18,8 @@ use rustls::{
     sign::CertifiedKey,
     RootCertStore,
 };
-use tokio::{sync::mpsc, task::JoinHandle};
+use sha2::{Digest, Sha256};
+use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 pub type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
@@ -55,6 +56,12 @@ pub fn reserve_udp_addr() -> TestResult<SocketAddr> {
     Ok(socket.local_addr()?)
 }
 
+pub fn reserve_udp_addr_pair() -> TestResult<(SocketAddr, SocketAddr)> {
+    let first = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let second = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    Ok((first.local_addr()?, second.local_addr()?))
+}
+
 pub fn test_tls(alpn: Vec<Vec<u8>>) -> TestResult<TestTls> {
     nsp_quic_tun::install_ring_provider_once();
     let (cert_der, key_der) = generate_cert()?;
@@ -65,6 +72,17 @@ pub fn test_tls(alpn: Vec<Vec<u8>>) -> TestResult<TestTls> {
     server.alpn_protocols = vec![ALPN_NSPWG.to_vec()];
 
     Ok((Arc::new(server), client_config(cert_der, alpn)?))
+}
+
+pub fn test_server_tls_with_pin() -> TestResult<(Arc<rustls::ServerConfig>, [u8; 32])> {
+    nsp_quic_tun::install_ring_provider_once();
+    let (cert_der, key_der) = generate_cert()?;
+    let pin = Sha256::digest(cert_der.as_ref()).into();
+    let mut server = rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key_der)?;
+    server.alpn_protocols = vec![ALPN_NSPWG.to_vec()];
+    Ok((Arc::new(server), pin))
 }
 
 pub fn generate_cert() -> TestResult<(CertificateDer<'static>, PrivateKeyDer<'static>)> {
@@ -270,4 +288,36 @@ pub async fn spawn_echo_upstream() -> TestResult<EchoServer> {
         }
     });
     Ok((addr, cancel, task))
+}
+
+pub async fn shutdown_echo(echo: EchoServer) -> TestResult<()> {
+    echo.1.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), echo.2).await??;
+    result?;
+    Ok(())
+}
+
+pub async fn assert_loopback_echo(
+    local_addr: SocketAddr,
+    payload: &[u8],
+    timeout: Duration,
+) -> TestResult<()> {
+    let socket = UdpSocket::bind("127.0.0.1:0").await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut buf = [0_u8; 2048];
+    loop {
+        socket.send_to(payload, local_addr).await?;
+        match tokio::time::timeout(Duration::from_millis(200), socket.recv_from(&mut buf)).await {
+            Ok(Ok((n, _))) if &buf[..n] == payload => return Ok(()),
+            Ok(Ok(_)) | Ok(Err(_)) | Err(_) if tokio::time::Instant::now() < deadline => {}
+            Ok(Err(err)) => return Err(err.into()),
+            _ => {
+                return Err(format!(
+                    "timed out waiting for loopback echo for {}",
+                    String::from_utf8_lossy(payload)
+                )
+                .into());
+            }
+        }
+    }
 }

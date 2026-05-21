@@ -11,16 +11,28 @@ publish = false
 name = "nsp_quic_tun"
 path = "src/lib.rs"
 
+[[bin]]
+name = "nsp-quic-tun"
+path = "src/bin/nsp-quic-tun.rs"
+
+[features]
+default = []
+insecure-skip-verify = []
+
 [dependencies]
 arc-swap = { workspace = true }
 async-trait = { workspace = true }
+base64 = { workspace = true }
 bytes = { workspace = true }
+clap = { workspace = true }
 dashmap = { workspace = true }
 futures = { workspace = true }
 governor = { workspace = true }
+hex = { workspace = true }
 quinn = { workspace = true }
 rustls = { workspace = true }
 rustls-pemfile = { workspace = true }
+sha2 = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }

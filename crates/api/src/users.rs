@@ -10,10 +10,10 @@
 //! write still succeeds with `{pending: true}` and the next driver start —
 //! or the next reconciler tick — converges the in-memory state.
 
-use std::sync::Arc;
+use std::{io::Cursor, sync::Arc};
 
 use axum::{
-    extract::{rejection::JsonRejection, Path, State},
+    extract::{rejection::JsonRejection, Path, Query, State},
     http::{header, StatusCode},
     middleware,
     response::{IntoResponse, Response},
@@ -21,12 +21,14 @@ use axum::{
     Json, Router,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+use image::{ImageFormat, Luma};
 use nsp_db::{DbError, UserRow, UserSource, UsersRepo, WgPeerRow, WgRepo};
 use nsp_proxy_driver::{ProxyDriver, ProxyTrafficSample, ProxyTrafficSummary};
 use nsp_ss_driver::{SsDriver, SsTrafficSample, SsTrafficSummary};
 use nsp_wg_driver::{
     PeerSecrets, PeerView, UserPeerCreate, WgDriver, WgError, WgTrafficSample, WgTrafficSummary,
 };
+use qrcode::QrCode;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -59,6 +61,11 @@ pub fn router() -> Router<Arc<AppState>> {
         .route(
             "/:id/wg/peers/:peer_id/tunnel/rotate",
             post(rotate_wg_tunnel),
+        )
+        .route("/:id/wg/peers/:peer_id/profile", get(get_wg_tunnel_profile))
+        .route(
+            "/:id/wg/peers/:peer_id/profile.png",
+            get(get_wg_tunnel_profile_qr),
         )
         .route(
             "/:id/wg/peers/:peer_id/rate",
@@ -353,10 +360,16 @@ pub struct WgTunnelProfile {
     pub alpn: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pin: Option<String>,
-    pub psk: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub psk: Option<String>,
     pub mode: String,
     pub local: String,
     pub wg_quick: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct WgTunnelProfileQuery {
+    mode: String,
 }
 
 /// Optional request body for `POST /api/users/:id/wg[/rotate]`. The
@@ -1268,6 +1281,42 @@ async fn rotate_wg_tunnel(
     Ok(Json(tunnel_response(&state, d, &peer, secrets.psk).await?))
 }
 
+async fn get_wg_tunnel_profile(
+    State(state): State<Arc<AppState>>,
+    Path((id, peer_id)): Path<(String, String)>,
+    Query(query): Query<WgTunnelProfileQuery>,
+) -> Result<Json<WgTunnelProfile>, ApiError> {
+    validate_quic_profile_query(&query)?;
+    ensure_obfuscation_enabled(&state)?;
+    ensure_tunnel_enabled(&state, &peer_id).await?;
+    let d = wg_driver(&state)?;
+    let peer = d.get_user_peer(&id, &peer_id).await?;
+    Ok(Json(tunnel_profile(&state, d, &peer, None).await?))
+}
+
+async fn get_wg_tunnel_profile_qr(
+    State(state): State<Arc<AppState>>,
+    Path((id, peer_id)): Path<(String, String)>,
+    Query(query): Query<WgTunnelProfileQuery>,
+) -> Result<Response, ApiError> {
+    validate_quic_profile_query(&query)?;
+    ensure_obfuscation_enabled(&state)?;
+    ensure_tunnel_enabled(&state, &peer_id).await?;
+    let d = wg_driver(&state)?;
+    let peer = d.get_user_peer(&id, &peer_id).await?;
+    let profile = tunnel_profile(&state, d, &peer, None).await?;
+    let png = tunnel_profile_qr_png(&profile)?;
+    Ok((
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "image/png"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        png,
+    )
+        .into_response())
+}
+
 fn ensure_obfuscation_enabled(state: &AppState) -> Result<(), ApiError> {
     if !state.obfuscation.enabled {
         return Err(ApiError::Unavailable(
@@ -1277,6 +1326,26 @@ fn ensure_obfuscation_enabled(state: &AppState) -> Result<(), ApiError> {
     Ok(())
 }
 
+fn validate_quic_profile_query(query: &WgTunnelProfileQuery) -> Result<(), ApiError> {
+    if query.mode == "quic" {
+        Ok(())
+    } else {
+        Err(ApiError::BadRequest("profile mode must be quic".to_owned()))
+    }
+}
+
+async fn ensure_tunnel_enabled(state: &AppState, peer_id: &str) -> Result<(), ApiError> {
+    if WgRepo::new(&state.db)
+        .tunnel_lookup_hash_for_peer(peer_id)
+        .await?
+        .is_some()
+    {
+        Ok(())
+    } else {
+        Err(ApiError::NotFound)
+    }
+}
+
 async fn tunnel_response(
     state: &AppState,
     d: &WgDriver,
@@ -1284,7 +1353,7 @@ async fn tunnel_response(
     psk: [u8; 32],
 ) -> Result<WgTunnelResponse, ApiError> {
     let psk = B64.encode(psk);
-    let profile = tunnel_profile(state, d, peer, &psk).await?;
+    let profile = tunnel_profile(state, d, peer, Some(psk.clone())).await?;
     Ok(WgTunnelResponse { psk, profile })
 }
 
@@ -1292,7 +1361,7 @@ async fn tunnel_profile(
     state: &AppState,
     d: &WgDriver,
     peer: &PeerView,
-    psk: &str,
+    psk: Option<String>,
 ) -> Result<WgTunnelProfile, ApiError> {
     let tunnel_status = d.tunnel_status().await;
     let host = tunnel_status
@@ -1306,20 +1375,54 @@ async fn tunnel_profile(
         nsp_core::config::ObfuscationMode::Datagram => "datagram",
         nsp_core::config::ObfuscationMode::Stream => "stream",
     };
+    let preshared = if peer.has_psk {
+        "PresharedKey = <client-preshared-key>\n"
+    } else {
+        ""
+    };
     let wg_quick = format!(
-        "[Interface]\nPrivateKey = <client-private-key>\nAddress = {}/32\nMTU = 1280\n\n[Peer]\nPublicKey = {}\nAllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {}\nPersistentKeepalive = 25\n",
-        peer.allowed_ip, server_public_key, local
+        "[Interface]\nPrivateKey = <client-private-key>\nAddress = {}/32\nMTU = 1280\n\n[Peer]\nPublicKey = {}\n{}AllowedIPs = 0.0.0.0/0, ::/0\nEndpoint = {}\nPersistentKeepalive = 25\n",
+        peer.allowed_ip, server_public_key, preshared, local
     );
     Ok(WgTunnelProfile {
         endpoint,
         sni: host,
         alpn: "nspwg/1",
         pin: tunnel_status.pin,
-        psk: psk.to_owned(),
+        psk,
         mode: mode.to_owned(),
         local,
         wg_quick,
     })
+}
+
+fn tunnel_profile_qr_png(profile: &WgTunnelProfile) -> Result<Vec<u8>, ApiError> {
+    const MAX_PROFILE_JSON_BYTES: usize = 2048;
+
+    let json = serde_json::to_vec(profile).map_err(|err| {
+        tracing::error!(error = %err, "serialize wg tunnel profile failed");
+        ApiError::Internal
+    })?;
+    if json.len() > MAX_PROFILE_JSON_BYTES {
+        return Err(ApiError::BadRequest(
+            "profile too large for QR rendering".to_owned(),
+        ));
+    }
+
+    let payload = B64.encode(json);
+    let code = QrCode::new(payload.as_bytes()).map_err(|err| {
+        tracing::error!(error = %err, "encode wg tunnel profile QR failed");
+        ApiError::Internal
+    })?;
+    let image = code.render::<Luma<u8>>().min_dimensions(256, 256).build();
+    let mut out = Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(image)
+        .write_to(&mut out, ImageFormat::Png)
+        .map_err(|err| {
+            tracing::error!(error = %err, "encode wg tunnel profile PNG failed");
+            ApiError::Internal
+        })?;
+    Ok(out.into_inner())
 }
 
 // ---------- Proxy per-user ----------
@@ -1759,7 +1862,7 @@ mod tests {
         .await
         .expect("enable tunnel");
         assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(created.psk, created.profile.psk);
+        assert_eq!(created.profile.psk.as_deref(), Some(created.psk.as_str()));
         assert_eq!(created.profile.alpn, "nspwg/1");
         assert_eq!(
             created.profile.pin.as_deref(),
