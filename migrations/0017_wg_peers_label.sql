@@ -1,0 +1,1 @@
+ALTER TABLE wg_peers ADD COLUMN label TEXT;

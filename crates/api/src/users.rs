@@ -1143,6 +1143,7 @@ mod tests {
                     id: "peer-u1".to_owned(),
                     user_id: Some("u1".to_owned()),
                     name: Some("alice".to_owned()),
+                    label: None,
                     public_key: [7; 32],
                     preshared_key_enc: None,
                     allowed_ip: "10.66.66.2".to_owned(),

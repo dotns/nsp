@@ -1114,6 +1114,7 @@ pub struct WgPeerRow {
     pub id: String,
     pub user_id: Option<String>,
     pub name: Option<String>,
+    pub label: Option<String>,
     pub public_key: [u8; 32],
     pub preshared_key_enc: Option<Vec<u8>>,
     pub allowed_ip: String,
@@ -1131,6 +1132,7 @@ pub struct WgPeerInsert {
     pub id: String,
     pub user_id: Option<String>,
     pub name: Option<String>,
+    pub label: Option<String>,
     pub public_key: [u8; 32],
     pub preshared_key_enc: Option<Vec<u8>>,
     pub allowed_ip: String,
@@ -1145,6 +1147,7 @@ type WgPeerTuple = (
     String,          // id
     Option<String>,  // user_id
     Option<String>,  // name
+    Option<String>,  // label
     Vec<u8>,         // public_key
     Option<Vec<u8>>, // preshared_key_enc
     String,          // allowed_ip
@@ -1165,7 +1168,7 @@ impl<'a> WgRepo<'a> {
     /// List every persisted peer in creation order.
     pub async fn list(&self) -> crate::Result<Vec<WgPeerRow>> {
         let rows = sqlx::query_as::<_, WgPeerTuple>(
-            "SELECT id, user_id, name, public_key,
+            "SELECT id, user_id, name, label, public_key,
                     preshared_key_enc, allowed_ip, endpoint, keepalive,
                     created_at, updated_at, rate_kbps
                FROM wg_peers
@@ -1180,7 +1183,7 @@ impl<'a> WgRepo<'a> {
     /// Load a peer by its id.
     pub async fn get(&self, id: &str) -> crate::Result<Option<WgPeerRow>> {
         let row = sqlx::query_as::<_, WgPeerTuple>(
-            "SELECT id, user_id, name, public_key,
+            "SELECT id, user_id, name, label, public_key,
                     preshared_key_enc, allowed_ip, endpoint, keepalive,
                     created_at, updated_at, rate_kbps
                FROM wg_peers
@@ -1201,7 +1204,7 @@ impl<'a> WgRepo<'a> {
         public_key: &[u8; 32],
     ) -> crate::Result<Option<WgPeerRow>> {
         let row = sqlx::query_as::<_, WgPeerTuple>(
-            "SELECT id, user_id, name, public_key,
+            "SELECT id, user_id, name, label, public_key,
                     preshared_key_enc, allowed_ip, endpoint, keepalive,
                     created_at, updated_at, rate_kbps
                FROM wg_peers
@@ -1219,14 +1222,15 @@ impl<'a> WgRepo<'a> {
         let now = chrono::Utc::now().timestamp();
         sqlx::query(
             "INSERT INTO wg_peers(
-                id, user_id, name, public_key,
+                id, user_id, name, label, public_key,
                 preshared_key_enc, allowed_ip, endpoint, keepalive,
                 created_at, updated_at, rate_kbps
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
         )
         .bind(&peer.id)
         .bind(peer.user_id.as_deref())
         .bind(peer.name.as_deref())
+        .bind(peer.label.as_deref())
         .bind(peer.public_key.as_slice())
         .bind(peer.preshared_key_enc.as_deref())
         .bind(&peer.allowed_ip)
@@ -1241,6 +1245,7 @@ impl<'a> WgRepo<'a> {
             id: peer.id,
             user_id: peer.user_id,
             name: peer.name,
+            label: peer.label,
             public_key: peer.public_key,
             preshared_key_enc: peer.preshared_key_enc,
             allowed_ip: peer.allowed_ip,
@@ -1291,15 +1296,15 @@ impl<'a> WgRepo<'a> {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Fetch the peer row attached to `user_id`, if any. A user can
-    /// have at most one WG peer.
+    /// Fetch the first peer row attached to `user_id`, if any.
     pub async fn get_by_user(&self, user_id: &str) -> crate::Result<Option<WgPeerRow>> {
         let row = sqlx::query_as::<_, WgPeerTuple>(
-            "SELECT id, user_id, name, public_key,
+            "SELECT id, user_id, name, label, public_key,
                     preshared_key_enc, allowed_ip, endpoint, keepalive,
                     created_at, updated_at, rate_kbps
                FROM wg_peers
               WHERE user_id = ?
+              ORDER BY created_at ASC, id ASC
               LIMIT 1",
         )
         .bind(user_id)
@@ -1309,10 +1314,36 @@ impl<'a> WgRepo<'a> {
         row.map(row_into_peer).transpose()
     }
 
-    /// Enable WG for `user_id` by inserting the given peer row and
+    /// List every peer attached to `user_id` in creation order.
+    pub async fn list_by_user(&self, user_id: &str) -> crate::Result<Vec<WgPeerRow>> {
+        let rows = sqlx::query_as::<_, WgPeerTuple>(
+            "SELECT id, user_id, name, label, public_key,
+                    preshared_key_enc, allowed_ip, endpoint, keepalive,
+                    created_at, updated_at, rate_kbps
+               FROM wg_peers
+              WHERE user_id = ?
+              ORDER BY created_at ASC, id ASC",
+        )
+        .bind(user_id)
+        .fetch_all(self.pool)
+        .await?;
+
+        rows.into_iter().map(row_into_peer).collect()
+    }
+
+    /// Count peers attached to `user_id`.
+    pub async fn count_by_user(&self, user_id: &str) -> crate::Result<i64> {
+        let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM wg_peers WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_one(self.pool)
+            .await?;
+        Ok(count)
+    }
+
+    /// Add a peer for `user_id` by inserting the given peer row and
     /// flipping `users.wg_enabled = 1` atomically. `insert.user_id`
     /// must equal `user_id`.
-    pub async fn enable_user(
+    pub async fn add_peer_for_user(
         &self,
         user_id: &str,
         insert: WgPeerInsert,
@@ -1333,14 +1364,15 @@ impl<'a> WgRepo<'a> {
         }
         sqlx::query(
             "INSERT INTO wg_peers(
-                id, user_id, name, public_key,
+                id, user_id, name, label, public_key,
                 preshared_key_enc, allowed_ip, endpoint, keepalive,
                 created_at, updated_at, rate_kbps
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0)",
         )
         .bind(&insert.id)
         .bind(insert.user_id.as_deref())
         .bind(insert.name.as_deref())
+        .bind(insert.label.as_deref())
         .bind(insert.public_key.as_slice())
         .bind(insert.preshared_key_enc.as_deref())
         .bind(&insert.allowed_ip)
@@ -1366,6 +1398,7 @@ impl<'a> WgRepo<'a> {
             id: insert.id,
             user_id: insert.user_id,
             name: insert.name,
+            label: insert.label,
             public_key: insert.public_key,
             preshared_key_enc: insert.preshared_key_enc,
             allowed_ip: insert.allowed_ip,
@@ -1375,6 +1408,55 @@ impl<'a> WgRepo<'a> {
             updated_at: now,
             rate_kbps: 0,
         })
+    }
+
+    /// Backwards-compatible wrapper for the original user-enable helper.
+    pub async fn enable_user(
+        &self,
+        user_id: &str,
+        insert: WgPeerInsert,
+    ) -> crate::Result<WgPeerRow> {
+        self.add_peer_for_user(user_id, insert).await
+    }
+
+    /// Delete one peer under `user_id`, clearing `users.wg_enabled` in
+    /// the same transaction when it was the last peer.
+    pub async fn delete_for_user(&self, user_id: &str, peer_id: &str) -> crate::Result<bool> {
+        let mut tx = self.pool.begin().await?;
+        let result = sqlx::query("DELETE FROM wg_peers WHERE id = ? AND user_id = ?")
+            .bind(peer_id)
+            .bind(user_id)
+            .execute(&mut *tx)
+            .await?;
+        if result.rows_affected() == 0 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+
+        let (remaining,): (i64,) =
+            sqlx::query_as("SELECT COUNT(*) FROM wg_peers WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_one(&mut *tx)
+                .await?;
+        if remaining == 0 {
+            sqlx::query("UPDATE users SET wg_enabled = 0 WHERE id = ?")
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    /// Update a peer's admin label. Returns `true` if the peer existed.
+    pub async fn update_label(&self, peer_id: &str, label: Option<&str>) -> crate::Result<bool> {
+        let result = sqlx::query("UPDATE wg_peers SET label = ?, updated_at = ? WHERE id = ?")
+            .bind(label)
+            .bind(chrono::Utc::now().timestamp())
+            .bind(peer_id)
+            .execute(self.pool)
+            .await?;
+        Ok(result.rows_affected() > 0)
     }
 
     /// Disable WG for `user_id`: drop the peer row (if any) and clear
@@ -1424,6 +1506,7 @@ fn row_into_peer(row: WgPeerTuple) -> crate::Result<WgPeerRow> {
         id,
         user_id,
         name,
+        label,
         public_key,
         preshared_key_enc,
         allowed_ip,
@@ -1439,6 +1522,7 @@ fn row_into_peer(row: WgPeerTuple) -> crate::Result<WgPeerRow> {
         id,
         user_id,
         name,
+        label,
         public_key,
         preshared_key_enc,
         allowed_ip,
@@ -1676,6 +1760,7 @@ mod tests {
             id: id.to_owned(),
             user_id: None,
             name: None,
+            label: None,
             public_key: [key_byte; 32],
             preshared_key_enc: None,
             allowed_ip: allowed_ip.to_owned(),
@@ -1987,6 +2072,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wg_repo_multi_peer_user_helpers_preserve_user_flag() {
+        let pool = pool().await;
+        let users = UsersRepo::new(&pool);
+        let wg = WgRepo::new(&pool);
+        users.create("u-wg", "alice-wg", None, None).await.unwrap();
+        users
+            .create("u-other", "other-wg", None, None)
+            .await
+            .unwrap();
+
+        let mut first = wg_peer("peer-b", 21, "10.0.0.21");
+        first.user_id = Some("u-wg".to_owned());
+        first.name = Some("alice-wg".to_owned());
+        first.label = Some("laptop".to_owned());
+        wg.add_peer_for_user("u-wg", first).await.unwrap();
+
+        let mut second = wg_peer("peer-a", 22, "10.0.0.22");
+        second.user_id = Some("u-wg".to_owned());
+        second.name = Some("alice-wg".to_owned());
+        wg.add_peer_for_user("u-wg", second).await.unwrap();
+
+        let mut third = wg_peer("peer-c", 23, "10.0.0.23");
+        third.user_id = Some("u-wg".to_owned());
+        third.name = Some("alice-wg".to_owned());
+        wg.add_peer_for_user("u-wg", third).await.unwrap();
+
+        sqlx::query("UPDATE wg_peers SET created_at = CASE id WHEN 'peer-a' THEN 1 WHEN 'peer-b' THEN 2 ELSE 2 END")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let listed = wg.list_by_user("u-wg").await.unwrap();
+        assert_eq!(
+            listed.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(),
+            vec!["peer-a", "peer-b", "peer-c"]
+        );
+        assert_eq!(wg.count_by_user("u-wg").await.unwrap(), 3);
+        assert!(users.get("u-wg").await.unwrap().unwrap().wg_enabled);
+
+        assert!(wg.update_label("peer-a", Some("phone")).await.unwrap());
+        assert_eq!(
+            wg.get("peer-a").await.unwrap().unwrap().label.as_deref(),
+            Some("phone")
+        );
+        assert!(wg.update_label("peer-a", None).await.unwrap());
+        assert!(wg.get("peer-a").await.unwrap().unwrap().label.is_none());
+        assert!(!wg.update_label("missing-peer", Some("x")).await.unwrap());
+
+        assert!(!wg.delete_for_user("u-other", "peer-a").await.unwrap());
+        assert_eq!(wg.count_by_user("u-wg").await.unwrap(), 3);
+
+        assert!(wg.delete_for_user("u-wg", "peer-a").await.unwrap());
+        assert!(users.get("u-wg").await.unwrap().unwrap().wg_enabled);
+        assert!(wg.delete_for_user("u-wg", "peer-b").await.unwrap());
+        assert!(users.get("u-wg").await.unwrap().unwrap().wg_enabled);
+        assert!(wg.delete_for_user("u-wg", "peer-c").await.unwrap());
+        assert!(!users.get("u-wg").await.unwrap().unwrap().wg_enabled);
+        assert_eq!(wg.count_by_user("u-wg").await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn wg_repo_add_peer_for_user_requires_existing_user() {
+        let pool = pool().await;
+        let wg = WgRepo::new(&pool);
+        let mut peer = wg_peer("missing-user-peer", 24, "10.0.0.24");
+        peer.user_id = Some("missing-user".to_owned());
+
+        let err = wg
+            .add_peer_for_user("missing-user", peer)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::DbError::NotFound));
+    }
+
+    #[tokio::test]
     async fn wg_rate_migration_defaults_existing_rows_and_accepts_range() {
         let pool = raw_pool().await;
         sqlx::query(
@@ -2108,20 +2268,22 @@ mod tests {
         .await
         .unwrap();
         let now = chrono::Utc::now().timestamp();
-        sqlx::query(
-            "INSERT INTO wg_peers(id, user_id, name, public_key, preshared_key_enc,
-                                  allowed_ip, endpoint, keepalive, created_at, updated_at)
-             VALUES (?, ?, NULL, ?, NULL, ?, NULL, NULL, ?, ?)",
-        )
-        .bind("peer-exp")
-        .bind("u-exp")
-        .bind([1u8; 32].as_slice())
-        .bind("10.0.0.42/32")
-        .bind(now)
-        .bind(now)
-        .execute(&pool)
-        .await
-        .unwrap();
+        for idx in 0..3u8 {
+            sqlx::query(
+                "INSERT INTO wg_peers(id, user_id, name, public_key, preshared_key_enc,
+                                      allowed_ip, endpoint, keepalive, created_at, updated_at)
+                 VALUES (?, ?, NULL, ?, NULL, ?, NULL, NULL, ?, ?)",
+            )
+            .bind(format!("peer-exp-{idx}"))
+            .bind("u-exp")
+            .bind([idx + 1; 32].as_slice())
+            .bind(format!("10.0.0.{}/32", 42 + idx))
+            .bind(now)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
         sqlx::query(
             "INSERT INTO proxy_credentials(user_id, username, password_enc, created_at, updated_at)
              VALUES (?, ?, ?, ?, ?)",
@@ -2137,7 +2299,7 @@ mod tests {
 
         // Sanity: rows exist pre-sweep.
         let wg_repo = WgRepo::new(&pool);
-        assert!(wg_repo.get_by_user("u-exp").await.unwrap().is_some());
+        assert_eq!(wg_repo.list_by_user("u-exp").await.unwrap().len(), 3);
         let proxy_repo = ProxyRepo::new(&pool);
         assert!(proxy_repo.get_by_user("u-exp").await.unwrap().is_some());
 
@@ -2154,7 +2316,7 @@ mod tests {
 
         // WG peer + proxy credential blobs gone — the drivers will
         // observe an empty active set on their next reconcile pass.
-        assert!(wg_repo.get_by_user("u-exp").await.unwrap().is_none());
+        assert!(wg_repo.list_by_user("u-exp").await.unwrap().is_empty());
         assert!(proxy_repo.get_by_user("u-exp").await.unwrap().is_none());
 
         // The user row itself survives so audit history and traffic

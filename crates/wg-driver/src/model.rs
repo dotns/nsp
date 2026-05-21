@@ -34,6 +34,20 @@ pub struct PeerCreate {
     pub keepalive: Option<u16>,
 }
 
+/// Per-user peer creation input. User-scoped peers always receive a
+/// generated PSK and an IP allocated from the configured WG subnet.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UserPeerCreate {
+    /// Optional 32-byte client public key (base64). When absent the
+    /// server generates a fresh keypair.
+    #[serde(default, with = "crate::serde_base64_pubkey_opt")]
+    pub public_key: Option<[u8; 32]>,
+    /// Optional admin-facing peer label.
+    #[serde(default)]
+    pub label: Option<String>,
+}
+
 /// What a driver caller sees about a peer. All byte fields are base64 encoded
 /// via `serde_with`-style manual wrappers in the API layer; here we stay in
 /// the native types.
@@ -48,6 +62,7 @@ pub struct PeerView {
     pub id: String,
     pub user_id: Option<String>,
     pub name: Option<String>,
+    pub label: Option<String>,
     pub public_key: PublicKey,
     pub allowed_ip: Ipv4Addr,
     pub endpoint: Option<SocketAddr>,

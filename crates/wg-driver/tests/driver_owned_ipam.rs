@@ -32,7 +32,7 @@ use nsp_db::{UsersRepo, WgPeerRow, WgRepo};
 use nsp_wg_driver::{
     backend::{BackendAvailability, LazyContext},
     BackendBringUp, BackendKind, BackendPeer, BackendPeerStats, PeerResolver, ResolvedBackend,
-    Result as WgResult, WgBackend, WgConfig, WgDriver, WgError,
+    Result as WgResult, UserPeerCreate, WgBackend, WgConfig, WgDriver, WgError,
 };
 use tempfile::TempDir;
 use tokio::sync::{oneshot, Mutex, Notify};
@@ -235,6 +235,73 @@ async fn assert_enable_b_exhausted(driver: &WgDriver) {
 async fn enable_b_at_released_ip(driver: &WgDriver, expected: Ipv4Addr) {
     let (view_b, _) = driver.enable_user_wg("u-b", None).await.unwrap();
     assert_eq!(view_b.allowed_ip, expected);
+}
+
+#[tokio::test]
+async fn expiry_reconcile_releases_all_ipam_slots_for_multi_peer_user() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pool = nsp_db::open(&dir.path().join("t.db"))
+        .await
+        .expect("open db");
+    let cfg = WgConfig {
+        interface: "wgtest-driver-owned-ipam-multi".into(),
+        listen_port: 0,
+        subnet: Some("10.77.1.0/29".parse().expect("subnet")),
+        endpoint_host: Some("127.0.0.1".into()),
+        wan_interface: None,
+        backend: BackendKind::Userspace,
+    };
+    let backend = Arc::new(RejectDuplicateBackend::default());
+    let driver = WgDriver::with_backend(
+        cfg,
+        pool.clone(),
+        Arc::new(MasterKey::generate()),
+        backend.clone() as Arc<dyn WgBackend>,
+        ResolvedBackend {
+            requested: BackendKind::Userspace,
+            effective: BackendKind::Userspace,
+        },
+    );
+    driver.spawn_real().await.expect("spawn driver");
+
+    let users = UsersRepo::new(&pool);
+    users.create("u-multi", "multi", None, None).await.unwrap();
+    users.create("u-next", "next", None, None).await.unwrap();
+
+    let mut old_ips = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        let (view, _) = driver
+            .add_user_peer("u-multi", UserPeerCreate::default())
+            .await
+            .unwrap();
+        old_ips.insert(view.allowed_ip);
+    }
+    assert_eq!(old_ips.len(), 3);
+    assert_eq!(backend.snapshot().await.len(), 3);
+
+    sqlx::query("UPDATE users SET expires_at = 0 WHERE id = 'u-multi'")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(expire_due(&pool).await, 1);
+    assert!(WgRepo::new(&pool)
+        .list_by_user("u-multi")
+        .await
+        .unwrap()
+        .is_empty());
+
+    driver.sync_from_db().await.unwrap();
+    assert!(backend.snapshot().await.is_empty());
+
+    let mut new_ips = std::collections::BTreeSet::new();
+    for _ in 0..3 {
+        let (view, _) = driver
+            .add_user_peer("u-next", UserPeerCreate::default())
+            .await
+            .unwrap();
+        new_ips.insert(view.allowed_ip);
+    }
+    assert_eq!(new_ips, old_ips);
 }
 
 async fn assert_backend_matches_db(pool: &nsp_db::Pool, backend: &RejectDuplicateBackend) {
