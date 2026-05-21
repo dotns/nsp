@@ -2325,6 +2325,54 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn expire_due_deletes_all_wg_peers_for_one_user() {
+        let pool = pool().await;
+        let users = UsersRepo::new(&pool);
+        users
+            .create("u-many-wg", "multi peer", None, Some(0))
+            .await
+            .expect("create user");
+        sqlx::query("UPDATE users SET wg_enabled = 1 WHERE id = ?")
+            .bind("u-many-wg")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        let now = chrono::Utc::now().timestamp();
+        let peer_ids = ["peer-many-a", "peer-many-b", "peer-many-c"];
+        for (idx, peer_id) in peer_ids.iter().enumerate() {
+            sqlx::query(
+                "INSERT INTO wg_peers(id, user_id, name, public_key, preshared_key_enc,
+                                      allowed_ip, endpoint, keepalive, created_at, updated_at)
+                 VALUES (?, ?, NULL, ?, NULL, ?, NULL, NULL, ?, ?)",
+            )
+            .bind(*peer_id)
+            .bind("u-many-wg")
+            .bind([idx as u8 + 11; 32].as_slice())
+            .bind(format!("10.0.1.{}/32", idx + 10))
+            .bind(now)
+            .bind(now)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+
+        let wg_repo = WgRepo::new(&pool);
+        assert_eq!(wg_repo.list_by_user("u-many-wg").await.unwrap().len(), 3);
+
+        let sweep = collect_sweep(&users, now).await.unwrap();
+        assert_eq!(sweep.changed_user_ids, vec!["u-many-wg".to_owned()]);
+
+        for peer_id in peer_ids {
+            assert!(
+                wg_repo.get(peer_id).await.unwrap().is_none(),
+                "{peer_id} should be deleted"
+            );
+        }
+        assert!(wg_repo.list_by_user("u-many-wg").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn expire_due_returns_only_active_protocol_rows() {
         let pool = pool().await;
         let repo = UsersRepo::new(&pool);

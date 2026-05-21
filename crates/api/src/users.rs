@@ -240,7 +240,7 @@ impl From<PeerView> for WgPeerDto {
             name: p.name,
             label: p.label,
             public_key: B64.encode(p.public_key.to_bytes()),
-            allowed_ip: p.allowed_ip.to_string(),
+            allowed_ip: format!("{}/32", p.allowed_ip),
             endpoint: p.endpoint.map(|a| a.to_string()),
             keepalive: p.keepalive,
             has_psk: p.has_psk,
@@ -990,6 +990,13 @@ async fn enable_wg(
     ensure_user_exists(&state, &id).await?;
 
     let req = body.map(|Json(r)| r).unwrap_or_default();
+    if req.label.is_some() {
+        return Err(ApiError::CodeMessage {
+            code: "wg-label-not-supported-on-legacy-endpoint",
+            message: "Use POST /api/users/:id/wg/peers to create labeled WireGuard peers.",
+            status: StatusCode::BAD_REQUEST,
+        });
+    }
     let public_key = parse_wg_public_key(req.public_key)?;
 
     let d = wg_driver(&state)?;
@@ -1478,13 +1485,18 @@ mod tests {
         response
     }
 
-    async fn api_error_code(err: ApiError) -> (StatusCode, String) {
+    async fn api_error_body(err: ApiError) -> (StatusCode, serde_json::Value) {
         let response = err.into_response();
         let status = response.status();
         let bytes = to_bytes(response.into_body(), usize::MAX)
             .await
             .expect("read body");
         let body: serde_json::Value = serde_json::from_slice(&bytes).expect("json body");
+        (status, body)
+    }
+
+    async fn api_error_code(err: ApiError) -> (StatusCode, String) {
+        let (status, body) = api_error_body(err).await;
         (
             status,
             body.get("code")
@@ -1517,14 +1529,47 @@ mod tests {
         let err = create_wg_peer(State(state.clone()), Path("u1".to_owned()), None)
             .await
             .expect_err("third peer exceeds cap");
-        let (status, code) = api_error_code(err).await;
+        let (status, body) = api_error_body(err).await;
 
         assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(code, "wg-max-peers-exceeded");
+        assert_eq!(body["code"], "wg-max-peers-exceeded");
+        assert_eq!(body["cap"], 2);
         let Json(peers) = list_wg_peers(State(state), Path("u1".to_owned()))
             .await
             .expect("list peers");
         assert_eq!(peers.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn enable_wg_rejects_label_on_legacy_endpoint() {
+        let state = test_state().await;
+        seed_user(&state, "u1", "alice").await;
+
+        let err = enable_wg(
+            State(state.clone()),
+            Path("u1".to_owned()),
+            Some(Json(WgEnableRequest {
+                public_key: None,
+                label: Some("phone".to_owned()),
+            })),
+        )
+        .await
+        .expect_err("legacy endpoint rejects labels");
+        let (status, body) = api_error_body(err).await;
+
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "wg-label-not-supported-on-legacy-endpoint");
+        assert!(body["message"]
+            .as_str()
+            .expect("message")
+            .contains("POST /api/users/:id/wg/peers"));
+        assert_eq!(
+            WgRepo::new(&state.db)
+                .count_by_user("u1")
+                .await
+                .expect("peer count"),
+            0
+        );
     }
 
     #[tokio::test]

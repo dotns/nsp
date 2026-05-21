@@ -26,6 +26,9 @@ pub enum WgError {
     #[error("invalid config: {0}")]
     Invalid(String),
 
+    #[error("max peers per user exceeded: cap {cap}")]
+    MaxPeersExceeded { cap: u32 },
+
     #[error("conflict: {0}")]
     Conflict(String),
 

@@ -75,6 +75,7 @@ export function WgPeerCard({
   const toaster = useToaster();
 
   const peers = useUserWgPeersQuery(userId, { enabled: wgEnabled && !unavailable });
+  const peersReadyForDisable = !peers.isLoading && peers.data !== undefined;
   const sorted = useMemo<WgPeer[]>(() => {
     const list = peers.data ?? [];
     // Server returns creation order already; the explicit sort keeps the
@@ -107,10 +108,10 @@ export function WgPeerCard({
       return;
     }
     if (!next && wgEnabled) {
+      if (!peersReadyForDisable)
+        return;
       const count = sorted.length;
-      const msg = count > 0
-        ? t('userDetail.wireguard.confirmDisableWithCount', { count })
-        : t('userDetail.wireguard.confirmDisable');
+      const msg = t('userDetail.wireguard.confirmDisableWithCount', { count });
       if (!window.confirm(msg))
         return;
       disableWg.mutate(userId, {
@@ -139,7 +140,12 @@ export function WgPeerCard({
         <Switch
           checked={wgEnabled}
           onCheckedChange={onToggle}
-          disabled={unavailable || addPeer.isPending || disableWg.isPending}
+          disabled={
+            unavailable
+            || addPeer.isPending
+            || disableWg.isPending
+            || (wgEnabled && !peersReadyForDisable)
+          }
           aria-label={t('userDetail.toggleAria', {
             title: t('userDetail.wireguard.title'),
           })}

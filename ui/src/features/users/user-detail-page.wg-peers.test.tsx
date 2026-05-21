@@ -49,7 +49,7 @@ interface FetchCall {
 }
 
 let calls: FetchCall[] = [];
-const responses = new Map<string, MockResponse | MockResponse[]>();
+const responses = new Map<string, MockResponse | MockResponse[] | 'pending'>();
 let confirmSpy: ReturnType<typeof vi.spyOn>;
 
 function buildResponse(r: MockResponse): Response {
@@ -79,6 +79,9 @@ beforeEach(() => {
     if (!entry) {
       throw new Error(`no mock for ${key}`);
     }
+    if (entry === 'pending') {
+      return new Promise<Response>(() => {});
+    }
     if (Array.isArray(entry)) {
       const next: MockResponse | undefined = entry.shift();
       if (!next) {
@@ -102,6 +105,10 @@ function setResponse(method: string, path: string, ...rs: MockResponse[]) {
     expectKey(method, path),
     rs.length === 1 && single ? single : rs,
   );
+}
+
+function setPendingResponse(method: string, path: string) {
+  responses.set(expectKey(method, path), 'pending');
 }
 
 function buildPeer(overrides: Partial<WgPeer>): WgPeer {
@@ -182,6 +189,54 @@ describe('wgPeerCard — 0 peers empty state', () => {
 });
 
 describe('wgPeerCard — rendering peers', () => {
+  it('disable_wg_switch_is_blocked_while_peers_load', () => {
+    setPendingResponse('GET', '/api/users/u-1/wg/peers');
+
+    renderCard();
+
+    const toggle = screen.getByLabelText('Toggle WireGuard');
+    expect(toggle).toHaveAttribute('aria-disabled', 'true');
+    expect(toggle).toHaveAttribute('data-disabled');
+    fireEvent.click(toggle);
+    expect(confirmSpy).not.toHaveBeenCalled();
+  });
+
+  it('disable_wg_confirm_uses_loaded_peer_count', async () => {
+    const peerA = buildPeer({ id: 'peer-a', allowed_ip: '10.0.0.2/32' });
+    const peerB = buildPeer({
+      id: 'peer-b',
+      allowed_ip: '10.0.0.3/32',
+      created_at: 1_700_000_100,
+    });
+    setResponse('GET', '/api/users/u-1/wg/peers', { status: 200, body: [peerA, peerB] });
+    setResponse('GET', '/api/users/u-1/wg/peers/peer-a/rate', {
+      status: 200,
+      body: { kbps: 0 },
+    });
+    setResponse('GET', '/api/users/u-1/wg/peers/peer-b/rate', {
+      status: 200,
+      body: { kbps: 0 },
+    });
+    setResponse('DELETE', '/api/users/u-1/wg', { status: 200, body: { pending: false } });
+
+    renderCard();
+    await screen.findByTestId('wg-peer-row-peer-a');
+
+    fireEvent.click(screen.getByLabelText('Toggle WireGuard'));
+
+    expect(confirmSpy).toHaveBeenCalledWith(
+      en.userDetail.wireguard.confirmDisableWithCount.replace('{{count}}', '2'),
+    );
+    await waitFor(() => {
+      expect(
+        calls.find(
+          (c) => c.url === '/api/users/u-1/wg'
+            && (c.init.method ?? '').toUpperCase() === 'DELETE',
+        ),
+      ).toBeDefined();
+    });
+  });
+
   it('renders rows in created_at ascending order with CJK + null labels', async () => {
     const phone = buildPeer({
       id: 'peer-phone',

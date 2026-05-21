@@ -38,6 +38,16 @@ pub enum ApiError {
         status: StatusCode,
     },
 
+    #[error("{code}: {message}")]
+    CodeMessage {
+        code: &'static str,
+        message: &'static str,
+        status: StatusCode,
+    },
+
+    #[error("wg max peers exceeded: cap {cap}")]
+    WgMaxPeersExceeded { cap: u32 },
+
     #[error("forbidden: {0}")]
     Forbidden(String),
 
@@ -110,10 +120,7 @@ impl From<WgError> for ApiError {
     fn from(err: WgError) -> Self {
         match err {
             WgError::NotFound(id) => Self::NotFoundDetail(id),
-            WgError::Conflict(msg) if msg == "wg-max-peers-exceeded" => Self::Code {
-                code: "wg-max-peers-exceeded",
-                status: StatusCode::CONFLICT,
-            },
+            WgError::MaxPeersExceeded { cap } => Self::WgMaxPeersExceeded { cap },
             WgError::Conflict(msg) => Self::Conflict(msg),
             WgError::Invalid(msg) if msg == "user has multiple peers; specify peer_id" => {
                 Self::Code {
@@ -173,6 +180,8 @@ impl ApiError {
             Self::BadRequest(_) => StatusCode::BAD_REQUEST,
             Self::NotFound | Self::NotFoundDetail(_) => StatusCode::NOT_FOUND,
             Self::Code { status, .. } => *status,
+            Self::CodeMessage { status, .. } => *status,
+            Self::WgMaxPeersExceeded { .. } => StatusCode::CONFLICT,
             // SSH guard overloads 409 because the UI needs a retry-with-force
             // affordance; plain Conflict renders the default error dialog.
             Self::Conflict(_) | Self::SshGuard(_) | Self::SubnetConflict(_) => StatusCode::CONFLICT,
@@ -193,6 +202,8 @@ impl ApiError {
             Self::BadRequest(_) => "about:blank#bad-request",
             Self::NotFound | Self::NotFoundDetail(_) => "about:blank#not-found",
             Self::Code { code, .. } => code,
+            Self::CodeMessage { code, .. } => code,
+            Self::WgMaxPeersExceeded { .. } => "wg-max-peers-exceeded",
             Self::Conflict(_) => "about:blank#conflict",
             Self::SubnetConflict(_) => "about:blank#wg-subnet-conflict",
             Self::Forbidden(_) => "about:blank#forbidden",
@@ -211,6 +222,8 @@ impl ApiError {
             Self::BadRequest(_) => "Bad Request",
             Self::NotFound | Self::NotFoundDetail(_) => "Not Found",
             Self::Code { .. } => "WireGuard Error",
+            Self::CodeMessage { .. } => "WireGuard Error",
+            Self::WgMaxPeersExceeded { .. } => "WireGuard Error",
             Self::Conflict(_) => "Conflict",
             Self::SubnetConflict(_) => "WG Subnet Conflict",
             Self::Forbidden(_) => "Forbidden",
@@ -324,6 +337,18 @@ struct CodeBody<'a> {
     code: &'a str,
 }
 
+#[derive(Debug, Serialize)]
+struct CodeMessageBody<'a> {
+    code: &'a str,
+    message: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct WgMaxPeersExceededBody<'a> {
+    code: &'a str,
+    cap: u32,
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = self.status();
@@ -332,6 +357,25 @@ impl IntoResponse for ApiError {
                 status,
                 [(header::CONTENT_TYPE, "application/json")],
                 Json(CodeBody { code }),
+            )
+                .into_response();
+        }
+        if let Self::CodeMessage { code, message, .. } = &self {
+            return (
+                status,
+                [(header::CONTENT_TYPE, "application/json")],
+                Json(CodeMessageBody { code, message }),
+            )
+                .into_response();
+        }
+        if let Self::WgMaxPeersExceeded { cap } = &self {
+            return (
+                status,
+                [(header::CONTENT_TYPE, "application/json")],
+                Json(WgMaxPeersExceededBody {
+                    code: "wg-max-peers-exceeded",
+                    cap: *cap,
+                }),
             )
                 .into_response();
         }

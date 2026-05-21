@@ -1236,7 +1236,9 @@ impl WgDriver {
             .ok_or_else(|| WgError::NotFound(user_id.to_owned()))?;
         let count = WgRepo::new(&self.inner.db).count_by_user(user_id).await?;
         if count >= i64::from(self.inner.max_peers_per_user) {
-            return Err(WgError::Conflict("wg-max-peers-exceeded".to_owned()));
+            return Err(WgError::MaxPeersExceeded {
+                cap: self.inner.max_peers_per_user,
+            });
         }
         Ok(user.name)
     }
