@@ -11,6 +11,7 @@
     "e2e:control": "E2E_MODE=control bun run src/runner.ts",
     "e2e:control:keep": "E2E_MODE=control-keep bun run src/runner.ts",
     "e2e:control:prune": "E2E_MODE=control-prune bun run src/runner.ts",
+    "e2e:quic": "E2E_MODE=quic bun run src/runner.ts",
     "e2e:all": "E2E_MODE=all bun run src/runner.ts",
     "typecheck": "tsc --noEmit"
   },

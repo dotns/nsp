@@ -30,6 +30,7 @@ const COMPOSE_GOTATUN_OVERLAY = join(E2E_DIR, "docker-compose.gotatun.yml");
 const COMPOSE_TLS_STATIC_OVERLAY = join(E2E_DIR, "docker-compose.tls-static.yml");
 const COMPOSE_TLS_SELFSIGN_OVERLAY = join(E2E_DIR, "docker-compose.tls-selfsign.yml");
 const COMPOSE_TLS_ACME_OVERLAY = join(E2E_DIR, "docker-compose.tls-acme.yml");
+const COMPOSE_QUIC_OVERLAY = join(E2E_DIR, "docker-compose.quic.yml");
 const RESULTS_DIR = join(E2E_DIR, "results");
 const PROJECT = "nsp-e2e";
 
@@ -147,6 +148,17 @@ const MODES: Record<string, E2eMode> = {
     composeFiles: [COMPOSE_FILE, COMPOSE_TLS_ACME_OVERLAY],
     env: {
       E2E_TLS_MODE: "acme-staging",
+    },
+  },
+  // QUIC obfuscation gateway: static TLS cert pin + real
+  // `nsp-quic-tun` companion mounted into the tester. The overlay
+  // narrows the tester command to phase 25 because the whole API
+  // listener becomes HTTPS while obfuscation is enabled.
+  quic: {
+    tag: "quic",
+    composeFiles: [COMPOSE_FILE, COMPOSE_QUIC_OVERLAY],
+    env: {
+      E2E_MODE: "quic",
     },
   },
 };

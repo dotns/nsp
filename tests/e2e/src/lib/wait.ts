@@ -46,14 +46,20 @@ export async function waitUntil<T>(
 }
 
 /** Wait until /api/healthz responds 2xx. */
-export async function waitForApi(base: string, timeoutMs = 30_000): Promise<void> {
-  await waitUntil(
+export async function waitForApi(base: string, timeoutMs = 30_000): Promise<boolean> {
+  const init = {} as RequestInit & { tls?: { rejectUnauthorized: boolean } };
+  if (process.env["NSP_TLS_SKIP_VERIFY"] === "1") {
+    init.tls = { rejectUnauthorized: false };
+  }
+  return await waitUntil(
     timeoutMs,
     async () => {
       try {
-        const r = await fetch(`${base}/api/healthz`, {
+        const probeInit = {
+          ...init,
           signal: AbortSignal.timeout(2_000),
-        });
+        } as RequestInit & { tls?: { rejectUnauthorized: boolean } };
+        const r = await fetch(`${base}/api/healthz`, probeInit);
         return r.ok;
       } catch {
         return false;

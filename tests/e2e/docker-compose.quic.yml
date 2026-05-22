@@ -1,0 +1,127 @@
+# Overlay: WireGuard QUIC obfuscation gateway smoke.
+#
+# Layered onto the base compose with `-f docker-compose.yml -f
+# docker-compose.quic.yml`. This mode enables the production
+# obfuscation gateway, pins static PEM TLS so tunnel profiles carry a
+# non-null cert pin, and runs only phase 25. The tester uses a
+# Debian/Bun image variant so it can execute the host's glibc-linked
+# release companion mounted into /usr/local/bin; the e2e slice does
+# not build the companion.
+
+services:
+  quic-tls-init:
+    image: alpine:3.20
+    container_name: nsp-e2e-quic-tls-init
+    labels:
+      nsp.e2e: "true"
+    networks:
+      e2e:
+    volumes:
+      - quic-tls-certs:/certs
+    command:
+      - sh
+      - -c
+      - |
+        set -e
+        apk add --no-cache openssl >/dev/null 2>&1
+        cd /certs
+        if [ -s server.crt ] && [ -s server.key ]; then
+          echo "quic-tls-init: existing cert material reused"
+          exit 0
+        fi
+        openssl genrsa -out ca.key 2048
+        openssl req -x509 -new -nodes -sha256 -days 3650 \
+            -key ca.key \
+            -subj "/CN=nsp-e2e-quic-ca" \
+            -out ca.crt
+        openssl genrsa -out server.key 2048
+        cat >/tmp/csr.cnf <<EOF
+        [req]
+        distinguished_name = req_distinguished_name
+        req_extensions     = req_ext
+        prompt             = no
+        [req_distinguished_name]
+        CN = nsp-e2e
+        [req_ext]
+        subjectAltName = @alt_names
+        [alt_names]
+        DNS.1 = nsp
+        DNS.2 = nsp-e2e
+        DNS.3 = nsp.e2e.local
+        DNS.4 = localhost
+        IP.1  = 127.0.0.1
+        EOF
+        openssl req -new -key server.key -config /tmp/csr.cnf -out server.csr
+        openssl x509 -req -sha256 -days 365 \
+            -in server.csr \
+            -CA ca.crt -CAkey ca.key -CAcreateserial \
+            -extfile /tmp/csr.cnf -extensions req_ext \
+            -out server.crt
+        chmod 0644 server.crt server.key ca.crt
+        echo -n "quic-tls-init: server cert fingerprint "
+        openssl x509 -in server.crt -noout -fingerprint -sha256
+
+  nsp:
+    environment:
+      NSP_TLS: "true"
+      NSP_TLS_CERT: /tls/server.crt
+      NSP_TLS_KEY: /tls/server.key
+      NSP_OBFUSCATION_ENABLED: "true"
+      NSP_OBFUSCATION: "true"
+      NSP_OBFUSCATION_LISTEN: 0.0.0.0:443
+      NSP_OBFUSCATION_UPSTREAM: 127.0.0.1:51820
+      NSP_OBFUSCATION_IDLE_TIMEOUT_SECS: "5"
+      NSP_METRICS_REFRESH_MS: "1000"
+    expose:
+      - "443/udp"
+    networks:
+      e2e:
+        aliases: [nsp, nsp-e2e]
+    volumes:
+      - quic-tls-certs:/tls:ro
+    depends_on:
+      quic-tls-init:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD-SHELL
+        - wget --no-check-certificate -qO- https://127.0.0.1:8443/api/healthz || exit 1
+      interval: 1s
+      timeout: 2s
+      retries: 30
+      start_period: 2s
+
+  tester:
+    build: !override
+      context: .
+      dockerfile_inline: |
+        FROM oven/bun:1.3.12
+        RUN apt-get update \
+         && apt-get install -y --no-install-recommends \
+              ca-certificates \
+              iproute2 \
+              iputils-ping \
+              openssl \
+              wireguard-tools \
+         && rm -rf /var/lib/apt/lists/*
+        WORKDIR /e2e
+        COPY package.json ./
+        RUN bun install --no-progress
+        COPY tsconfig.json bunfig.toml ./
+        COPY src ./src
+    image: nsp-e2e-tester-quic:latest
+    environment:
+      E2E_MODE: quic
+      NSP_BASE: https://nsp:8443
+      NSP_TLS_SKIP_VERIFY: "1"
+    volumes:
+      - ${NSP_QUIC_TUN_BIN:-../../target/release/nsp-quic-tun}:/usr/local/bin/nsp-quic-tun:ro
+    command:
+      - sh
+      - -c
+      - bun test --timeout 120000 --reporter=junit --reporter-outfile=/results/junit.xml src/25-wg-quic-obfuscation.test.ts
+
+volumes:
+  quic-tls-certs:
+    labels:
+      nsp.e2e: "true"

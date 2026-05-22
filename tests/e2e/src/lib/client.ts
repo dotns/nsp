@@ -21,6 +21,7 @@ export interface RawResponse<T> {
 
 export class Client {
   private token = "";
+  private readonly tlsSkipVerify = process.env["NSP_TLS_SKIP_VERIFY"] === "1";
 
   constructor(private readonly base: string) {}
 
@@ -50,7 +51,12 @@ export class Client {
     if (this.token) {
       headers["Authorization"] = `Bearer ${this.token}`;
     }
-    const init: RequestInit = { method, headers };
+    const init = { method, headers } as RequestInit & {
+      tls?: { rejectUnauthorized: boolean };
+    };
+    if (this.tlsSkipVerify) {
+      init.tls = { rejectUnauthorized: false };
+    }
     if (body !== undefined && body !== null) {
       headers["content-type"] = "application/json";
       init.body = typeof body === "string" ? body : JSON.stringify(body);

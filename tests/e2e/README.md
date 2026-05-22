@@ -61,6 +61,7 @@ also run serially.
 | 12 | Error hygiene — unknown user 404, unauthenticated 401 |
 | 13 | **SOCKS5 + HTTP CONNECT proxy** — `/api/protocol/proxy/status`, enable returns both URLs sharing one credential pair, rotate replaces password, stop/start transitions, disable drops user count back to baseline. |
 | 14 | **Reverse-API control center** — *opt-in via `E2E_MODE=control*`*. Full-snapshot reconcile (users tagged `source=control`), local-API 403 on control-source mutations, delta delete, source-boundary id collision (asserts `/report` event), `/status` body shape (services + traffic + cursor), `/config` request hashes, iptables full-snapshot install, **policy-tagged**: `keep` keeps local extras / `prune` evicts them, server-driven `mode: replace` always prunes. Self-skips under the default runner. |
+| 25 | **WireGuard QUIC obfuscation** — *opt-in via `E2E_MODE=quic`*. Boots nsp with static TLS + QUIC obfuscation enabled, mounts the shipped `nsp-quic-tun` companion from the host release build, drives WG traffic through the QUIC bridge, and asserts profile pin/ALPN/PMTU plus prometheus counters, PSK rotation, disable reaping, and wrong-pin failure. |
 
 ## Layout
 
@@ -68,6 +69,8 @@ also run serially.
 tests/e2e/
   docker-compose.yml     nsp + tester on nsp-e2e-net (10.231.99.0/24)
   Dockerfile.tester      oven/bun:1.3.12-alpine + wireguard-tools / iproute2
+  docker-compose.quic.yml
+                         QUIC obfuscation overlay; mounts nsp-quic-tun
   package.json           bun test + bun run e2e scripts, dev deps
   tsconfig.json          strict + noUncheckedIndexedAccess
   bunfig.toml            [test] concurrent = false (phases share state)
@@ -128,6 +131,13 @@ bun run e2e:control:keep         # policy=keep
 bun run e2e:control:prune        # policy=prune
 bun run e2e:control              # both, back-to-back
 
+# QUIC obfuscation smoke. Requires a host release companion at
+# ../../target/release/nsp-quic-tun relative to tests/e2e, or set
+# NSP_QUIC_TUN_BIN=/absolute/path/to/nsp-quic-tun. The suite mounts
+# the binary into the tester instead of building it in Docker so this
+# mode does not invoke cargo.
+bun run e2e:quic
+
 # Default + both control modes:
 bun run e2e:all
 
@@ -141,12 +151,12 @@ E2E_MODE=control bun run tests/e2e/src/runner.ts
 ```
 
 The runner reads `E2E_MODE` to pick a mode (`default` /
-`control-keep` / `control-prune` / `control` / `all`). Each mode
-has its own JUnit report at `results/junit-<mode>.xml`.
+`control-keep` / `control-prune` / `quic` / `control` / `all`).
+Each mode has its own JUnit report at `results/junit-<mode>.xml`.
 
-### Adding a control mode
+### Adding a runner mode
 
-A control mode is one entry in the `MODES` table at the top of
+A runner mode is one entry in the `MODES` table at the top of
 `runner.ts`. Each entry is `{ tag, composeFiles, env }` —
 `composeFiles` lists the YAMLs to layer (the base + any overlays),
 and `env` is injected into both compose and the tester. Use it to

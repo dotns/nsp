@@ -25,6 +25,7 @@ export const env = {
   adminPassword: required("NSP_ADMIN_PASSWORD"),
   metricsToken: process.env["NSP_METRICS_TOKEN"] ?? "",
   serverHost: process.env["NSP_SERVER_HOST"] ?? "nsp",
+  tlsSkipVerify: process.env["NSP_TLS_SKIP_VERIFY"] === "1",
 } as const;
 
 /**
