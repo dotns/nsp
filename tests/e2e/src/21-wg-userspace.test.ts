@@ -1,3 +1,4 @@
+// PHASE: 21-wg-userspace; OWNER: wg-userspace-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 21 — WireGuard userspace (gotatun + TUN) data plane.
 //
 // Conditional: self-skips when the runner has not selected the

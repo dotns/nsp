@@ -1,3 +1,4 @@
+// PHASE: 06-iptables; OWNER: initial-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 6 — iptables: driver baseline rules + the user-rule lifecycle
 // (verify, register, reconcile, delete, shell-injection rejected).
 //

@@ -1,3 +1,4 @@
+// PHASE: 18-backup; OWNER: backup-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 18 — Backup snapshot + retention + restore (PLAN-002 section N).
 //
 // `crates/nsp/src/backup.rs` writes hourly `nsp-YYYYMMDD-HH.sqlite`

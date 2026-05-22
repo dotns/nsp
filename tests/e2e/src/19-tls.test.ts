@@ -1,3 +1,4 @@
+// PHASE: 19-tls; OWNER: tls-modes-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 19 — TLS modes (PLAN-002 section M).
 //
 // Three orthogonal compose overlays share this file:

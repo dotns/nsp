@@ -1,3 +1,4 @@
+// PHASE: 16-audit-log; OWNER: audit-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 16 — Audit log (PLAN-002 section J).
 //
 // Three guarantees are pinned here:

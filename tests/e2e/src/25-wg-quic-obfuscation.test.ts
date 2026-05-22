@@ -1,3 +1,4 @@
+// PHASE: 25-wg-quic-obfuscation; OWNER: docker-quic-smoke; QUARANTINED: false; SINCE: 2026-05-22
 // Phase 25 - WireGuard QUIC obfuscation.
 //
 // Opt-in via E2E_MODE=quic. The compose overlay enables the real nsp

@@ -1,3 +1,4 @@
+// PHASE: 12-error-paths; OWNER: initial-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 12 — error-path hygiene: 404 on unknown user / unknown route,
 // 401 without auth, RFC 7807 problem+json shape on malformed bodies,
 // and the legacy `/api/{ss,wg}/...` user-scoped routes 404 (a unit

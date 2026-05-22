@@ -1,3 +1,4 @@
+// PHASE: 10-auth-rotation; OWNER: initial-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 10 — auth: changing the admin password bumps
 // `token_generation`, invalidating every JWT issued before. Restores
 // the original password at the end (and on test failure via afterAll)

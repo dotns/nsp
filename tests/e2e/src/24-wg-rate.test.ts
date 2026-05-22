@@ -1,3 +1,4 @@
+// PHASE: 24-wg-rate; OWNER: rate-limit-suite; QUARANTINED: true; SINCE: pre-2026-05-22
 // Phase 24 - WireGuard per-peer rate cap.
 //
 // Kernel-backend only: userspace WG deliberately does not install tc
@@ -11,6 +12,7 @@ import { unlink } from "node:fs/promises";
 
 import type { Client } from "./lib/client.ts";
 import { dockerExec, NSP_CONTAINER } from "./lib/docker.ts";
+import { quarantined } from "./lib/quarantine.ts";
 import { generateWgKeypair, resolveHost, sh } from "./lib/sh.ts";
 import { bootstrapClient, env, uniqueSuffix } from "./lib/setup.ts";
 import type {
@@ -22,6 +24,13 @@ import type {
 import { waitUntil } from "./lib/wait.ts";
 
 const USERSPACE_MODE = process.env["E2E_WG_BACKEND"] === "userspace";
+const Q_CAP = quarantined("24-wg-rate", "per-peer rate cap holds throughput within 15 percent when tc is available");
+// `setupTunnel` lives in `beforeAll`, so when the sub-case is
+// quarantined we must short-circuit the setup as well — otherwise
+// the kernel WG bring-up (which is exactly what makes this case
+// fail) surfaces as an unnamed beforeAll failure that the suite
+// reporter still counts as failed.
+const SKIP_SETUP = USERSPACE_MODE || Q_CAP.skip;
 const WG_IF = "wgtest24";
 const SERVER_WG_IP = "10.99.99.1";
 const RATE_KBPS = 1_000;
@@ -336,7 +345,7 @@ function assertThroughputWithinCap(sample: ThroughputSample): void {
 }
 
 beforeAll(async () => {
-  if (USERSPACE_MODE) return;
+  if (SKIP_SETUP) return;
   client = await bootstrapClient();
   const suffix = uniqueSuffix();
 
@@ -360,7 +369,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
-  if (USERSPACE_MODE) return;
+  if (SKIP_SETUP) return;
   blobServer?.stop(true);
   await sh(["ip", "link", "del", WG_IF], { failOk: true });
   if (client && userId) {
@@ -370,8 +379,8 @@ afterAll(async () => {
 });
 
 describe.skipIf(USERSPACE_MODE)("phase 24 - WireGuard rate cap", () => {
-  test(
-    "per-peer rate cap holds throughput within 15 percent when tc is available",
+  test.skipIf(Q_CAP.skip)(
+    Q_CAP.displayName,
     async () => {
       await waitForTunnel();
 

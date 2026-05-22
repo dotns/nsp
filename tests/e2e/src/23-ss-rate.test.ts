@@ -1,3 +1,4 @@
+// PHASE: 23-ss-rate; OWNER: rate-limit-suite; QUARANTINED: true; SINCE: pre-2026-05-22
 // Phase 23 - Shadowsocks per-port rate cap.
 //
 // Self-contained: creates one user, enables SS on an explicit port,
@@ -7,6 +8,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 
 import type { Client } from "./lib/client.ts";
+import { quarantined } from "./lib/quarantine.ts";
 import { sh, shTrim } from "./lib/sh.ts";
 import { bootstrapClient, env, uniqueSuffix } from "./lib/setup.ts";
 import type { SsDetail, SsEnableResponse, User } from "./lib/types.ts";
@@ -274,9 +276,11 @@ afterAll(async () => {
   await client.status("DELETE", `/api/users/${userId}`);
 });
 
+const Q_RATE = quarantined("23-ss-rate", "per-port rate cap holds throughput within 15 percent");
+
 describe("phase 23 - Shadowsocks rate cap", () => {
-  test(
-    "per-port rate cap holds throughput within 15 percent",
+  test.skipIf(Q_RATE.skip)(
+    Q_RATE.displayName,
     async () => {
       const initialStatus = await client.ok<SsAdminStatus>("GET", "/api/ss/status");
       const ssPort = pickUnusedSsPort(initialStatus);

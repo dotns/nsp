@@ -1,3 +1,4 @@
+// PHASE: 20-api-lockdown; OWNER: api-lockdown-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 20 — API lockdown (PLAN-002 section C).
 //
 // Two modes share this file:

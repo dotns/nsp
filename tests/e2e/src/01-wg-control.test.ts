@@ -1,3 +1,4 @@
+// PHASE: 01-wg-control; OWNER: initial-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 1 — WireGuard control plane.
 //
 // Self-contained: only inspects /api/protocol/wg/status. The

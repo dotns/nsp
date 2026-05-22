@@ -31,6 +31,15 @@ RUN bun install --no-progress
 COPY tsconfig.json bunfig.toml ./
 COPY src ./src
 
+# Quarantine list. Baked into the image so `lib/quarantine.ts` can
+# read it at runtime via `import.meta.url` (the in-container path
+# `/e2e/quarantine.json` and the host repo path resolve to the same
+# location relative to `src/lib/`). Per-sub-case skipping happens in
+# each phase file via `test.skipIf(quarantined(...).skip)` rather
+# than file-level pruning, so quarantined cases still show up as
+# skip entries with the reason annotated in the test name.
+COPY quarantine.json ./quarantine.json
+
 # Each phase is fully self-contained (own bootstrap, own users, own
 # cleanup), but several phases mutate shared global state (wg/stop,
 # wg/start, password rotation, settings flip), so the tester must
@@ -45,4 +54,5 @@ COPY src ./src
 # docker-compose.yml mounts on the host so CI tooling can pick it
 # up.
 CMD ["sh", "-c", \
-     "bun test --timeout 60000 --reporter=junit --reporter-outfile=/results/junit.xml $(ls src/*.test.ts | sort)"]
+     "files=$(ls src/*.test.ts | sort); \
+      bun test --timeout 60000 --reporter=junit --reporter-outfile=/results/junit.xml $files"]

@@ -1,3 +1,4 @@
+// PHASE: 03-users-wg; OWNER: initial-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 3 — Users + per-user WG: CRUD, idempotent enable, rotation,
 // caller-supplied pubkey, malformed-input rejection.
 //

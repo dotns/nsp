@@ -1,3 +1,4 @@
+// PHASE: 15-restart; OWNER: crash-recovery-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 15 — Crash-recovery / restart contract (PLAN-002 section Q).
 //
 // Restart the nsp container with `docker restart` and verify the

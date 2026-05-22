@@ -1,3 +1,4 @@
+// PHASE: 26-wg-multi-peer; OWNER: docker-multi-peer-smoke; QUARANTINED: false; SINCE: 2026-05-22
 // Phase 26 — PLAN-014 multi-peer-per-user WireGuard.
 //
 // Default compose, no overlay. Each sub-case has both an API witness
@@ -73,22 +74,11 @@ async function waitForMyPeers(
   );
 }
 
-async function ensureWgToolsInNsp(): Promise<void> {
-  // The production nsp image installs only iproute2/iptables/ca-certs/tini.
-  // The `wg` CLI is not present, so `docker exec nsp-e2e wg ...` would
-  // exit 127. Install wireguard-tools once at phase startup. apk is
-  // idempotent so a repeat run is a no-op (alpine 3.20 base image).
-  const probe = await dockerExec(["sh", "-c", "command -v wg >/dev/null"], {
-    failOk: true,
-  });
-  if (probe.code === 0) return;
-  await dockerExec(["apk", "add", "--no-cache", "wireguard-tools"]);
-}
-
 beforeAll(async () => {
   client = await bootstrapClient();
   suffix = uniqueSuffix();
-  await ensureWgToolsInNsp();
+  // wireguard-tools is installed in the production Dockerfile so `wg show`
+  // is available without a runtime `apk add`.
   baselineKeys = new Set(await wgShowPeers());
   const user = await client.ok<User>("POST", "/api/users", {
     name: `alice-mp-${suffix}`,

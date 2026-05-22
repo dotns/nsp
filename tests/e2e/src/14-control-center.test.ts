@@ -1,3 +1,4 @@
+// PHASE: 14-control-center; OWNER: control-center-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 13 — Reverse-API control center end-to-end.
 //
 // **Conditional**: this file self-skips when the runner brought up

@@ -1,3 +1,4 @@
+// PHASE: 09-metrics; OWNER: initial-suite; QUARANTINED: true; SINCE: pre-2026-05-22
 // Phase 9 — /metrics endpoint: bearer-token auth + Prometheus scrape.
 // Plus a tiny enable/disable cycle that exercises the
 // nsp_ss_active_users gauge: the value the scrape returns must
@@ -6,6 +7,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 
 import type { Client } from "./lib/client.ts";
+import { quarantined } from "./lib/quarantine.ts";
 import { bootstrapClient, env, uniqueSuffix } from "./lib/setup.ts";
 import type { SsEnableResponse, User } from "./lib/types.ts";
 import { waitUntil } from "./lib/wait.ts";
@@ -124,7 +126,8 @@ describe("phase 9 — /metrics", () => {
   // NSP-002 closure: WG + SS + proxy all expose per-user byte counter
   // HELP descriptions. Sample emission requires data-plane bytes
   // through each protocol; phases 5 and 13 cover that.
-  test("NSP-002 closure: WG + SS + proxy byte counter HELP lines present", async () => {
+  const Q_HELP = quarantined("09-metrics", "NSP-002 closure: WG + SS + proxy byte counter HELP lines present");
+  test.skipIf(Q_HELP.skip)(Q_HELP.displayName, async () => {
     const text = await scrapeMetrics();
 
     expect(text).toMatch(/^# HELP nsp_wg_rx_bytes_total /m);

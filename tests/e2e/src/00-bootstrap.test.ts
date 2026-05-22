@@ -1,3 +1,4 @@
+// PHASE: 00-bootstrap; OWNER: initial-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 0 — bootstrap: /api/healthz, login, /api/me, /api/status.
 //
 // Self-contained. No persistent resources are created.

@@ -35,7 +35,42 @@ const COMPOSE_NO_MK_OVERLAY = join(E2E_DIR, "docker-compose.no-mk.yml");
 const COMPOSE_MK_ROTATE_OVERLAY = join(E2E_DIR, "docker-compose.mk-rotate.yml");
 const COMPOSE_PEBBLE_OVERLAY = join(E2E_DIR, "docker-compose.pebble.yml");
 const RESULTS_DIR = join(E2E_DIR, "results");
+const QUARANTINE_FILE = join(E2E_DIR, "quarantine.json");
 const PROJECT = "nsp-e2e";
+
+interface QuarantineCase {
+  phase: string;
+  name: string;
+  reason: string;
+  ticket?: string;
+}
+
+interface QuarantineFile {
+  version: number;
+  cases: QuarantineCase[];
+}
+
+/**
+ * Load `quarantine.json` if present. Returns an empty list when the file
+ * is absent or malformed — quarantine is operator-managed metadata, not a
+ * gate, so a missing list must not break the suite. Filtering happens at
+ * runtime inside each phase file via `lib/quarantine.ts`; the runner just
+ * surfaces a summary line so operators see the live list without having
+ * to grep test names out of the JUnit report.
+ */
+async function loadQuarantine(): Promise<QuarantineCase[]> {
+  const file = Bun.file(QUARANTINE_FILE);
+  if (!(await file.exists())) return [];
+  try {
+    const parsed = (await file.json()) as QuarantineFile;
+    return parsed.cases ?? [];
+  } catch (err) {
+    console.warn(
+      `WARNING: ${QUARANTINE_FILE} is not valid JSON; ignoring (${err instanceof Error ? err.message : String(err)})`,
+    );
+    return [];
+  }
+}
 
 /**
  * One end-to-end run. Each iteration of the runner picks ONE entry
@@ -483,6 +518,16 @@ async function main(): Promise<number> {
   await buildImage();
   await prepareResultsDir();
 
+  const quarantine = await loadQuarantine();
+  if (quarantine.length > 0) {
+    header(
+      `quarantine: ${quarantine.length} sub-case(s) listed in ${QUARANTINE_FILE}; the runner reads each test's (phase, name) at runtime via lib/quarantine.ts`,
+    );
+    for (const q of quarantine) {
+      console.log(`  - ${q.phase} :: ${q.name} — ${q.reason}`);
+    }
+  }
+
   const baseEnv: Record<string, string> = {
     ...(process.env as Record<string, string>),
     NSP_MASTER_KEY: process.env["NSP_MASTER_KEY"] ?? generateMasterKey(),
@@ -497,6 +542,12 @@ async function main(): Promise<number> {
   for (const mode of modes) {
     const code = await runMode(mode, baseEnv);
     if (code !== 0 && exit === 0) exit = code;
+  }
+
+  if (quarantine.length > 0) {
+    header(
+      `skipped ${quarantine.length} quarantined case(s) — see ${QUARANTINE_FILE}`,
+    );
   }
   return exit;
 }

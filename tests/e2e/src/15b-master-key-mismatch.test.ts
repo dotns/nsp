@@ -1,3 +1,4 @@
+// PHASE: 15b-master-key-mismatch; OWNER: ops-risk-mk-rotate; QUARANTINED: false; SINCE: 2026-05-22
 import { beforeAll, describe, expect, test } from "bun:test";
 import { Client } from "./lib/client.ts";
 import { dockerStop, NSP_CONTAINER, sqliteAgainstNspDb } from "./lib/docker.ts";

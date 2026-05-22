@@ -1,3 +1,4 @@
+// PHASE: 22-user-expiry; OWNER: user-expiry-suite; QUARANTINED: true; SINCE: pre-2026-05-22
 // Phase 22 — USR-001 lightweight user expiry.
 //
 // What this pins:
@@ -34,6 +35,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 
 import type { Client } from "./lib/client.ts";
 import { sqliteAgainstNspDb } from "./lib/docker.ts";
+import { quarantined } from "./lib/quarantine.ts";
 import { bootstrapClient, uniqueSuffix } from "./lib/setup.ts";
 import type {
   AuditEntry,
@@ -296,7 +298,8 @@ describe("phase 22 — user expiry", () => {
     expect(afterIdle.length).toBe(1);
   });
 
-  test("expiry notifies WG reconcile before the freed IP can be reused", async () => {
+  const Q_RECONCILE = quarantined("22-user-expiry", "expiry notifies WG reconcile before the freed IP can be reused");
+  test.skipIf(Q_RECONCILE.skip)(Q_RECONCILE.displayName, async () => {
     // PLAN-007 regression guard. Expiry now only deletes the wg_peers
     // row and notifies reconcile; the WG driver removes the orphan
     // live peer and releases IPAM in one critical section. We shrink

@@ -1,3 +1,4 @@
+// PHASE: 05-shadowsocks; OWNER: initial-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 5 — Shadowsocks lifecycle: status, enable, rotate, QR PNG,
 // stop/start, disable.
 //

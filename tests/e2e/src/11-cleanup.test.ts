@@ -1,3 +1,4 @@
+// PHASE: 11-cleanup; OWNER: initial-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 11 — cleanup + cascade delete.
 //
 // Self-contained: provisions its own user with WG, SS, and proxy

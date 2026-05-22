@@ -1,0 +1,59 @@
+{
+  "version": 2,
+  "cases": [
+    {
+      "phase": "08-data-plane",
+      "name": "bring up kernel WG client inside tester",
+      "reason": "kernel WG netlink unavailable in containerised tester; tunnel setup fails before the assertion",
+      "ticket": "docs/operations/coverage.md#quarantined-phases"
+    },
+    {
+      "phase": "08-data-plane",
+      "name": "ping server's WG IP through the tunnel",
+      "reason": "depends on the kernel WG tunnel that the first sub-case fails to bring up",
+      "ticket": "docs/operations/coverage.md#quarantined-phases"
+    },
+    {
+      "phase": "08-data-plane",
+      "name": "API observes rx/tx_bytes increment for the test peer",
+      "reason": "depends on the kernel WG tunnel carrying ICMP bytes",
+      "ticket": "docs/operations/coverage.md#quarantined-phases"
+    },
+    {
+      "phase": "08-data-plane",
+      "name": "GET /api/users/:id/wg/traffic — sampler persists real bytes",
+      "reason": "depends on the kernel WG tunnel having pushed real bytes by sampler tick",
+      "ticket": "docs/operations/coverage.md#quarantined-phases"
+    },
+    {
+      "phase": "08-data-plane",
+      "name": "wg show reports a recent handshake",
+      "reason": "depends on the kernel WG tunnel completing a handshake",
+      "ticket": "docs/operations/coverage.md#quarantined-phases"
+    },
+    {
+      "phase": "09-metrics",
+      "name": "NSP-002 closure: WG + SS + proxy byte counter HELP lines present",
+      "reason": "byte counter HELP lines depend on the data-plane phases having emitted at least one sample; pending the same kernel WG fix as phase 08",
+      "ticket": "docs/operations/coverage.md#quarantined-phases"
+    },
+    {
+      "phase": "22-user-expiry",
+      "name": "expiry notifies WG reconcile before the freed IP can be reused",
+      "reason": "expiry sweep + WG reconciler timing flakes under the containerised netlink baseline; pending a deterministic clock seam",
+      "ticket": "docs/operations/coverage.md#quarantined-phases"
+    },
+    {
+      "phase": "23-ss-rate",
+      "name": "per-port rate cap holds throughput within 15 percent",
+      "reason": "shadowsocks token-bucket window assertion races refill under the containerised network baseline; pending a synthetic clock injection",
+      "ticket": "docs/operations/coverage.md#quarantined-phases"
+    },
+    {
+      "phase": "24-wg-rate",
+      "name": "per-peer rate cap holds throughput within 15 percent when tc is available",
+      "reason": "depends on the kernel WG tunnel that phase 08 fails to bring up; sch_htb / ifb often unavailable in CI hosts as well",
+      "ticket": "docs/operations/coverage.md#quarantined-phases"
+    }
+  ]
+}

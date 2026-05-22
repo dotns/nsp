@@ -1,3 +1,4 @@
+// PHASE: 02-settings; OWNER: initial-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 2 — settings round-trip + audit log.
 //
 // Self-contained. Snapshots the original settings (domain +

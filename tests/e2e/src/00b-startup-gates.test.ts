@@ -1,3 +1,4 @@
+// PHASE: 00b-startup-gates; OWNER: ops-risk-no-mk; QUARANTINED: false; SINCE: 2026-05-22
 import { describe, expect, test } from "bun:test";
 import { Client } from "./lib/client.ts";
 import { NSP_CONTAINER } from "./lib/docker.ts";

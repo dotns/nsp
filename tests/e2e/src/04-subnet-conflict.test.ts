@@ -1,3 +1,4 @@
+// PHASE: 04-subnet-conflict; OWNER: initial-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 4 — settings: SubnetConflict 409 path.
 //
 // Self-contained: creates two users in the configured subnet, tries

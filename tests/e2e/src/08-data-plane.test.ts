@@ -1,3 +1,4 @@
+// PHASE: 08-data-plane; OWNER: initial-suite; QUARANTINED: true; SINCE: pre-2026-05-22
 // Phase 8 — WG data plane.
 //
 // Self-contained: creates a user with a caller-supplied keypair,
@@ -18,6 +19,7 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { unlink } from "node:fs/promises";
 
 import type { Client } from "./lib/client.ts";
+import { quarantined } from "./lib/quarantine.ts";
 import { generateWgKeypair, resolveHost, sh, shTrim } from "./lib/sh.ts";
 import { bootstrapClient, env, uniqueSuffix } from "./lib/setup.ts";
 import type {
@@ -119,13 +121,19 @@ afterAll(async () => {
   }
 });
 
+const Q_BRINGUP = quarantined("08-data-plane", "bring up kernel WG client inside tester");
+const Q_PING = quarantined("08-data-plane", "ping server's WG IP through the tunnel");
+const Q_API_BYTES = quarantined("08-data-plane", "API observes rx/tx_bytes increment for the test peer");
+const Q_SAMPLER = quarantined("08-data-plane", "GET /api/users/:id/wg/traffic — sampler persists real bytes");
+const Q_HANDSHAKE = quarantined("08-data-plane", "wg show reports a recent handshake");
+
 describe.skipIf(USERSPACE_MODE)("phase 8 — WG data plane", () => {
-  test("bring up kernel WG client inside tester", async () => {
+  test.skipIf(Q_BRINGUP.skip)(Q_BRINGUP.displayName, async () => {
     const serverIp = await setupTunnel();
     expect(serverIp).toBeTruthy();
   });
 
-  test("ping server's WG IP through the tunnel", async () => {
+  test.skipIf(Q_PING.skip)(Q_PING.displayName, async () => {
     const r = await sh(
       ["ping", "-c", "3", "-W", "3", "-i", "0.3", "10.99.99.1"],
       { failOk: true },
@@ -138,7 +146,7 @@ describe.skipIf(USERSPACE_MODE)("phase 8 — WG data plane", () => {
     expect(r.stdout).toMatch(/time=[0-9.]+ ms/);
   });
 
-  test("API observes rx/tx_bytes increment for the test peer", async () => {
+  test.skipIf(Q_API_BYTES.skip)(Q_API_BYTES.displayName, async () => {
     await waitUntil(
       5_000,
       async () => {
@@ -169,7 +177,7 @@ describe.skipIf(USERSPACE_MODE)("phase 8 — WG data plane", () => {
     expect(Array.isArray(t.samples)).toBe(true);
   });
 
-  test("GET /api/users/:id/wg/traffic — sampler persists real bytes", async () => {
+  test.skipIf(Q_SAMPLER.skip)(Q_SAMPLER.displayName, async () => {
     // The sampler ticks every SAMPLE_INTERVAL (60s, hardcoded in
     // wg-driver/src/traffic.rs) and the first tick is consumed, so
     // the first persisted row lands ~60s after bring-up. Wait past
@@ -192,7 +200,7 @@ describe.skipIf(USERSPACE_MODE)("phase 8 — WG data plane", () => {
     );
   }, 90_000);
 
-  test("wg show reports a recent handshake", async () => {
+  test.skipIf(Q_HANDSHAKE.skip)(Q_HANDSHAKE.displayName, async () => {
     const out = await shTrim(["wg", "show", WG_IF, "latest-handshakes"]);
     // Each line is `<pubkey>\t<unix-ts>` — non-zero ts means the
     // kernel observed an authenticated handshake.

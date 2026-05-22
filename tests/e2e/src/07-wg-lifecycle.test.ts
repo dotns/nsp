@@ -1,3 +1,4 @@
+// PHASE: 07-wg-lifecycle; OWNER: initial-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 7 — WG stop/start lifecycle. Peers must survive the cycle.
 //
 // Self-contained: creates a single user with WG enabled, captures

@@ -1,3 +1,4 @@
+// PHASE: 17-crypto; OWNER: crypto-at-rest-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 17 — Crypto at-rest sealing (PLAN-002 section L).
 //
 // `crates/core/src/crypto.rs` seals each user-secret blob with

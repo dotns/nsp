@@ -1,3 +1,4 @@
+// PHASE: 13-proxy; OWNER: initial-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Phase 13 — SOCKS5 + HTTP CONNECT proxy: control-plane lifecycle.
 //
 // Self-contained: creates one user, enables proxy, exercises the
