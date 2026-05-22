@@ -1,0 +1,58 @@
+services:
+  pebble-config:
+    image: alpine:3.20
+    container_name: nsp-e2e-pebble-config
+    labels: { nsp.e2e: "true" }
+    volumes: ["pebble-config:/config"]
+    command:
+      - sh
+      - -c
+      - |
+        cat >/config/pebble-config.json <<'EOF'
+        {"pebble":{"listenAddress":"0.0.0.0:14000","managementListenAddress":"0.0.0.0:15000","certificate":"test/certs/localhost/cert.pem","privateKey":"test/certs/localhost/key.pem","httpPort":80,"tlsPort":443,"ocspResponderURL":"","externalAccountBindingRequired":false,"domainBlocklist":["blocked-domain.example"],"retryAfter":{"authz":3,"order":5},"keyAlgorithm":"ecdsa"}}
+        EOF
+        printf '%s\n' '[tls.acme]' 'directory_url = "https://pebble:14000/dir"' >/config/nsp.toml
+  pebble:
+    image: ghcr.io/letsencrypt/pebble:latest
+    container_name: nsp-e2e-pebble
+    hostname: pebble
+    labels: { nsp.e2e: "true" }
+    environment: { PEBBLE_VA_NOSLEEP: "1" }
+    networks: { e2e: null }
+    volumes: ["pebble-config:/config:ro"]
+    command: ["-config", "/config/pebble-config.json"]
+    depends_on:
+      pebble-config: { condition: service_completed_successfully }
+  nsp:
+    environment:
+      NSP_CONFIG: /config/nsp.toml
+      NSP_TLS: "true"
+      NSP_ACME: "true"
+      NSP_ACME_PRODUCTION: "false"
+      NSP_ACME_EMAIL: "e2e@nsp.local"
+      NSP_ACME_DOMAINS: "nsp.e2e.local"
+      NSP_ACME_CACHE: /work/data/acme
+      NSP_DOMAIN: nsp.e2e.local
+      NSP_LISTEN: "0.0.0.0:443"
+    networks:
+      e2e:
+        aliases: [nsp, nsp.e2e.local]
+    volumes: ["pebble-config:/config:ro"]
+    depends_on:
+      pebble: { condition: service_started }
+    healthcheck:
+      disable: true
+  tester:
+    environment:
+      E2E_MODE: pebble
+      E2E_PEBBLE_ISSUANCE: skip
+      NSP_BASE: https://nsp.e2e.local
+      NSP_TLS_SKIP_VERIFY: "1"
+      PEBBLE_BASE: https://pebble:14000
+    depends_on:
+      nsp: { condition: service_started }
+      pebble: { condition: service_started }
+    command: ["sh", "-c", "bun test --timeout 90000 --reporter=junit --reporter-outfile=/results/junit.xml src/19b-acme-pebble.test.ts"]
+volumes:
+  pebble-config:
+    labels: { nsp.e2e: "true" }

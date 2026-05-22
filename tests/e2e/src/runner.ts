@@ -31,6 +31,9 @@ const COMPOSE_TLS_STATIC_OVERLAY = join(E2E_DIR, "docker-compose.tls-static.yml"
 const COMPOSE_TLS_SELFSIGN_OVERLAY = join(E2E_DIR, "docker-compose.tls-selfsign.yml");
 const COMPOSE_TLS_ACME_OVERLAY = join(E2E_DIR, "docker-compose.tls-acme.yml");
 const COMPOSE_QUIC_OVERLAY = join(E2E_DIR, "docker-compose.quic.yml");
+const COMPOSE_NO_MK_OVERLAY = join(E2E_DIR, "docker-compose.no-mk.yml");
+const COMPOSE_MK_ROTATE_OVERLAY = join(E2E_DIR, "docker-compose.mk-rotate.yml");
+const COMPOSE_PEBBLE_OVERLAY = join(E2E_DIR, "docker-compose.pebble.yml");
 const RESULTS_DIR = join(E2E_DIR, "results");
 const PROJECT = "nsp-e2e";
 
@@ -159,6 +162,29 @@ const MODES: Record<string, E2eMode> = {
     composeFiles: [COMPOSE_FILE, COMPOSE_QUIC_OVERLAY],
     env: {
       E2E_MODE: "quic",
+    },
+  },
+  "no-mk": {
+    tag: "no-mk",
+    composeFiles: [COMPOSE_FILE, COMPOSE_NO_MK_OVERLAY],
+    env: {
+      E2E_MODE: "no-mk",
+    },
+  },
+  "mk-rotate": {
+    tag: "mk-rotate",
+    composeFiles: [COMPOSE_FILE, COMPOSE_MK_ROTATE_OVERLAY],
+    env: {
+      E2E_MODE: "mk-rotate",
+      NSP_MASTER_KEY: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+      NSP_MASTER_KEY_B: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+    },
+  },
+  pebble: {
+    tag: "pebble",
+    composeFiles: [COMPOSE_FILE, COMPOSE_PEBBLE_OVERLAY],
+    env: {
+      E2E_MODE: "pebble",
     },
   },
 };

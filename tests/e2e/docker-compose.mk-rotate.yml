@@ -1,0 +1,24 @@
+services:
+  nsp:
+    environment:
+      NSP_TLS: "true"
+      NSP_WG_BACKEND: userspace
+      NSP_OBFUSCATION: "true"
+      NSP_OBFUSCATION_ENABLED: "true"
+      NSP_OBFUSCATION_LISTEN: 0.0.0.0:443
+      NSP_OBFUSCATION_UPSTREAM: 127.0.0.1:51820
+    device_cgroup_rules: ["c 10:200 rwm"]
+    entrypoint: ["/bin/sh", "-c", "mkdir -p /dev/net && { [ -c /dev/net/tun ] || mknod /dev/net/tun c 10 200; } && exec /sbin/tini -- /usr/local/bin/nsp serve"]
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-check-certificate -qO- https://127.0.0.1:8443/api/healthz || exit 1"]
+      interval: 1s
+      timeout: 2s
+      retries: 30
+      start_period: 2s
+  tester:
+    environment:
+      E2E_MODE: mk-rotate
+      NSP_BASE: https://nsp:8443
+      NSP_MASTER_KEY_B: ${NSP_MASTER_KEY_B:?set NSP_MASTER_KEY_B}
+      NSP_TLS_SKIP_VERIFY: "1"
+    command: ["sh", "-c", "bun test --timeout 90000 --reporter=junit --reporter-outfile=/results/junit.xml src/15b-master-key-mismatch.test.ts"]

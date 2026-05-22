@@ -17,6 +17,8 @@ enabled = false
 email = "ops@example.com"
 domains = ["proxy.example.com"]
 production = false
+# Optional custom ACME directory, for private CAs or Pebble tests.
+# directory_url = "https://pebble:14000/dir"
 cache_dir = "/work/acme"
 
 [storage]

@@ -12,8 +12,12 @@
     "e2e:control:keep": "E2E_MODE=control-keep bun run src/runner.ts",
     "e2e:control:prune": "E2E_MODE=control-prune bun run src/runner.ts",
     "e2e:quic": "E2E_MODE=quic bun run src/runner.ts",
+    "e2e:no-mk": "E2E_MODE=no-mk bun run src/runner.ts",
+    "e2e:mk-rotate": "E2E_MODE=mk-rotate bun run src/runner.ts",
+    "e2e:pebble": "E2E_MODE=pebble bun run src/runner.ts",
     "e2e:all": "E2E_MODE=all bun run src/runner.ts",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bun ./node_modules/typescript/bin/tsc --noEmit",
+    "tsc": "bun ./node_modules/typescript/bin/tsc"
   },
   "devDependencies": {
     "@types/bun": "^1.3.0",

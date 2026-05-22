@@ -1,0 +1,12 @@
+services:
+  nsp:
+    environment:
+      NSP_MASTER_KEY: !reset null
+    healthcheck:
+      disable: true
+  tester:
+    environment:
+      E2E_MODE: no-mk
+    depends_on:
+      nsp: { condition: service_started }
+    command: ["sh", "-c", "bun test --timeout 60000 --reporter=junit --reporter-outfile=/results/junit.xml src/00b-startup-gates.test.ts"]

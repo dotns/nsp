@@ -39,11 +39,7 @@ pub async fn start(http: &HttpConfig, cfg: &AcmeConfig) -> anyhow::Result<AcmeSt
         "starting rustls-acme"
     );
 
-    let mut state = AcmeCfg::new(domains.clone())
-        .contact(vec![format!("mailto:{email}")])
-        .cache(DirCache::new(cache_dir))
-        .directory_lets_encrypt(cfg.production)
-        .state();
+    let mut state = build_acme_config(domains.clone(), &email, cache_dir, cfg).state();
 
     let resolver: std::sync::Arc<dyn ResolvesServerCert> = state.resolver();
     let tcp_config = std::sync::Arc::new(super::build_tcp_server_config(resolver.clone()));
@@ -65,6 +61,22 @@ pub async fn start(http: &HttpConfig, cfg: &AcmeConfig) -> anyhow::Result<AcmeSt
         renewal,
         resolver,
     })
+}
+
+fn build_acme_config(
+    domains: Vec<String>,
+    email: &str,
+    cache_dir: PathBuf,
+    cfg: &AcmeConfig,
+) -> AcmeCfg<std::io::Error> {
+    let acme = AcmeCfg::new(domains)
+        .contact(vec![format!("mailto:{email}")])
+        .cache(DirCache::new(cache_dir));
+    if let Some(directory_url) = cfg.directory_url.as_ref() {
+        acme.directory(directory_url)
+    } else {
+        acme.directory_lets_encrypt(cfg.production)
+    }
 }
 
 fn resolve_domains(http: &HttpConfig, cfg: &AcmeConfig) -> anyhow::Result<Vec<String>> {
@@ -107,6 +119,7 @@ mod tests {
             email: Some("a@b".into()),
             domains: vec!["prio.example".into()],
             production: false,
+            directory_url: None,
             cache_dir: PathBuf::from("/tmp"),
         };
         let got = resolve_domains(&http, &cfg).unwrap();
@@ -124,6 +137,7 @@ mod tests {
             email: Some("a@b".into()),
             domains: vec![],
             production: false,
+            directory_url: None,
             cache_dir: PathBuf::from("/tmp"),
         };
         let got = resolve_domains(&http, &cfg).unwrap();
@@ -141,8 +155,30 @@ mod tests {
             email: Some("a@b".into()),
             domains: vec![],
             production: false,
+            directory_url: None,
             cache_dir: PathBuf::from("/tmp"),
         };
         assert!(resolve_domains(&http, &cfg).is_err());
+    }
+
+    #[test]
+    fn build_acme_config_threads_custom_directory_url() {
+        let cfg = A {
+            enabled: true,
+            email: Some("a@b".into()),
+            domains: vec!["nsp.e2e.local".into()],
+            production: true,
+            directory_url: Some("https://pebble:14000/dir".into()),
+            cache_dir: PathBuf::from("/tmp"),
+        };
+        let built = build_acme_config(
+            vec!["nsp.e2e.local".into()],
+            "a@b",
+            PathBuf::from("/tmp"),
+            &cfg,
+        );
+        let debug = format!("{built:?}");
+        assert!(debug.contains("https://pebble:14000/dir"), "{debug}");
+        assert!(!debug.contains("letsencrypt.org"), "{debug}");
     }
 }

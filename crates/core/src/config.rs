@@ -826,6 +826,9 @@ pub struct AcmeConfig {
     /// false, the staging directory is used — safe for tests.
     #[serde(default = "default_acme_production")]
     pub production: bool,
+    /// Custom ACME directory URL. When unset, `production` selects Let's Encrypt.
+    #[serde(default)]
+    pub directory_url: Option<String>,
     /// Cache dir for certificate + account material. Writable by the process.
     #[serde(default = "default_acme_cache")]
     pub cache_dir: PathBuf,
@@ -838,6 +841,7 @@ impl Default for AcmeConfig {
             email: None,
             domains: Vec::new(),
             production: default_acme_production(),
+            directory_url: None,
             cache_dir: default_acme_cache(),
         }
     }
@@ -1103,6 +1107,24 @@ mod tests {
 
     fn parse_port_range(value: &str) -> Result<PortRange, serde_json::Error> {
         serde_json::from_str(&format!("{value:?}"))
+    }
+
+    #[test]
+    fn acme_directory_url_defaults_to_none_and_parses() {
+        let default_cfg = decode_config("").expect("default config decodes");
+        assert_eq!(default_cfg.tls.acme.directory_url, None);
+
+        let cfg = decode_config(
+            r#"
+            [tls.acme]
+            directory_url = "https://pebble:14000/dir"
+            "#,
+        )
+        .expect("config should decode acme directory_url");
+        assert_eq!(
+            cfg.tls.acme.directory_url.as_deref(),
+            Some("https://pebble:14000/dir")
+        );
     }
 
     #[test]
