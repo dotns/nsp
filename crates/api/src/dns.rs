@@ -421,7 +421,7 @@ mod tests {
         let cfg = DnsConfig {
             enabled: true,
             port: Some(port),
-            primary_bind: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+            primary_bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             secondary_bind: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2))),
             primary_upstreams: vec![upstream("udp://1.1.1.1:53")],
             secondary_upstreams: vec![upstream("udp://9.9.9.9:53")],
@@ -517,7 +517,7 @@ mod tests {
         let (wg, backend) = wg_with_secondary_recording_backend(db, master_key()).await;
         wg.spawn_real().await.expect("start wg");
         let port = pick_port().await;
-        let primary_bind = Ipv4Addr::new(127, 0, 0, 1);
+        let primary_bind = Ipv4Addr::LOCALHOST;
         let secondary_bind = Ipv4Addr::new(127, 0, 0, 2);
 
         let primary_only = DnsConfig {
@@ -567,7 +567,7 @@ mod tests {
         let cfg = DnsConfig {
             enabled: true,
             port: Some(pick_port().await),
-            primary_bind: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+            primary_bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             secondary_bind: None,
             primary_upstreams: vec![upstream("udp://1.1.1.1:53")],
             secondary_upstreams: vec![upstream("udp://9.9.9.9:53")],
@@ -620,7 +620,7 @@ mod tests {
         let cfg = DnsConfig {
             enabled: true,
             port: Some(pick_port().await),
-            primary_bind: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+            primary_bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             secondary_bind: Some(IpAddr::V4(secondary_bind)),
             primary_upstreams: vec![upstream("udp://1.1.1.1:53")],
             secondary_upstreams: vec![upstream("udp://9.9.9.9:53")],
@@ -704,7 +704,7 @@ mod tests {
         let cfg = DnsConfig {
             enabled: true,
             port: Some(pick_port().await),
-            primary_bind: Some(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1))),
+            primary_bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             secondary_bind: Some(IpAddr::V4(secondary_bind)),
             primary_upstreams: vec![upstream("udp://1.1.1.1:53")],
             secondary_upstreams: vec![upstream("udp://9.9.9.9:53")],

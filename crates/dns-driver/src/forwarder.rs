@@ -75,7 +75,7 @@ pub async fn forward(query: &[u8], group: &UpstreamSet) -> Vec<u8> {
 fn response_is_acceptable(bytes: &[u8]) -> bool {
     match Message::from_vec(bytes) {
         Ok(m) => matches!(
-            m.response_code(),
+            m.response_code,
             ResponseCode::NoError | ResponseCode::NXDomain
         ),
         Err(_) => false,
@@ -93,14 +93,12 @@ fn synthesize_servfail(query: &[u8]) -> Vec<u8> {
         .map_or(0u16, |b| u16::from_be_bytes([b[0], b[1]]));
 
     if let Ok(mut msg) = Message::from_vec(query) {
-        msg.set_message_type(MessageType::Response)
-            .set_op_code(OpCode::Query)
-            .set_recursion_available(true)
-            .set_response_code(ResponseCode::ServFail);
+        msg.metadata.message_type = MessageType::Response;
+        msg.metadata.op_code = OpCode::Query;
+        msg.metadata.recursion_available = true;
+        msg.metadata.response_code = ResponseCode::ServFail;
         // SERVFAIL carries only the Question section.
-        msg.take_answers();
-        msg.take_name_servers();
-        msg.take_additionals();
+        let _ = msg.take_all_sections();
         if let Ok(bytes) = msg.to_vec() {
             return bytes;
         }
@@ -136,11 +134,8 @@ mod tests {
     const QID: u16 = 0x1234;
 
     fn build_query() -> Vec<u8> {
-        let mut q = Message::new();
-        q.set_id(QID)
-            .set_message_type(MessageType::Query)
-            .set_op_code(OpCode::Query)
-            .set_recursion_desired(true);
+        let mut q = Message::new(QID, MessageType::Query, OpCode::Query);
+        q.metadata.recursion_desired = true;
         let name = Name::from_ascii("example.com.").expect("name");
         q.add_query(Query::query(name, RecordType::A));
         q.to_vec().expect("serialize query")
@@ -148,9 +143,9 @@ mod tests {
 
     fn build_noerror_response(query: &[u8]) -> Vec<u8> {
         let mut m = Message::from_vec(query).expect("parse query");
-        m.set_message_type(MessageType::Response)
-            .set_recursion_available(true)
-            .set_response_code(ResponseCode::NoError);
+        m.metadata.message_type = MessageType::Response;
+        m.metadata.recursion_available = true;
+        m.metadata.response_code = ResponseCode::NoError;
         m.to_vec().expect("serialize response")
     }
 
@@ -204,9 +199,9 @@ mod tests {
         let g = group(vec![(UpstreamProto::Udp, &addr)], Duration::from_secs(1));
         let resp = forward(&q, &g).await;
         let parsed = Message::from_vec(&resp).expect("parse resp");
-        assert_eq!(parsed.id(), QID);
-        assert_eq!(parsed.response_code(), ResponseCode::NoError);
-        assert_eq!(parsed.message_type(), MessageType::Response);
+        assert_eq!(parsed.id, QID);
+        assert_eq!(parsed.response_code, ResponseCode::NoError);
+        assert_eq!(parsed.message_type, MessageType::Response);
     }
 
     #[tokio::test]
@@ -234,8 +229,8 @@ mod tests {
         let elapsed = start.elapsed();
 
         let parsed = Message::from_vec(&resp).expect("parse resp");
-        assert_eq!(parsed.id(), QID);
-        assert_eq!(parsed.response_code(), ResponseCode::NoError);
+        assert_eq!(parsed.id, QID);
+        assert_eq!(parsed.response_code, ResponseCode::NoError);
         // Fast path returns well before the slow upstream's 150ms delay.
         assert!(
             elapsed < Duration::from_millis(100),
@@ -267,11 +262,11 @@ mod tests {
         );
         let resp = forward(&q, &g).await;
         let parsed = Message::from_vec(&resp).expect("parse servfail");
-        assert_eq!(parsed.id(), QID);
-        assert_eq!(parsed.response_code(), ResponseCode::ServFail);
-        assert_eq!(parsed.message_type(), MessageType::Response);
+        assert_eq!(parsed.id, QID);
+        assert_eq!(parsed.response_code, ResponseCode::ServFail);
+        assert_eq!(parsed.message_type, MessageType::Response);
         // Question section preserved.
-        assert_eq!(parsed.queries().len(), 1);
+        assert_eq!(parsed.queries.len(), 1);
     }
 
     #[tokio::test]
@@ -297,8 +292,8 @@ mod tests {
         let elapsed = start.elapsed();
 
         let parsed = Message::from_vec(&resp).expect("parse servfail");
-        assert_eq!(parsed.id(), QID);
-        assert_eq!(parsed.response_code(), ResponseCode::ServFail);
+        assert_eq!(parsed.id, QID);
+        assert_eq!(parsed.response_code, ResponseCode::ServFail);
         assert!(
             elapsed >= Duration::from_millis(140),
             "should wait for timeout, got {elapsed:?}"
@@ -325,7 +320,7 @@ mod tests {
         let q = build_query();
         let resp = forward(&q, &g).await;
         let parsed = Message::from_vec(&resp).expect("parse resp");
-        assert_eq!(parsed.response_code(), ResponseCode::NoError);
-        assert_eq!(parsed.id(), QID);
+        assert_eq!(parsed.response_code, ResponseCode::NoError);
+        assert_eq!(parsed.id, QID);
     }
 }

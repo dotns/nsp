@@ -3,6 +3,7 @@
 // E2E suites scarce-port sensitive.
 
 use std::{
+    fmt::Write as _,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     sync::Arc,
     time::Duration,
@@ -295,7 +296,7 @@ async fn assert_udp_echo(
         socket.send_to(payload, local_addr).await?;
         match tokio::time::timeout(Duration::from_millis(200), socket.recv_from(&mut buf)).await {
             Ok(Ok((n, _))) if &buf[..n] == payload => return Ok(()),
-            Ok(Ok(_)) | Ok(Err(_)) | Err(_) if tokio::time::Instant::now() < deadline => {}
+            Ok(Ok(_) | Err(_)) | Err(_) if tokio::time::Instant::now() < deadline => {}
             Ok(Err(err)) => return Err(err.into()),
             _ => {
                 return Err(std::io::Error::new(
@@ -314,7 +315,11 @@ fn reserve_udp_addr() -> TestResult<SocketAddr> {
 }
 
 fn hex_lower(bytes: &[u8; 32]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(&mut hex, "{byte:02x}").expect("write hex byte");
+    }
+    hex
 }
 
 struct PrometheusQuicMetrics;

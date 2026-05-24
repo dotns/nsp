@@ -250,7 +250,7 @@ fn finalize_cidrs(mut cidrs: Vec<Ipv4Network>) -> Result<Vec<Ipv4Network>, Sourc
     for cidr in &mut cidrs {
         *cidr = canonical_cidr(*cidr)?;
     }
-    cidrs.sort_by_key(cidr_sort_key);
+    cidrs.sort_by_key(|cidr| cidr_sort_key(*cidr));
     cidrs.dedup_by_key(|cidr| (cidr.network(), cidr.prefix()));
 
     if cidrs.is_empty() {
@@ -267,7 +267,7 @@ fn canonical_cidr(cidr: Ipv4Network) -> Result<Ipv4Network, SourceError> {
     })
 }
 
-fn cidr_sort_key(cidr: &Ipv4Network) -> (u32, u8) {
+fn cidr_sort_key(cidr: Ipv4Network) -> (u32, u8) {
     (u32::from(cidr.network()), cidr.prefix())
 }
 
@@ -283,9 +283,11 @@ fn snapshot_from_cidrs(cidrs: Vec<Ipv4Network>) -> Result<SourceSnapshot, Source
 }
 
 fn serialize_cidrs(cidrs: &[Ipv4Network]) -> String {
+    use std::fmt::Write as _;
+
     let mut out = String::new();
     for cidr in cidrs {
-        out.push_str(&format!("{}/{}\n", cidr.network(), cidr.prefix()));
+        let _ = writeln!(out, "{}/{}", cidr.network(), cidr.prefix());
     }
     out
 }
@@ -490,12 +492,12 @@ apnic|CN|ipv4|10.0.0.0|256|20110415|allocated
             snapshot: snapshot.clone(),
         };
 
-        let fetched = fetcher
+        let loaded_snapshot = fetcher
             .fetch(&Source::File(PathBuf::from("/tmp/cn.list")))
             .await
             .expect("mock fetch succeeds");
 
-        assert_eq!(fetched.cidrs, snapshot.cidrs);
-        assert_eq!(fetched.content_hash, snapshot.content_hash);
+        assert_eq!(loaded_snapshot.cidrs, snapshot.cidrs);
+        assert_eq!(loaded_snapshot.content_hash, snapshot.content_hash);
     }
 }

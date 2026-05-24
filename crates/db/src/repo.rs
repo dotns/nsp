@@ -2039,7 +2039,7 @@ mod tests {
         let pool = raw_pool().await;
         run_raw_sql(
             &pool,
-            r#"
+            r"
             CREATE TABLE users (
               id TEXT PRIMARY KEY
             );
@@ -2056,7 +2056,7 @@ mod tests {
             INSERT INTO users(id) VALUES ('ss-migrate');
             INSERT INTO ss_credentials(user_id, psk_enc, updated_at, port, rate_kbps)
               VALUES ('ss-migrate', x'01020304', 123, NULL, 768);
-            "#,
+            ",
         )
         .await;
 
@@ -2179,7 +2179,8 @@ mod tests {
 
         let mut winners = 0;
         let mut conflicts = 0;
-        for result in [r0, r1, r2, r3, r4, r5, r6, r7, r8, r9] {
+        let results: [_; 10] = (r0, r1, r2, r3, r4, r5, r6, r7, r8, r9).into();
+        for result in results {
             match result {
                 Ok(true) => winners += 1,
                 Err(crate::DbError::Invalid(msg)) if msg == "ss port already in use: 4500" => {

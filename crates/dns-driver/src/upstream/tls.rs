@@ -180,11 +180,8 @@ mod tests {
     const QID: u16 = 0xBEEF;
 
     fn build_query() -> Vec<u8> {
-        let mut q = Message::new();
-        q.set_id(QID)
-            .set_message_type(MessageType::Query)
-            .set_op_code(OpCode::Query)
-            .set_recursion_desired(true);
+        let mut q = Message::new(QID, MessageType::Query, OpCode::Query);
+        q.metadata.recursion_desired = true;
         let name = Name::from_ascii("example.com.").expect("name");
         q.add_query(Query::query(name, RecordType::A));
         q.to_vec().expect("serialize query")
@@ -192,9 +189,9 @@ mod tests {
 
     fn build_noerror_response(query: &[u8]) -> Vec<u8> {
         let mut m = Message::from_vec(query).expect("parse query");
-        m.set_message_type(MessageType::Response)
-            .set_recursion_available(true)
-            .set_response_code(ResponseCode::NoError);
+        m.metadata.message_type = MessageType::Response;
+        m.metadata.recursion_available = true;
+        m.metadata.response_code = ResponseCode::NoError;
         m.to_vec().expect("serialize response")
     }
 
@@ -240,9 +237,9 @@ mod tests {
             .await
             .expect("dot query");
         let parsed = Message::from_vec(&resp).expect("parse resp");
-        assert_eq!(parsed.id(), QID);
-        assert_eq!(parsed.response_code(), ResponseCode::NoError);
-        assert_eq!(parsed.message_type(), MessageType::Response);
+        assert_eq!(parsed.id, QID);
+        assert_eq!(parsed.response_code, ResponseCode::NoError);
+        assert_eq!(parsed.message_type, MessageType::Response);
 
         server.await.expect("server task");
     }

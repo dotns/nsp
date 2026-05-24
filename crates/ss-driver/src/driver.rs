@@ -488,9 +488,7 @@ impl SsClassIdAllocator {
 
         let ranges = TcOwner::SsDriver.ranges();
         let preferred = ss_preferred_class_id_for_port(port);
-        let class_id = if !self.used.contains(&preferred) {
-            preferred
-        } else {
+        let class_id = if self.used.contains(&preferred) {
             (0..ranges.capacity())
                 .map(|offset| ranges.class_min + offset)
                 .find(|candidate| !self.used.contains(candidate))
@@ -500,6 +498,8 @@ impl SsClassIdAllocator {
                         ranges.capacity()
                     ))
                 })?
+        } else {
+            preferred
         };
 
         self.by_port.insert(port, class_id);
@@ -1270,13 +1270,13 @@ impl SsDriver {
                 // reconciler call serialized through here cannot
                 // overwrite a fresh admin mutation: the latest DB
                 // read wins for every waiter in the batch.
-                let outcome = do_swap_with_previous_listen(&inner, previous_listen)
+                let outcome = Box::pin(do_swap_with_previous_listen(&inner, previous_listen))
                     .await
                     .map_err(|e| e.to_string());
                 if let Err(err) = &outcome {
                     tracing::warn!(target: "nsp::ss", error = %err, "ss swap failed");
                 }
-                for tx in waiters.drain(..) {
+                for tx in std::mem::take(&mut waiters) {
                     let _ = tx.send(outcome.clone());
                 }
             }
@@ -1390,13 +1390,13 @@ async fn do_swap_with_previous_listen(
     for port in desired_ports.difference(&current_ports).copied() {
         let desired_slot = desired.get(&port).expect("desired port exists");
         let active_users = desired_active_users.get(&port).cloned().unwrap_or_default();
-        let slot = match spawn_slot(
+        let slot = match Box::pin(spawn_slot(
             inner.method,
             &state.shaper,
             desired_slot,
             active_users,
             inner.marker.clone(),
-        )
+        ))
         .await
         {
             Ok(slot) => slot,
@@ -1481,13 +1481,13 @@ async fn do_swap_with_previous_listen(
         tokio::task::yield_now().await;
 
         let active_users = desired_active_users.get(&port).cloned().unwrap_or_default();
-        match spawn_slot(
+        match Box::pin(spawn_slot(
             inner.method,
             &state.shaper,
             desired_slot,
             active_users,
             inner.marker.clone(),
-        )
+        ))
         .await
         {
             Ok(slot) => {
@@ -1503,13 +1503,13 @@ async fn do_swap_with_previous_listen(
                     error = %err,
                     "ss slot rebuild failed; restoring previous slot"
                 );
-                match restore_previous_server(
+                match Box::pin(restore_previous_server(
                     inner.method,
                     &state.shaper,
                     previous,
                     previous_users,
                     inner.marker.clone(),
-                )
+                ))
                 .await
                 {
                     Ok(restored) => {
@@ -1959,7 +1959,14 @@ async fn restore_previous_server(
         server_psk: previous.server_psk,
         users: previous.users,
     };
-    spawn_slot(method, shaper, &desired, previous_user_set, marker).await
+    Box::pin(spawn_slot(
+        method,
+        shaper,
+        &desired,
+        previous_user_set,
+        marker,
+    ))
+    .await
 }
 
 async fn spawn_slot(
@@ -1977,7 +1984,7 @@ async fn spawn_slot(
         &desired.server_psk,
         desired.users.clone(),
     )?;
-    let spawned = spawn_server_from_config(config, marker, limiter).await?;
+    let spawned = Box::pin(spawn_server_from_config(config, marker, limiter)).await?;
     Ok(ServerSlot {
         port: desired.port,
         task: spawned.task,
@@ -2100,8 +2107,8 @@ async fn run_rated_server_futures(
 
 #[cfg_attr(test, allow(dead_code))]
 struct MarkedServer {
-    tcp: Option<MarkedTcpServer>,
-    udp: Option<MarkedUdpServer>,
+    tcp: Option<Box<MarkedTcpServer>>,
+    udp: Option<Box<MarkedUdpServer>>,
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -2109,13 +2116,15 @@ impl MarkedServer {
     async fn run(self) -> io::Result<()> {
         match (self.tcp, self.udp) {
             (Some(tcp), Some(udp)) => {
+                let mut tcp = Box::pin((*tcp).run());
+                let mut udp = Box::pin((*udp).run());
                 tokio::select! {
-                    res = tcp.run() => res,
-                    res = udp.run() => res,
+                    res = tcp.as_mut() => res,
+                    res = udp.as_mut() => res,
                 }
             }
-            (Some(tcp), None) => tcp.run().await,
-            (None, Some(udp)) => udp.run().await,
+            (Some(tcp), None) => Box::pin((*tcp).run()).await,
+            (None, Some(udp)) => Box::pin((*udp).run()).await,
             (None, None) => Err(io::Error::other("ss server has no enabled protocol")),
         }
     }
@@ -2248,7 +2257,7 @@ impl MarkedUdpProxy {
 
     async fn run(mut self) -> io::Result<()> {
         let mut cleanup_timer = tokio::time::interval(SS_UDP_ASSOCIATION_TTL);
-        let mut buffer = [0u8; MAXIMUM_UDP_PAYLOAD_SIZE];
+        let mut buffer = vec![0u8; MAXIMUM_UDP_PAYLOAD_SIZE];
         loop {
             tokio::select! {
                 _ = cleanup_timer.tick() => {
@@ -2371,7 +2380,7 @@ impl MarkedUdpProxyAssociation {
         socket.connect(upstream_addr).await?;
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(UDP_PROXY_SEND_CHANNEL_SIZE);
         let handle = tokio::spawn(async move {
-            let mut buffer = [0u8; MAXIMUM_UDP_PAYLOAD_SIZE];
+            let mut buffer = vec![0u8; MAXIMUM_UDP_PAYLOAD_SIZE];
             loop {
                 tokio::select! {
                     data = rx.recv() => {
@@ -2649,7 +2658,7 @@ async fn build_single_server_with_marker(
     let disable_udp_for_marker = marker.may_mark_outbound();
 
     let tcp = if mode.enable_tcp() {
-        Some(
+        Some(Box::new(
             MarkedTcpServer::new(
                 context.clone(),
                 svr_cfg.clone(),
@@ -2658,7 +2667,7 @@ async fn build_single_server_with_marker(
                 limiter.clone(),
             )
             .await?,
-        )
+        ))
     } else {
         None
     };
@@ -2685,7 +2694,7 @@ async fn build_single_server_with_marker(
             .local_addr()?;
         let proxy = MarkedUdpProxy::bind(public_addr, upstream_addr, accept_opts, limiter).await?;
         parts.push(udp_flow_stat);
-        Some(MarkedUdpServer { upstream, proxy })
+        Some(Box::new(MarkedUdpServer { upstream, proxy }))
     } else {
         None
     };
@@ -3733,6 +3742,8 @@ mod tests {
         assert!(tx.has_label("port", "4500"));
     }
 
+    // Captured gauge values are exact values written by this test recorder.
+    #[allow(clippy::float_cmp)]
     #[test]
     fn active_users_gauge_exists_per_port() {
         let (recorder, captured) = CapturingRecorder::new();
@@ -3853,7 +3864,7 @@ mod tests {
                 }
                 counter_t.fetch_add(1, Ordering::Relaxed);
                 let outcome: Result<(), String> = Ok(());
-                for w in waiters.drain(..) {
+                for w in std::mem::take(&mut waiters) {
                     let _ = w.send(outcome.clone());
                 }
             }

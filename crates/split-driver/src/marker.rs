@@ -259,7 +259,7 @@ pub fn apply_so_mark(fd: std::os::fd::BorrowedFd<'_>, mark: u32) -> std::io::Res
             raw,
             libc::SOL_SOCKET,
             libc::SO_MARK,
-            &mark as *const u32 as *const libc::c_void,
+            (&raw const mark).cast::<libc::c_void>(),
             std::mem::size_of::<u32>() as libc::socklen_t,
         )
     };
@@ -423,7 +423,7 @@ mod tests {
                 barrier.wait().await;
                 for _ in 0..100 {
                     let got = marker.mark_for(IpAddr::V4("1.2.3.4".parse().unwrap()));
-                    assert!(matches!(got, Some(0x100) | Some(0x101)));
+                    assert!(matches!(got, Some(0x100 | 0x101)));
                     tokio::task::yield_now().await;
                 }
             }));
@@ -516,8 +516,8 @@ mod tests {
                 socket.as_raw_fd(),
                 libc::SOL_SOCKET,
                 libc::SO_MARK,
-                &mut got as *mut u32 as *mut libc::c_void,
-                &mut len as *mut libc::socklen_t,
+                (&raw mut got).cast::<libc::c_void>(),
+                &raw mut len,
             )
         };
         assert_eq!(res, 0, "getsockopt SO_MARK failed");

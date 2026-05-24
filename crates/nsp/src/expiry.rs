@@ -238,10 +238,10 @@ mod tests {
 
         let audit = AuditRepo::new(&pool);
         let rows = audit.list(50).await.unwrap();
-        let expired: Vec<_> = rows
+        let expired_count = rows
             .into_iter()
             .filter(|r| r.action == "user.expired" && r.target.as_deref() == Some("u-orphan"))
-            .collect();
-        assert_eq!(expired.len(), 1);
+            .count();
+        assert_eq!(expired_count, 1);
     }
 }

@@ -544,10 +544,11 @@ fn read_json_string(value: &str) -> Option<String> {
     None
 }
 
+// `mark` and `mask` are the genuine fwmark domain terms (a one-character
+// difference clippy reads as too similar); keep the readable names.
+#[allow(clippy::similar_names)]
 fn parse_fwmark_text(value: &str) -> Option<(u32, u32)> {
-    let (mark, mask) = value
-        .split_once('/')
-        .map_or((value, "0xffffffff"), |(mark, mask)| (mark, mask));
+    let (mark, mask) = value.split_once('/').unwrap_or((value, "0xffffffff"));
     Some((parse_u32_text(mark)?, parse_u32_text(mask)?))
 }
 

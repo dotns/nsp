@@ -897,6 +897,8 @@ async fn get_wg_peer_rate(
     }))
 }
 
+// The API request field is named kbps while database rows use rate_kbps.
+#[allow(clippy::suspicious_operation_groupings)]
 async fn put_wg_rate(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1114,6 +1116,8 @@ async fn delete_wg_peer(
     Ok(StatusCode::NO_CONTENT)
 }
 
+// RX/TX names mirror WireGuard traffic terminology and response fields.
+#[allow(clippy::similar_names)]
 async fn wg_traffic(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
@@ -1839,12 +1843,9 @@ mod tests {
         seed_user(&state, "u2", "bob").await;
         let peer = add_wg_peer_for_test(state.clone(), "u2", None).await;
 
-        let err = get_wg_peer(
-            State(state),
-            Path(("u1".to_owned(), peer.peer.id.to_owned())),
-        )
-        .await
-        .expect_err("cross-user peer must 404");
+        let err = get_wg_peer(State(state), Path(("u1".to_owned(), peer.peer.id.clone())))
+            .await
+            .expect_err("cross-user peer must 404");
 
         assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
     }
@@ -1934,7 +1935,7 @@ mod tests {
         assert_eq!(
             delete_wg_peer(
                 State(state.clone()),
-                Path(("u1".to_owned(), first.peer.id.to_owned())),
+                Path(("u1".to_owned(), first.peer.id.clone())),
             )
             .await
             .expect("delete first"),
@@ -1948,7 +1949,7 @@ mod tests {
         assert_eq!(
             delete_wg_peer(
                 State(state.clone()),
-                Path(("u1".to_owned(), second.peer.id.to_owned())),
+                Path(("u1".to_owned(), second.peer.id.clone())),
             )
             .await
             .expect("delete second"),
@@ -1985,7 +1986,7 @@ mod tests {
         assert_eq!(
             patch_wg_peer(
                 State(state.clone()),
-                Path(("u1".to_owned(), peer.peer.id.to_owned())),
+                Path(("u1".to_owned(), peer.peer.id.clone())),
                 Some(Json(WgPeerLabelRequest {
                     label: Some("phone".to_owned()),
                 })),
@@ -1996,7 +1997,7 @@ mod tests {
         );
         let Json(detail) = get_wg_peer(
             State(state.clone()),
-            Path(("u1".to_owned(), peer.peer.id.to_owned())),
+            Path(("u1".to_owned(), peer.peer.id.clone())),
         )
         .await
         .expect("get peer");
@@ -2005,7 +2006,7 @@ mod tests {
         assert_eq!(
             patch_wg_peer(
                 State(state.clone()),
-                Path(("u1".to_owned(), peer.peer.id.to_owned())),
+                Path(("u1".to_owned(), peer.peer.id.clone())),
                 Some(Json(WgPeerLabelRequest {
                     label: Some(String::new()),
                 })),
@@ -2014,12 +2015,9 @@ mod tests {
             .expect("clear label"),
             StatusCode::NO_CONTENT
         );
-        let Json(detail) = get_wg_peer(
-            State(state),
-            Path(("u1".to_owned(), peer.peer.id.to_owned())),
-        )
-        .await
-        .expect("get peer");
+        let Json(detail) = get_wg_peer(State(state), Path(("u1".to_owned(), peer.peer.id.clone())))
+            .await
+            .expect("get peer");
         assert!(detail.label.is_none());
     }
 
@@ -2033,7 +2031,7 @@ mod tests {
         assert_eq!(
             put_wg_peer_rate(
                 State(state.clone()),
-                Path(("u1".to_owned(), first.peer.id.to_owned())),
+                Path(("u1".to_owned(), first.peer.id.clone())),
                 Ok(Json(WgRateRequest { kbps: 2048 })),
             )
             .await

@@ -1394,11 +1394,11 @@ mod tests {
     #[test]
     fn split_tunnel_hex_marks_parse() {
         let cfg = parse_proxy_config(
-            r#"
+            r"
             [split_tunnel]
             mark_cn = 0x100
             mark_default = 0x101
-            "#,
+            ",
         )
         .expect("config parses");
 
@@ -1516,10 +1516,10 @@ mod tests {
     #[test]
     fn proxy_config_deserialization_validates_split_tunnel() {
         assert!(parse_proxy_config(
-            r#"
+            r"
             [split_tunnel]
             refresh_interval_secs = 0
-            "#
+            "
         )
         .is_err());
     }

@@ -1189,14 +1189,14 @@ pub async fn load_settings_record_from_db(
             i64,
         ),
     >(
-        r#"
+        r"
         SELECT
             enabled, interface_cn, interface_default, source_kind, source_value,
             refresh_interval_secs, mark_outbound_proxies, mark_cn, mark_default,
             initialized, updated_at
         FROM split_tunnel_settings
         WHERE id = 1
-        "#,
+        ",
     )
     .fetch_optional(db)
     .await?;
@@ -1298,7 +1298,7 @@ async fn persist_settings_at(
 ) -> Result<()> {
     let (source_kind, source_value) = source_columns(&cfg.source);
     sqlx::query(
-        r#"
+        r"
         INSERT INTO split_tunnel_settings (
             id, enabled, interface_cn, interface_default, source_kind, source_value,
             refresh_interval_secs, mark_outbound_proxies, mark_cn, mark_default,
@@ -1317,7 +1317,7 @@ async fn persist_settings_at(
             mark_default = excluded.mark_default,
             initialized = excluded.initialized,
             updated_at = excluded.updated_at
-        "#,
+        ",
     )
     .bind(bool_i64(cfg.enabled))
     .bind(cfg.interface_cn.trim())
@@ -1360,12 +1360,12 @@ async fn persist_rules(
 
     for rule in rules {
         sqlx::query(
-            r#"
+            r"
             INSERT INTO split_tunnel_rules (
                 id, kind, rule_priority, rule_fwmark, rule_table, created_at, updated_at
             )
             VALUES (?, 'rule', ?, ?, ?, ?, ?)
-            "#,
+            ",
         )
         .bind(format!("rule-{}", rule.table))
         .bind(rule.priority as i64)
@@ -1379,12 +1379,12 @@ async fn persist_rules(
 
     for route in routes {
         sqlx::query(
-            r#"
+            r"
             INSERT INTO split_tunnel_rules (
                 id, kind, route_table, route_dst, route_gw, route_dev, created_at, updated_at
             )
             VALUES (?, 'route', ?, ?, ?, ?, ?, ?)
-            "#,
+            ",
         )
         .bind(format!("route-{}-{}", route.table, route.dst))
         .bind(route.table)
@@ -1410,7 +1410,7 @@ async fn persist_state(
     let last_refresh_at = snapshot.map(|snapshot| snapshot.fetched_at);
     let content_hash = snapshot.map(|snapshot| snapshot.content_hash.as_str());
     sqlx::query(
-        r#"
+        r"
         INSERT INTO split_tunnel_state (
             id, last_refresh_at, content_hash, degraded, degraded_reason, updated_at
         )
@@ -1421,7 +1421,7 @@ async fn persist_state(
             degraded = excluded.degraded,
             degraded_reason = excluded.degraded_reason,
             updated_at = excluded.updated_at
-        "#,
+        ",
     )
     .bind(last_refresh_at)
     .bind(content_hash)
@@ -1438,11 +1438,7 @@ async fn persist_degraded_state(db: &nsp_db::Pool, reason: &str) -> Result<()> {
 }
 
 fn bool_i64(value: bool) -> i64 {
-    if value {
-        1
-    } else {
-        0
-    }
+    i64::from(value)
 }
 
 fn epoch_seconds() -> i64 {
@@ -1912,27 +1908,27 @@ mod tests {
     async fn fail_settings_save_for_interface(db: &nsp_db::Pool, interface_cn: &str) {
         let interface_cn = interface_cn.replace('\'', "''");
         sqlx::query(&format!(
-            r#"
+            r"
             CREATE TRIGGER fail_split_settings_save
             BEFORE INSERT ON split_tunnel_settings
             WHEN NEW.interface_cn = '{interface_cn}'
             BEGIN
                 SELECT RAISE(FAIL, 'mock settings failure');
             END
-            "#,
+            ",
         ))
         .execute(db)
         .await
         .unwrap();
         sqlx::query(&format!(
-            r#"
+            r"
             CREATE TRIGGER fail_split_settings_update
             BEFORE UPDATE ON split_tunnel_settings
             WHEN NEW.interface_cn = '{interface_cn}'
             BEGIN
                 SELECT RAISE(FAIL, 'mock settings failure');
             END
-            "#,
+            ",
         ))
         .execute(db)
         .await

@@ -103,7 +103,7 @@ image = { version = "0.25", default-features = false, features = ["png"] }
 # DNS. Pinned to the latest 0.24 series; the driver consumes the
 # protocol primitives (parsing, serialisation) only — resolver and
 # client features are pulled in by the driver crate as needed.
-hickory-proto = { version = "0.24", default-features = false }
+hickory-proto = { version = "0.26", default-features = false }
 
 # Observability
 metrics = "0.24"

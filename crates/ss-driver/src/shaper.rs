@@ -145,7 +145,7 @@ impl PortLimiter {
             tokio::pin!(changed);
             tokio::select! {
                 biased;
-                () = &mut changed => continue,
+                () = &mut changed => {}
                 () = limiter.until_ready() => return 1,
             }
         }
@@ -635,7 +635,8 @@ mod tests {
         assert!(registry.get(8388).is_none());
         assert_eq!(accepted.rate_kbps(), 0);
         tokio::time::timeout(Duration::from_millis(250), async {
-            stream.write_all(&[0u8; 64 * 1024]).await.unwrap();
+            let payload = vec![0u8; 64 * 1024];
+            stream.write_all(&payload).await.unwrap();
             stream.flush().await.unwrap();
         })
         .await

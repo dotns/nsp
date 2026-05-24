@@ -27,6 +27,8 @@ pub fn protected_router(state: Arc<AppState>) -> Router<Arc<AppState>> {
     router().route_layer(middleware::from_fn_with_state(state, require_auth))
 }
 
+// This DTO mirrors the public JSON status shape.
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Serialize)]
 struct SplitTunnelStatusResponse {
     enabled: bool,
@@ -142,18 +144,17 @@ async fn post_refresh(
 fn split_driver(state: &AppState) -> Result<Arc<dyn SplitDriverHandle>, ApiError> {
     state
         .split_driver
-        .as_ref()
-        .cloned()
+        .clone()
         .ok_or_else(|| ApiError::Unavailable("split tunnel driver not initialised".to_owned()))
 }
 
 async fn load_state(db: &nsp_db::Pool) -> Result<Option<SplitTunnelStateRow>, sqlx::Error> {
     let row = sqlx::query_as::<_, (Option<i64>, Option<String>, i64, Option<String>)>(
-        r#"
+        r"
         SELECT last_refresh_at, content_hash, degraded, degraded_reason
         FROM split_tunnel_state
         WHERE id = 1
-        "#,
+        ",
     )
     .fetch_optional(db)
     .await?;
@@ -388,7 +389,7 @@ mod tests {
         degraded_reason: Option<&str>,
     ) {
         sqlx::query(
-            r#"
+            r"
             INSERT INTO split_tunnel_state (
                 id, last_refresh_at, content_hash, degraded, degraded_reason, updated_at
             )
@@ -399,11 +400,11 @@ mod tests {
                 degraded = excluded.degraded,
                 degraded_reason = excluded.degraded_reason,
                 updated_at = excluded.updated_at
-            "#,
+            ",
         )
         .bind(last_refresh_at)
         .bind(content_hash)
-        .bind(if degraded { 1_i64 } else { 0_i64 })
+        .bind(i64::from(degraded))
         .bind(degraded_reason)
         .bind(epoch_seconds())
         .execute(db)

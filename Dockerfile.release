@@ -8,7 +8,7 @@
 #     ``lto=thin`` / ``codegen-units=1`` / ``strip=true`` / ``panic=abort``.
 #   - Small: static musl binary, stripped at link time and again after build,
 #     alpine:3.20 runtime (~7.5 MB) with only iproute2, tini, ca-certificates.
-#     Final image size target: < 30 MB.
+#     Final image size target: < 50 MB.
 #   - Safe: runs as non-root ``nsp`` user. The container still needs
 #     NET_ADMIN granted by the caller (docker-compose / k8s) when the
 #     WireGuard driver is enabled.

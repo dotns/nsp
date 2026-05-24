@@ -305,7 +305,7 @@ pub async fn assert_loopback_echo(
         socket.send_to(payload, local_addr).await?;
         match tokio::time::timeout(Duration::from_millis(200), socket.recv_from(&mut buf)).await {
             Ok(Ok((n, _))) if &buf[..n] == payload => return Ok(()),
-            Ok(Ok(_)) | Ok(Err(_)) | Err(_) if tokio::time::Instant::now() < deadline => {}
+            Ok(Ok(_) | Err(_)) | Err(_) if tokio::time::Instant::now() < deadline => {}
             Ok(Err(err)) => return Err(err.into()),
             _ => {
                 return Err(format!(

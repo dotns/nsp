@@ -46,14 +46,14 @@ type ListenerSpawnFuture<'a> =
     Pin<Box<dyn Future<Output = Result<(JoinHandle<()>, JoinHandle<()>), DnsError>> + Send + 'a>>;
 
 trait ListenerSpawner: Send + Sync + std::fmt::Debug {
-    fn spawn<'a>(&'a self, listener: ServerListener) -> ListenerSpawnFuture<'a>;
+    fn spawn(&self, listener: ServerListener) -> ListenerSpawnFuture<'_>;
 }
 
 #[derive(Debug)]
 struct RealListenerSpawner;
 
 impl ListenerSpawner for RealListenerSpawner {
-    fn spawn<'a>(&'a self, listener: ServerListener) -> ListenerSpawnFuture<'a> {
+    fn spawn(&self, listener: ServerListener) -> ListenerSpawnFuture<'_> {
         Box::pin(listener.spawn())
     }
 }
@@ -659,7 +659,7 @@ mod tests {
     }
 
     impl ListenerSpawner for AvailabilityCheckingSpawner {
-        fn spawn<'a>(&'a self, listener: ServerListener) -> ListenerSpawnFuture<'a> {
+        fn spawn(&self, listener: ServerListener) -> ListenerSpawnFuture<'_> {
             Box::pin(async move {
                 if let IpAddr::V4(v4) = listener.bind.ip() {
                     if !v4.is_loopback() && !self.available.lock().await.contains(&v4) {

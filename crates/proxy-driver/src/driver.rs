@@ -1083,7 +1083,7 @@ impl ProxyDriver {
                 if let Err(err) = &outcome {
                     tracing::warn!(target: "nsp::proxy", error = %err, "proxy apply failed");
                 }
-                for tx in waiters.drain(..) {
+                for tx in std::mem::take(&mut waiters) {
                     let _ = tx.send(outcome.clone());
                 }
             }
@@ -1374,7 +1374,7 @@ mod tests {
                 }
                 counter_t.fetch_add(1, Ordering::Relaxed);
                 let outcome: Result<(), String> = Ok(());
-                for w in waiters.drain(..) {
+                for w in std::mem::take(&mut waiters) {
                     let _ = w.send(outcome.clone());
                 }
             }

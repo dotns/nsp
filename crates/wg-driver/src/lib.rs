@@ -1406,8 +1406,7 @@ impl WgDriver {
             return Err(err);
         }
 
-        let mut live_installed = false;
-        if *self.inner.started.read().await {
+        let live_installed = if *self.inner.started.read().await {
             let peer = BackendPeer {
                 public_key: public_key_bytes,
                 allowed_ip: ip,
@@ -1419,8 +1418,10 @@ impl WgDriver {
                 self.release_ip_locked(ip).await;
                 return Err(err);
             }
-            live_installed = true;
-        }
+            true
+        } else {
+            false
+        };
 
         let row = match WgRepo::new(&self.inner.db)
             .add_peer_for_user(user_id, insert)
