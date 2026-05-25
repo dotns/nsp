@@ -433,14 +433,12 @@ function installSignalHandlers(): void {
 }
 
 async function prepareResultsDir(): Promise<void> {
-  // Wipe any prior report so a partial run can't leave a stale file
-  // around. Recreate the directory so the bind mount on tester
-  // succeeds even on a fresh checkout.
-  //
-  // chmod 0777: the oven/bun:alpine image runs as the unprivileged
-  // `bun` user (uid 1000); our host-side mkdir typically runs as
-  // root and would otherwise produce a write-protected mount,
-  // failing `--reporter-outfile=/results/junit.xml`.
+  // Wipe any prior reports so a partial run can't leave a stale file
+  // around, then recreate the host dir. The tester no longer bind-mounts
+  // this path (see docker-compose.yml); it is now just the local
+  // destination that `runner.ts` copies each mode's junit.xml into via
+  // `docker cp`, plus where the tagged per-mode reports land for CI to
+  // upload. 0777 keeps it writable regardless of the runner's uid.
   await rm(RESULTS_DIR, { recursive: true, force: true });
   await mkdir(RESULTS_DIR, { recursive: true, mode: 0o777 });
   await chmod(RESULTS_DIR, 0o777);
@@ -496,9 +494,20 @@ async function runMode(
     );
   }
 
+  // Extract the JUnit report from the tester container. The tester no
+  // longer bind-mounts the host results dir (that breaks on
+  // sibling-container runners whose host daemon can't resolve the job
+  // workspace path), so `docker cp` it out here. `up --exit-code-from`
+  // leaves the exited tester in place until teardown, so the copy
+  // succeeds; `failOk` covers a tester that crashed before writing.
+  const baseJunit = join(RESULTS_DIR, "junit.xml");
+  await run(
+    ["docker", "cp", "nsp-e2e-tester:/results/junit.xml", baseJunit],
+    { failOk: true },
+  );
+
   // Move the per-run junit.xml out of the way so the next mode's
   // tester doesn't overwrite it.
-  const baseJunit = join(RESULTS_DIR, "junit.xml");
   const taggedJunit = junitPathFor(mode.tag);
   if (await Bun.file(baseJunit).exists()) {
     await Bun.write(taggedJunit, await Bun.file(baseJunit).bytes());

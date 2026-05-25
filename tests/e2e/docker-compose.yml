@@ -100,12 +100,14 @@ services:
       NSP_ADMIN_PASSWORD: ${NSP_ADMIN_PASSWORD:-changeme}
       NSP_METRICS_TOKEN: ${NSP_METRICS_TOKEN:-e2e-metrics-secret}
       NSP_SERVER_HOST: nsp
-    # The tester writes a JUnit report to /results inside the
-    # container; the bind mount surfaces it to the host so CI / the
-    # runner can read it. `runner.ts` clears this directory on each
-    # invocation.
+    # The tester writes a JUnit report to /results inside the container.
+    # We deliberately do NOT bind-mount the host results dir here: on
+    # sibling-container runners (host-mounted docker.sock, e.g. gitea
+    # act_runner) the host daemon cannot resolve the job's workspace
+    # path, so a `./results` bind fails with "mkdir /workspace:
+    # read-only file system". Instead `runner.ts` extracts the report
+    # via `docker cp` from the exited tester before teardown.
     volumes:
-      - ./results:/results
       # Phases 15/17/18 drive `docker compose restart`, `docker exec`, and
       # `docker cp` against the nsp container from inside the tester. The
       # docker CLI in this image talks to the host daemon over this socket.

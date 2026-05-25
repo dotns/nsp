@@ -193,16 +193,25 @@ jobs:
         # The default container config has `tls.enabled = false`, so the
         # internal listener speaks plain HTTP on :443. Probe via http://
         # rather than https:// — there is no certificate to negotiate.
+        #
+        # The probe runs from a curl sidecar that shares the nsp
+        # container's network namespace (`--network container:nsp-ci`)
+        # instead of curling a published port from the job's localhost.
+        # On sibling-container runners (host-mounted docker.sock, e.g.
+        # gitea act_runner) a `-p` publish lands on the docker host, not
+        # the job container, so `localhost:8443` from the job is
+        # unreachable; sharing the netns reaches :443 directly regardless
+        # of runner topology.
         run: |
           set -euo pipefail
           docker run -d --rm --name nsp-ci \
             -e NSP_MASTER_KEY="$(head -c 32 /dev/urandom | base64)" \
             -e NSP_ADMIN_PASSWORD="changeme" \
-            -p 8443:443 \
             nsp:ci
+          probe() { docker run --rm --network "container:nsp-ci" curlimages/curl:8.11.1 "$@"; }
           ready=0
           for i in $(seq 1 30); do
-            if curl -fs http://localhost:8443/api/healthz >/dev/null; then
+            if probe -fs http://localhost:443/api/healthz >/dev/null; then
               ready=1
               break
             fi
@@ -216,7 +225,7 @@ jobs:
           fi
           echo "healthz ok"
           # / -> 302 /ui/
-          loc=$(curl -s -o /dev/null -D - http://localhost:8443/ | awk -F': ' 'tolower($1)=="location"{print $2}' | tr -d '\r\n')
+          loc=$(probe -s -o /dev/null -D - http://localhost:443/ | awk -F': ' 'tolower($1)=="location"{print $2}' | tr -d '\r\n')
           if [ "$loc" != "/ui/" ]; then
             echo "expected / to redirect to /ui/, got '$loc'"
             docker logs nsp-ci | head -80
@@ -224,7 +233,7 @@ jobs:
             exit 1
           fi
           # /ui/ renders placeholder SPA
-          curl -fs http://localhost:8443/ui/ | grep -qi nsp
+          probe -fs http://localhost:443/ui/ | grep -qi nsp
           docker logs nsp-ci | head -40
           docker rm -f nsp-ci
 

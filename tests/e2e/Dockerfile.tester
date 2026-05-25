@@ -21,6 +21,13 @@ RUN apk add --no-cache \
 
 WORKDIR /e2e
 
+# JUnit output dir. Previously created implicitly by the host bind
+# mount; that mount was dropped (it breaks on sibling-container
+# runners), so the dir must exist in the image. World-writable so the
+# unprivileged `bun` runtime user can write the report; `runner.ts`
+# pulls it out with `docker cp`.
+RUN mkdir -p /results && chmod 0777 /results
+
 # Install dev deps first so subsequent source-only changes hit the
 # Docker layer cache rather than refetching @types/bun every build.
 COPY package.json ./
