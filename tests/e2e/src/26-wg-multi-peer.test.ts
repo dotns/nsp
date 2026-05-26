@@ -74,7 +74,14 @@ async function waitForMyPeers(
   );
 }
 
+// Phase 26 witnesses the kernel WireGuard control plane via `wg show`,
+// which cannot read a gotatun-managed userspace TUN ("Unable to access
+// interface: Not supported"). Skip the whole phase under the userspace
+// backend, mirroring phase 08.
+const USERSPACE_MODE = process.env["E2E_WG_BACKEND"] === "userspace";
+
 beforeAll(async () => {
+  if (USERSPACE_MODE) return;
   client = await bootstrapClient();
   suffix = uniqueSuffix();
   // wireguard-tools is installed in the production Dockerfile so `wg show`
@@ -87,12 +94,13 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  if (USERSPACE_MODE) return;
   if (client && userId) {
     await client.status("DELETE", `/api/users/${userId}`);
   }
 });
 
-describe("phase 26 — WG multi-peer per user", () => {
+describe.skipIf(USERSPACE_MODE)("phase 26 — WG multi-peer per user", () => {
   let phonePeerId = "";
   let laptopPeerId = "";
   let tabletPeerId = "";

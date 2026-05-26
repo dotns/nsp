@@ -38,6 +38,18 @@
       "ticket": "docs/operations/coverage.md#quarantined-phases"
     },
     {
+      "phase": "21-wg-userspace",
+      "name": "kernel WG client comes up inside tester",
+      "reason": "kernel WG netlink unavailable in containerised tester; `ip link add wg0 type wireguard` fails before the assertion (same wall as phase 08)",
+      "ticket": "docs/operations/coverage.md#quarantined-phases"
+    },
+    {
+      "phase": "21-wg-userspace",
+      "name": "ping over wg0 — gotatun carries real ICMP",
+      "reason": "depends on the kernel WG client the first sub-case fails to bring up in the containerised tester",
+      "ticket": "docs/operations/coverage.md#quarantined-phases"
+    },
+    {
       "phase": "22-user-expiry",
       "name": "expiry notifies WG reconcile before the freed IP can be reused",
       "reason": "expiry sweep + WG reconciler timing flakes under the containerised netlink baseline; pending a deterministic clock seam",

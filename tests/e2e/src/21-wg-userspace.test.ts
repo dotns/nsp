@@ -37,6 +37,7 @@ import { unlink } from "node:fs/promises";
 
 import type { Client } from "./lib/client.ts";
 import { dockerExec } from "./lib/docker.ts";
+import { quarantined } from "./lib/quarantine.ts";
 import { generateWgKeypair, resolveHost, sh, shTrim } from "./lib/sh.ts";
 import { bootstrapClient, env, uniqueSuffix } from "./lib/setup.ts";
 import type {
@@ -46,6 +47,21 @@ import type {
 } from "./lib/types.ts";
 
 const USERSPACE_MODE = process.env["E2E_WG_BACKEND"] === "userspace";
+
+// The kernel WG client these two sub-cases stand up inside the tester
+// hits the same containerised-netlink wall as phase 08 (`ip link add
+// wg0 type wireguard` is unavailable), so they are quarantined rather
+// than failed. The gotatun userspace data plane is still exercised by
+// the surrounding control-plane assertions; the packet-level proof is
+// deferred to a host with kernel WG netlink. See quarantine.json.
+const Q_CLIENT = quarantined(
+  "21-wg-userspace",
+  "kernel WG client comes up inside tester",
+);
+const Q_PING = quarantined(
+  "21-wg-userspace",
+  "ping over wg0 — gotatun carries real ICMP",
+);
 const WG_IF = "wgtest21";
 const NSP_WG_IF = "wg0";
 const SERVER_WG_IP = "10.99.99.1";
@@ -162,7 +178,7 @@ describe.skipIf(!USERSPACE_MODE)(
       expect(wg.server_public_key).toBeTruthy();
     });
 
-    test("kernel WG client comes up inside tester", async () => {
+    test.skipIf(Q_CLIENT.skip)(Q_CLIENT.displayName, async () => {
       await setupTunnel();
       // `wg show` lists the configured peer — proves the keypair
       // and endpoint made it onto the kernel interface. No
@@ -171,7 +187,7 @@ describe.skipIf(!USERSPACE_MODE)(
       expect(peers).toContain(serverPubkey);
     });
 
-    test("ping over wg0 — gotatun carries real ICMP", async () => {
+    test.skipIf(Q_PING.skip)(Q_PING.displayName, async () => {
       const r = await sh(
         ["ping", "-c", "3", "-W", "5", "-i", "0.3", SERVER_WG_IP],
         { failOk: true },
