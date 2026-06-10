@@ -96,8 +96,26 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     if master_key.encryption_enabled() {
         tracing::info!("data-at-rest encryption enabled");
     } else if config.security.allow_insecure_no_master_key {
+        // The dev override disables data-at-rest encryption and signs JWTs
+        // with a per-process ephemeral key. Refuse to expose such an
+        // instance on a non-loopback address unless a second explicit
+        // override is set, so an insecure dev node is not bound publicly by
+        // accident.
+        if config.security.api.binds_listener()
+            && !config.http.listen.ip().is_loopback()
+            && !config.security.allow_insecure_public_bind
+        {
+            return Err(anyhow!(
+                "refusing to bind the admin listener on a non-loopback address \
+                 ({}) without a master key: set NSP_MASTER_KEY, bind a loopback \
+                 address, or set NSP_ALLOW_INSECURE_PUBLIC_BIND=true to accept \
+                 the risk (local development only)",
+                config.http.listen
+            ));
+        }
         tracing::warn!(
-            "data-at-rest encryption and production JWT signing are disabled by explicit dev override"
+            "data-at-rest encryption disabled by explicit dev override; JWTs are \
+             signed with a per-process ephemeral key (sessions reset on restart)"
         );
     } else {
         return Err(anyhow!(

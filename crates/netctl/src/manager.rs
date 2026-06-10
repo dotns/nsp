@@ -63,6 +63,68 @@ pub trait IptablesManager: Send + Sync {
     async fn reconcile(&self) -> Result<ReconcileReport>;
 }
 
+/// Tables a rule spec may target. nsp only ever writes `filter`, `nat`, and
+/// `mangle`; `raw` is included as a benign extra. Restricting the set keeps
+/// an untrusted spec from reaching unexpected tables.
+const ALLOWED_TABLES: &[&str] = &["filter", "nat", "mangle", "raw"];
+
+/// Built-in chains. nsp installs only into built-in chains, so custom user
+/// chains are rejected rather than silently created/targeted.
+const ALLOWED_CHAINS: &[&str] = &["INPUT", "OUTPUT", "FORWARD", "PREROUTING", "POSTROUTING"];
+
+/// Allowlist of option flags permitted inside a rule spec. Any token that
+/// begins with `-` (other than a bare `!` negation) must appear here, so a
+/// spec cannot smuggle a dangerous option such as `--modprobe` (which runs
+/// an arbitrary program as root) or `--set-counters`, nor a command verb
+/// like `-A`/`-D`/`-F`/`-X` (those are supplied by the backend, never the
+/// spec). The set covers every flag nsp's own rules use plus common safe
+/// match/target options for admin-authored rules.
+const ALLOWED_FLAGS: &[&str] = &[
+    "-p",
+    "--protocol",
+    "-s",
+    "--source",
+    "-d",
+    "--destination",
+    "-i",
+    "--in-interface",
+    "-o",
+    "--out-interface",
+    "-m",
+    "--match",
+    "-j",
+    "--jump",
+    "-g",
+    "--goto",
+    "--sport",
+    "--source-port",
+    "--sports",
+    "--source-ports",
+    "--dport",
+    "--destination-port",
+    "--dports",
+    "--destination-ports",
+    "--state",
+    "--ctstate",
+    "--tcp-flags",
+    "--syn",
+    "--icmp-type",
+    "--icmpv6-type",
+    "--match-set",
+    "--mark",
+    "--set-mark",
+    "--set-xmark",
+    "--and-mark",
+    "--or-mark",
+    "--comment",
+    "--reject-with",
+    "--to-ports",
+    "--to-destination",
+    "--to-source",
+    "--limit",
+    "--limit-burst",
+];
+
 pub struct DefaultManager {
     backend: Arc<dyn IptablesBackend>,
     pool: Pool,
@@ -91,20 +153,49 @@ impl DefaultManager {
     /// nsp:<src>:<id>`) is appended by the caller — this only checks that
     /// the raw spec is shell-safe.
     fn validate_tokens(spec: &RuleSpec) -> Result<Vec<String>> {
-        if spec.table.trim().is_empty() {
+        let table = spec.table.trim();
+        let chain = spec.chain.trim();
+        if table.is_empty() {
             return Err(NetctlError::Invalid("table is empty".into()));
         }
-        if spec.chain.trim().is_empty() {
+        if chain.is_empty() {
             return Err(NetctlError::Invalid("chain is empty".into()));
         }
         if spec.spec.trim().is_empty() {
             return Err(NetctlError::Invalid("spec is empty".into()));
         }
+        if !ALLOWED_TABLES.contains(&table) {
+            return Err(NetctlError::Invalid(format!(
+                "table not allowed: {table} (allowed: {})",
+                ALLOWED_TABLES.join(", ")
+            )));
+        }
+        if !ALLOWED_CHAINS.contains(&chain) {
+            return Err(NetctlError::Invalid(format!(
+                "chain not allowed: {chain} (allowed: {})",
+                ALLOWED_CHAINS.join(", ")
+            )));
+        }
         for tok in spec.spec.split_whitespace() {
+            // Defence in depth: the backend execs argv directly (no shell),
+            // but a spec must never carry a shell metacharacter regardless.
             if tok.contains(';') || tok.contains('|') || tok.contains('`') || tok.contains('$') {
                 return Err(NetctlError::Invalid(format!(
                     "shell metacharacter in spec token: {tok}"
                 )));
+            }
+            // Allowlist option flags. A bare `!` (match negation) is allowed;
+            // any other token starting with `-` must be a known-safe flag, so
+            // dangerous options such as `--modprobe=<prog>` cannot reach
+            // iptables. Long options may carry an inline `=value`, so compare
+            // only the flag portion.
+            if tok.starts_with('-') && tok != "!" {
+                let flag = tok.split('=').next().unwrap_or(tok);
+                if !ALLOWED_FLAGS.contains(&flag) {
+                    return Err(NetctlError::Invalid(format!(
+                        "option not allowed in spec: {tok}"
+                    )));
+                }
             }
         }
         Ok(spec.spec.split_whitespace().map(str::to_owned).collect())

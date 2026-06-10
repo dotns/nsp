@@ -337,4 +337,94 @@ mod tests {
             .unwrap_err();
         assert!(matches!(err, NetctlError::Invalid(_)));
     }
+
+    #[tokio::test]
+    async fn validate_rejects_dangerous_options() {
+        let pool = pool().await;
+        let backend = Arc::new(MockBackend::new());
+        let mgr = DefaultManager::new(backend.clone(), pool);
+
+        // `--modprobe=<prog>` survives a shell-metacharacter filter but makes
+        // iptables run the named program as root — it must be rejected by the
+        // option allowlist (both bare and inline-value forms).
+        for spec in [
+            "-p tcp --dport 22 --modprobe=/tmp/x.sh -j ACCEPT",
+            "-p tcp --dport 22 --modprobe /tmp/x.sh -j ACCEPT",
+            "--set-counters 1 1 -j ACCEPT",
+            "-A INPUT -j ACCEPT",
+        ] {
+            let bad = RuleSpec::new("filter", "INPUT", spec);
+            let err = mgr
+                .register(Source::User, vec![bad], Default::default())
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, NetctlError::Invalid(_)),
+                "expected reject for spec: {spec}"
+            );
+        }
+        assert!(backend.snapshot().await.is_empty(), "nothing installed");
+    }
+
+    #[tokio::test]
+    async fn validate_rejects_unknown_table_and_chain() {
+        let pool = pool().await;
+        let backend = Arc::new(MockBackend::new());
+        let mgr = DefaultManager::new(backend, pool);
+
+        let bad_table = RuleSpec::new("security", "INPUT", "-p tcp --dport 22 -j ACCEPT");
+        assert!(matches!(
+            mgr.register(Source::User, vec![bad_table], Default::default())
+                .await
+                .unwrap_err(),
+            NetctlError::Invalid(_)
+        ));
+
+        let bad_chain = RuleSpec::new("filter", "NSP_CUSTOM", "-p tcp --dport 22 -j ACCEPT");
+        assert!(matches!(
+            mgr.register(Source::User, vec![bad_chain], Default::default())
+                .await
+                .unwrap_err(),
+            NetctlError::Invalid(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn validate_accepts_internal_mangle_and_nat_specs() {
+        let pool = pool().await;
+        let backend = Arc::new(MockBackend::new());
+        let mgr = DefaultManager::new(backend.clone(), pool);
+
+        // The exact shapes nsp installs at runtime must pass the allowlist:
+        // split-driver mangle MARK rules, WG nat MASQUERADE, and the
+        // conntrack FORWARD accept.
+        let ok = [
+            RuleSpec::new(
+                "mangle",
+                "PREROUTING",
+                "-i wg0 -m set --match-set nsp_cn dst -j MARK --set-mark 0x100",
+            ),
+            RuleSpec::new(
+                "mangle",
+                "PREROUTING",
+                "-i wg0 -m mark --mark 0x0 -j MARK --set-mark 0x101",
+            ),
+            RuleSpec::new(
+                "nat",
+                "POSTROUTING",
+                "-s 10.66.0.0/24 -o eth0 -j MASQUERADE",
+            ),
+            RuleSpec::new(
+                "filter",
+                "FORWARD",
+                "-i eth0 -o wg0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
+            ),
+        ];
+        let rows = mgr
+            .register(Source::WgDriver, ok.to_vec(), Default::default())
+            .await
+            .expect("internal specs must validate");
+        assert_eq!(rows.len(), 4);
+        assert_eq!(backend.snapshot().await.len(), 4);
+    }
 }

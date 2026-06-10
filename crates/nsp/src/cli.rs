@@ -102,6 +102,12 @@ pub struct ServeArgs {
     #[arg(long, env = "NSP_ALLOW_INSECURE_NO_MASTER_KEY")]
     pub allow_insecure_no_master_key: Option<bool>,
 
+    /// Permit a non-loopback admin bind while running without a master key.
+    /// Requires `--allow-insecure-no-master-key`. Local development only —
+    /// exposes an instance with no data-at-rest encryption.
+    #[arg(long, env = "NSP_ALLOW_INSECURE_PUBLIC_BIND")]
+    pub allow_insecure_public_bind: Option<bool>,
+
     /// Override `security.api`. `enabled` (default) is the full
     /// read/write admin surface; `readonly` blocks all writes;
     /// `disabled` skips the listener bind entirely. This is a
@@ -354,6 +360,9 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
     }
     if let Some(allow) = args.allow_insecure_no_master_key {
         cfg.security.allow_insecure_no_master_key = allow;
+    }
+    if let Some(allow) = args.allow_insecure_public_bind {
+        cfg.security.allow_insecure_public_bind = allow;
     }
     if let Some(mode) = args.security_api {
         cfg.security.api = mode;
