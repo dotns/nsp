@@ -25,9 +25,18 @@ const JWT_KEY_LEN: usize = 32;
 ///
 /// An empty key disables data-at-rest encryption for explicit local
 /// development. Callers must gate this before serving public traffic because
-/// JWT signing falls back to a stable development key.
+/// data-at-rest secrets are then stored in plaintext (JWT signing falls back
+/// to a per-process ephemeral key, so tokens cannot be forged, but at-rest
+/// confidentiality is lost).
 pub struct MasterKey {
     bytes: Option<[u8; MASTER_KEY_LEN]>,
+    /// JWT signing key used only when `bytes` is `None` (data-at-rest
+    /// encryption disabled / dev override). Generated randomly once per
+    /// process so tokens cannot be forged from the published binary; a
+    /// restart invalidates existing sessions, which is acceptable for the
+    /// dev-only path. `None` when encryption is enabled — the JWT key is
+    /// then derived deterministically from the master key.
+    ephemeral_jwt: Option<[u8; JWT_KEY_LEN]>,
 }
 
 impl MasterKey {
@@ -46,17 +55,28 @@ impl MasterKey {
         }
         let mut buf = [0u8; MASTER_KEY_LEN];
         buf.copy_from_slice(&decoded);
-        Ok(Self { bytes: Some(buf) })
+        Ok(Self {
+            bytes: Some(buf),
+            ephemeral_jwt: None,
+        })
     }
 
     pub fn disabled() -> Self {
-        Self { bytes: None }
+        let mut jwt = [0u8; JWT_KEY_LEN];
+        OsRng.fill_bytes(&mut jwt);
+        Self {
+            bytes: None,
+            ephemeral_jwt: Some(jwt),
+        }
     }
 
     pub fn generate() -> Self {
         let mut buf = [0u8; MASTER_KEY_LEN];
         OsRng.fill_bytes(&mut buf);
-        Self { bytes: Some(buf) }
+        Self {
+            bytes: Some(buf),
+            ephemeral_jwt: None,
+        }
     }
 
     pub fn to_base64(&self) -> String {
@@ -90,10 +110,19 @@ impl MasterKey {
     }
 
     /// JWT HS256 signing key.
+    ///
+    /// With a master key, the key is derived deterministically. Without one
+    /// (dev override), it is the per-process random `ephemeral_jwt` rather
+    /// than a compiled-in constant, so forged admin tokens are impossible
+    /// even when the binary is published.
     pub fn jwt_key(&self) -> JwtKey {
         match self.bytes {
             Some(_) => JwtKey(self.derive::<JWT_KEY_LEN>(b"nsp/jwt-key/v1")),
-            None => JwtKey(*b"nsp/dev/jwt-key/no-master/v1!!!!"),
+            None => {
+                JwtKey(self.ephemeral_jwt.expect(
+                    "ephemeral JWT key is always populated when the master key is disabled",
+                ))
+            }
         }
     }
 }
@@ -102,6 +131,9 @@ impl Drop for MasterKey {
     fn drop(&mut self) {
         if let Some(bytes) = self.bytes.as_mut() {
             bytes.zeroize();
+        }
+        if let Some(jwt) = self.ephemeral_jwt.as_mut() {
+            jwt.zeroize();
         }
     }
 }
@@ -241,6 +273,26 @@ mod tests {
         let sealed = dk.seal(plaintext).unwrap();
         assert_eq!(sealed, plaintext);
         assert_eq!(dk.open(&sealed).unwrap(), plaintext);
+    }
+
+    #[test]
+    fn disabled_jwt_key_is_per_process_random_not_constant() {
+        // The dev/no-master-key path must NOT use a compiled-in constant
+        // signing key (that would let anyone forge an admin token from the
+        // published binary). It must be stable within one instance but
+        // differ across instances (i.e. per process).
+        let a = MasterKey::disabled();
+        let b = MasterKey::disabled();
+        assert_eq!(
+            a.jwt_key().as_bytes(),
+            a.jwt_key().as_bytes(),
+            "stable within one instance"
+        );
+        assert_ne!(
+            a.jwt_key().as_bytes(),
+            b.jwt_key().as_bytes(),
+            "not a shared compiled-in constant"
+        );
     }
 
     #[test]

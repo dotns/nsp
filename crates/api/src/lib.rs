@@ -29,6 +29,7 @@ pub mod spa;
 pub mod split_tunnel;
 pub mod ss;
 pub mod state;
+pub mod throttle;
 pub mod users;
 pub mod wg;
 
@@ -288,6 +289,34 @@ mod tests {
         let state = test_state(false).await;
         let response = send(state, Method::GET, "/api/status", None, None).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn login_is_rate_limited_after_burst() {
+        // No admin password is seeded in the test DB, so an allowed attempt
+        // returns 401. Once the throttle trips, attempts return 429 instead —
+        // proving the limiter runs before (and independently of) argon2
+        // verification. The shared AppState carries the throttle across the
+        // per-request router clones built by `send`.
+        let state = test_state_full().await;
+        let body = r#"{"password":"whatever"}"#;
+        let mut saw_429 = false;
+        for _ in 0..40 {
+            let response = send(
+                state.clone(),
+                Method::POST,
+                "/api/auth/login",
+                None,
+                Some(body),
+            )
+            .await;
+            if response.status() == StatusCode::TOO_MANY_REQUESTS {
+                saw_429 = true;
+                break;
+            }
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        }
+        assert!(saw_429, "login must be throttled after the global burst");
     }
 
     #[tokio::test]

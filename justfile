@@ -115,6 +115,7 @@ e2e: docker-build
         -e NSP_LISTEN=0.0.0.0:8080 \
         -e NSP_TLS=false \
         -e NSP_ALLOW_INSECURE_NO_MASTER_KEY=true \
+        -e NSP_ALLOW_INSECURE_PUBLIC_BIND=true \
         -e NSP_ADMIN_PASSWORD=changeme \
         -e NSP_DB=/work/data/e2e.sqlite \
         -e NSP_WORK_DIR=/work \

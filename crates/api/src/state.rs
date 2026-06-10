@@ -13,6 +13,8 @@ use nsp_split_driver::SplitDriverHandle;
 use nsp_ss_driver::SsDriver;
 use nsp_wg_driver::WgDriver;
 
+use crate::throttle::LoginThrottle;
+
 pub struct AppState {
     pub db: Pool,
     pub jwt_key: JwtKey,
@@ -55,6 +57,10 @@ pub struct AppState {
     /// other handler are unaffected.
     pub dns_put_lock: tokio::sync::Mutex<()>,
     pub obfuscation: ObfuscationApiState,
+    /// Rate limiter for `POST /api/auth/login`. Shared across the process so
+    /// the global cap bounds total argon2 work regardless of which router
+    /// clone serves a request.
+    pub login_throttle: Arc<LoginThrottle>,
 }
 
 #[derive(Debug, Clone)]
@@ -102,6 +108,7 @@ impl AppState {
             api_mode: ApiMode::default(),
             dns_put_lock: tokio::sync::Mutex::new(()),
             obfuscation: ObfuscationApiState::default(),
+            login_throttle: Arc::new(LoginThrottle::new()),
         }
     }
 

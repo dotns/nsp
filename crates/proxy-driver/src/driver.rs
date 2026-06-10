@@ -223,6 +223,22 @@ impl DestinationPolicy {
         if self.allow_loopback {
             return false;
         }
+        // Canonicalize IPv4-mapped IPv6 (`::ffff:a.b.c.d`) to its V4 form
+        // before classification. Without this, an attacker can wrap a
+        // blocked V4 address in a V6 literal — or resolve a hostname to one
+        // — to slip past the loopback / link-local / metadata filter, since
+        // the V6 predicates below do not recognize the embedded V4 address
+        // (`segments()[0] == 0`). On Linux dual-stack sockets the mapped
+        // address still connects to the V4 listener, so this is a real
+        // SSRF bypass. `to_ipv4_mapped()` matches only the `::ffff:0:0/96`
+        // range, so genuine V6 loopback (`::1`) and unspecified (`::`)
+        // remain classified by the V6 arm.
+        let ip = match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map_or(std::net::IpAddr::V6(v6), std::net::IpAddr::V4),
+            other => other,
+        };
         match ip {
             std::net::IpAddr::V4(v4) => {
                 if v4.is_loopback() || v4.is_link_local() || v4.is_unspecified() {
@@ -1325,6 +1341,34 @@ mod tests {
         assert!(policy.blocks("::".parse().unwrap()));
         assert!(policy.blocks("fe80::1".parse().unwrap()));
         assert!(!policy.blocks("2606:4700:4700::1111".parse().unwrap()));
+    }
+
+    #[test]
+    fn destination_policy_blocks_ipv4_mapped_ipv6() {
+        // Regression for the SSRF bypass: a blocked V4 address wrapped in an
+        // IPv4-mapped IPv6 literal (`::ffff:a.b.c.d`) must be filtered as the
+        // embedded V4 address, not slip through the V6 arm.
+        let policy = DestinationPolicy {
+            allow_loopback: false,
+            block_private: false,
+        };
+        assert!(policy.blocks("::ffff:127.0.0.1".parse().unwrap()));
+        assert!(policy.blocks("::ffff:169.254.169.254".parse().unwrap()));
+        // Mapped private address: only blocked under block_private.
+        assert!(!policy.blocks("::ffff:10.0.0.1".parse().unwrap()));
+        // A mapped public address stays allowed.
+        assert!(!policy.blocks("::ffff:1.1.1.1".parse().unwrap()));
+
+        let strict = DestinationPolicy {
+            allow_loopback: false,
+            block_private: true,
+        };
+        assert!(strict.blocks("::ffff:10.0.0.1".parse().unwrap()));
+        assert!(strict.blocks("::ffff:192.168.1.1".parse().unwrap()));
+        // Genuine V6 loopback / unspecified are unaffected by the
+        // canonicalization (to_ipv4_mapped returns None for them).
+        assert!(strict.blocks("::1".parse().unwrap()));
+        assert!(strict.blocks("::".parse().unwrap()));
     }
 
     #[test]

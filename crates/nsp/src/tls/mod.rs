@@ -172,18 +172,18 @@ pub async fn serve(
     match acceptor {
         Acceptor::Plain => axum_server::bind(addr)
             .handle(handle)
-            .serve(router.into_make_service())
+            .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await
             .context("http server (plain HTTP)"),
         Acceptor::Static(cfg) => axum_server::bind_rustls(addr, cfg)
             .handle(handle)
-            .serve(router.into_make_service())
+            .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await
             .context("http server (static TLS)"),
         Acceptor::Acme(acc, _renewal) => axum_server::bind(addr)
             .handle(handle)
             .acceptor(acc)
-            .serve(router.into_make_service())
+            .serve(router.into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await
             .context("http server (ACME)"),
     }

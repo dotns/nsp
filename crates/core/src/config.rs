@@ -180,6 +180,13 @@ pub struct SecurityConfig {
     /// Explicit local-development escape hatch for running without a master key.
     #[serde(default)]
     pub allow_insecure_no_master_key: bool,
+    /// Second explicit override that, together with
+    /// `allow_insecure_no_master_key`, permits binding the admin listener on
+    /// a non-loopback address while data-at-rest encryption is disabled.
+    /// Without it the binary refuses a non-loopback bind in no-master-key
+    /// mode, so an insecure dev instance is not accidentally exposed.
+    #[serde(default)]
+    pub allow_insecure_public_bind: bool,
     /// Lockdown stance for the `/api/*` surface. Independent of
     /// any control-center configuration; see `docs/api-lockdown.md`.
     #[serde(default)]
@@ -243,6 +250,7 @@ impl Default for SecurityConfig {
             admin_password: None,
             jwt_ttl_secs: default_jwt_ttl(),
             allow_insecure_no_master_key: false,
+            allow_insecure_public_bind: false,
             api: ApiMode::default(),
         }
     }

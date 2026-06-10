@@ -86,9 +86,29 @@ struct LoginResponse {
 
 async fn login(
     State(state): State<Arc<AppState>>,
-    Json(req): Json<LoginRequest>,
+    req: Request,
 ) -> Result<Json<LoginResponse>, ApiError> {
     use nsp_db::SettingsRepo;
+
+    // Throttle before doing any argon2 work: the verification is the
+    // expensive part, and unbounded attempts are both a brute-force oracle
+    // and a CPU/memory DoS. `ConnectInfo` is present only when the serving
+    // path wires it (production); unit tests fall back to global-only.
+    let ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    if !state.login_throttle.allow(ip) {
+        return Err(ApiError::RateLimited);
+    }
+
+    // Credentials are tiny; cap the body so a large payload can't be used to
+    // amplify the cost of a throttled-through request.
+    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+        .await
+        .map_err(|_| ApiError::BadRequest("request body too large".into()))?;
+    let req: LoginRequest = serde_json::from_slice(&bytes)
+        .map_err(|_| ApiError::BadRequest("invalid JSON body".into()))?;
 
     let repo = SettingsRepo::new(&state.db);
     let row = repo.get().await?;

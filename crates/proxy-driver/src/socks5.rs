@@ -229,7 +229,17 @@ async fn handshake(stream: &mut TcpStream, auth: &AuthMap) -> io::Result<(String
         ATYP_IPV6 => {
             let mut buf = [0u8; 16];
             stream.read_exact(&mut buf).await?;
-            std::net::Ipv6Addr::from(buf).to_string()
+            // Normalize IPv4-mapped IPv6 (`::ffff:a.b.c.d`) literals to
+            // their V4 form so the destination filter classifies them as
+            // the embedded V4 address (which is what a dual-stack socket
+            // actually connects to). The post-resolution `blocks()` check
+            // also canonicalizes, but normalizing here keeps the connect
+            // target and the filtered address identical.
+            let v6 = std::net::Ipv6Addr::from(buf);
+            match v6.to_ipv4_mapped() {
+                Some(v4) => v4.to_string(),
+                None => v6.to_string(),
+            }
         }
         ATYP_DOMAIN => {
             let dlen = stream.read_u8().await? as usize;
