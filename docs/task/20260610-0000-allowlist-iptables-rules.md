@@ -1,4 +1,4 @@
-# SEC-004 Allowlist iptables rule tables/chains/options
+# 20260610-0000-allowlist-iptables-rules Allowlist iptables rule tables/chains/options
 
 - **status**: completed
 - **priority**: P1

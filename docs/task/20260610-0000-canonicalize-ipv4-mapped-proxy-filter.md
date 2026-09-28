@@ -1,4 +1,4 @@
-# SEC-001 Canonicalize IPv4-mapped IPv6 in proxy destination filter
+# 20260610-0000-canonicalize-ipv4-mapped-proxy-filter Canonicalize IPv4-mapped IPv6 in proxy destination filter
 
 - **status**: completed
 - **priority**: P0
