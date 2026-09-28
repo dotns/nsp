@@ -709,16 +709,11 @@ fn default_split_tunnel_mark_default() -> u32 {
     0x101
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub enum SplitTunnelSource {
+    #[default]
     Auto,
     File(PathBuf),
-}
-
-impl Default for SplitTunnelSource {
-    fn default() -> Self {
-        Self::Auto
-    }
 }
 
 impl SplitTunnelSource {

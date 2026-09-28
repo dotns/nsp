@@ -119,16 +119,11 @@ struct SetPortRequest {
     port: Option<u16>,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 enum ExplicitOption<T> {
+    #[default]
     Absent,
     Present(Option<T>),
-}
-
-impl<T> Default for ExplicitOption<T> {
-    fn default() -> Self {
-        Self::Absent
-    }
 }
 
 fn deserialize_explicit_option<'de, D, T>(de: D) -> Result<ExplicitOption<T>, D::Error>

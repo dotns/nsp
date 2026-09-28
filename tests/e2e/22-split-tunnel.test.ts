@@ -16,7 +16,7 @@ const E2E_DIR = resolve(import.meta.dir);
 const REPO_ROOT = resolve(E2E_DIR, "../..");
 const BASE_COMPOSE = join(E2E_DIR, "docker-compose.yml");
 const PROJECT = "nsp-e2e";
-const IMAGE_RECIPE = "split-e2e-v3";
+const IMAGE_RECIPE = "split-e2e-v4";
 const NSP_CONTAINER = "nsp-e2e";
 const TESTER_CONTAINER = "nsp-e2e-tester";
 const CN_TARGET_CONTAINER = "nsp-e2e-split-cn-target";
@@ -395,7 +395,7 @@ async function buildNspImage(): Promise<void> {
   await Bun.write(
     dockerfile,
     `# syntax=docker/dockerfile:1.7
-FROM rust:1.90-alpine AS build
+FROM rust:1.96.0-alpine AS build
 RUN apk add --no-cache musl-dev pkgconfig perl make bash sqlite-static
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
