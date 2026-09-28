@@ -1,16 +1,45 @@
 # nsp - Task List
 
-> Updated: 2026-06-10
+> Updated: 2026-09-28
 
 ## Usage
 
-Each task is a single line linking to its detail file. All detailed information lives in `docs/task/PREFIX-NNN.md`.
+Each task is a single line linking to its detail file. All detailed information lives in `docs/task/<timestamp>-<feature-slug>.md`.
+
+### Format
+
+- [ ] [**20260907-1428-add-endpoint Add endpoint**](20260907-1428-add-endpoint.md) `P1`
+
+### Status Markers
+
+| Marker | Meaning |
+|--------|---------|
+| `[ ]`  | Pending |
+| `[-]`  | In progress |
+| `[x]`  | Completed |
+| `[~]`  | Closed / Won't do |
+| `[d]`  | Deleted detail file; index entry retained |
+
+### Priority: P0 (blocking) > P1 (high) > P2 (medium) > P3 (low)
+
+### Rules
+
+- Only update the checkbox marker; never delete the line or change its other content. If the detail file is deleted, mark the entry `[d]`.
+- Record change history and deletion reasons in `docs/changelog.md`; update affected dependency and plan references.
+- New tasks append to the end.
+- See each `<timestamp>-<feature-slug>.md` for full details, except `[d]` entries whose files have been deleted; consult `docs/changelog.md` for their history.
+
+---
 
 ## Tasks
 
 ### Security review remediation (Now tier, from docs/code-review-2026-06-10.md)
 
-- [x] [**SEC-001 Canonicalize IPv4-mapped IPv6 in proxy destination filter**](SEC-001.md) `P0`
-- [x] [**SEC-002 Replace dev hardcoded JWT key with per-process key + loopback bind guard**](SEC-002.md) `P1`
-- [x] [**SEC-003 Rate-limit admin login and bound the auth request surface**](SEC-003.md) `P1`
-- [x] [**SEC-004 Allowlist iptables rule tables/chains/options**](SEC-004.md) `P1`
+- [x] [**20260610-0000-canonicalize-ipv4-mapped-proxy-filter Canonicalize IPv4-mapped IPv6 in proxy destination filter**](20260610-0000-canonicalize-ipv4-mapped-proxy-filter.md) `P0`
+- [x] [**20260610-0000-per-process-dev-jwt-key Replace dev hardcoded JWT key with per-process key + loopback bind guard**](20260610-0000-per-process-dev-jwt-key.md) `P1`
+- [x] [**20260610-0000-rate-limit-admin-login Rate-limit admin login and bound the auth request surface**](20260610-0000-rate-limit-admin-login.md) `P1`
+- [x] [**20260610-0000-allowlist-iptables-rules Allowlist iptables rule tables/chains/options**](20260610-0000-allowlist-iptables-rules.md) `P1`
+
+### Registry center (20260522-0000-registry-center)
+
+- [ ] [**20260522-0000-registry-center-node-integration Registry-center protocol + node-side integration**](20260522-0000-registry-center-node-integration.md) `P1`

@@ -1,4 +1,4 @@
-# SEC-002 Replace dev hardcoded JWT key with per-process key + loopback bind guard
+# 20260610-0000-per-process-dev-jwt-key Replace dev hardcoded JWT key with per-process key + loopback bind guard
 
 - **status**: completed
 - **priority**: P1

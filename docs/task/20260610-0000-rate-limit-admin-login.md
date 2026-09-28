@@ -1,4 +1,4 @@
-# SEC-003 Rate-limit admin login and bound the auth request surface
+# 20260610-0000-rate-limit-admin-login Rate-limit admin login and bound the auth request surface
 
 - **status**: completed
 - **priority**: P1
