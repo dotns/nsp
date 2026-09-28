@@ -19,7 +19,7 @@ version = "0.1.0"
 edition = "2021"
 rust-version = "1.88"
 license = "MPL-2.0"
-repository = "https://github.com/nsiod/nsp"
+repository = "https://git.pvv.cc/nsiod/nsp"
 authors = ["nsp contributors"]
 
 [workspace.dependencies]
