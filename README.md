@@ -354,7 +354,7 @@ tree — is in [`docs/control-center.md`](./docs/control-center.md).
 
 ## Build from source
 
-Requires the Rust toolchain pinned in `rust-toolchain.toml` (currently 1.90).
+Requires the Rust toolchain pinned in `rust-toolchain.toml` (currently 1.96.0).
 
 ```shell
 # Debug

@@ -1616,7 +1616,8 @@ async fn apply_user_delta(
                 ));
             }
             Some(_) => {
-                if users_repo.delete(id).await? {
+                let deleted = users_repo.delete(id).await?;
+                if deleted {
                     outcome.stats.users_deleted += 1;
                     audit(pool, "control.user.delete", Some(id), Some("delta delete")).await;
                 }
