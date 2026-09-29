@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-09-29 11:14 [completed]
+
+Status now carries the current unresolved managed failure set with outcome
+identities, safe codes, and the cursor of each failure. Node-sent machine codes
+share a bounded grammar, while producers select fixed identifiers that cannot
+contain credentials or diagnostic text. Contract fixtures cover failure
+identities and code boundaries. See
+[20260929-1114-managed-status-failures](task/20260929-1114-managed-status-failures.md).
+
 ## 2026-09-29 09:09 [completed]
 
 The backup end-to-end test now selects the newest hourly snapshot when it

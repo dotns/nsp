@@ -1,0 +1,30 @@
+{
+  "message": "report_request",
+  "valid": true,
+  "body": {
+    "cursor": "opaque|\ncafé",
+    "outcomes": [
+      {
+        "user_id": "u-1",
+        "section": "wg",
+        "result": "completed"
+      },
+      {
+        "user_id": "u-2",
+        "section": "ss",
+        "result": "rejected",
+        "content_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "code": "future_policy_code"
+      },
+      {
+        "user_id": "u-1",
+        "section": "tunnel",
+        "result": "runtime_failure",
+        "code": "driver_unavailable"
+      }
+    ]
+  },
+  "headers": {
+    "Authorization": "Bearer FAKE-BEARER-DO-NOT-USE"
+  }
+}
