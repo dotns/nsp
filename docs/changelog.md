@@ -55,6 +55,15 @@ logout, and password maintenance remain available. A stale write rejected by
 the server displays the ownership message and refreshes deployment mode.
 See [20260929-1621-managed-node-ui](task/20260929-1621-managed-node-ui.md).
 
+## 2026-09-29 16:09 [completed]
+
+Empty nodes can enroll with a per-node bootstrap token and retain a sealed
+identity and bearer across restarts. Enrollment rejects local business state,
+keeps failed registration attempts pending, and requires an active master key.
+The node sends its current service descriptor and uses the assigned identity
+for authenticated control requests. See
+[20260929-1609-managed-node-enrollment](task/20260929-1609-managed-node-enrollment.md).
+
 ## 2026-09-29 13:23 [completed]
 
 The end-to-end image build now caches Cargo downloads and dependency output

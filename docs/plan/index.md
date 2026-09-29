@@ -44,3 +44,4 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20260929-2000-clean-test-temporary-directories Clean test temporary directories**](20260929-2000-clean-test-temporary-directories.md) `2026-09-29`
 - [x] [**20260929-2034-reject-empty-machine-codes Reject empty machine codes**](20260929-2034-reject-empty-machine-codes.md) `2026-09-29`
 - [x] [**20260929-2151-path-safe-node-identifiers Path-safe node identifiers**](20260929-2151-path-safe-node-identifiers.md) `2026-09-29`
+- [x] [**20260929-1609-managed-node-enrollment Managed node enrollment**](20260929-1609-managed-node-enrollment.md) `2026-09-29`
