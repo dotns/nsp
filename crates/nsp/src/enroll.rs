@@ -5,11 +5,10 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use nsp_api::AppState;
-use nsp_core::{config::ControlConfig, crypto::MasterKey};
+use nsp_core::{config::ControlConfig, crypto::MasterKey, managed::RegistrationResponse};
 use nsp_db::{ManagedEnrollmentRepo, ManagedEnrollmentState, Pool};
 use reqwest::{header::HeaderValue, redirect::Policy, Url};
 use secrecy::ExposeSecret;
-use serde::Deserialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -17,13 +16,6 @@ pub struct Identity {
     pub node_id: String,
     pub center_url: String,
     pub bearer: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RegisterResponse {
-    node_id: String,
-    bearer: String,
 }
 
 pub fn control_url(cfg: &ControlConfig) -> Result<String> {
@@ -160,18 +152,15 @@ pub async fn resolve(
             response.status()
         ));
     }
-    let enrolled: RegisterResponse = response
+    let enrolled: RegistrationResponse = response
         .json()
         .await
         .context("decode registration response; node remains pending")?;
-    if enrolled.node_id.is_empty() || enrolled.bearer.is_empty() {
-        return Err(anyhow!(
-            "registration response has an empty identity; node remains pending"
-        ));
-    }
-    let sealed_id = STANDARD.encode(key.seal(enrolled.node_id.as_bytes())?);
+    let node_id = enrolled.node_id().clone();
+    let bearer = enrolled.bearer().expose().to_owned();
+    let sealed_id = STANDARD.encode(key.seal(node_id.as_bytes())?);
     let sealed_center = STANDARD.encode(key.seal(center_url.as_bytes())?);
-    let sealed_bearer = key.seal(enrolled.bearer.as_bytes())?;
+    let sealed_bearer = key.seal(bearer.as_bytes())?;
     guard
         .transition(
             ManagedEnrollmentState::Pending,
@@ -183,9 +172,9 @@ pub async fn resolve(
         .await
         .context("store enrolled identity; node remains pending")?;
     Ok(Some(Identity {
-        node_id: enrolled.node_id,
+        node_id,
         center_url,
-        bearer: enrolled.bearer,
+        bearer,
     }))
 }
 
@@ -279,6 +268,45 @@ mod tests {
             bootstrap_token: token.map(|value| value.to_owned().into()),
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn managed_enrollment_rejects_invalid_assigned_node_id_before_identity_write() {
+        crate::tls::install_default_crypto_provider();
+        let (_dir, pool) = test_pool().await;
+        let master = Arc::new(MasterKey::generate());
+        let state = Arc::new(
+            AppState::from_db(pool.clone(), master.clone(), 60, "test")
+                .await
+                .unwrap(),
+        );
+        let fixture: Value = serde_json::from_str(include_str!(
+            "../../../docs/control-center/fixtures/invalid-register-node-slash.json"
+        ))
+        .unwrap();
+        let body = fixture["body"].clone();
+        let app = Router::new().route(
+            "/api/v1/nodes/register",
+            post(move || {
+                let body = body.clone();
+                async move { Json(body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let result = resolve(
+            &state,
+            &config(base, Some("FAKE-BOOTSTRAP-DO-NOT-USE")),
+            &master,
+            &serde_json::json!({"public_host":"node.test","capabilities":[]}),
+        )
+        .await;
+        assert!(result.is_err(), "invalid node ID must not become durable");
+        let record = ManagedEnrollmentRepo::new(&pool).get().await.unwrap();
+        assert_eq!(record.state, ManagedEnrollmentState::Pending);
+        assert!(record.node_id.is_none());
+        server.abort();
     }
 
     #[tokio::test]
