@@ -14,7 +14,7 @@ The node bearer is sent as `Authorization: Bearer <token>` to `/config`, `/statu
 
 ## Wire field tables
 
-Tables in this section are normative. `required` means present and non-null. `optional` means absent is allowed but null is not. `nullable` means present with null is allowed and has the meaning specified below. No additional object keys are permitted. An empty array is distinct from an absent section. Every path below uses `[]` for an array element. `uint32` is an unsigned integer in 0..4294967295 and uses the canonical unsigned integer encoding. All identifiers are nonempty UTF-8 strings, all ports are integers 1..65535, all digests are 64 lowercase hexadecimal characters, and all secret examples are synthetic.
+Tables in this section are normative. `required` means present and non-null. `optional` means absent is allowed but null is not. `nullable` means present with null is allowed and has the meaning specified below. No additional object keys are permitted. An empty array is distinct from an absent section. Every path below uses `[]` for an array element. `uint32` is an unsigned integer in 0..4294967295 and uses the canonical unsigned integer encoding. All identifiers are nonempty UTF-8 strings, all ports are integers 1..65535, all digests are 64 lowercase hexadecimal characters, and all secret examples are synthetic. The `code` type is a fixed, non-secret machine identifier of 1 to 64 characters matching `^[a-z][a-z0-9_]*$`; it never contains credentials, user input, or diagnostic text. The error response `code` is a separate closed enum.
 
 ### Registration request
 
@@ -153,7 +153,7 @@ A full settings object contains every field. A delta settings object is also com
 
 ### Status request
 
-`POST /api/v1/nodes/{node_id}/status` returns 204. It carries the service descriptor defined above on every call, including changes to node-local public endpoints. Telemetry has no credential fields. The optional cursor is the last processed cursor. `runtime.managed_failures` is the node's current unresolved managed failure set, empty on a standalone node. `/report` remains the delivery path for outcomes; the status set lets the center reconcile after lost reports. Each failure uses the report outcome identity rules, appears at most once per identity, and disappears when a later completed outcome for the same identity resolves it. Each entry records the processed cursor at which its failure was recorded and contains no credentials. Failure codes are fixed non-secret identifiers matching `^[a-z][a-z0-9_]{0,63}$`; they never contain credentials, user input, or diagnostic text.
+`POST /api/v1/nodes/{node_id}/status` returns 204. It carries the service descriptor defined above on every call, including changes to node-local public endpoints. Telemetry has no credential fields. The optional cursor is the last processed cursor. `runtime.managed_failures` is the node's current unresolved managed failure set, empty on a standalone node. `/report` remains the delivery path for outcomes; the status set lets the center reconcile after lost reports. Each failure uses the report outcome identity rules, appears at most once per identity, and disappears when a later completed outcome for the same identity resolves it. Each entry records the processed cursor at which its failure was recorded and contains no credentials.
 
 | Field | Type | Presence | Meaning |
 |---|---|---|---|
@@ -164,13 +164,13 @@ A full settings object contains every field. A delta settings object is also com
 | `runtime.wg_running` | bool | required | WG service state. |
 | `runtime.proxy_running` | bool | required | Proxy service state. |
 | `runtime.quic_running` | bool | required | QUIC service state. |
-| `runtime.issues` | array<string> | required | Stable host capability issue codes. |
+| `runtime.issues` | array<code> | required | Stable host capability issue codes. |
 | `runtime.managed_failures` | array<managed_failure> | required | Currently unresolved managed failures; empty when none exist. |
 | `runtime.managed_failures[].section` | enum | required | `settings`, `firewall`, `user`, `ss`, `proxy`, `wg`, or `tunnel`. |
 | `runtime.managed_failures[].user_id` | string | user/grant sections | Required for `user`, `ss`, `proxy`, `wg`, and `tunnel`; absent otherwise. |
 | `runtime.managed_failures[].rule_id` | string | optional firewall | Individual firewall rule identity; absent for other sections. |
 | `runtime.managed_failures[].result` | enum | required | `rejected` or `runtime_failure`. |
-| `runtime.managed_failures[].code` | string | required | Stable safe error code matching `^[a-z][a-z0-9_]{0,63}$`. |
+| `runtime.managed_failures[].code` | code | required | Stable safe error code. |
 | `runtime.managed_failures[].cursor` | string | required | Processed cursor at which the failure was recorded. |
 | `runtime.managed_failures[].content_digest` | digest | rejected only | Digest of rejected plaintext section; absent for runtime failures. |
 
@@ -189,7 +189,7 @@ A full settings object contains every field. A delta settings object is also com
 | `outcomes[].section` | enum | required | `settings`, `firewall`, `user`, `ss`, `proxy`, `wg`, or `tunnel`. |
 | `outcomes[].result` | enum | required | `completed`, `rejected`, `runtime_failure`. |
 | `outcomes[].content_digest` | digest | rejected only | Digest of rejected section. |
-| `outcomes[].code` | string | non-completed only | Stable safe error code. |
+| `outcomes[].code` | code | non-completed only | Stable safe error code. |
 
 ### Event stream
 

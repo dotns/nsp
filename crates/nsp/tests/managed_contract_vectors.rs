@@ -82,6 +82,7 @@ fn kind_ok(kind: &str, value: &Value) -> bool {
     match kind {
         "object" | "descriptor" => value.is_object(),
         "string" | "enum" => value.as_str().is_some_and(|s| !s.is_empty()),
+        "code" => value.as_str().is_some_and(safe_code),
         "ip" => value
             .as_str()
             .is_some_and(|s| s.parse::<Ipv4Addr>().is_ok()),
@@ -106,7 +107,7 @@ fn kind_ok(kind: &str, value: &Value) -> bool {
     }
 }
 
-fn safe_status_failure_code(code: &str) -> bool {
+fn safe_code(code: &str) -> bool {
     code.len() <= 64
         && code.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
         && code
@@ -148,6 +149,9 @@ fn check_object(
         if let Some(items) = item.as_array() {
             if field.kind == "array<string>" && items.iter().any(|x| !kind_ok("string", x)) {
                 return Err(format!("invalid string in {path}"));
+            }
+            if field.kind == "array<code>" && items.iter().any(|x| !kind_ok("code", x)) {
+                return Err(format!("invalid code in {path}"));
             }
             if field.kind == "array<ip>" && items.iter().any(|x| !kind_ok("ip", x)) {
                 return Err(format!("invalid address in {path}"));
@@ -529,9 +533,6 @@ fn validate(
             if (result == "rejected") != failure.get("content_digest").is_some() {
                 return Err("managed failure digest mismatch".into());
             }
-            if !safe_status_failure_code(failure["code"].as_str().unwrap_or("")) {
-                return Err("invalid managed failure code".into());
-            }
         }
     }
     let _ = name;
@@ -891,7 +892,7 @@ fn status_managed_failures_require_unique_failure_outcomes() {
         ("status-managed-firewall-failure", None),
         (
             "invalid-status-managed-failures-credential",
-            Some("invalid managed failure code"),
+            Some("wrong type runtime.managed_failures[].code"),
         ),
         (
             "invalid-status-managed-failures-duplicate",
@@ -944,6 +945,96 @@ fn status_managed_failures_require_unique_failure_outcomes() {
         valid["body"]["runtime"]["managed_failures"][0]["code"].clone();
     assert_eq!(restored, valid["body"]);
     assert!(validate("status_request", &restored, &all, &mut BTreeSet::new()).is_ok());
+}
+
+#[test]
+fn node_machine_codes_reject_credentials_and_messages() {
+    let all = tables();
+    for (invalid_name, valid_name, pointer, expected) in [
+        (
+            "invalid-report-code-credential",
+            "report",
+            "/outcomes/1/code",
+            "wrong type outcomes[].code",
+        ),
+        (
+            "invalid-report-code-message",
+            "report",
+            "/outcomes/1/code",
+            "wrong type outcomes[].code",
+        ),
+        (
+            "invalid-status-managed-failures-credential",
+            "status-managed-failures",
+            "/runtime/managed_failures/0/code",
+            "wrong type runtime.managed_failures[].code",
+        ),
+        (
+            "invalid-status-managed-failures-message",
+            "status-managed-failures",
+            "/runtime/managed_failures/0/code",
+            "wrong type runtime.managed_failures[].code",
+        ),
+        (
+            "invalid-status-issue-code-credential",
+            "status-issue-code",
+            "/runtime/issues/0",
+            "invalid code in runtime.issues",
+        ),
+        (
+            "invalid-status-issue-code-message",
+            "status-issue-code",
+            "/runtime/issues/0",
+            "invalid code in runtime.issues",
+        ),
+    ] {
+        let read = |name: &str| -> Value {
+            serde_json::from_str(&fs::read_to_string(root().join(format!("{name}.json"))).unwrap())
+                .unwrap()
+        };
+        let valid = read(valid_name);
+        let invalid = read(invalid_name);
+        let message = valid["message"].as_str().unwrap();
+        assert_eq!(valid["valid"], true);
+        assert_eq!(invalid["valid"], false);
+        assert_eq!(invalid["message"], valid["message"]);
+        assert!(validate(message, &valid["body"], &all, &mut BTreeSet::new()).is_ok());
+
+        let invalid_code = invalid["body"].pointer(pointer).unwrap();
+        if invalid_name.ends_with("credential") {
+            assert_eq!(invalid_code, &valid["headers"]["Authorization"]);
+        } else {
+            assert_eq!(invalid_code, "driver failed to apply");
+        }
+        let mut restored = invalid["body"].clone();
+        *restored.pointer_mut(pointer).unwrap() = valid["body"].pointer(pointer).unwrap().clone();
+        assert_eq!(restored, valid["body"]);
+        assert_eq!(
+            validate(message, &invalid["body"], &all, &mut BTreeSet::new())
+                .err()
+                .as_deref(),
+            Some(expected),
+            "{invalid_name}"
+        );
+    }
+
+    let report: Value =
+        serde_json::from_str(&fs::read_to_string(root().join("report.json")).unwrap()).unwrap();
+    for (code, valid) in [
+        ("a".to_owned(), true),
+        ("a".repeat(64), true),
+        ("a".repeat(65), false),
+        ("A".to_owned(), false),
+        ("bad-code".to_owned(), false),
+    ] {
+        let mut body = report["body"].clone();
+        body["outcomes"][1]["code"] = Value::String(code.clone());
+        assert_eq!(
+            validate("report_request", &body, &all, &mut BTreeSet::new()).is_ok(),
+            valid,
+            "code {code}"
+        );
+    }
 }
 
 #[test]
