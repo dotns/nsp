@@ -153,7 +153,7 @@ A full settings object contains every field. A delta settings object is also com
 
 ### Status request
 
-`POST /api/v1/nodes/{node_id}/status` returns 204. It carries the service descriptor defined above on every call, including changes to node-local public endpoints. Telemetry has no credential fields. The optional cursor is the last processed cursor. `runtime.managed_failures` is the node's current unresolved managed failure set, empty on a standalone node. `/report` remains the delivery path for outcomes; the status set lets the center reconcile after lost reports. Each failure uses the report outcome identity rules, appears at most once per identity, and disappears when a later completed outcome for the same identity resolves it. Each entry records the processed cursor at which its failure was recorded and contains no credentials.
+`POST /api/v1/nodes/{node_id}/status` returns 204. It carries the service descriptor defined above on every call, including changes to node-local public endpoints. Telemetry has no credential fields. The optional cursor is the last processed cursor. `runtime.managed_failures` is the node's current unresolved managed failure set, empty on a standalone node. `/report` remains the delivery path for outcomes; the status set lets the center reconcile after lost reports. Each failure uses the report outcome identity rules, appears at most once per identity, and disappears when a later completed outcome for the same identity resolves it. Each entry records the processed cursor at which its failure was recorded and contains no credentials. Failure codes are fixed non-secret identifiers matching `^[a-z][a-z0-9_]{0,63}$`; they never contain credentials, user input, or diagnostic text.
 
 | Field | Type | Presence | Meaning |
 |---|---|---|---|
@@ -170,7 +170,7 @@ A full settings object contains every field. A delta settings object is also com
 | `runtime.managed_failures[].user_id` | string | user/grant sections | Required for `user`, `ss`, `proxy`, `wg`, and `tunnel`; absent otherwise. |
 | `runtime.managed_failures[].rule_id` | string | optional firewall | Individual firewall rule identity; absent for other sections. |
 | `runtime.managed_failures[].result` | enum | required | `rejected` or `runtime_failure`. |
-| `runtime.managed_failures[].code` | string | required | Stable safe error code. |
+| `runtime.managed_failures[].code` | string | required | Stable safe error code matching `^[a-z][a-z0-9_]{0,63}$`. |
 | `runtime.managed_failures[].cursor` | string | required | Processed cursor at which the failure was recorded. |
 | `runtime.managed_failures[].content_digest` | digest | rejected only | Digest of rejected plaintext section; absent for runtime failures. |
 

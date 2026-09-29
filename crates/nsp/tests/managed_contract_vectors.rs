@@ -106,6 +106,14 @@ fn kind_ok(kind: &str, value: &Value) -> bool {
     }
 }
 
+fn safe_status_failure_code(code: &str) -> bool {
+    code.len() <= 64
+        && code.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 fn check_object(
     value: &Value,
     fields: &Schema,
@@ -521,6 +529,9 @@ fn validate(
             if (result == "rejected") != failure.get("content_digest").is_some() {
                 return Err("managed failure digest mismatch".into());
             }
+            if !safe_status_failure_code(failure["code"].as_str().unwrap_or("")) {
+                return Err("invalid managed failure code".into());
+            }
         }
     }
     let _ = name;
@@ -879,6 +890,10 @@ fn status_managed_failures_require_unique_failure_outcomes() {
         ("status-managed-failures", None),
         ("status-managed-firewall-failure", None),
         (
+            "invalid-status-managed-failures-credential",
+            Some("invalid managed failure code"),
+        ),
+        (
             "invalid-status-managed-failures-duplicate",
             Some("duplicate managed failure"),
         ),
@@ -906,6 +921,29 @@ fn status_managed_failures_require_unique_failure_outcomes() {
         );
         assert_eq!(result.err().as_deref(), expected, "{name}");
     }
+
+    let valid: Value = serde_json::from_str(
+        &fs::read_to_string(root().join("status-managed-failures.json")).unwrap(),
+    )
+    .unwrap();
+    let invalid: Value = serde_json::from_str(
+        &fs::read_to_string(root().join("invalid-status-managed-failures-credential.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        valid["body"]["runtime"]["managed_failures"][0]["code"],
+        "invalid_policy"
+    );
+    assert_eq!(
+        invalid["body"]["runtime"]["managed_failures"][0]["code"],
+        valid["headers"]["Authorization"]
+    );
+    let mut restored = invalid["body"].clone();
+    restored["runtime"]["managed_failures"][0]["code"] =
+        valid["body"]["runtime"]["managed_failures"][0]["code"].clone();
+    assert_eq!(restored, valid["body"]);
+    assert!(validate("status_request", &restored, &all, &mut BTreeSet::new()).is_ok());
 }
 
 #[test]
