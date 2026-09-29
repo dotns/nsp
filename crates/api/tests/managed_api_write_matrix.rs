@@ -216,6 +216,15 @@ async fn snapshot(state: &AppState) -> (i64, i64, i64, i64, i64) {
     (users.0, peers.0, rules.0, settings.0, settings.1)
 }
 
+async fn settings_snapshot(state: &AppState) -> (String, String, i64, i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT quote(domain), quote(admin_password_hash), token_generation, updated_at, ss_listen_port, wg_listen_port FROM settings LIMIT 1",
+    )
+    .fetch_one(&state.db)
+    .await
+    .expect("settings snapshot")
+}
+
 async fn state(mode: ManagedEnrollmentState) -> Arc<AppState> {
     let dir = std::env::temp_dir().join(format!("nsp-managed-api-{}", uuid::Uuid::now_v7()));
     let db = nsp_db::open(&dir.join("test.db"))
@@ -304,6 +313,90 @@ async fn managed_business_write_is_rejected() {
         let (_, runtime_after) = send(state, Method::GET, "/api/status", "").await;
         assert_eq!(runtime_after, runtime_before);
     }
+}
+
+#[tokio::test]
+async fn settings_body_over_limit_is_rejected_without_effects() {
+    for prefix in [
+        r#"{"new_password":"new-password"}"#,
+        r#"{"domain":"example.com","new_password":"new-password"}"#,
+    ] {
+        let body = format!("{prefix}{}", " ".repeat(65_537 - prefix.len()));
+        assert_eq!(body.len(), 65_537);
+        for mode in [
+            ManagedEnrollmentState::None,
+            ManagedEnrollmentState::Enrolled,
+        ] {
+            let state = state(mode).await;
+            let before = settings_snapshot(&state).await;
+            let (_, runtime_before) = send(state.clone(), Method::GET, "/api/status", "").await;
+            let (status, response) =
+                send(state.clone(), Method::PATCH, "/api/settings", &body).await;
+            assert_eq!(
+                status,
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "{mode:?}: {response}"
+            );
+            assert_eq!(response["code"], "payload_too_large");
+            assert_eq!(settings_snapshot(&state).await, before);
+            let (_, runtime_after) = send(state, Method::GET, "/api/status", "").await;
+            assert_eq!(runtime_after, runtime_before);
+        }
+    }
+}
+
+#[tokio::test]
+async fn managed_host_only_and_boundary_password_updates_succeed() {
+    let state = state(ManagedEnrollmentState::Enrolled).await;
+    let (_, _, _, _, ss_port, wg_port) = settings_snapshot(&state).await;
+    for body in [
+        format!(r#"{{"ss_listen_port":{}}}"#, ss_port + 1),
+        format!(r#"{{"wg_listen_port":{wg_port}}}"#),
+    ] {
+        let (status, response) = send(state.clone(), Method::PATCH, "/api/settings", &body).await;
+        assert_eq!(status, StatusCode::OK, "{body}: {response}");
+    }
+    assert_eq!(settings_snapshot(&state).await.4, ss_port + 1);
+    let prefix = r#"{"new_password":"new-password"}"#;
+    let body = format!("{prefix}{}", " ".repeat(65_536 - prefix.len()));
+    assert_eq!(body.len(), 65_536);
+    let (status, response) = send(state.clone(), Method::PATCH, "/api/settings", &body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    let request = Request::builder()
+        .method(Method::POST)
+        .uri("/api/auth/login")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"password":"new-password"}"#))
+        .unwrap();
+    assert_eq!(
+        router(state).oneshot(request).await.unwrap().status(),
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn standalone_settings_at_the_limit_reach_the_handler_unchanged() {
+    let state = state(ManagedEnrollmentState::None).await;
+    let prefix = r#"{"domain":"standalone.example"}"#;
+    let body = format!("{prefix}{}", " ".repeat(65_536 - prefix.len()));
+    assert_eq!(body.len(), 65_536);
+    let (status, response) = send(state.clone(), Method::PATCH, "/api/settings", &body).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(settings_snapshot(&state).await.0, "'standalone.example'");
+}
+
+#[tokio::test]
+async fn managed_mixed_settings_body_is_rejected_atomically() {
+    let state = state(ManagedEnrollmentState::Enrolled).await;
+    let before = settings_snapshot(&state).await;
+    let (_, _, _, _, ss_port, _) = before;
+    let body = format!(
+        r#"{{"domain":"example.com","ss_listen_port":{ss_port},"new_password":"new-password"}}"#
+    );
+    let (status, response) = send(state.clone(), Method::PATCH, "/api/settings", &body).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(response["code"], "managed_by_center");
+    assert_eq!(settings_snapshot(&state).await, before);
 }
 
 #[tokio::test]

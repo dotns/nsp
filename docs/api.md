@@ -13,6 +13,9 @@ or complete. This value does not depend on center connectivity. On a managed
 node, authenticated business mutations return `409` with
 `{"code":"managed_by_center"}` when the local API is enabled.
 
+`PATCH /api/settings` accepts at most 64 KiB of JSON. Larger bodies return
+`413` with `{"code":"payload_too_large"}` before any settings change.
+
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |
 | `GET` | `/api/wg/quic/status` | none | `200 { "enabled": bool, "listen": string, "mode": "auto" \| "datagram" \| "stream", "active_slots": number, "cert_source": string }` |
