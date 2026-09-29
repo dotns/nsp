@@ -33,6 +33,7 @@ import { waitForApi, waitUntil } from "./lib/wait.ts";
 
 const BACKUP_DIR = "/work/data/backups";
 const SNAPSHOT_RE = /^nsp-\d{8}-\d{2}\.sqlite$/;
+const STALE_SNAPSHOT = "nsp-19990101-00.sqlite";
 // The backup loop is hard-floored at 60s in `backup::spawn`. Allow
 // 90s slack for slow CI hosts; the prune assertion only fires once
 // per interval, so a tight budget here flakes badly.
@@ -42,6 +43,10 @@ let client: Client;
 let suffix: string;
 let userId = "";
 let userName = "";
+
+function newestSnapshot(files: string[]): string | undefined {
+  return files.filter((name) => SNAPSHOT_RE.test(name)).sort().at(-1);
+}
 
 async function listSnapshots(): Promise<string[]> {
   const r = await dockerExec(["ls", "-1", BACKUP_DIR], { failOk: true });
@@ -65,22 +70,33 @@ async function getSnapshotMtime(name: string): Promise<number> {
   return parseInt(out, 10);
 }
 
-beforeAll(async () => {
-  client = await bootstrapClient();
-  suffix = uniqueSuffix();
-});
-
-afterAll(async () => {
-  if (!client) return;
-  // The restore test may have rolled the DB back to a state that
-  // still carries the phase-18 user. Best-effort delete so the
-  // suite teardown sees the API in a clean state.
-  if (userId) {
-    await client.status("DELETE", `/api/users/${userId}`);
-  }
+test("newest snapshot ignores the retention fixture and older hour", () => {
+  expect(
+    newestSnapshot([
+      "nsp-20260929-08.sqlite",
+      "nsp-20260929-09.sqlite",
+      STALE_SNAPSHOT,
+    ]),
+  ).toBe("nsp-20260929-09.sqlite");
+  expect(STALE_SNAPSHOT < "nsp-20260929-08.sqlite").toBe(true);
 });
 
 describe("phase 18 — backup snapshot + retention + restore", () => {
+  beforeAll(async () => {
+    client = await bootstrapClient();
+    suffix = uniqueSuffix();
+  });
+
+  afterAll(async () => {
+    if (!client) return;
+    // The restore test may have rolled the DB back to a state that
+    // still carries the phase-18 user. Best-effort delete so the
+    // suite teardown sees the API in a clean state.
+    if (userId) {
+      await client.status("DELETE", `/api/users/${userId}`);
+    }
+  });
+
   test("snapshot file matches nsp-YYYYMMDD-HH.sqlite within first cycle", async () => {
     // The backup loop fires immediately at task startup, so by the
     // time the suite reaches phase 18 (several seconds after nsp
@@ -89,7 +105,7 @@ describe("phase 18 — backup snapshot + retention + restore", () => {
       30_000,
       async () => {
         const files = await listSnapshots();
-        const match = files.find((f) => SNAPSHOT_RE.test(f));
+        const match = newestSnapshot(files);
         return match ?? null;
       },
       { label: "backup snapshot file appears" },
@@ -102,7 +118,7 @@ describe("phase 18 — backup snapshot + retention + restore", () => {
     // 7-day retention window. The next prune cycle must remove it.
     // The filename intentionally uses a date in the year 1999 so a
     // future test run sorting snapshots never picks it up.
-    const stale = `nsp-19990101-00.sqlite`;
+    const stale = STALE_SNAPSHOT;
     await dockerExec(["sh", "-c", `: > ${BACKUP_DIR}/${stale}`]);
     // touch -d in BusyBox accepts "@<unix-ts>"; pick a timestamp 30
     // days in the past.
@@ -148,7 +164,7 @@ describe("phase 18 — backup snapshot + retention + restore", () => {
         30_000,
         async () => {
           const files = await listSnapshots();
-          return files.find((f) => SNAPSHOT_RE.test(f)) ?? null;
+          return newestSnapshot(files) ?? null;
         },
         { label: "snapshot exists pre-rewrite" },
       );
@@ -158,7 +174,7 @@ describe("phase 18 — backup snapshot + retention + restore", () => {
         PRUNE_BUDGET_MS,
         async () => {
           const files = await listSnapshots();
-          const f = files.find((n) => SNAPSHOT_RE.test(n));
+          const f = newestSnapshot(files);
           if (!f) return null;
           const m = await getSnapshotMtime(f);
           return m >= createdAt && m > baselineMtime ? f : null;
