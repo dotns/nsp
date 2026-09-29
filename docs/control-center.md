@@ -1,766 +1,271 @@
-# Control Center Protocol
+# Managed control protocol
 
-`nsp` can run as a node managed by a remote control center. Each node
-periodically reports its current state and receives reconciliation
-directives in the same response. Pull-only flow: the control center
-never reaches into nsp, which keeps deployments behind NAT and
-firewalls friendly.
+This document is the sole wire specification for managed nsp nodes under `/api/v1`. JSON is UTF-8. Unknown business fields are errors; implementations do not parse earlier managed payloads. A node uses periodic pull as a floor and an outbound event stream as a prompt to pull sooner. The center is authoritative for business state; a standalone node retains its local behavior.
 
-This document is the protocol contract. Implementers of a control
-center should treat it as authoritative; client implementers can
-follow it to interoperate with control planes other than the one
-shipped here.
+## Transport and enrollment
 
-* **Protocol version**: `v1`
-* **Transport**: HTTPS (HTTP allowed in dev only).
-* **Auth**: `Authorization: Bearer <token>` on every request.
-* **Encoding**: JSON, UTF-8.
+HTTPS with certificate validation is mandatory. `NSP_CONTROL_ALLOW_INSECURE_HTTP=true` permits plain HTTP only for explicit local development and tests. Redirects to another origin MUST NOT carry bootstrap or bearer credentials. Tokens MUST NOT appear in URLs, logs, status, reports, or events. `POST /api/v1/nodes/register` takes `X-NSP-Bootstrap-Token: <token>` and a service descriptor. The center stores only a token hash, issues a token for one node, and consumes it only on successful enrollment. Default lifetime is 10 minutes; issuance MUST cap lifetime at 15 minutes. Issuing a replacement invalidates earlier unused tokens for that node. A lost successful response is recovered only with newly issued bootstrap credentials. The response returns an assigned `node_id` and node bearer. The node stores the bearer sealed.
 
-## Ownership boundary (local vs control)
+The center rejects registration with `bootstrap_expired` (410), `bootstrap_consumed` (409), `bootstrap_unknown` (401, including a replaced token), or `node_not_empty` (409). These codes have JSON error bodies. A token never authorizes a different node.
 
-Every user and iptables rule on the node is tagged with a structural
-**source** that can never cross over:
+Enrollment requires no local business content: users, credentials, orphan WG peers, user-owned firewall rules, and persisted business overrides all count, whether enabled or disabled. Default singleton rows, admin authentication, host configuration, driver baseline rules, and node-generated server identity do not count. There is no in-place standalone migration.
 
-| Source     | Created by                                    | API can edit | Control reconciler can edit |
-|------------|-----------------------------------------------|:------------------:|:---------------------------:|
-| `local`    | Admin via `/api/users` or `/api/iptables/*`   | ✅                 | ❌                          |
-| `control`  | The control center via this protocol          | ❌ (read-only)     | ✅                          |
-| `wg-driver`| Internal (NAT/FORWARD baseline)               | ❌                 | ❌                          |
+The node bearer is sent as `Authorization: Bearer <token>` to `/config`, `/status`, `/report`, and the event stream. It is bound to the assigned path node. A cross-origin redirect MUST drop the header; clients SHOULD reject that redirect instead of following it. Authentication failures are 401 with `unauthorized`.
 
-Consequences:
+## Wire field tables
 
-* The control center's snapshot can never affect a `local` row. There
-  is no policy switch that opens that door — a Full snapshot's prune
-  pass and a Delta's `delete[]` both filter on `source = "control"`.
-* The local admin API returns `403 Forbidden` on PATCH / DELETE of
-  `source = "control"` rows. The frontend uses the `source` field on
-  the user DTO to gate the edit/delete UI.
-* The `state.users.{count,hash}` self-report covers the **control
-  slice only** so admin activity on local rows doesn't flap the
-  hash that the control center compares against.
-* Cross-source `id` collisions (control center claiming an `id` that
-  already exists as `local`) are refused — the control center must
-  pick a different id. The reconcile counters expose this as
-  `users_skipped_local`.
+Tables in this section are normative. `required` means present and non-null. `optional` means absent is allowed but null is not. `nullable` means present with null is allowed and has the meaning specified below. No additional object keys are permitted. An empty array is distinct from an absent section. Every path below uses `[]` for an array element. All identifiers are nonempty UTF-8 strings, all ports are integers 1..65535, all digests are 64 lowercase hexadecimal characters, and all secret examples are synthetic.
 
-## Endpoints
+### Registration request
 
-The control plane exposes **three** endpoints, separated by concern:
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `service` | object | required | Node service descriptor. |
+| `service.public_host` | string | required | Public DNS name or IP. |
+| `service.ss_shared_port` | port | required | Shared SS listener. |
+| `service.ss_dedicated_port_start` | port | required | First dedicated SS port. |
+| `service.ss_dedicated_port_end` | port | required | Last dedicated SS port; not below start. |
+| `service.wg_port` | port | required | WG listener. |
+| `service.socks5_port` | port | required | SOCKS5 listener. |
+| `service.http_connect_port` | port | required | HTTP CONNECT listener. |
+| `service.quic_port` | port | required | QUIC listener. |
+| `service.wg_public_key` | key32 | required | Server public key. |
+| `service.wg_reserved_addresses` | array<ip> | required | Distinct WG service addresses reserved within the node slice. |
+| `service.ss_identity_key` | key32 | required | Client-facing SS identity key; the sole descriptor secret. |
+| `service.quic_cert_pin` | digest | required | SHA-256 certificate pin. |
+| `service.quic_profile` | object | required | Client-facing QUIC profile metadata. |
+| `service.quic_profile.alpn` | string | required | ALPN identifier. |
+| `service.quic_profile.server_name` | string | required | TLS server name. |
+| `service.capabilities` | array<string> | required | Supported protocol capabilities, sorted and unique. |
 
-| Endpoint                                       | Purpose                                                           | Trigger                                  | Default cadence |
-|------------------------------------------------|-------------------------------------------------------------------|------------------------------------------|-----------------|
-| `POST /api/v1/nodes/{node_id}/config`          | Configuration sync (cursor + content hashes ⇄ reconcile directives) | Periodic — `NSP_CONTROL_INTERVAL_SECS`         | 60s |
-| `POST /api/v1/nodes/{node_id}/status`          | Runtime observability snapshot (services, traffic, last_apply, live capability issues) | Periodic — `NSP_CONTROL_STATUS_INTERVAL_SECS`  | 60s |
-| `POST /api/v1/nodes/{node_id}/report`          | Event-driven push (apply-time conflicts, anomalies, threshold alerts, …) | Event-driven — fires on demand, ~200 ms coalesce window | event |
+### Registration response
 
-All three share the same auth (`Authorization: Bearer <token>`),
-the same TLS provider, and a single underlying HTTP client. Their
-cadences are independent so observability and event data can be
-pushed at very different rates than configuration sync.
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `node_id` | string | required | Center-assigned identity. |
+| `bearer` | string | required | Secret node bearer; only this response carries it. |
 
-How responsibilities split:
+### Error
 
-* `/config` is the only path that **changes node state**. The
-  server's response carries reconcile directives; the request
-  carries the cursor + content hashes the server needs to decide
-  what to send.
-* `/status` is **periodic observability**. Snapshots of running
-  services, per-peer traffic, the last reconcile outcome
-  (heartbeat), and *live* capability gaps recomputed every tick
-  (e.g. `iptables_unavailable`). Server returns `2xx` with empty
-  body.
-* `/report` is **event-driven push**. One-shot events the control
-  center should action quickly: apply-time conflicts that the
-  reconciler detected, anomaly-detector output, traffic-threshold
-  alerts, future task triggers. Fires whenever events are queued
-  in the in-process channel; multiple rapid events coalesce into
-  one POST. Server returns `2xx` with empty body.
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `code` | enum | required | `bootstrap_expired`, `bootstrap_consumed`, `bootstrap_unknown`, `node_not_empty`, or `unauthorized`. |
+| `message` | string | required | Safe human-readable explanation. |
 
-Network or HTTP errors on any endpoint are logged. `/config` and
-`/status` retry on the next tick. `/report` events are dropped on
-transport failure (they're point-in-time; the reconcile path
-re-emits server-side conflicts on the next `/config` tick if the
-condition persists). The first periodic request after process
-start fires immediately (no warm-up sleep).
+### Config request
 
-## /config — request
+`POST /api/v1/nodes/{node_id}/config` carries the last *processed* cursor. Processing means every section and user was attempted and outcomes were durably recorded; individual rejects and runtime failures do not block cursor advancement. Omit cursor before first processing or after reset. The cursor is opaque: compare for equality only, never parse or order it. Hashes summarize the node's current plaintext semantic business state.
 
-```json
-{
-  "node_id": "node-001",
-  "version": "0.1.0",
-  "cursor":  "v42",
-  "state": {
-    "settings": {
-      "domain":         "proxy.example.com",
-      "wg_subnet":      "10.255.0.0/16",
-      "ss_listen_port": 4433,
-      "wg_listen_port": 51820,
-      "hash":           "9c1a7e..."
-    },
-    "users":    { "count": 5, "hash": "ab12cd..." },
-    "iptables": { "count": 3, "hash": "ef34..." }
-  }
-}
-```
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `cursor` | string | optional | Last processed cursor. |
+| `state` | object | required | Current section hashes. |
+| `state.users_hash` | digest | required | Rich users. |
+| `state.settings_hash` | digest | required | Managed settings. |
+| `state.firewall_hash` | digest | required | User-owned firewall rules. |
 
-Strictly minimal — just enough for the server to compute the
-correct response. Runtime observability (services / traffic /
-issues / last_apply) lives on `/status`.
+### Config response
 
-## /status — request
+`kind` is the sole discriminator. `noop` has no content and may echo the current cursor. `full` replaces the complete business state and includes all three sections. `delta` carries whole-user upserts and identity deletes and optional complete settings/firewall sections. A `reset` clears the processed cursor and requires the next pull without one; it carries no business content. A full response is never also a delta or reset. Empty optional delta sections mean a deliberate empty replacement, not omission. User identities in `delete` are unique and cannot also appear in `upsert`; firewall rule identities are unique within each section.
 
-```json
-{
-  "node_id": "node-001",
-  "version": "0.1.0",
-  "cursor":  "v42",
-  "report": {
-    "services": {
-      "ss_running":      true,
-      "wg_running":      true,
-      "ss_users_count":  2,
-      "wg_peers_count":  4,
-      "wg_backend":      "kernel"
-    },
-    "traffic": {
-      "wg": {
-        "peers": [
-          {
-            "peer_id":                "01HZ...",
-            "user_id":                "01HZ-alice",
-            "name":                   "alice",
-            "rx_bytes":               12345,
-            "tx_bytes":               67890,
-            "total_rx_bytes":         123456789,
-            "total_tx_bytes":         987654321,
-            "last_handshake_age_secs": 30
-          }
-        ]
-      }
-    }
-  },
-  "last_apply": {
-    "users_created":      0,
-    "users_updated":      1,
-    "users_deleted":      0,
-    "users_skipped_local": 0,
-    "iptables_added":     1,
-    "iptables_removed":   0,
-    "iptables_kept":      2,
-    "settings_changed":   false,
-    "cursor_reset":       false,
-    "mode":               "delta"
-  },
-  "issues": [
-    { "code": "iptables_unavailable", "severity": "warn",
-      "message": "host has no working iptables binary; snapshot iptables section will be skipped" },
-    { "code": "user_id_conflict_local", "severity": "error",
-      "subject": "01HZ-shared",
-      "message": "control-center upsert collided with an existing `local` user; pick a different id" }
-  ]
-}
-```
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `kind` | enum | required | `full`, `delta`, `reset`, `noop`. |
+| `cursor` | string | optional | New opaque cursor; required for full and delta. |
+| `users` | array<user> | full | Complete users. |
+| `upsert` | array<user> | optional delta | Complete replacements for these users. |
+| `delete` | array<string> | optional delta | User identities removed. |
+| `settings` | object | full, optional delta | Complete managed settings. |
+| `firewall` | array<rule> | full, optional delta | Complete user-owned rules. |
 
-Server returns `2xx` with **empty body**. Anything else is logged
-client-side and the apply-time issues are re-queued for the next
-status tick.
+### Rich user
 
-### Field reference (`/status`)
+Grant object omission disables that grant and removes it on reconcile. A delta upsert replaces the whole user. WG client private keys never enter either server. Expiry is a Unix timestamp in seconds. A rate of zero means unlimited. `ss.port` is assigned by the center within the advertised range only when dedicated accounting or rate control is required; omission uses the shared listener.
 
-| Path | Type | Notes |
-|------|------|-------|
-| `cursor`                            | string \| omit | Cursor the node has applied. Lets the server correlate this status with a specific config version. Absent before the first successful `/config`. |
-| `report.services.{ss,wg}_running`   | bool         | Whether the relevant driver task is currently bound. |
-| `report.services.{ss,wg}_users_count` | int        | DB-derived counts (`ss_enabled = 1` users, `wg_peers` rows). |
-| `report.services.wg_backend`        | string \| omit | `kernel` or `userspace` — effective backend after `auto` resolution. |
-| `report.traffic.wg.peers[]`         | array        | One entry per WG peer the driver currently knows about. |
-| `report.traffic.wg.peers[].rx_bytes` / `tx_bytes` | uint64 | Bytes seen on the live interface since it last came up. |
-| `report.traffic.wg.peers[].total_rx_bytes` / `total_tx_bytes` | uint64 | Cumulative since the peer's first sample. Survives interface and process restarts. |
-| `report.traffic.wg.peers[].last_handshake_age_secs` | uint \| omit | Seconds since the most recent handshake. Absent if none observed yet. |
-| `last_apply.*`                      | obj \| omit  | Outcome of the previous `/config` reconcile. Doubles as the heartbeat signal. Omitted when zero / first tick. |
-| `issues[]`                          | array \| omit | Live capability gaps + apply-time conflicts. See *Issues* below. |
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `id` | string | required | Stable user identity. |
+| `name` | string | required | Display name. |
+| `note` | string | nullable | Null clears the note. |
+| `expires_at` | uint | nullable | Null means no expiry. |
+| `ss` | object | optional | SS grant. |
+| `ss.psk` | key32 | required in grant | SS credential. |
+| `ss.port` | port | optional in grant | Dedicated port. |
+| `ss.rate_kbps` | uint | optional in grant | Zero means unlimited. |
+| `proxy` | object | optional | Proxy grant. |
+| `proxy.username` | string | required in grant | Login name. |
+| `proxy.password` | string | required in grant | Password. |
+| `wg_peers` | array<peer> | required | Zero or more peers. |
+| `wg_peers[].id` | string | required | Stable peer identity. |
+| `wg_peers[].label` | string | required | Display label. |
+| `wg_peers[].public_key` | key32 | required | Client public key. |
+| `wg_peers[].psk` | key32 | nullable | Null disables a preshared key. |
+| `wg_peers[].allowed_ip` | ip | required | Center-assigned address. |
+| `wg_peers[].rate_kbps` | uint | required | Zero means unlimited. |
+| `wg_peers[].tunnel` | object | optional | QUIC tunnel grant. |
+| `wg_peers[].tunnel.psk` | key32 | required in grant | Tunnel credential. |
 
-#### Use cases for `/status`
+### Managed settings
 
-* **High-traffic detection**: control center watches per-peer
-  `total_rx_bytes` / `total_tx_bytes` deltas across reports.
-* **Idle-peer detection**: `last_handshake_age_secs` past a
-  threshold ⇒ peer hasn't connected.
-* **Drift / anomaly tracking**: `services.*` plus future fields
-  (CPU pressure, disk pressure, etc.) give the control center
-  enough to alert.
-* **Audit log**: persistent store of `last_apply` per tick lets the
-  control center reconstruct what happened on each node.
-* **Task triggers** (future): the response body is currently empty,
-  but the schema leaves room to grow into "run one-off command X"
-  without disturbing `/config`'s strict configuration semantics.
+A full settings object contains every field. A delta settings object is also complete. For every nullable field, absence is invalid *inside* settings, JSON null clears the value, and a value replaces it. Omission of the entire delta `settings` section leaves all settings unchanged. For non-nullable fields, null is invalid. Host addresses, interfaces, bind and listen ports, TLS/ACME, storage, security API, master key, backup, metrics and logging remain node-local. QUIC `listen` and loopback `upstream` remain host-local.
 
-#### Event-driven reports (`nsp::control::report`)
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `domain` | string | nullable | Public product domain. |
+| `wg_subnet` | cidr | nullable | Center-assigned node slice. |
+| `dns` | object | required | DNS policy. |
+| `dns.enabled` | bool | required | DNS service policy. |
+| `dns.upstreams` | array<string> | required | Ordered upstream endpoints. |
+| `dns.timeout_secs` | uint | nullable | Null restores the node default. |
+| `split_tunnel` | object | required | Split tunnel policy. |
+| `split_tunnel.enabled` | bool | required | Enable policy. |
+| `split_tunnel.source` | string | nullable | Null clears the source. |
+| `split_tunnel.refresh_interval_secs` | uint | nullable | Null restores the default. |
+| `split_tunnel.mark` | uint | nullable | Null clears the mark. |
+| `quic` | object | required | QUIC policy. |
+| `quic.enabled` | bool | required | Enable policy. |
+| `quic.mode` | enum | required | `auto`, `datagram`, or `stream`. |
+| `quic.max_conns` | uint | required | Maximum connections. |
+| `quic.idle_timeout_secs` | uint | required | Idle timeout. |
+| `quic.max_streams_per_conn` | uint | required | Maximum streams per connection. |
+| `quic.hello_rate_per_ip_per_min` | uint | required | Per-IP Hello limit. |
+| `quic.hello_rate_global_per_min` | uint | required | Global Hello limit. |
 
-`/status` doesn't have to wait for the periodic interval. The
-binary exposes a public `report(issue)` function that pushes a
-one-shot event into the running status loop and wakes it
-immediately:
+### Firewall rule
 
-```rust
-use nsp_control::{report, Issue, Severity};
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `id` | string | required | Stable rule identity. |
+| `priority` | int | required | Ordering priority. |
+| `table` | string | required | Firewall table. |
+| `chain` | string | required | Firewall chain. |
+| `spec` | string | required | Exact semantic rule specification. |
+| `comment` | string | nullable | Null clears the comment. |
 
-// Detected mid-tick that a peer crossed a traffic threshold.
-let _ = report(Issue::for_subject(
-    "user_high_traffic",
-    Severity::Warn,
-    user_id,
-    format!("{rx} bytes rx in last hour"),
-));
-```
+### Status request
 
-Semantics:
+`POST /api/v1/nodes/{node_id}/status` returns 204. It carries the service descriptor defined above on every call, including changes to node-local public endpoints. Telemetry has no credential fields. The optional cursor is the last processed cursor.
 
-* The event is appended to the same `pending_apply_issues` queue
-  that drains into the next `/status` request.
-* The status loop is woken **immediately** — the report leaves the
-  node within milliseconds, not at the next `status_interval_secs`
-  tick.
-* The periodic interval is reset on a wake so the next scheduled
-  fire is `interval` away from the wake, not from the missed
-  deadline.
-* Multiple rapid `report()` calls coalesce into one POST per wake
-  (the loop drains the channel non-blockingly before firing).
-* When the control poller is disabled (`NSP_CONTROL=false`),
-  `report()` returns `false` and the caller can decide whether to
-  log/store locally.
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `cursor` | string | optional | Last processed cursor. |
+| `service` | descriptor | required | Same shape as registration request. |
+| `runtime` | object | required | Current runtime observation. |
+| `runtime.ss_running` | bool | required | SS service state. |
+| `runtime.wg_running` | bool | required | WG service state. |
+| `runtime.proxy_running` | bool | required | Proxy service state. |
+| `runtime.quic_running` | bool | required | QUIC service state. |
+| `runtime.issues` | array<string> | required | Stable host capability issue codes. |
 
-This is how anomaly detectors, traffic-threshold watchers, or API
-handlers can push observations toward the control center without
-hijacking `/config` or piggybacking on the periodic tick.
+### Report request
 
-`users_skipped_local` is non-zero when the server tried to upsert
-or delete a row that turned out to be `source = "local"`. The
-control center should treat this as a configuration error: the
-operator owns those rows.
+`POST /api/v1/nodes/{node_id}/report` returns 204. Every outcome is correlated by authenticated node, user, section and cursor; each `(user_id, section)` pair appears at most once in a report. `completed` means applied. `rejected` means content could not be accepted and carries a digest of the rejected plaintext section. `runtime_failure` means accepted content failed to become operational. A later completed outcome for that user and section resolves a prior failure. The center stores an outcome only if its cursor is the same as or later than the latest delivered cursor for that user/section in its own sequence; arrival order never defines freshness. A delayed older report cannot overwrite a newer outcome. The report must contain no credentials.
 
-### Issues (live capability — `/status`)
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `cursor` | string | required | Processed config cursor. |
+| `outcomes` | array<outcome> | required | Per-user outcomes. |
+| `outcomes[].user_id` | string | required | User identity. |
+| `outcomes[].section` | enum | required | `ss`, `proxy`, `wg`, or `tunnel`. |
+| `outcomes[].result` | enum | required | `completed`, `rejected`, `runtime_failure`. |
+| `outcomes[].content_digest` | digest | rejected only | Digest of rejected section. |
+| `outcomes[].code` | string | non-completed only | Stable safe error code. |
 
-`issues[]` on `/status` is recomputed every tick from observable
-host state. As long as the underlying gap exists (no iptables
-binary, WG kernel module unavailable, …) the issue keeps
-appearing. The control center should treat these as **ongoing
-state**, not one-shot events. (Apply-time conflicts and other
-point-in-time events go through `/report` — see below.)
+### Event stream
 
-Each issue:
+`GET /api/v1/nodes/{node_id}/events` uses the node bearer. The center immediately sends a `config_changed` current-cursor announcement, then sends the same event whenever configuration changes. Each frame is `event: config_changed\ndata: {"cursor":"..."}\n\n`; JSON string escaping applies. The SSE `data` value is JSON with the following closed shape. Each frame, including line prefixes and delimiters, is at most 4096 UTF-8 bytes. Events carry no secrets; the cursor is opaque and prompts a `/config` fetch. Duplicate announcements may be ignored by equality. Reconnect and periodic pull guarantee recovery from a missed event.
 
-| Field      | Type                           | Notes |
-|------------|--------------------------------|-------|
-| `code`     | string (stable identifier)     | See *Documented codes* below |
-| `severity` | `info` \| `warn` \| `error`    | |
-| `subject`  | string (optional)              | Row id (user, rule, …) the issue is about; absent for host-wide capability gaps |
-| `message`  | string                         | Short human-readable detail |
+| Field | Type | Presence | Meaning |
+|---|---|---|---|
+| `cursor` | string | required | Opaque current cursor in `config_changed` data. |
 
-Empty `issues` array is omitted from the wire. Dedupe on the
-server by `(code, subject)` for "first observed at" semantics.
+## Canonical hashes
 
-## /report — request
+Each section digest is lowercase hexadecimal SHA-256. Canonical encoding is a typed, length-prefixed byte stream: emit ASCII section tag as a length-prefixed UTF-8 string, then object keys in ascending UTF-8 byte order, each as a length-prefixed string followed by its value. The wire types use one-byte tags: `s` plus unsigned 64-bit big-endian UTF-8 byte length and the exact string bytes; `u` plus unsigned 64-bit big-endian integer; `i` plus signed 64-bit big-endian integer; `t` or `f` for booleans; `n` for null; `a` plus unsigned 64-bit big-endian count and encoded array elements; `o` plus unsigned 64-bit big-endian key count and encoded key/value pairs. Integer tags follow the field table's declared type, including a positive value in an `int` field such as firewall `priority`. An absent optional field has no key/value pair, while null has an `n` value. Objects are keyed in ascending UTF-8 byte order. This distinguishes embedded delimiters, null, absent, and empty text. Reject values outside their declared ranges before hashing. Hash plaintext semantic values in memory; randomized sealing cannot change the digest.
 
-```json
-{
-  "node_id": "node-001",
-  "version": "0.1.0",
-  "cursor":  "v42",
-  "events": [
-    { "code":     "user_id_conflict_local",
-      "severity": "error",
-      "subject":  "01HZ-shared",
-      "message":  "control-center upsert collided with an existing `local` user; pick a different id" },
-    { "code":     "user_high_traffic",
-      "severity": "warn",
-      "subject":  "01HZ-alice",
-      "message":  "1.5 GB rx in last hour" }
-  ]
-}
-```
+String normalization is the identity function: preserve exact UTF-8 bytes, including case, whitespace, embedded delimiters and Unicode scalar spelling; no trimming or case folding is performed. Users are sorted by `id` UTF-8 byte order, and peers within each user by `id`; duplicate identities are invalid. The users digest covers every rich-user field, including all credentials, absent grant markers and optional fields. Firewall rules are sorted by `id`, and their IDs are unique in both payloads and hash input; the firewall digest covers every rule field. Settings use exactly the managed settings table and exclude every host address, listener and port. DNS upstream order is semantic. Hash fields themselves are never included in their sections. A full/delta ambiguity, malformed key, duplicate identity, unknown business field, old field, or mismatched digest is invalid.
 
-Fields:
+WG peer addresses are assigned by the center within the node's `wg_subnet` slice. The node validates that each is a single address inside the slice, does not duplicate another peer, and is not one of the descriptor's reserved WG service addresses. The center must choose nonoverlapping node slices. A peer outside its slice or on a reserved address is rejected and reported.
 
-* `cursor` — same semantics as on `/status`: lets the control
-  center correlate the event with a specific config version.
-  Absent before the first successful `/config`.
-* `events[]` — one or more events in this batch. The same struct
-  shape as `/status`'s `issues[]`. The discriminator is the `code`
-  field; future event kinds extend by adding new codes (and may
-  carry additional structured fields specific to that code).
+## Local API mutation classification
 
-Server returns `2xx` with empty body. Non-2xx is logged and the
-batch is dropped (the next `/config` reconcile will re-emit
-server-side conflicts if they're still occurring).
+In managed mode, business mutations return HTTP 409 with JSON code `managed_by_center`. Host mutations remain local. Auth mutations administer local authentication. Read routes remain readable subject to local API security. A mixed `/api/settings` PATCH with any business field is business, even if it also contains host fields. Protocol start/stop, reload, split-tunnel refresh and firewall reconcile change business operation and are business. The table covers every mounted local API router; `:id` and `:peer_id` are path parameters.
 
-**Trigger model** — `/report` is event-driven, not periodic:
-
-* The reconciler pushes apply-time issues into the channel as it
-  detects them (id collisions, refused deletes, …).
-* Internal anomaly detectors (future) and the public
-  `nsp::control::report(issue)` API push directly into the same
-  channel.
-* The report task fires a POST when the channel has events,
-  with a brief (~200 ms) coalesce window so a burst of rapid
-  events ships in one HTTP round-trip.
-
-#### Documented codes
-
-| Code                          | Channel        | Severity | Subject? | Meaning |
-|-------------------------------|----------------|----------|----------|---------|
-| `iptables_unavailable`        | `/status` live | `warn`   | no       | Host has no working iptables binary. Snapshot `iptables` sections are silently skipped. |
-| `ss_disabled`                 | `/status` live | `info`   | no       | Shadowsocks driver isn't configured on this node. |
-| `wg_disabled`                 | `/status` live | `info`   | no       | WireGuard driver isn't configured on this node. |
-| `wg_backend_fallback`         | `/status` live | `warn`   | no       | Operator requested a WG backend but its preconditions weren't met; an alternative is in effect. |
-| `iptables_section_skipped`    | `/report`      | `warn`   | no       | A specific `/config` snapshot included an `iptables` section but the manager isn't available — the server's directives didn't land that tick. |
-| `user_id_conflict_local`      | `/report`      | `error`  | user id  | Control-center `upsert` named an `id` that already exists as a `local` row. The control center must pick a different id. |
-| `user_delete_refused_local`   | `/report`      | `error`  | user id  | Control-center delta `delete[]` named a `local` row. Server is not authoritative for those. |
-
-Unknown codes should be treated as opaque by the server (logged
-verbatim, not actioned) — the protocol may grow new ones.
-
-### Field reference (`/config`)
-
-| Field                       | Type            | Notes |
-|-----------------------------|-----------------|-------|
-| `node_id`                   | string          | Operator-provided id; matches the path segment |
-| `version`                   | string          | nsp binary version (`Cargo.toml`) |
-| `cursor`                    | string \| omit  | Cursor the node has applied. Omitted on first sync or after `reset` |
-| `state.settings.*`          | mixed           | Current value of each settings field |
-| `state.settings.hash`       | hex SHA-256 (64) | Stable digest — see *Hashing* below |
-| `state.users.count`         | int             | Number of `source = "control"` rows in `users`. Local rows are excluded so admin activity never flaps the digest |
-| `state.users.hash`          | hex SHA-256 (64) | Digest over `(id, name, note)` for every control-source user, id-sorted |
-| `state.iptables.count`      | int             | Number of `Source::Control` rules installed |
-| `state.iptables.hash`       | hex SHA-256 (64) | Digest of the control-source rule set |
-
-### Hashing
-
-All hashes are lowercase hex SHA-256 (64 chars). The canonical
-encoding is **stable across implementations**:
-
-* **`settings.hash`** — `sha256("settings\n" || enc(domain) ||
-  enc(wg_subnet) || ss_port || "\n" || wg_port || "\n")`, where
-  `enc(Some(s))` = `"S:" || s || "\n"` and `enc(None)` = `"N:\n"`.
-* **`users.hash`** — `sha256("users\n" || ⊕ for r in users (sorted
-  by id): r.id || "\n" || r.name || "\n" || enc(r.note))`.
-* **`iptables.hash`** — `sha256("iptables\n" || ⊕ for r in rules
-  (sorted by `(priority, table, chain, normalized_spec, comment)`):
-  priority || "\n" || table || "\n" || chain || "\n" ||
-  normalize_ws(spec) || "\n" || enc(comment))`.
-
-`normalize_ws` collapses runs of whitespace to a single space, so
-cosmetic spec reformatting doesn't change the digest. The control
-center can recompute these digests against its own database to
-detect divergence cheaply (one comparison per section, no full
-diff needed).
-
-## /config — response
-
-```json
-{
-  "cursor":   "v43",
-  "reset":    false,
-  "mode":     "merge",
-  "settings": { ... },
-  "users":    [ ... ],
-  "iptables": [ ... ]
-}
-```
-
-Every field is optional. The control center returns the **smallest
-correct** response:
-
-| Server decision | What to send | Effect |
+| Method | Path | Class |
 |---|---|---|
-| All hashes match, same cursor | `{}` (or just `{"cursor": "..."}` to refresh) | No-op tick |
-| Single section drifted, cursor still valid | Just that section | Targeted reconcile |
-| Cursor unknown / expired | Full sections + new cursor | Re-bootstrap |
-| Authoritative full sync needed | `mode: "replace"` + sections | Hard alignment |
-| Force re-bootstrap | `reset: true` (+ optional new content) | Wipe cursor |
-
-### Field reference
-
-#### `cursor: string`
-
-Opaque server cursor. Persisted in `server_config.control_cursor`
-and echoed on the next request. Format is the server's choice (UUID,
-monotonic version, hash of head) — nsp doesn't interpret it. Empty
-strings are rejected on write.
-
-#### `reset: bool`
-
-When true, nsp wipes the persisted cursor **before** anything else.
-Combined with a fresh `cursor` in the same response this lets the
-server force a clean re-bootstrap. `reset: true` with no `cursor`
-field leaves the slot empty so the next request omits the `cursor`
-field entirely.
-
-#### `mode: "merge" | "replace"`
-
-Per-response conflict-resolution override. Drives delete-missing
-semantics for **Full** user payloads and the declarative `iptables`
-list:
-
-* `merge` (default) — additive; the operator's
-  `NSP_CONTROL_CONFLICT_POLICY` decides what happens to local
-  resources absent from the snapshot (see *Conflict policy* below).
-* `replace` — authoritative; local resources absent from the
-  snapshot are deleted regardless of operator policy. Use this when
-  the control center is the single source of truth for the node.
-
-`mode` has no effect on Delta payloads (the explicit `delete[]`
-list always applies).
-
-#### Conflict policy (operator-side)
-
-`NSP_CONTROL_CONFLICT_POLICY` is the operator's standing decision
-for what to do with local resources that the server didn't include
-in a Full snapshot. It applies **uniformly** to users AND
-control-source iptables rules — one knob, not one per resource.
-
-| Value   | Effect                                                |
-|---------|-------------------------------------------------------|
-| `keep`  | (default) Additive merge. Local extras stay. Pre-seed resources locally and the control center won't delete them. |
-| `prune` | Authoritative. Delete local extras to match the snapshot. Equivalent to the server having sent `mode: "replace"` on every Full snapshot. |
-
-Server `mode: "replace"` always wins per response — even with
-`policy=keep`, a single response can request a hard alignment.
-
-#### `settings: object`
-
-Optional patch for the singleton `settings` row. For each field:
-
-| Value     | Semantic |
-|-----------|----------|
-| absent    | leave the local column untouched |
-| `null`    | clear the column (where nullable) |
-| value     | overwrite when it differs from the stored value |
-
-Recognized keys:
-
-* `domain` — public hostname (nullable).
-* `wg_subnet` — CIDR for WireGuard peer IPAM (nullable).
-* `ss_listen_port` — Shadowsocks listen port.
-* `wg_listen_port` — WireGuard listen port.
-
-#### `users: list | object | absent`
-
-Two shapes are accepted (selected by JSON shape, no negotiation):
-
-**Full** — `users: [...]`:
-
-```json
-"users": [
-  { "id": "01HZ...", "name": "alice", "note": "team A" },
-  { "id": "01HZ...", "name": "bob" }
-]
-```
-
-* Matched by `id`.
-* Missing rows inserted with `source = "control"`; existing
-  control-source rows updated when `name` or `note` differs.
-* Deletion of control-source rows not in the snapshot is governed
-  by the unified conflict-resolution rules (operator policy +
-  `mode: "replace"`) — see *Conflict policy* above.
-* `local` rows (admin-created) are **never** touched, regardless of
-  policy or `mode`. See *Ownership boundary* above.
-* `id` collisions against an existing `local` row cause the upsert
-  to be **skipped** (counted in `users_skipped_local`); the control
-  center must pick a different id.
-
-**Delta** — `users: { upsert, delete }`:
-
-```json
-"users": {
-  "upsert": [ { "id": "01HZ...", "name": "alice", "note": "team B" } ],
-  "delete": [ "01HZ..." ]
-}
-```
-
-* `upsert[]` create-or-update by `id`. Same source-boundary rules
-  apply: existing `local` rows are skipped (see *Ownership boundary*).
-* `delete[]` always remove **control-source** rows. Local rows are
-  refused (counted in `users_skipped_local`) — the server is
-  authoritative for its own slice, not for the operator's.
-
-Empty list (`users: []`) is a valid Full payload meaning "the user
-set is empty" (subject to conflict policy). Empty Delta
-(`{ "upsert": [], "delete": [] }`) is a no-op.
-
-#### `iptables: list | absent`
-
-When present, it's the intended set of rules owned by
-`Source::Control`:
-
-```json
-"iptables": [
-  { "table": "filter", "chain": "INPUT",
-    "spec":  "-p tcp --dport 22 -j ACCEPT",
-    "comment": "ssh", "priority": 0 },
-  { "table": "nat", "chain": "POSTROUTING",
-    "spec":  "-o eth0 -j MASQUERADE", "priority": 10 }
-]
-```
-
-Reconcile is content-aware and respects the **same** conflict
-policy as users:
-
-* Rules already present with the same `(table, chain,
-  normalized_spec, priority, comment)` are kept untouched (no
-  kernel churn).
-* Rules in the snapshot that don't exist locally are inserted.
-* Existing control-source rules absent from the snapshot are
-  removed only when conflict resolution says to (`policy=prune` or
-  `mode: "replace"`). Under `policy=keep` (default) they're left
-  in place — additive behavior identical to users in `merge`.
-
-Other sources are off-limits:
-
-* `User` rules (created via `/api/iptables/*`) are **never** touched.
-* `WgDriver` rules (NAT/FORWARD baseline managed by the WG driver)
-  are **never** touched.
-
-Sending `"iptables": []` clears all control-source rules; omitting
-the field entirely leaves them alone. Hosts without a working
-iptables binary log a warning and skip the section instead of
-failing the whole sync.
-
-## Server decision tree
-
-Pseudocode for the control center side:
-
-```text
-on POST /config(node, body):
-    last_known = state[node]                # what the server saved last tick
-
-    # 1. Fast no-op when everything still matches.
-    if body.cursor == last_known.cursor
-        and body.state.settings.hash    == last_known.settings.hash
-        and body.state.users.hash       == last_known.users.hash
-        and body.state.iptables.hash    == last_known.iptables.hash:
-        return { cursor: last_known.cursor }
-
-    # 2. Cursor known and only one section drifted ⇒ delta.
-    if body.cursor in changelog:
-        delta = diff_since(body.cursor, current)
-        return {
-            cursor:   current.cursor,
-            settings: delta.settings_or_omit(),
-            users:    delta.users_or_omit(),    # Full or Delta shape
-            iptables: delta.iptables_or_omit()
-        }
-
-    # 3. Cursor unknown ⇒ full re-bootstrap.
-    return {
-        cursor:   current.cursor,
-        reset:    true,                          # tell client to drop its cursor first
-        mode:     "replace",                     # opt-in: hard align users
-        settings: current.settings,
-        users:    current.users,
-        iptables: current.iptables
-    }
-```
-
-The `state[node]` cache is optional — a stateless control center
-can always return Full snapshots (slow but correct). The hashes in
-the request let even a stateless server detect "no change" with
-one comparison.
-
-## Examples
-
-### No-op tick
-
-Request:
-```json
-{ "node_id": "node-1", "version": "0.1.0", "cursor": "v42",
-  "state": { "settings": { ..., "hash": "9c..." },
-             "users":    { "count": 5, "hash": "ab..." },
-             "iptables": { "count": 3, "hash": "ef..." },
-             "services": { "ss_running": true, "wg_running": true,
-                           "ss_users_count": 2, "wg_peers_count": 4,
-                           "wg_backend": "kernel" } } }
-```
-
-Server has all matching hashes for `cursor=v42`:
-
-Response:
-```json
-{ "cursor": "v42" }
-```
-
-### Targeted user delta
-
-Request as above with `users.hash = "ab..."`.
-
-Server: cursor `v42` known; one user renamed since. Response:
-```json
-{
-  "cursor": "v43",
-  "users": {
-    "upsert": [ { "id": "01HZ...", "name": "alice2" } ],
-    "delete": []
-  }
-}
-```
-
-### Cursor expired ⇒ replace
-
-Request with stale `cursor = "v01"`. Server can't compute delta
-from that point.
-
-Response:
-```json
-{
-  "cursor": "v43",
-  "reset":  true,
-  "mode":   "replace",
-  "settings": { "domain": "proxy.example.com", "wg_subnet": "10.255.0.0/16",
-                "ss_listen_port": 4433, "wg_listen_port": 51820 },
-  "users": [
-    { "id": "01HZ...", "name": "alice" },
-    { "id": "01HZ...", "name": "bob" }
-  ],
-  "iptables": [
-    { "table": "filter", "chain": "INPUT",
-      "spec":  "-p tcp --dport 22 -j ACCEPT" }
-  ]
-}
-```
-
-After applying, nsp's local state matches the server's exactly,
-extra users are pruned, and iptables control-source rules are
-reset to just the SSH allow.
-
-### Forced re-bootstrap with no content
-
-```json
-{ "cursor": "v44", "reset": true }
-```
-
-nsp clears its cursor (next request will omit `cursor`), keeps
-everything else as-is, and waits for the next tick.
-
-## Compatibility & versioning
-
-* The endpoint is versioned in the path (`/api/v1/...`). Backwards-
-  incompatible protocol changes will move to `/api/v2/...`.
-* Every JSON object accepts unknown keys for forward compatibility.
-* The wire format intentionally avoids depending on internal
-  database column names — `users.note`, for instance, is part of
-  the protocol and stable across schema migrations.
-
-## Development with self-signed certs
-
-The bundled e2e mock-control container speaks plain HTTP for
-simplicity (it lives on a private docker bridge with nothing
-else on it). A production control center MUST serve HTTPS — the
-node uses rustls + `ring` + `webpki-roots` for outbound TLS and
-will refuse a connection whose chain doesn't validate against
-those roots.
-
-During local development against a self-signed control center
-the cleanest path is:
-
-1. Use a real cert (e.g. `mkcert` produces a locally-trusted
-   ACME-like cert), or
-2. Add your private CA to the host's system trust store before
-   nsp starts — `webpki-roots` ignores the system store, but
-   the alternative is to switch the build to
-   `rustls-tls-native-roots` (out of scope for this protocol
-   doc; tracked separately).
-
-There is no `--insecure-skip-verify` knob and there won't be —
-the control plane is a high-trust integration and bypassing
-verification undermines the security boundary the source-tagging
-design relies on.
-
-## Security notes
-
-* `NSP_CONTROL_TOKEN` is sent in the `Authorization: Bearer` header
-  on every request. It must be stored at rest the same way
-  `NSP_MASTER_KEY` is — never in version control, never in shared
-  log streams.
-* The TLS path uses the same rustls + `ring` provider as the rest
-  of the binary; certificate validation cannot be disabled.
-* Replay risk: tokens are not bound to requests. Operators rotating
-  a node out of service must rotate the token (and ideally retire
-  the `node_id`).
-* The control center can install arbitrary iptables rules under
-  `Source::Control`. Treat the control plane as a trusted security
-  boundary — operators of the data plane place full trust in the
-  control plane operator.
-
-## API lockdown — out of scope here
-
-The `security.api` knob (`enabled` / `readonly` / `disabled`)
-that controls whether the `/api/*` admin surface accepts mutations
-or is bound at all is a purely **node-local** operator decision —
-it is **not** part of this protocol. Nothing in `/config`,
-`/status`, or `/report` carries it, and the control center cannot
-toggle it remotely.
-
-It's documented separately in
-[`docs/api-lockdown.md`](./api-lockdown.md) so the operational
-concern stays clearly on the node side.
-
-## Configuration knobs
-
-| Config key               | Env                            | Default | Notes |
-|--------------------------|--------------------------------|---------|-------|
-| `control.enabled`        | `NSP_CONTROL`                  | `false` | Master switch |
-| `control.url`            | `NSP_CONTROL_URL`              | —       | Required when enabled |
-| `control.token`          | `NSP_CONTROL_TOKEN`            | —       | Required when enabled |
-| `control.node_id`        | `NSP_CONTROL_NODE_ID`          | —       | Required when enabled |
-| `control.interval_secs`  | `NSP_CONTROL_INTERVAL_SECS`    | `60`    | `/config` cadence. Clamped `>= 5s` |
-| `control.status_interval_secs` | `NSP_CONTROL_STATUS_INTERVAL_SECS` | `60` | `/status` cadence. Independent of `interval_secs`. Clamped `>= 5s` |
-| `control.timeout_secs`   | `NSP_CONTROL_TIMEOUT_SECS`     | `10`    | Per-request timeout |
-| `control.conflict_policy`| `NSP_CONTROL_CONFLICT_POLICY`  | `keep`  | `keep` \| `prune` — operator's stance on local extras (uniform across users + iptables) |
-| `security.api`           | `NSP_API`                      | `enabled` | `enabled` \| `readonly` \| `disabled` — `/api/*` lockdown stance (purely node-local; see `docs/api-lockdown.md`) |
-
-## Audit log
-
-Every mutation the control reconciler applies emits an
-`audit_log` row tagged with `actor = "control"`. Operators can
-filter `/api/audit` (or `SELECT * FROM audit_log WHERE actor =
-'control'`) to see exactly what the remote control plane changed
-on this node.
-
-Emitted actions:
-
-| Action                       | Target          | Detail |
-|------------------------------|-----------------|--------|
-| `control.user.create`        | user id         | `name=…` |
-| `control.user.update`        | user id         | `name=…` |
-| `control.user.delete`        | user id         | `delta delete` or `prune (full snapshot)` |
-| `control.iptables.add`       | (none)          | `<table> <chain> <spec>` |
-| `control.iptables.remove`    | iptables rule id | `<table> <chain> <spec>` |
-| `control.settings.patch`     | (none)          | `fields=[domain,wg_subnet,…]` (only changed fields) |
-
-The actor string is constant (`control`) — control-center
-operators don't get per-user attribution because the reverse-API
-protocol doesn't carry an end-user identity. If you need
-per-operator attribution, capture it server-side and surface it
-through the snapshot's `detail` field convention (TBD).
-
-Audit emission is best-effort: a failed audit insert is logged at
-`debug` level and the reconcile continues. The control plane
-will never fail to apply a directive just because the audit
-table couldn't be written.
-
-## Local persistence
-
-* `server_config.control_cursor` — opaque cursor (`bytea`), empty
-  bytes mean "no cursor". Survives restarts; cleared by `reset: true`.
-* `iptables_rules` — control-source rows are tagged
-  `source = "control"` and visible to `iptables -nL` with comment
-  marker `nsp:control:<uuid>`.
-
-## Implementation pointers
-
-* Client: [`crates/nsp/src/control.rs`](../crates/nsp/src/control.rs)
-* Iptables manager surface:
-  [`crates/netctl/src/manager.rs`](../crates/netctl/src/manager.rs)
-* Source enum (`User` / `WgDriver` / `Control`):
-  [`crates/netctl/src/model.rs`](../crates/netctl/src/model.rs)
+| GET | /api/healthz | read |
+| POST | /api/auth/login | auth |
+| GET | /api/me | auth |
+| GET | /api/status | read |
+| GET | /api/audit | read |
+| GET | /api/assets/nsp-quic-tun | read |
+| GET | /api/settings | read |
+| PATCH | /api/settings | business |
+| POST | /api/reload | business |
+| GET | /api/dns | read |
+| PUT | /api/dns | business |
+| GET | /api/split-tunnel/status | read |
+| PUT | /api/split-tunnel | business |
+| POST | /api/split-tunnel/refresh | business |
+| GET | /api/wg/quic/status | read |
+| GET | /api/protocol/ss/status | read |
+| POST | /api/protocol/ss/start | business |
+| POST | /api/protocol/ss/stop | business |
+| GET | /api/protocol/wg/status | read |
+| POST | /api/protocol/wg/start | business |
+| POST | /api/protocol/wg/stop | business |
+| GET | /api/protocol/proxy/status | read |
+| POST | /api/protocol/proxy/start | business |
+| POST | /api/protocol/proxy/stop | business |
+| GET | /api/ss/status | read |
+| POST | /api/ss/users/:id/port-preflight | read |
+| PUT | /api/users/:id/ss/port | business |
+| GET | /api/users/:id/ss/rate | read |
+| PUT | /api/users/:id/ss/rate | business |
+| GET | /api/wg/status | read |
+| GET | /api/users/ | read |
+| POST | /api/users/ | business |
+| GET | /api/users/:id | read |
+| PATCH | /api/users/:id | business |
+| DELETE | /api/users/:id | business |
+| GET | /api/users/:id/ss | read |
+| POST | /api/users/:id/ss | business |
+| DELETE | /api/users/:id/ss | business |
+| POST | /api/users/:id/ss/rotate | business |
+| GET | /api/users/:id/ss/qr | read |
+| GET | /api/users/:id/ss/traffic | read |
+| GET | /api/users/:id/wg | read |
+| POST | /api/users/:id/wg | business |
+| DELETE | /api/users/:id/wg | business |
+| GET | /api/users/:id/wg/peers | read |
+| POST | /api/users/:id/wg/peers | business |
+| GET | /api/users/:id/wg/peers/:peer_id | read |
+| DELETE | /api/users/:id/wg/peers/:peer_id | business |
+| PATCH | /api/users/:id/wg/peers/:peer_id | business |
+| POST | /api/users/:id/wg/peers/:peer_id/tunnel | business |
+| DELETE | /api/users/:id/wg/peers/:peer_id/tunnel | business |
+| POST | /api/users/:id/wg/peers/:peer_id/tunnel/rotate | business |
+| GET | /api/users/:id/wg/peers/:peer_id/profile | read |
+| GET | /api/users/:id/wg/peers/:peer_id/profile.png | read |
+| GET | /api/users/:id/wg/peers/:peer_id/rate | read |
+| PUT | /api/users/:id/wg/peers/:peer_id/rate | business |
+| POST | /api/users/:id/wg/peers/:peer_id/rotate | business |
+| GET | /api/users/:id/wg/peers/:peer_id/traffic | read |
+| GET | /api/users/:id/wg/rate | read |
+| PUT | /api/users/:id/wg/rate | business |
+| POST | /api/users/:id/wg/rotate | business |
+| GET | /api/users/:id/wg/traffic | read |
+| GET | /api/users/:id/proxy | read |
+| POST | /api/users/:id/proxy | business |
+| DELETE | /api/users/:id/proxy | business |
+| POST | /api/users/:id/proxy/rotate | business |
+| GET | /api/users/:id/proxy/traffic | read |
+| GET | /api/iptables/ | read |
+| POST | /api/iptables/ | business |
+| DELETE | /api/iptables/:id | business |
+| POST | /api/iptables/verify | read |
+| POST | /api/iptables/reconcile | business |
+
+## Removed configuration
+
+The old `NSP_CONTROL_NODE_ID`, `NSP_CONTROL_TOKEN`, and `NSP_CONTROL_CONFLICT_POLICY` environment variables and the `control.node_id`, `control.token`, and `control.conflict_policy` TOML keys are removed. The replacement is a per-node bootstrap token supplied in the registration request header, then the sealed assigned node identity and bearer. Static node credentials, conflict policy, additive ownership modes, and merge/replace mode are absent from this protocol.
