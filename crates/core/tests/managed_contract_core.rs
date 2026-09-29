@@ -47,6 +47,8 @@ const EXPECTED_FIXTURES: &[&str] = &[
     "invalid-duplicate-reserved-address.json",
     "invalid-duplicate-user.json",
     "invalid-malformed-key.json",
+    "invalid-ss-psk-32.json",
+    "invalid-ss-identity-key-32.json",
     "invalid-old-mode.json",
     "invalid-removed-field.json",
     "invalid-report-code-base64.json",
@@ -197,6 +199,8 @@ const INVALID_PATHS: &[(&str, &str)] = &[
     ),
     ("invalid-duplicate-user.json", "users[2].id"),
     ("invalid-malformed-key.json", "users[1].ss.psk"),
+    ("invalid-ss-psk-32.json", "users[1].ss.psk"),
+    ("invalid-ss-identity-key-32.json", "service.ss_identity_key"),
     ("invalid-old-mode.json", "mode"),
     ("invalid-removed-field.json", "settings.ss_listen_port"),
     ("invalid-report-code-base64.json", "outcomes[1].code"),
@@ -548,11 +552,32 @@ fn descriptor_type_rejects_incomplete_capability() {
 
 #[test]
 fn ss_grant_type_rejects_malformed_key_and_missing_rate_port() {
-    let valid = json!({ "psk": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" });
+    let valid = json!({ "psk": "AAAAAAAAAAAAAAAAAAAAAA==" });
     assert!(serde_json::from_value::<SsGrant>(valid).is_ok());
 
     let invalid = json!({ "psk": "short", "rate_kbps": 1 });
     assert!(serde_json::from_value::<SsGrant>(invalid).is_err());
+}
+
+#[test]
+fn shadowsocks_keys_require_sixteen_bytes() {
+    let key16 = "RkFLRUZBS0VGQUtFRkFLRQ==";
+    let key32 = "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=";
+
+    let grant = json!({ "psk": key16 });
+    assert!(serde_json::from_value::<SsGrant>(grant.clone()).is_ok());
+    let mut long_grant = grant;
+    long_grant["psk"] = json!(key32);
+    assert_eq!(SsGrant::try_from(long_grant).unwrap_err().path, "psk");
+
+    let mut descriptor = fixture("descriptor-ss.json")["body"]["service"].clone();
+    descriptor["ss_identity_key"] = json!(key16);
+    assert!(serde_json::from_value::<Descriptor>(descriptor.clone()).is_ok());
+    descriptor["ss_identity_key"] = json!(key32);
+    assert_eq!(
+        Descriptor::try_from(descriptor).unwrap_err().path,
+        "ss_identity_key"
+    );
 }
 
 #[test]
