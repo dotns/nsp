@@ -65,3 +65,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20260929-1628-shadowsocks-managed-keys Type managed Shadowsocks keys as 16-byte keys**](20260929-1628-shadowsocks-managed-keys.md) `P1`
 - [x] [**20260929-2000-clean-test-temporary-directories Clean test temporary directories**](20260929-2000-clean-test-temporary-directories.md) `P1`
 - [x] [**20260929-2034-reject-empty-machine-codes Reject empty machine codes**](20260929-2034-reject-empty-machine-codes.md) `P1`
+- [x] [**20260929-2151-path-safe-node-identifiers Define path-safe node identifiers**](20260929-2151-path-safe-node-identifiers.md) `P1`

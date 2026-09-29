@@ -102,6 +102,7 @@ fn kind_ok(kind: &str, value: &Value) -> bool {
     match kind {
         "object" | "descriptor" => value.is_object(),
         "string" | "enum" => value.as_str().is_some_and(|s| !s.is_empty()),
+        "node_id" => value.as_str().is_some_and(safe_node_id),
         "code" => value.as_str().is_some_and(safe_code),
         "ip" => value
             .as_str()
@@ -134,6 +135,14 @@ fn safe_code(code: &str) -> bool {
         && code
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+fn safe_node_id(id: &str) -> bool {
+    (1..=64).contains(&id.len())
+        && id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 #[test]
@@ -1406,6 +1415,37 @@ fn managed_contract_vectors() {
     assert!(current.contains("control.bootstrap_token"));
     assert!(current.contains("Cache-Control: no-store"));
     assert!(DOC.contains("firewall digest covers every rule field"));
+}
+
+#[test]
+fn registration_response_node_id_uses_path_safe_grammar() {
+    let all = tables();
+    for id in ["node-001.eu_west", "A", &"a".repeat(64)] {
+        let body = serde_json::json!({"node_id": id, "bearer": "FAKE-BEARER-DO-NOT-USE"});
+        assert!(
+            validate("registration_response", &body, &all, &mut BTreeSet::new()).is_ok(),
+            "{id}"
+        );
+    }
+    for name in [
+        "invalid-register-node-dot.json",
+        "invalid-register-node-dotdot.json",
+        "invalid-register-node-slash.json",
+        "invalid-register-node-space.json",
+        "invalid-register-node-empty.json",
+        "invalid-register-node-long.json",
+    ] {
+        let path = root().join(name);
+        let fixture: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        let error = validate(
+            "registration_response",
+            &fixture["body"],
+            &all,
+            &mut BTreeSet::new(),
+        )
+        .expect_err(name);
+        assert!(error.contains("node_id"), "{name}: {error}");
+    }
 }
 
 fn mutate_leaves(value: &Value, output: &mut Vec<Value>) {
