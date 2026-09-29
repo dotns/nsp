@@ -78,9 +78,11 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
 
     // Install the Prometheus recorder as early as possible so subsequent
     // metric calls (e.g. driver start-up counters) find a recorder.
-    let mut obs =
-        observability::Observability::install(&config.metrics, config.obfuscation.enabled)
-            .context("install metrics")?;
+    let mut obs = observability::Observability::install(
+        &config.metrics,
+        config.tls.enabled || config.obfuscation.enabled,
+    )
+    .context("install metrics")?;
     observability::note_config_reload("startup");
 
     let master_key = Arc::new(
@@ -161,7 +163,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     };
     let tc_manager = Arc::new(ShellTcManager::new(pool.clone()));
 
-    let (tunnel_reap_tx, tunnel_reap_rx) = if config.obfuscation.enabled {
+    let (tunnel_reap_tx, tunnel_reap_rx) = if config.tls.enabled || config.obfuscation.enabled {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         (Some(tx), Some(rx))
     } else {
@@ -303,6 +305,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         "admin surface configured",
     );
 
+    let obfuscation_policy = Arc::new(std::sync::RwLock::new(config.obfuscation.clone()));
     let mut app_state = nsp_api::AppState::new(
         pool.clone(),
         master_key.clone(),
@@ -311,10 +314,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     )
     .with_api_mode(config.security.api)
     .with_obfuscation(ObfuscationApiState {
-        enabled: config.obfuscation.enabled,
-        listen: config.obfuscation.listen,
-        upstream: config.obfuscation.upstream,
-        mode: config.obfuscation.mode,
+        policy: obfuscation_policy.clone(),
         cert_source: cert_source_for_config(&config.tls),
     });
     if let Some(wg) = wg.clone() {
@@ -422,7 +422,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             pool.clone(),
             ss_driver.clone(),
             wg.clone(),
-            config.obfuscation.enabled,
+            config.tls.enabled || config.obfuscation.enabled,
         )
         .context("spawn metrics refresher")?;
     }
@@ -479,7 +479,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         wg.clone(),
     );
 
-    let mut tls_bundle = if bind_listener || config.obfuscation.enabled {
+    let mut tls_bundle = if bind_listener || config.obfuscation.enabled || config.tls.enabled {
         Some(
             tls::build(&config.http, &config.tls)
                 .await
@@ -489,18 +489,17 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         None
     };
 
-    if config.obfuscation.enabled {
-        let bundle = tls_bundle
-            .as_ref()
-            .ok_or_else(|| anyhow!("obfuscation TLS bundle missing"))?;
-        if let Some(wg_driver) = wg.as_ref() {
-            wg_driver
-                .set_tunnel_cert_metadata(bundle.cert_source.as_str(), bundle.pin.clone())
-                .await;
-        }
+    if let (Some(bundle), Some(wg_driver)) = (tls_bundle.as_ref(), wg.as_ref()) {
+        server::publish_quic_certificate_metadata(
+            wg_driver,
+            bundle.tls_quic.as_ref(),
+            bundle.cert_source.as_str(),
+            bundle.pin.clone(),
+        )
+        .await;
     }
 
-    let obfuscation_gateway = if config.obfuscation.enabled {
+    let obfuscation_gateway = if config.tls.enabled || config.obfuscation.enabled {
         let bridge_reap =
             tunnel_reap_rx.ok_or_else(|| anyhow!("obfuscation bridge reap receiver missing"))?;
         let tls_quic = tls_bundle
@@ -509,6 +508,8 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow!("obfuscation.enabled requires tls.enabled=true"))?;
         Some(server::ObfuscationGateway {
             config: config.obfuscation.clone(),
+            policy: obfuscation_policy,
+            wireguard_port: config.wireguard.port,
             tls_quic,
             psk_resolver: Arc::new(SqlitePskResolver::new(pool.clone(), master_key.clone())),
             bridge_reap,
