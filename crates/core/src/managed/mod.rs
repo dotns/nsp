@@ -3,7 +3,7 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeSet, fmt, net::Ipv4Addr};
+use std::{collections::BTreeSet, fmt, net::IpAddr};
 use zeroize::Zeroize;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -505,23 +505,26 @@ fn code(v: &Value, p: &str) -> Result<()> {
         Err(err(p, "invalid machine code"))
     }
 }
-fn ipv4(v: &Value, p: &str) -> Result<()> {
+fn ip_addr(v: &Value, p: &str) -> Result<()> {
     string(v, p)?
-        .parse::<Ipv4Addr>()
+        .parse::<IpAddr>()
         .map(|_| ())
-        .map_err(|_| err(p, "expected IPv4 address"))
+        .map_err(|_| err(p, "expected IP address"))
 }
 fn cidr(v: &Value, p: &str) -> Result<()> {
     let s = string(v, p)?;
-    let (ip, bits) = s
-        .split_once('/')
-        .ok_or_else(|| err(p, "expected IPv4 CIDR"))?;
-    ip.parse::<Ipv4Addr>()
-        .map_err(|_| err(p, "expected IPv4 CIDR"))?;
-    if bits.parse::<u8>().is_ok_and(|n| n <= 32) {
+    let (address, bits) = s.split_once('/').ok_or_else(|| err(p, "expected CIDR"))?;
+    let address = address
+        .parse::<IpAddr>()
+        .map_err(|_| err(p, "expected CIDR"))?;
+    let max_prefix = match address {
+        IpAddr::V4(_) => 32,
+        IpAddr::V6(_) => 128,
+    };
+    if bits.parse::<u8>().is_ok_and(|n| n <= max_prefix) {
         Ok(())
     } else {
-        Err(err(p, "invalid IPv4 prefix"))
+        Err(err(p, "invalid CIDR prefix"))
     }
 }
 fn nullable(v: &Value, p: &str, f: fn(&Value, &str) -> Result<()>) -> Result<()> {
@@ -633,7 +636,7 @@ fn validate_wg_peer(v: &Value, p: &str) -> Result<()> {
     }
     key32(field(m, "public_key", p)?, &path(p, "public_key"))?;
     nullable(field(m, "psk", p)?, &path(p, "psk"), key32)?;
-    ipv4(field(m, "allowed_ip", p)?, &path(p, "allowed_ip"))?;
+    ip_addr(field(m, "allowed_ip", p)?, &path(p, "allowed_ip"))?;
     unsigned(field(m, "rate_kbps", p)?, &path(p, "rate_kbps"))?;
     if let Some(tunnel) = m.get("tunnel") {
         validate_tunnel_grant(tunnel, &path(p, "tunnel"))?;
@@ -862,7 +865,7 @@ fn descriptor(v: &Value, p: &str) -> Result<()> {
     if let Some(x) = m.get("wg_reserved_addresses") {
         let q = path(p, "wg_reserved_addresses");
         for (i, a) in array(x, &q)?.iter().enumerate() {
-            ipv4(a, &format!("{q}[{i}]"))?;
+            ip_addr(a, &format!("{q}[{i}]"))?;
         }
         unique_strings(array(x, &q)?, &q)?;
     }
@@ -1043,7 +1046,7 @@ fn rich_user(v: &Value, p: &str) -> Result<()> {
         }
         key32(field(x, "public_key", &b)?, &path(&b, "public_key"))?;
         nullable(field(x, "psk", &b)?, &path(&b, "psk"), key32)?;
-        ipv4(field(x, "allowed_ip", &b)?, &path(&b, "allowed_ip"))?;
+        ip_addr(field(x, "allowed_ip", &b)?, &path(&b, "allowed_ip"))?;
         unsigned(field(x, "rate_kbps", &b)?, &path(&b, "rate_kbps"))?;
         if let Some(t) = x.get("tunnel") {
             let r = path(&b, "tunnel");

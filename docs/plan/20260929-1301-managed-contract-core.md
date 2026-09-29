@@ -32,4 +32,8 @@ Golden hash comparisons include the firewall comment case and config-request sta
 
 ## Construction and validation
 
-Public wire types use private raw serde inputs and fallible conversion so direct deserialization enforces subtree rules. Private fields and read-only accessors prevent Rust callers from constructing invalid serializable values. Contextual address checks use node state in the later projection layer; the wire layer rejects IPv6 independently. Focused and workspace checks passed.
+Public wire types use private raw serde inputs and fallible conversion so direct deserialization enforces subtree rules. Private fields and read-only accessors prevent Rust callers from constructing invalid serializable values. Contextual address checks use node state in the later projection layer; the wire layer accepts syntactically valid IPv4 and IPv6 addresses. Focused and workspace checks passed.
+
+## Address syntax
+
+Wire parsing validates IP and CIDR syntax for either address family. Slice membership, peer-address uniqueness, service-address collisions, and runtime address-family support require node context in the projection layer.
