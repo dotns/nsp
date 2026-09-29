@@ -1985,6 +1985,7 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    include!("node_identifier_is_encoded_in_control_paths.rs");
     use super::*;
     use nsp_core::{config::PortRange, crypto::MasterKey};
     use nsp_db::open;
