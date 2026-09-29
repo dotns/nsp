@@ -14,7 +14,7 @@ The node bearer is sent as `Authorization: Bearer <token>` to `/config`, `/statu
 
 ## Wire field tables
 
-Tables in this section are normative. `required` means present and non-null. `optional` means absent is allowed but null is not. `nullable` means present with null is allowed and has the meaning specified below. No additional object keys are permitted. An empty array is distinct from an absent section. Every path below uses `[]` for an array element. `uint32` is an unsigned integer in 0..4294967295 and uses the canonical unsigned integer encoding. All identifiers are nonempty UTF-8 strings, all ports are integers 1..65535, all digests are 64 lowercase hexadecimal characters, and all secret examples are synthetic. The `code` type is a fixed, non-secret machine identifier of 1 to 64 characters matching `^[a-z][a-z0-9_]*$`; it never contains credentials, user input, or diagnostic text. Producers select node-sent codes from closed enums of fixed strings defined in source. They never build a code from credentials, request content, user text, or diagnostics. Receivers validate the grammar only; grammatical validity is not evidence that a payload is credential-free. The error response `code` is a separate closed enum.
+Tables in this section are normative. `key16` is standard base64 of exactly 16 bytes; `key32` is standard base64 of exactly 32 bytes. `required` means present and non-null. `optional` means absent is allowed but null is not. `nullable` means present with null is allowed and has the meaning specified below. No additional object keys are permitted. An empty array is distinct from an absent section. Every path below uses `[]` for an array element. `uint32` is an unsigned integer in 0..4294967295 and uses the canonical unsigned integer encoding. All identifiers are nonempty UTF-8 strings, all ports are integers 1..65535, all digests are 64 lowercase hexadecimal characters, and all secret examples are synthetic. The `code` type is a fixed, non-secret machine identifier of 1 to 64 characters matching `^[a-z][a-z0-9_]*$`; it never contains credentials, user input, or diagnostic text. Producers select node-sent codes from closed enums of fixed strings defined in source. They never build a code from credentials, request content, user text, or diagnostics. Receivers validate the grammar only; grammatical validity is not evidence that a payload is credential-free. The error response `code` is a separate closed enum.
 
 ### Registration request
 
@@ -31,7 +31,7 @@ Tables in this section are normative. `required` means present and non-null. `op
 | `service.quic_port` | port | quic capability | QUIC listener. |
 | `service.wg_public_key` | key32 | wg capability | Server public key. |
 | `service.wg_reserved_addresses` | array<ip> | wg capability | Distinct WG service addresses reserved within the node slice. |
-| `service.ss_identity_key` | key32 | ss capability | Client-facing SS identity key; the sole descriptor secret. |
+| `service.ss_identity_key` | key16 | ss capability | Client-facing SS identity key; the sole descriptor secret. |
 | `service.quic_cert_pin` | digest | quic capability | SHA-256 certificate pin. |
 | `service.quic_profile` | object | quic capability | Client-facing QUIC profile metadata. |
 | `service.quic_profile.alpn` | string | required | ALPN identifier. |
@@ -91,7 +91,7 @@ Grant object omission disables that grant and removes it on reconcile. A delta u
 | `note` | string | nullable | Null clears the note. |
 | `expires_at` | uint | nullable | Null means no expiry. |
 | `ss` | object | optional | SS grant. |
-| `ss.psk` | key32 | required in grant | SS credential. |
+| `ss.psk` | key16 | required in grant | SS credential. |
 | `ss.port` | port | optional in grant | Dedicated port. |
 | `ss.rate_kbps` | uint | optional in grant | Zero means unlimited. |
 | `proxy` | object | optional | Proxy grant. |

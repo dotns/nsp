@@ -78,6 +78,26 @@ fn valid_key(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/')
 }
 
+fn valid_key16(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() != 24 {
+        return false;
+    }
+    let tail = match b[21] {
+        b'A'..=b'Z' => b[21] - b'A',
+        b'a'..=b'z' => b[21] - b'a' + 26,
+        b'0'..=b'9' => b[21] - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => return false,
+    };
+    b[22..] == *b"=="
+        && tail & 0b1111 == 0
+        && b[..22]
+            .iter()
+            .all(|c| c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/')
+}
+
 fn kind_ok(kind: &str, value: &Value) -> bool {
     match kind {
         "object" | "descriptor" => value.is_object(),
@@ -92,6 +112,7 @@ fn kind_ok(kind: &str, value: &Value) -> bool {
             })
         }),
         "key32" => value.as_str().is_some_and(valid_key),
+        "key16" => value.as_str().is_some_and(valid_key16),
         "digest" => value.as_str().is_some_and(|s| {
             s.len() == 64
                 && s.bytes()
@@ -113,6 +134,34 @@ fn safe_code(code: &str) -> bool {
         && code
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+#[test]
+fn shadowsocks_wire_fields_require_key16() {
+    let all = tables();
+    assert_eq!(
+        schema(&all, "Registration request")["service.ss_identity_key"].kind,
+        "key16"
+    );
+    assert_eq!(schema(&all, "Rich user")["ss.psk"].kind, "key16");
+    let key16_fields: Vec<_> = all
+        .values()
+        .flat_map(|section| section.values())
+        .filter(|field| field.kind == "key16")
+        .collect();
+    assert_eq!(key16_fields.len(), 2);
+    for field in [
+        "wg_peers[].public_key",
+        "wg_peers[].psk",
+        "wg_peers[].tunnel.psk",
+    ] {
+        assert_eq!(schema(&all, "Rich user")[field].kind, "key32");
+    }
+    assert!(kind_ok("key16", &Value::from("RkFLRUZBS0VGQUtFRkFLRQ==")));
+    assert!(!kind_ok(
+        "key16",
+        &Value::from("RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=")
+    ));
 }
 
 fn check_object(
