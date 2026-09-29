@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use axum::extract::Request;
 use axum::{
+    body::{to_bytes, Body},
     extract::State,
-    http::StatusCode,
+    http::{Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -41,6 +42,7 @@ async fn healthz() -> Response {
 #[derive(Serialize)]
 struct StatusResponse {
     version: &'static str,
+    deployment_mode: &'static str,
     ss_enabled: bool,
     wg_enabled: bool,
     proxy_enabled: bool,
@@ -67,6 +69,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
     };
     Json(StatusResponse {
         version: state.version,
+        deployment_mode: state.deployment_mode(),
         ss_enabled,
         wg_enabled,
         proxy_enabled,
@@ -166,5 +169,47 @@ pub async fn require_auth(
         return Err(ApiError::Unauthorized);
     }
     req.extensions_mut().insert(decoded.claims);
+    let path = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map(|original| original.0.path())
+        .unwrap_or_else(|| req.uri().path())
+        .to_owned();
+    if req.method() == Method::PATCH && path == "/api/settings" {
+        let (parts, body) = req.into_parts();
+        let bytes = to_bytes(body, usize::MAX)
+            .await
+            .map_err(|_| ApiError::BadRequest("invalid request body".into()))?;
+        let business = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| value.as_object().cloned())
+            .is_some_and(|fields| {
+                ["domain", "wg_subnet", "ss_listen_port", "wg_listen_port"]
+                    .iter()
+                    .any(|field| fields.contains_key(*field))
+            });
+        req = Request::from_parts(parts, Body::from(bytes));
+        if business {
+            let _guard = state.business_write().await?;
+            return Ok(next.run(req).await);
+        }
+    } else if is_business_mutation(req.method(), &path) {
+        let _guard = state.business_write().await?;
+        return Ok(next.run(req).await);
+    }
     Ok(next.run(req).await)
+}
+
+fn is_business_mutation(method: &Method, path: &str) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return false;
+    }
+    // These POST endpoints inspect state without changing business operation.
+    if *method == Method::POST
+        && (path == "/api/iptables/verify"
+            || path.starts_with("/api/ss/users/") && path.ends_with("/port-preflight"))
+    {
+        return false;
+    }
+    true
 }

@@ -306,12 +306,14 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     );
 
     let obfuscation_policy = Arc::new(std::sync::RwLock::new(config.obfuscation.clone()));
-    let mut app_state = nsp_api::AppState::new(
+    let mut app_state = nsp_api::AppState::from_db(
         pool.clone(),
         master_key.clone(),
         config.security.jwt_ttl_secs,
         VERSION,
     )
+    .await
+    .context("load managed enrollment")?
     .with_api_mode(config.security.api)
     .with_obfuscation(ObfuscationApiState {
         policy: obfuscation_policy.clone(),
