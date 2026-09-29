@@ -13,8 +13,10 @@ or complete. This value does not depend on center connectivity. On a managed
 node, authenticated business mutations return `409` with
 `{"code":"managed_by_center"}` when the local API is enabled.
 
-`PATCH /api/settings` accepts at most 64 KiB of JSON. Larger bodies return
-`413` with `{"code":"payload_too_large"}` before any settings change.
+Standalone `PATCH /api/settings` uses the normal 2 MiB JSON body limit.
+Managed requests use the same limit for ownership classification; larger
+bodies return `413` with `{"code":"payload_too_large"}` before any settings
+change. Login retains its separate 64 KiB limit.
 
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |

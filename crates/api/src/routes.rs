@@ -18,7 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{error::ApiError, state::AppState};
 
-const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
+const MAX_LOGIN_BODY_BYTES: usize = 64 * 1024;
+const MAX_MANAGED_SETTINGS_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub fn public_router() -> Router<Arc<AppState>> {
     Router::new().route("/api/healthz", get(healthz))
@@ -109,7 +110,7 @@ async fn login(
 
     // Credentials are tiny; cap the body so a large payload can't be used to
     // amplify the cost of a throttled-through request.
-    let bytes = axum::body::to_bytes(req.into_body(), MAX_JSON_BODY_BYTES)
+    let bytes = axum::body::to_bytes(req.into_body(), MAX_LOGIN_BODY_BYTES)
         .await
         .map_err(|_| ApiError::BadRequest("request body too large".into()))?;
     let req: LoginRequest = serde_json::from_slice(&bytes)
@@ -178,8 +179,12 @@ pub async fn require_auth(
         .unwrap_or_else(|| req.uri().path())
         .to_owned();
     if req.method() == Method::PATCH && path == "/api/settings" {
+        let _guard = state.ownership_read().await;
+        if state.deployment_mode() == "standalone" {
+            return Ok(next.run(req).await);
+        }
         let (parts, body) = req.into_parts();
-        let bytes = to_bytes(body, MAX_JSON_BODY_BYTES)
+        let bytes = to_bytes(body, MAX_MANAGED_SETTINGS_BODY_BYTES)
             .await
             .map_err(|_| ApiError::Code {
                 code: "payload_too_large",
@@ -195,9 +200,12 @@ pub async fn require_auth(
             });
         req = Request::from_parts(parts, Body::from(bytes));
         if business {
-            let _guard = state.business_write().await?;
-            return Ok(next.run(req).await);
+            return Err(ApiError::Code {
+                code: "managed_by_center",
+                status: StatusCode::CONFLICT,
+            });
         }
+        return Ok(next.run(req).await);
     } else if is_business_mutation(req.method(), &path) {
         let _guard = state.business_write().await?;
         return Ok(next.run(req).await);

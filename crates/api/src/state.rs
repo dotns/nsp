@@ -138,6 +138,11 @@ impl AppState {
         }
     }
 
+    /// Serialize settings requests with enrollment while preserving their body.
+    pub async fn ownership_read(&self) -> tokio::sync::OwnedRwLockReadGuard<()> {
+        self.business_write_lock.clone().read_owned().await
+    }
+
     /// Hold this guard across the entire database and runtime effect of a local business write.
     pub async fn business_write(
         &self,
