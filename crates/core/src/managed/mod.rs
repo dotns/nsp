@@ -938,9 +938,17 @@ fn registration_request(v: &Value, p: &str) -> Result<()> {
 }
 fn registration_response(v: &Value, p: &str) -> Result<()> {
     let m = object(v, p, &["node_id", "bearer"], &["node_id", "bearer"])?;
-    for k in ["node_id", "bearer"] {
-        string(field(m, k, p)?, &path(p, k))?;
+    let id_path = path(p, "node_id");
+    let id = string(field(m, "node_id", p)?, &id_path)?;
+    if id.len() > 64
+        || !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err(err(&id_path, "invalid node identifier"));
     }
+    string(field(m, "bearer", p)?, &path(p, "bearer"))?;
     Ok(())
 }
 fn error_response(v: &Value, p: &str) -> Result<()> {

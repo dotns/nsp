@@ -50,6 +50,12 @@ const EXPECTED_FIXTURES: &[&str] = &[
     "invalid-ss-psk-32.json",
     "invalid-ss-identity-key-32.json",
     "invalid-old-mode.json",
+    "invalid-register-node-dot.json",
+    "invalid-register-node-dotdot.json",
+    "invalid-register-node-slash.json",
+    "invalid-register-node-space.json",
+    "invalid-register-node-empty.json",
+    "invalid-register-node-long.json",
     "invalid-removed-field.json",
     "invalid-report-code-base64.json",
     "invalid-report-code-credential.json",
@@ -202,6 +208,12 @@ const INVALID_PATHS: &[(&str, &str)] = &[
     ("invalid-ss-psk-32.json", "users[1].ss.psk"),
     ("invalid-ss-identity-key-32.json", "service.ss_identity_key"),
     ("invalid-old-mode.json", "mode"),
+    ("invalid-register-node-dot.json", "node_id"),
+    ("invalid-register-node-dotdot.json", "node_id"),
+    ("invalid-register-node-slash.json", "node_id"),
+    ("invalid-register-node-space.json", "node_id"),
+    ("invalid-register-node-empty.json", "node_id"),
+    ("invalid-register-node-long.json", "node_id"),
     ("invalid-removed-field.json", "settings.ss_listen_port"),
     ("invalid-report-code-base64.json", "outcomes[1].code"),
     ("invalid-report-code-credential.json", "outcomes[1].code"),
@@ -456,6 +468,26 @@ fn every_contract_fixture_validates() {
         } else {
             assert!(result.is_ok(), "{name}: {result:?}");
         }
+    }
+}
+#[test]
+fn registration_response_node_id_uses_path_safe_grammar() {
+    for id in ["node-001.eu_west", "A", &"a".repeat(64)] {
+        let mut body = fixture("register-response.json")["body"].clone();
+        body["node_id"] = json!(id);
+        assert!(parse_message("registration_response", body).is_ok(), "{id}");
+    }
+    for name in [
+        "invalid-register-node-dot.json",
+        "invalid-register-node-dotdot.json",
+        "invalid-register-node-slash.json",
+        "invalid-register-node-space.json",
+        "invalid-register-node-empty.json",
+        "invalid-register-node-long.json",
+    ] {
+        let body = fixture(name)["body"].clone();
+        let error = parse_message("registration_response", body).expect_err(name);
+        assert_eq!(error.path, "node_id", "{name}");
     }
 }
 #[test]
