@@ -15,6 +15,7 @@ import {
   useIptablesRulesQuery,
   useReconcileIptablesRulesMutation,
 } from '@/features/iptables/api';
+import { useManagedMode } from '@/features/managed/managed-mode';
 import { EmptyState } from '@/shared/components/empty-state';
 import { SourceBadge } from '@/shared/components/SourceBadge';
 import { Button } from '@/shared/components/ui/button';
@@ -78,6 +79,7 @@ function parseSshGuard(err: ApiError): IptablesSshGuardBody | null {
 }
 
 export function IptablesPage() {
+  const managed = useManagedMode();
   const { t } = useTranslation();
   const toaster = useToaster();
   const [sourceFilter, setSourceFilter] = useState<'all' | IptablesSource>('all');
@@ -153,7 +155,7 @@ export function IptablesPage() {
             variant="outline"
             size="sm"
             onClick={handleReconcile}
-            disabled={driverDown || reconcile.isPending}
+            disabled={managed || driverDown || reconcile.isPending}
             aria-label={t('iptables.reconcileAria')}
           >
             <RefreshCw className="mr-2 h-4 w-4" />
@@ -161,7 +163,7 @@ export function IptablesPage() {
           </Button>
           <Button
             onClick={() => setCreateOpen(true)}
-            disabled={driverDown}
+            disabled={managed || driverDown}
             aria-label={t('iptables.newRuleAria')}
           >
             <Plus className="mr-2 h-4 w-4" />
@@ -248,7 +250,7 @@ export function IptablesPage() {
                               variant="ghost"
                               size="sm"
                               onClick={() => handleDelete(rule)}
-                              disabled={rule.source !== 'user' || deleteRule.isPending}
+                              disabled={managed || rule.source !== 'user' || deleteRule.isPending}
                               aria-label={t('iptables.deleteAria', { id: rule.id })}
                             >
                               <Trash2 className="h-3.5 w-3.5 text-destructive" />
@@ -294,6 +296,7 @@ interface NewRuleDialogProps {
 }
 
 function NewRuleDialog({ open, onOpenChange, submitting, onSubmit }: NewRuleDialogProps) {
+  const managed = useManagedMode();
   const { t } = useTranslation();
   const [table, setTable] = useState<IptablesTable>('filter');
   const [chain, setChain] = useState<string>('FORWARD');
@@ -416,7 +419,7 @@ function NewRuleDialog({ open, onOpenChange, submitting, onSubmit }: NewRuleDial
             >
               {t('common.cancel')}
             </Button>
-            <Button type="submit" disabled={submitting}>
+            <Button type="submit" disabled={managed || submitting}>
               {submitting ? t('iptables.dialog.submitting') : t('iptables.dialog.submit')}
             </Button>
           </DialogFooter>
@@ -434,6 +437,7 @@ interface SshGuardDialogProps {
 }
 
 function SshGuardDialog({ warn, submitting, onCancel, onConfirm }: SshGuardDialogProps) {
+  const managed = useManagedMode();
   const { t } = useTranslation();
   return (
     <Dialog open onOpenChange={(v) => !v && onCancel()}>
@@ -452,7 +456,7 @@ function SshGuardDialog({ warn, submitting, onCancel, onConfirm }: SshGuardDialo
           <Button type="button" variant="ghost" disabled={submitting} onClick={onCancel}>
             {t('common.cancel')}
           </Button>
-          <Button type="button" variant="destructive" disabled={submitting} onClick={onConfirm}>
+          <Button type="button" variant="destructive" disabled={managed || submitting} onClick={onConfirm}>
             {submitting ? t('iptables.sshGuard.confirming') : t('iptables.sshGuard.confirm')}
           </Button>
         </DialogFooter>

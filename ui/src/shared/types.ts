@@ -17,6 +17,7 @@ export interface MeResponse {
 
 export interface StatusResponse {
   version: string;
+  deployment_mode: 'managed' | 'standalone';
   ss_enabled: boolean;
   wg_enabled: boolean;
   proxy_enabled: boolean;
