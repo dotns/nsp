@@ -493,6 +493,15 @@ fn key32(v: &Value, p: &str) -> Result<()> {
         Err(err(p, "invalid key32"))
     }
 }
+fn key16(v: &Value, p: &str) -> Result<()> {
+    let s = string(v, p)?;
+    let decoded = STANDARD.decode(s).map_err(|_| err(p, "invalid key16"))?;
+    if decoded.len() == 16 && STANDARD.encode(&decoded) == s {
+        Ok(())
+    } else {
+        Err(err(p, "invalid key16"))
+    }
+}
 fn code(v: &Value, p: &str) -> Result<()> {
     let s = string(v, p)?;
     if s.len() <= 64
@@ -585,7 +594,7 @@ fn validate_section_hashes(v: &Value, p: &str) -> Result<()> {
 }
 fn validate_ss_grant(v: &Value, p: &str) -> Result<()> {
     let m = object(v, p, &["psk", "port", "rate_kbps"], &["psk"])?;
-    key32(field(m, "psk", p)?, &path(p, "psk"))?;
+    key16(field(m, "psk", p)?, &path(p, "psk"))?;
     if let Some(value) = m.get("port") {
         port(value, &path(p, "port"))?;
     }
@@ -854,10 +863,11 @@ fn descriptor(v: &Value, p: &str) -> Result<()> {
             port(x, &path(p, k))?;
         }
     }
-    for k in ["wg_public_key", "ss_identity_key"] {
-        if let Some(x) = m.get(k) {
-            key32(x, &path(p, k))?;
-        }
+    if let Some(x) = m.get("wg_public_key") {
+        key32(x, &path(p, "wg_public_key"))?;
+    }
+    if let Some(x) = m.get("ss_identity_key") {
+        key16(x, &path(p, "ss_identity_key"))?;
     }
     if let Some(x) = m.get("quic_cert_pin") {
         digest(x, &path(p, "quic_cert_pin"))?;
@@ -994,7 +1004,7 @@ fn rich_user(v: &Value, p: &str) -> Result<()> {
     if let Some(ss) = m.get("ss") {
         let q = path(p, "ss");
         let x = object(ss, &q, &["psk", "port", "rate_kbps"], &["psk"])?;
-        key32(field(x, "psk", &q)?, &path(&q, "psk"))?;
+        key16(field(x, "psk", &q)?, &path(&q, "psk"))?;
         if let Some(v) = x.get("port") {
             port(v, &path(&q, "port"))?;
         }

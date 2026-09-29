@@ -15,7 +15,7 @@
       "note": "note|line\ncafé",
       "expires_at": 1893456000,
       "ss": {
-        "psk": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
+        "psk": "RkFLRUZBS0VGQUtFRkFLRQ==",
         "rate_kbps": 100
       },
       "proxy": {
