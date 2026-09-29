@@ -18,6 +18,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{error::ApiError, state::AppState};
 
+const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
+
 pub fn public_router() -> Router<Arc<AppState>> {
     Router::new().route("/api/healthz", get(healthz))
 }
@@ -107,7 +109,7 @@ async fn login(
 
     // Credentials are tiny; cap the body so a large payload can't be used to
     // amplify the cost of a throttled-through request.
-    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+    let bytes = axum::body::to_bytes(req.into_body(), MAX_JSON_BODY_BYTES)
         .await
         .map_err(|_| ApiError::BadRequest("request body too large".into()))?;
     let req: LoginRequest = serde_json::from_slice(&bytes)
@@ -177,14 +179,17 @@ pub async fn require_auth(
         .to_owned();
     if req.method() == Method::PATCH && path == "/api/settings" {
         let (parts, body) = req.into_parts();
-        let bytes = to_bytes(body, usize::MAX)
+        let bytes = to_bytes(body, MAX_JSON_BODY_BYTES)
             .await
-            .map_err(|_| ApiError::BadRequest("invalid request body".into()))?;
+            .map_err(|_| ApiError::Code {
+                code: "payload_too_large",
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+            })?;
         let business = serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()
             .and_then(|value| value.as_object().cloned())
             .is_some_and(|fields| {
-                ["domain", "wg_subnet", "ss_listen_port", "wg_listen_port"]
+                ["domain", "wg_subnet"]
                     .iter()
                     .any(|field| fields.contains_key(*field))
             });
