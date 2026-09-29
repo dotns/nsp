@@ -1,8 +1,8 @@
 # 20260522-0000-registry-center-node-integration Registry-center protocol + node-side integration
 
-- **status**: pending
+- **status**: closed
 - **priority**: P1
-- **owner**: (unassigned)
+- **owner**: coordinator-6qew
 - **createdAt**: 2026-05-22 (pending exact time)
 
 ## Description
@@ -53,3 +53,5 @@ Designing and implementing the registry-center protocol
 - Node-side client to extend: `crates/nsp/src/control.rs`
 - WG peer model: `crates/wg-driver/src/model.rs`
 - Codex second-opinion summary is captured in 20260522-0000-registry-center §Context (D2–D12).
+
+- close: Superseded by 20260928-1331-managed-node-mode, which covers enrollment and WireGuard peers together with every other grant.

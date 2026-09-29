@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-09-29 02:58 [decision]
+
+Approved plan 20260928-1331-managed-node-mode: a node enrolled with
+nsp-center becomes center-managed for all business state (users,
+protocol grants and credentials, rates, expiry, WireGuard peers and
+IPAM, iptables and product settings), its local API rejects business
+writes, and a standalone node is unchanged. The owner's decisions
+O1-O10 are recorded in the plan: seconds-level delivery through an SSE
+doorbell, strict managed mode, enrollment of empty nodes only, QUIC
+obfuscation policy and a shared SS port by default under the center,
+the protocol rewritten in place without versioning, single-use
+per-node bootstrap tokens, a cursor that advances past per-user
+failures, WireGuard client private keys that never leave the browser,
+and node-local listen ports. It supersedes plan
+20260522-0000-registry-center, now rejected, and closes task
+20260522-0000-registry-center-node-integration. Work items are
+implemented as separate tasks in nsp and nsp-center.
+
 ## 2026-09-28 12:35 [decision]
 
 Renamed plan and task records from `PREFIX-NNN` sequence IDs to the

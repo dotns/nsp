@@ -1,6 +1,6 @@
 # 20260522-0000-registry-center Registry-center: node enrollment + centralized peer/IPAM
 
-- **status**: draft
+- **status**: rejected
 - **createdAt**: 2026-05-22 (pending exact time)
 - **approvedAt**: (pending)
 - **relatedTask**: 20260522-0000-registry-center-node-integration
@@ -351,4 +351,4 @@ These were considered and rejected; recorded for context.
 
 ## Annotations
 
-(empty)
+- 2026-09-29: superseded by [20260928-1331-managed-node-mode](20260928-1331-managed-node-mode.md), which reuses decisions D1-D12 where marked "(RC-Dn)".
