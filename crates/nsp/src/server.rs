@@ -1,6 +1,9 @@
 //! Axum server with graceful-shutdown on SIGINT/SIGTERM.
 
-use std::{net::SocketAddr, sync::Arc};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, RwLock},
+};
 
 use axum::Router;
 use axum_server::Handle;
@@ -8,6 +11,7 @@ use nsp_core::config::{ObfuscationConfig, ObfuscationMode, WireguardConfig};
 use nsp_core::driver::Driver;
 use nsp_db::Pool;
 use nsp_proxy_driver::ProxyDriver;
+use nsp_quic_tun::server::{GatewayPolicy, GatewayPolicyHandle};
 use nsp_quic_tun::{HelloRateLimits, ModeOverride, ServerArgs, TunnelLimits};
 use nsp_split_driver::SplitDriver;
 use nsp_ss_driver::SsDriver;
@@ -21,27 +25,82 @@ use crate::tls::Acceptor;
 
 pub struct ObfuscationGateway {
     pub config: ObfuscationConfig,
+    pub policy: Arc<RwLock<ObfuscationConfig>>,
+    pub wireguard_port: u16,
     pub tls_quic: Arc<rustls::ServerConfig>,
     pub psk_resolver: Arc<SqlitePskResolver>,
     pub bridge_reap: mpsc::Receiver<nsp_quic_tun::BridgeReap>,
 }
 
-struct RunningObfuscationGateway {
+pub(crate) struct RunningObfuscationGateway {
     cancel: CancellationToken,
     handle: JoinHandle<()>,
+    #[allow(dead_code)]
+    pub(crate) policy: ObfuscationGatewayPolicyHandle,
+}
+
+#[derive(Clone)]
+#[allow(dead_code)]
+pub struct ObfuscationGatewayPolicyHandle {
+    inner: GatewayPolicyHandle,
+    current: Arc<RwLock<ObfuscationConfig>>,
+    wireguard_port: u16,
+    apply_lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+#[allow(dead_code)]
+impl ObfuscationGatewayPolicyHandle {
+    pub async fn apply(&self, config: ObfuscationConfig) -> anyhow::Result<()> {
+        let _guard = self.apply_lock.lock().await;
+        {
+            let current = self
+                .current
+                .read()
+                .expect("obfuscation policy lock poisoned");
+            if config.listen != current.listen || config.upstream != current.upstream {
+                anyhow::bail!("obfuscation listen and upstream are host-bound");
+            }
+        }
+        validate_obfuscation_policy(&config, self.wireguard_port)?;
+        self.inner.apply(gateway_policy(&config)).await?;
+        *self
+            .current
+            .write()
+            .expect("obfuscation policy lock poisoned") = config;
+        Ok(())
+    }
 }
 
 pub fn validate_obfuscation_config(
     obfuscation: &ObfuscationConfig,
     wireguard: &WireguardConfig,
 ) -> anyhow::Result<()> {
+    validate_obfuscation_policy(obfuscation, wireguard.port)
+}
+
+pub(crate) async fn publish_quic_certificate_metadata(
+    wg: &WgDriver,
+    tls_quic: Option<&Arc<rustls::ServerConfig>>,
+    cert_source: &str,
+    pin: Option<String>,
+) {
+    if tls_quic.is_some() {
+        wg.set_tunnel_cert_metadata(cert_source, pin).await;
+    }
+}
+
+fn validate_obfuscation_policy(
+    obfuscation: &ObfuscationConfig,
+    wireguard_port: u16,
+) -> anyhow::Result<()> {
+    obfuscation.validate().map_err(anyhow::Error::msg)?;
     if !obfuscation.enabled {
         return Ok(());
     }
-    if obfuscation.listen.port() == wireguard.port {
+    if obfuscation.listen.port() == wireguard_port {
         anyhow::bail!(
             "obfuscation.listen port must differ from wireguard.port (both are {})",
-            wireguard.port
+            wireguard_port
         );
     }
     if !obfuscation.upstream.ip().is_loopback() {
@@ -113,7 +172,7 @@ pub async fn wait_for_shutdown_signal(
     Ok(())
 }
 
-async fn spawn_obfuscation_gateway(
+pub(crate) async fn spawn_obfuscation_gateway(
     gateway: Option<ObfuscationGateway>,
 ) -> anyhow::Result<Option<RunningObfuscationGateway>> {
     let Some(gateway) = gateway else {
@@ -128,6 +187,7 @@ async fn spawn_obfuscation_gateway(
         gateway.bridge_reap,
         cancel.clone(),
     )
+    .with_enabled(gateway.config.enabled)
     .with_limits(TunnelLimits {
         max_conns: gateway.config.max_conns as usize,
         idle_timeout_secs: u64::from(gateway.config.idle_timeout_secs),
@@ -146,7 +206,14 @@ async fn spawn_obfuscation_gateway(
     let nsp_quic_tun::server::RunningServer {
         cancel,
         handle: server_handle,
+        policy: server_policy,
     } = server;
+    let policy = ObfuscationGatewayPolicyHandle {
+        inner: server_policy,
+        current: gateway.policy,
+        wireguard_port: gateway.wireguard_port,
+        apply_lock: Arc::new(tokio::sync::Mutex::new(())),
+    };
     let handle = tokio::spawn(async move {
         match server_handle.await {
             Ok(Ok(())) => {}
@@ -154,7 +221,29 @@ async fn spawn_obfuscation_gateway(
             Err(err) => tracing::error!(error = %err, "QUIC WG gateway task join failed"),
         }
     });
-    Ok(Some(RunningObfuscationGateway { cancel, handle }))
+    Ok(Some(RunningObfuscationGateway {
+        cancel,
+        handle,
+        policy,
+    }))
+}
+
+#[allow(dead_code)]
+fn gateway_policy(config: &ObfuscationConfig) -> GatewayPolicy {
+    GatewayPolicy {
+        enabled: config.enabled,
+        limits: TunnelLimits {
+            max_conns: config.max_conns as usize,
+            idle_timeout_secs: u64::from(config.idle_timeout_secs),
+            max_streams_per_conn: config.max_streams_per_conn,
+        },
+        hello_rate: HelloRateLimits {
+            per_ip_per_min: config.hello_rate_per_ip_per_min,
+            global_per_min: config.hello_rate_global_per_min,
+            ..HelloRateLimits::default()
+        },
+        mode_override: mode_override(config.mode),
+    }
 }
 
 fn mode_override(mode: ObfuscationMode) -> ModeOverride {
@@ -221,4 +310,190 @@ async fn wait_for_signal() -> std::io::Result<()> {
 #[cfg(not(unix))]
 async fn wait_for_signal() -> std::io::Result<()> {
     signal::ctrl_c().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nsp_core::config::{HttpConfig, TlsConfig};
+    use nsp_core::crypto::MasterKey;
+    use nsp_wg_driver::WgConfig;
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    #[tokio::test]
+    async fn obfuscation_gateway_policy_handle() -> anyhow::Result<()> {
+        nsp_quic_tun::install_ring_provider_once();
+        let cert = {
+            let key = rcgen::KeyPair::generate()?;
+            let cert =
+                rcgen::CertificateParams::new(vec!["localhost".to_owned()])?.self_signed(&key)?;
+            let private: PrivateKeyDer<'static> =
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into();
+            let mut tls = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![cert.der().clone()], private)?;
+            tls.alpn_protocols = vec![nsp_quic_tun::proto::ALPN_NSPWG.to_vec()];
+            Arc::new(tls)
+        };
+        let listen = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+        let db_path = std::env::temp_dir().join(format!(
+            "nsp-quic-policy-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let pool = nsp_db::open(&db_path).await?;
+        let current = ObfuscationConfig {
+            listen,
+            ..Default::default()
+        };
+        let shared = Arc::new(RwLock::new(current.clone()));
+        let (_reap_tx, bridge_reap) = mpsc::channel(8);
+        let gateway = ObfuscationGateway {
+            config: current.clone(),
+            policy: shared.clone(),
+            wireguard_port: 51820,
+            tls_quic: cert,
+            psk_resolver: Arc::new(SqlitePskResolver::new(
+                pool.clone(),
+                Arc::new(MasterKey::generate()),
+            )),
+            bridge_reap,
+        };
+        let running = spawn_obfuscation_gateway(Some(gateway))
+            .await?
+            .expect("gateway");
+        assert!(!shared.read().expect("policy lock").enabled);
+        let enabled = ObfuscationConfig {
+            enabled: true,
+            mode: ObfuscationMode::Stream,
+            max_conns: 2,
+            ..current
+        };
+        running.policy.apply(enabled.clone()).await?;
+        assert!(shared.read().expect("policy lock").enabled);
+        assert_eq!(
+            shared.read().expect("policy lock").mode,
+            ObfuscationMode::Stream
+        );
+        assert_eq!(running.policy.inner.current().limits.max_conns, 2);
+        let invalid_policies = [
+            ObfuscationConfig {
+                max_conns: 0,
+                ..enabled.clone()
+            },
+            ObfuscationConfig {
+                idle_timeout_secs: 0,
+                ..enabled.clone()
+            },
+            ObfuscationConfig {
+                max_streams_per_conn: 0,
+                ..enabled.clone()
+            },
+            ObfuscationConfig {
+                hello_rate_per_ip_per_min: 0,
+                ..enabled.clone()
+            },
+            ObfuscationConfig {
+                hello_rate_global_per_min: 1,
+                ..enabled.clone()
+            },
+            ObfuscationConfig {
+                listen: "127.0.0.1:51820".parse()?,
+                ..enabled.clone()
+            },
+            ObfuscationConfig {
+                upstream: "192.0.2.1:51820".parse()?,
+                ..enabled.clone()
+            },
+        ];
+        for invalid in invalid_policies {
+            assert!(running.policy.apply(invalid).await.is_err());
+            assert_eq!(shared.read().expect("policy lock").max_conns, 2);
+            assert_eq!(running.policy.inner.current().limits.max_conns, 2);
+        }
+        running
+            .policy
+            .apply(ObfuscationConfig {
+                enabled: false,
+                ..enabled
+            })
+            .await?;
+        running.cancel.cancel();
+        running.handle.await?;
+        pool.close().await;
+        std::fs::remove_file(db_path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enabling_after_startup_keeps_certificate_pin_in_tunnel_status() -> anyhow::Result<()> {
+        let db_path = std::env::temp_dir().join(format!(
+            "nsp-enabled-pin-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let pool = nsp_db::open(&db_path).await?;
+        let master_key = Arc::new(MasterKey::generate());
+        let wg_config = WireguardConfig::default();
+        let wg = WgDriver::new_with_max_peers_per_user(
+            WgConfig::from_core(&wg_config, Some("localhost".to_owned()))?,
+            pool.clone(),
+            master_key.clone(),
+            wg_config.max_peers_per_user,
+            None,
+        );
+        let tls = crate::tls::build(
+            &HttpConfig::default(),
+            &TlsConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let expected_pin = tls.pin.clone().expect("self-signed QUIC certificate pin");
+        let expected_source = tls.cert_source.as_str().to_owned();
+        publish_quic_certificate_metadata(
+            &wg,
+            tls.tls_quic.as_ref(),
+            tls.cert_source.as_str(),
+            tls.pin.clone(),
+        )
+        .await;
+        let listen = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+        let initial = ObfuscationConfig {
+            enabled: false,
+            listen,
+            ..Default::default()
+        };
+        let shared = Arc::new(RwLock::new(initial.clone()));
+        let (_reap_tx, bridge_reap) = mpsc::channel(8);
+        let gateway = ObfuscationGateway {
+            config: initial.clone(),
+            policy: shared,
+            wireguard_port: wg_config.port,
+            tls_quic: tls.tls_quic.expect("QUIC TLS configuration"),
+            psk_resolver: Arc::new(SqlitePskResolver::new(pool, master_key)),
+            bridge_reap,
+        };
+        let running = spawn_obfuscation_gateway(Some(gateway))
+            .await?
+            .expect("configured gateway");
+        running
+            .policy
+            .apply(ObfuscationConfig {
+                enabled: true,
+                ..initial
+            })
+            .await?;
+        let status = wg.tunnel_status().await;
+        running.cancel.cancel();
+        running.handle.await?;
+        assert_eq!(status.pin.as_deref(), Some(expected_pin.as_str()));
+        assert_eq!(status.cert_source, expected_source);
+        Ok(())
+    }
 }
