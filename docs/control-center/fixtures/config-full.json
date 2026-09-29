@@ -3,7 +3,7 @@
   "valid": true,
   "body": {
     "kind": "full",
-    "cursor": "opaque|\n雪",
+    "cursor": "opaque|\ncafé",
     "users": [
       {
         "id": "u-2",
@@ -14,8 +14,8 @@
       },
       {
         "id": "u-1",
-        "name": "Zoë|\n雪",
-        "note": "note|line\n分隔",
+        "name": "Zoë|\ncafé",
+        "note": "note|line\ncafé",
         "expires_at": 1893456000,
         "ss": {
           "psk": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
@@ -37,7 +37,7 @@
           },
           {
             "id": "p-1",
-            "label": "设备|A",
+            "label": "café|A",
             "public_key": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
             "psk": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
             "allowed_ip": "10.255.1.7",

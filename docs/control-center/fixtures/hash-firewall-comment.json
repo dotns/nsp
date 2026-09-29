@@ -8,8 +8,8 @@
       "table": "filter",
       "chain": "FORWARD",
       "spec": "-s 10.255.1.7 -j ACCEPT",
-      "comment": "fake|注释"
+      "comment": "fake|café"
     }
   ],
-  "expected_digest": "d699741d4a9a83953f47984e721690f461f00f9f3c33ef40cfc80950ba040188"
+  "expected_digest": "1e59649737ab779b71a75807e98411852b008c3dd2db725e1bfce4d0f6de89fc"
 }

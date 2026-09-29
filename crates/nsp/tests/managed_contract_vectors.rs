@@ -142,8 +142,12 @@ fn check_object(
             if field.kind == "array<ip>" && items.iter().any(|x| !kind_ok("ip", x)) {
                 return Err(format!("invalid address in {path}"));
             }
+            let object_elements = matches!(
+                field.kind.as_str(),
+                "array<user>" | "array<peer>" | "array<rule>" | "array<outcome>"
+            );
             for element in items {
-                if element.is_object() {
+                if object_elements {
                     check_object(element, fields, &format!("{path}[]"), seen)?;
                 }
             }
@@ -694,6 +698,16 @@ fn managed_contract_vectors() {
         );
     }
     assert!(fixtures.len() >= 20);
+    for (field, vector) in [
+        ("users_hash", "hash-users"),
+        ("settings_hash", "hash-settings"),
+        ("firewall_hash", "hash-firewall"),
+    ] {
+        assert_eq!(
+            fixtures["config-request"]["body"]["state"][field], fixtures[vector]["expected_digest"],
+            "config request {field} differs from its golden vector"
+        );
+    }
     for (section, fields) in &all {
         if section == "Local API mutation classification" {
             continue;
