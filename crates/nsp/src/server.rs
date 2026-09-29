@@ -23,9 +23,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::tls::Acceptor;
 
-#[cfg(test)]
-mod runtime_enabled_profile_has_certificate_pin;
-
 pub struct ObfuscationGateway {
     pub config: ObfuscationConfig,
     pub policy: Arc<RwLock<ObfuscationConfig>>,
@@ -79,6 +76,17 @@ pub fn validate_obfuscation_config(
     wireguard: &WireguardConfig,
 ) -> anyhow::Result<()> {
     validate_obfuscation_policy(obfuscation, wireguard.port)
+}
+
+pub(crate) async fn publish_quic_certificate_metadata(
+    wg: &WgDriver,
+    tls_quic: Option<&Arc<rustls::ServerConfig>>,
+    cert_source: &str,
+    pin: Option<String>,
+) {
+    if tls_quic.is_some() {
+        wg.set_tunnel_cert_metadata(cert_source, pin).await;
+    }
 }
 
 fn validate_obfuscation_policy(
@@ -307,7 +315,9 @@ async fn wait_for_signal() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use nsp_core::config::{HttpConfig, TlsConfig};
     use nsp_core::crypto::MasterKey;
+    use nsp_wg_driver::WgConfig;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
     #[tokio::test]
@@ -414,6 +424,76 @@ mod tests {
         running.handle.await?;
         pool.close().await;
         std::fs::remove_file(db_path)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn enabling_after_startup_keeps_certificate_pin_in_tunnel_status() -> anyhow::Result<()> {
+        let db_path = std::env::temp_dir().join(format!(
+            "nsp-enabled-pin-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        let pool = nsp_db::open(&db_path).await?;
+        let master_key = Arc::new(MasterKey::generate());
+        let wg_config = WireguardConfig::default();
+        let wg = WgDriver::new_with_max_peers_per_user(
+            WgConfig::from_core(&wg_config, Some("localhost".to_owned()))?,
+            pool.clone(),
+            master_key.clone(),
+            wg_config.max_peers_per_user,
+            None,
+        );
+        let tls = crate::tls::build(
+            &HttpConfig::default(),
+            &TlsConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        let expected_pin = tls.pin.clone().expect("self-signed QUIC certificate pin");
+        let expected_source = tls.cert_source.as_str().to_owned();
+        publish_quic_certificate_metadata(
+            &wg,
+            tls.tls_quic.as_ref(),
+            tls.cert_source.as_str(),
+            tls.pin.clone(),
+        )
+        .await;
+        let listen = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
+        let initial = ObfuscationConfig {
+            enabled: false,
+            listen,
+            ..Default::default()
+        };
+        let shared = Arc::new(RwLock::new(initial.clone()));
+        let (_reap_tx, bridge_reap) = mpsc::channel(8);
+        let gateway = ObfuscationGateway {
+            config: initial.clone(),
+            policy: shared,
+            wireguard_port: wg_config.port,
+            tls_quic: tls.tls_quic.expect("QUIC TLS configuration"),
+            psk_resolver: Arc::new(SqlitePskResolver::new(pool, master_key)),
+            bridge_reap,
+        };
+        let running = spawn_obfuscation_gateway(Some(gateway))
+            .await?
+            .expect("configured gateway");
+        running
+            .policy
+            .apply(ObfuscationConfig {
+                enabled: true,
+                ..initial
+            })
+            .await?;
+        let status = wg.tunnel_status().await;
+        running.cancel.cancel();
+        running.handle.await?;
+        assert_eq!(status.pin.as_deref(), Some(expected_pin.as_str()));
+        assert_eq!(status.cert_source, expected_source);
         Ok(())
     }
 }

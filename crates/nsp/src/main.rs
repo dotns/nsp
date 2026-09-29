@@ -489,15 +489,14 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         None
     };
 
-    if let Some(bundle) = tls_bundle
-        .as_ref()
-        .filter(|bundle| bundle.tls_quic.is_some())
-    {
-        if let Some(wg_driver) = wg.as_ref() {
-            wg_driver
-                .set_tunnel_cert_metadata(bundle.cert_source.as_str(), bundle.pin.clone())
-                .await;
-        }
+    if let (Some(bundle), Some(wg_driver)) = (tls_bundle.as_ref(), wg.as_ref()) {
+        server::publish_quic_certificate_metadata(
+            wg_driver,
+            bundle.tls_quic.as_ref(),
+            bundle.cert_source.as_str(),
+            bundle.pin.clone(),
+        )
+        .await;
     }
 
     let obfuscation_gateway = if config.tls.enabled || config.obfuscation.enabled {
