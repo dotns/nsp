@@ -54,6 +54,7 @@ CREATE TABLE managed_report_outbox (
     payload BLOB NOT NULL,
     attempts INTEGER NOT NULL DEFAULT 0,
     next_attempt_at INTEGER NOT NULL,
-    claimed_until INTEGER NOT NULL DEFAULT 0
+    claimed_until INTEGER NOT NULL DEFAULT 0,
+    claim_generation INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX managed_report_due ON managed_report_outbox(next_attempt_at, id);
