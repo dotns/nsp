@@ -211,7 +211,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "nsp-dns-test-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            uuid::Uuid::now_v7()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         open(&dir.join("t.db")).await.expect("open db")
@@ -221,7 +221,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!(
             "nsp-dns-raw-test-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+            uuid::Uuid::now_v7()
         ));
         std::fs::create_dir_all(&dir).unwrap();
         let opts = SqliteConnectOptions::new()
