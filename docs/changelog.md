@@ -16,6 +16,13 @@ generation to prevent stale delivery or rescheduling. Secret content is sealed
 before storage. See
 [20260929-1628-managed-control-state](task/20260929-1628-managed-control-state.md).
 
+## 2026-09-29 16:28 [completed]
+
+Managed Shadowsocks user and service identity keys now use canonical base64 of
+16 bytes, matching the node cipher. WireGuard and tunnel keys remain 32 bytes.
+Contract vectors and the desired-user storage test cover the revised key size.
+See [20260929-1628-shadowsocks-managed-keys](task/20260929-1628-shadowsocks-managed-keys.md).
+
 ## 2026-09-29 16:21 [completed]
 
 The node UI now shows managed ownership and disables business editing across
