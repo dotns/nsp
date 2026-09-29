@@ -11,8 +11,8 @@
     },
     {
       "id": "u-1",
-      "name": "Zoë|\n雪",
-      "note": "note|line\n分隔",
+      "name": "Zoë|\ncafé",
+      "note": "note|line\ncafé",
       "expires_at": 1893456000,
       "ss": {
         "psk": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
@@ -34,7 +34,7 @@
         },
         {
           "id": "p-1",
-          "label": "设备|A",
+          "label": "café|A",
           "public_key": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
           "psk": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
           "allowed_ip": "10.255.1.7",
@@ -46,5 +46,5 @@
       ]
     }
   ],
-  "expected_digest": "b77cc4ed6c2835217059b647e372eedc913626ede1dc4d6c1bf9ffcd9fadb724"
+  "expected_digest": "558ce5bb7fb853a8269df4484b4d78c61d911525881f9fedaa4d0ffcc06809ab"
 }

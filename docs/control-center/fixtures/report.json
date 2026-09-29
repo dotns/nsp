@@ -2,7 +2,7 @@
   "message": "report_request",
   "valid": true,
   "body": {
-    "cursor": "opaque|\n雪",
+    "cursor": "opaque|\ncafé",
     "outcomes": [
       {
         "user_id": "u-1",
