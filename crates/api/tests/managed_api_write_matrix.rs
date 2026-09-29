@@ -321,27 +321,17 @@ async fn settings_body_over_limit_is_rejected_without_effects() {
         r#"{"new_password":"new-password"}"#,
         r#"{"domain":"example.com","new_password":"new-password"}"#,
     ] {
-        let body = format!("{prefix}{}", " ".repeat(65_537 - prefix.len()));
-        assert_eq!(body.len(), 65_537);
-        for mode in [
-            ManagedEnrollmentState::None,
-            ManagedEnrollmentState::Enrolled,
-        ] {
-            let state = state(mode).await;
-            let before = settings_snapshot(&state).await;
-            let (_, runtime_before) = send(state.clone(), Method::GET, "/api/status", "").await;
-            let (status, response) =
-                send(state.clone(), Method::PATCH, "/api/settings", &body).await;
-            assert_eq!(
-                status,
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "{mode:?}: {response}"
-            );
-            assert_eq!(response["code"], "payload_too_large");
-            assert_eq!(settings_snapshot(&state).await, before);
-            let (_, runtime_after) = send(state, Method::GET, "/api/status", "").await;
-            assert_eq!(runtime_after, runtime_before);
-        }
+        let body = format!("{prefix}{}", " ".repeat(2_097_153 - prefix.len()));
+        assert_eq!(body.len(), 2_097_153);
+        let state = state(ManagedEnrollmentState::Enrolled).await;
+        let before = settings_snapshot(&state).await;
+        let (_, runtime_before) = send(state.clone(), Method::GET, "/api/status", "").await;
+        let (status, response) = send(state.clone(), Method::PATCH, "/api/settings", &body).await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE, "{response}");
+        assert_eq!(response["code"], "payload_too_large");
+        assert_eq!(settings_snapshot(&state).await, before);
+        let (_, runtime_after) = send(state, Method::GET, "/api/status", "").await;
+        assert_eq!(runtime_after, runtime_before);
     }
 }
 
@@ -358,8 +348,8 @@ async fn managed_host_only_and_boundary_password_updates_succeed() {
     }
     assert_eq!(settings_snapshot(&state).await.4, ss_port + 1);
     let prefix = r#"{"new_password":"new-password"}"#;
-    let body = format!("{prefix}{}", " ".repeat(65_536 - prefix.len()));
-    assert_eq!(body.len(), 65_536);
+    let body = format!("{prefix}{}", " ".repeat(2_097_152 - prefix.len()));
+    assert_eq!(body.len(), 2_097_152);
     let (status, response) = send(state.clone(), Method::PATCH, "/api/settings", &body).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     let request = Request::builder()
@@ -375,14 +365,28 @@ async fn managed_host_only_and_boundary_password_updates_succeed() {
 }
 
 #[tokio::test]
-async fn standalone_settings_at_the_limit_reach_the_handler_unchanged() {
+async fn standalone_settings_above_login_limit_reach_the_handler_unchanged() {
     let state = state(ManagedEnrollmentState::None).await;
     let prefix = r#"{"domain":"standalone.example"}"#;
-    let body = format!("{prefix}{}", " ".repeat(65_536 - prefix.len()));
-    assert_eq!(body.len(), 65_536);
+    let body = format!("{prefix}{}", " ".repeat(65_537 - prefix.len()));
+    assert_eq!(body.len(), 65_537);
     let (status, response) = send(state.clone(), Method::PATCH, "/api/settings", &body).await;
     assert_eq!(status, StatusCode::OK, "{response}");
     assert_eq!(settings_snapshot(&state).await.0, "'standalone.example'");
+}
+
+#[tokio::test]
+async fn standalone_settings_accepts_large_valid_host_patch() {
+    let state = state(ManagedEnrollmentState::None).await;
+    let small = String::from(r#"{"ss_listen_port":8388}"#);
+    let mut large = String::from(r#"{"ss_listen_port":8389}"#);
+    large.push_str(&" ".repeat(65_537 - large.len()));
+    assert_eq!(large.len(), 65_537);
+    for body in [small, large] {
+        let (status, response) = send(state.clone(), Method::PATCH, "/api/settings", &body).await;
+        assert_eq!(status, StatusCode::OK, "{response}");
+    }
+    assert_eq!(settings_snapshot(&state).await.4, 8389);
 }
 
 #[tokio::test]
