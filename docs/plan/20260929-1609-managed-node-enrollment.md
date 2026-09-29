@@ -1,6 +1,6 @@
 # Managed node enrollment
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-09-29 16:09
 - **approvedAt**: 2026-09-29 16:09
 - **relatedTask**: 20260929-1609-managed-node-enrollment
