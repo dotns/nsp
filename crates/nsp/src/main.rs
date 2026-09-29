@@ -78,9 +78,11 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
 
     // Install the Prometheus recorder as early as possible so subsequent
     // metric calls (e.g. driver start-up counters) find a recorder.
-    let mut obs =
-        observability::Observability::install(&config.metrics, config.obfuscation.enabled)
-            .context("install metrics")?;
+    let mut obs = observability::Observability::install(
+        &config.metrics,
+        config.tls.enabled || config.obfuscation.enabled,
+    )
+    .context("install metrics")?;
     observability::note_config_reload("startup");
 
     let master_key = Arc::new(
@@ -420,7 +422,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             pool.clone(),
             ss_driver.clone(),
             wg.clone(),
-            config.obfuscation.enabled,
+            config.tls.enabled || config.obfuscation.enabled,
         )
         .context("spawn metrics refresher")?;
     }
@@ -487,10 +489,10 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         None
     };
 
-    if config.obfuscation.enabled {
-        let bundle = tls_bundle
-            .as_ref()
-            .ok_or_else(|| anyhow!("obfuscation TLS bundle missing"))?;
+    if let Some(bundle) = tls_bundle
+        .as_ref()
+        .filter(|bundle| bundle.tls_quic.is_some())
+    {
         if let Some(wg_driver) = wg.as_ref() {
             wg_driver
                 .set_tunnel_cert_metadata(bundle.cert_source.as_str(), bundle.pin.clone())
