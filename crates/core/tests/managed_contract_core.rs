@@ -512,12 +512,12 @@ fn cursor_secret_and_code_boundaries() {
         "opaque|\ncafé"
     );
     assert!(!format!("{:?}", response.users().as_ref().unwrap()[1]).contains("FAKE-PASSWORD"));
-    let mut ipv6 = fixture("hash-users.json")["body"].clone();
-    ipv6[1]["wg_peers"][0]["allowed_ip"] = "2001:db8::1".into();
-    assert!(parse_message("hash_users", ipv6)
-        .unwrap_err()
-        .path
-        .contains("allowed_ip"));
+    let mut invalid_ip = fixture("hash-users.json")["body"].clone();
+    invalid_ip[1]["wg_peers"][0]["allowed_ip"] = "not-an-ip".into();
+    assert_eq!(
+        parse_message("hash_users", invalid_ip).unwrap_err().path,
+        "[1].wg_peers[0].allowed_ip"
+    );
     let mut report = fixture("report.json")["body"].clone();
     report["outcomes"][1]["code"] = "future_valid_code_4".into();
     assert!(parse_message("report_request", report.clone()).is_ok());
@@ -634,7 +634,7 @@ fn every_public_wire_type_checks_its_own_subtree() {
         v["password"] = json!("")
     });
     direct_type_check::<WgPeer>("WgPeer", peer.clone(), |v| {
-        v["allowed_ip"] = json!("2001:db8::1")
+        v["allowed_ip"] = json!("not-an-ip")
     });
     direct_type_check::<TunnelGrant>("TunnelGrant", peer["tunnel"].clone(), |v| {
         v["psk"] = json!("short")
@@ -718,4 +718,31 @@ fn oversized_event_data_is_rejected_before_use() {
     let escaped_error = parse_message("event", escaped)
         .expect_err("escaped cursor exceeded the serialized frame limit");
     assert_eq!(escaped_error.path, "cursor");
+}
+
+#[test]
+fn wire_addresses_accept_valid_ip_families_and_reject_bad_syntax() {
+    use nsp_core::managed::{Descriptor, ManagedSettings, WgPeer};
+
+    let mut peer = fixture("hash-users.json")["body"][1]["wg_peers"][0].clone();
+    peer["allowed_ip"] = json!("2001:db8::7");
+    assert!(serde_json::from_value::<WgPeer>(peer.clone()).is_ok());
+    let mut users = fixture("hash-users.json")["body"].clone();
+    users[1]["wg_peers"][0]["allowed_ip"] = json!("2001:db8::7");
+    assert!(parse_message("hash_users", users.clone()).is_ok());
+    assert!(hash_users(&users).is_ok());
+    peer["allowed_ip"] = json!("not-an-ip");
+    assert!(serde_json::from_value::<WgPeer>(peer).is_err());
+
+    let mut descriptor = fixture("register-request.json")["body"]["service"].clone();
+    descriptor["wg_reserved_addresses"] = json!(["2001:db8::1"]);
+    assert!(serde_json::from_value::<Descriptor>(descriptor.clone()).is_ok());
+    descriptor["wg_reserved_addresses"] = json!(["2001:db8::gg"]);
+    assert!(serde_json::from_value::<Descriptor>(descriptor).is_err());
+
+    let mut settings = fixture("hash-settings.json")["body"].clone();
+    settings["wg_subnet"] = json!("2001:db8::/64");
+    assert!(serde_json::from_value::<ManagedSettings>(settings.clone()).is_ok());
+    settings["wg_subnet"] = json!("2001:db8::/129");
+    assert!(serde_json::from_value::<ManagedSettings>(settings).is_err());
 }
