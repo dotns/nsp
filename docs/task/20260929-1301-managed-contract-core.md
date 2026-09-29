@@ -16,3 +16,5 @@ The wire tables and canonical encoding are specified in docs/control-center.md. 
 ## Acceptance
 
 The focused test covers the complete fixture inventory, golden hashes, ordering, IPv4 rejection, cursor preservation, redacted Debug output, and code grammar. The first run failed with unresolved import `nsp_core::managed`; evidence is stored outside the repository. Rust format, clippy, workspace tests, and UI typecheck, lint, and tests passed.
+
+The firewall comment digest and all full-response section digests match their golden values and the config-request state hashes. Every invalid fixture now asserts a specific offending path, with valid fixtures checked independently. The focused core test and the complete Rust/UI self-check passed after these additions.

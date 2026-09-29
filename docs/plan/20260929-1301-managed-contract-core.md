@@ -27,3 +27,5 @@ A node-local implementation would duplicate policy in each runtime consumer.
 ## Verification
 
 The focused fixture test and the prescribed workspace checks passed.
+
+Golden hash comparisons include the firewall comment case and config-request state. The invalid fixture suite pins each expected error path and verifies valid controls. Focused and workspace checks passed.

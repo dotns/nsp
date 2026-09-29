@@ -1049,10 +1049,28 @@ fn outcome_identity(v: &Value, p: &str, failure: bool) -> Result<(String, Option
         .map(|x| string(x, &path(p, "rule_id")))
         .transpose()?;
     match section {
-        "settings" if user.is_none() && rule.is_none() => (),
-        "firewall" if user.is_none() => (),
-        "user" | "ss" | "proxy" | "wg" | "tunnel" if user.is_some() && rule.is_none() => (),
-        _ => return Err(err(&path(p, "section"), "invalid section identity")),
+        "settings" => {
+            if user.is_some() {
+                return Err(err(&path(p, "user_id"), "identity is not allowed"));
+            }
+            if rule.is_some() {
+                return Err(err(&path(p, "rule_id"), "identity is not allowed"));
+            }
+        }
+        "firewall" => {
+            if user.is_some() {
+                return Err(err(&path(p, "user_id"), "identity is not allowed"));
+            }
+        }
+        "user" | "ss" | "proxy" | "wg" | "tunnel" => {
+            if user.is_none() {
+                return Err(err(&path(p, "user_id"), "identity is required"));
+            }
+            if rule.is_some() {
+                return Err(err(&path(p, "rule_id"), "identity is not allowed"));
+            }
+        }
+        _ => return Err(err(&path(p, "section"), "invalid section")),
     }
     let result = string(&v["result"], &path(p, "result"))?;
     let permitted = if failure {
