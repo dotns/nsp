@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-09-29 08:30 [completed]
+
+Database unit tests now create separate directories with a process ID and
+version 7 UUID. The shared helper no longer removes a directory that another
+test may use. A concurrent regression test checks that each database has its
+own path and applied migrations. See
+[20260929-0830-unique-test-database-directories](task/20260929-0830-unique-test-database-directories.md).
+
 ## 2026-09-29 06:48 [completed]
 
 The QUIC gateway now applies validated policy changes while running. Updates
