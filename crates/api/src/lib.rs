@@ -131,14 +131,15 @@ mod tests {
         Arc::new(MasterKey::from_base64(&b64).expect("decode master key"))
     }
 
-    async fn pool() -> nsp_db::Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-api-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        nsp_db::open(&dir.join("test.db")).await.expect("open db")
+    async fn pool() -> (tempfile::TempDir, nsp_db::Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-api-test-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
     fn wg_config() -> WgConfig {
@@ -152,8 +153,8 @@ mod tests {
         }
     }
 
-    async fn test_state(with_wg: bool) -> Arc<AppState> {
-        let db = pool().await;
+    async fn test_state(with_wg: bool) -> (tempfile::TempDir, Arc<AppState>) {
+        let (dir, db) = pool().await;
         let master_key = master_key();
         let mut state = AppState::new(db.clone(), master_key.clone(), 60, "test");
         if with_wg {
@@ -161,11 +162,11 @@ mod tests {
             wg.prepare().await.expect("prepare wg");
             state = state.with_wg(wg);
         }
-        Arc::new(state)
+        (dir, Arc::new(state))
     }
 
-    async fn test_state_with_ss() -> Arc<AppState> {
-        let db = pool().await;
+    async fn test_state_with_ss() -> (tempfile::TempDir, Arc<AppState>) {
+        let (dir, db) = pool().await;
         let master_key = master_key();
         let mut state = AppState::new(db.clone(), master_key.clone(), 60, "test");
         // Port 0 asks the OS for an ephemeral port. The SS server swap may
@@ -180,11 +181,11 @@ mod tests {
         );
         let ss = SsDriver::new(cfg, db, master_key);
         state = state.with_ss_driver(ss);
-        Arc::new(state)
+        (dir, Arc::new(state))
     }
 
-    async fn test_state_full() -> Arc<AppState> {
-        let db = pool().await;
+    async fn test_state_full() -> (tempfile::TempDir, Arc<AppState>) {
+        let (dir, db) = pool().await;
         let master_key = master_key();
         let mut state = AppState::new(db.clone(), master_key.clone(), 60, "test");
         let wg = WgDriver::new(wg_config(), db.clone(), master_key.clone(), None);
@@ -208,7 +209,7 @@ mod tests {
         proxy_cfg.allow_loopback_destinations = true;
         let proxy = ProxyDriver::new(proxy_cfg, db, master_key);
         state = state.with_proxy(proxy);
-        Arc::new(state)
+        (dir, Arc::new(state))
     }
 
     fn token(state: &AppState) -> String {
@@ -248,7 +249,7 @@ mod tests {
     async fn legacy_protocol_routes_are_gone() {
         // The old `/api/ss/...` and `/api/wg/...` user-scoped entry points
         // were removed; they must now 404 even with a valid token.
-        let state = test_state(true).await;
+        let (_dir, state) = test_state(true).await;
         let token = token(&state);
         let gone = [
             (Method::GET, "/api/ss/users"),
@@ -268,7 +269,7 @@ mod tests {
 
     #[tokio::test]
     async fn protocol_routes_require_jwt() {
-        let state = test_state(true).await;
+        let (_dir, state) = test_state(true).await;
         let cases = [
             (Method::GET, "/api/protocol/wg/status"),
             (Method::POST, "/api/protocol/wg/start"),
@@ -286,7 +287,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_requires_jwt() {
-        let state = test_state(false).await;
+        let (_dir, state) = test_state(false).await;
         let response = send(state, Method::GET, "/api/status", None, None).await;
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     }
@@ -295,7 +296,7 @@ mod tests {
     async fn status_reports_durable_deployment_mode() {
         use nsp_db::{ManagedEnrollmentRepo, ManagedEnrollmentState};
 
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let key = master_key();
         for (record, expected) in [
             (ManagedEnrollmentState::None, "standalone"),
@@ -335,7 +336,7 @@ mod tests {
         // proving the limiter runs before (and independently of) argon2
         // verification. The shared AppState carries the throttle across the
         // per-request router clones built by `send`.
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let body = r#"{"password":"whatever"}"#;
         let mut saw_429 = false;
         for _ in 0..40 {
@@ -358,7 +359,7 @@ mod tests {
 
     #[tokio::test]
     async fn disabled_wg_reports_available_false() {
-        let state = test_state(false).await;
+        let (_dir, state) = test_state(false).await;
         let token = token(&state);
 
         let response = send(
@@ -393,7 +394,7 @@ mod tests {
 
     #[tokio::test]
     async fn status_includes_wg_tc_available_flag() {
-        let state = test_state(true).await;
+        let (_dir, state) = test_state(true).await;
         let tok = token(&state);
 
         let response = send(state, Method::GET, "/api/wg/status", Some(&tok), None).await;
@@ -404,7 +405,7 @@ mod tests {
 
     #[tokio::test]
     async fn ss_start_then_stop_transitions_are_reported() {
-        let state = test_state_with_ss().await;
+        let (_dir, state) = test_state_with_ss().await;
         let tok = token(&state);
 
         // Initial state: not running.
@@ -499,7 +500,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_crud_roundtrip() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
 
         // Create.
@@ -556,7 +557,7 @@ mod tests {
     async fn users_enable_ss_when_driver_stopped_is_pending() {
         // SS driver is constructed but never started. Enable must still
         // succeed synchronously and mark the write as pending.
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         let id = create_user_helper(state.clone(), &tok, "bob").await;
 
@@ -603,7 +604,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_enable_ss_when_driver_running_is_not_pending() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
 
         // Start the driver first.
@@ -633,7 +634,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_ss_detail_and_rotate_and_qr() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
 
         // Driver must be running for `user_client_material` / `user_qr_png`
@@ -715,7 +716,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_enable_wg_when_driver_stopped_is_pending() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         let id = create_user_helper(state.clone(), &tok, "dave").await;
 
@@ -784,7 +785,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_routes_require_jwt() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let cases = [
             (Method::GET, "/api/users"),
             (Method::POST, "/api/users"),
@@ -809,7 +810,7 @@ mod tests {
 
     #[tokio::test]
     async fn user_dto_carries_local_source_for_api_created_users() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         let id = create_user_helper(state.clone(), &tok, "alice").await;
 
@@ -828,15 +829,20 @@ mod tests {
 
     // ---------------- api lockdown mode ----------------
 
-    async fn test_state_with_mode(mode: nsp_core::config::ApiMode) -> Arc<AppState> {
-        let db = pool().await;
+    async fn test_state_with_mode(
+        mode: nsp_core::config::ApiMode,
+    ) -> (tempfile::TempDir, Arc<AppState>) {
+        let (dir, db) = pool().await;
         let master_key = master_key();
-        Arc::new(AppState::new(db, master_key, 60, "test").with_api_mode(mode))
+        (
+            dir,
+            Arc::new(AppState::new(db, master_key, 60, "test").with_api_mode(mode)),
+        )
     }
 
     #[tokio::test]
     async fn api_readonly_blocks_writes_with_403() {
-        let state = test_state_with_mode(nsp_core::config::ApiMode::Readonly).await;
+        let (_dir, state) = test_state_with_mode(nsp_core::config::ApiMode::Readonly).await;
         let tok = token(&state);
 
         // GET succeeds.
@@ -868,7 +874,7 @@ mod tests {
 
     #[tokio::test]
     async fn api_disabled_returns_404_for_all_methods() {
-        let state = test_state_with_mode(nsp_core::config::ApiMode::Disabled).await;
+        let (_dir, state) = test_state_with_mode(nsp_core::config::ApiMode::Disabled).await;
         let tok = token(&state);
 
         let cases = [
@@ -899,7 +905,7 @@ mod tests {
         // For unit-test purposes we just confirm `/api/*` goes
         // through the middleware (covered above) — the negative
         // case is documented behavior rather than asserted here.
-        let state = test_state_with_mode(nsp_core::config::ApiMode::Disabled).await;
+        let (_dir, state) = test_state_with_mode(nsp_core::config::ApiMode::Disabled).await;
         let response = send(state, Method::GET, "/api/users", None, None).await;
         // The middleware short-circuits BEFORE auth runs, so the
         // result is 404, not the 401 we'd see in Enabled mode.
@@ -910,7 +916,7 @@ mod tests {
     async fn users_patch_and_delete_are_forbidden_on_control_source() {
         // Admin can't touch a user that the control reconciler owns —
         // both PATCH and DELETE on /api/users/:id must return 403.
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
 
         // Pre-seed a control-owned row directly through the repo.
@@ -955,7 +961,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_create_round_trips_expires_at() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
 
         // POST with expires_at set.
@@ -999,7 +1005,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_patch_updates_and_clears_expires_at() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         let id = create_user_helper(state.clone(), &tok, "alice").await;
 
@@ -1054,7 +1060,7 @@ mod tests {
         // permissive) expires_at, a control-owned row must still 403 —
         // the admin can't sneak around the source check on a single
         // field.
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         nsp_db::UsersRepo::new(&state.db)
             .create_with_source("ctl-2", "ctl-bob", nsp_db::UserSource::Control, None, None)
@@ -1074,7 +1080,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_enable_ss_missing_user_is_404() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
 
         let response = send(
@@ -1090,7 +1096,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_enable_wg_with_caller_public_key_omits_private_key() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         let id = create_user_helper(state.clone(), &tok, "frank").await;
 
@@ -1116,7 +1122,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_wg_detail_and_rotate_roundtrip() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         let id = create_user_helper(state.clone(), &tok, "gale").await;
 
@@ -1177,7 +1183,7 @@ mod tests {
         // test_state without proxy driver — the route returns 200 with
         // `available: false`, mirroring the SS / WG behaviour from
         // commit 73e6516.
-        let state = test_state(false).await;
+        let (_dir, state) = test_state(false).await;
         let tok = token(&state);
         let response = send(
             state,
@@ -1196,7 +1202,7 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_routes_require_jwt() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let cases = [
             (Method::GET, "/api/protocol/proxy/status"),
             (Method::POST, "/api/protocol/proxy/start"),
@@ -1214,7 +1220,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_enable_proxy_when_driver_stopped_is_pending() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         let id = create_user_helper(state.clone(), &tok, "ivan").await;
 
@@ -1280,7 +1286,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_proxy_rotate_returns_new_password() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         let id = create_user_helper(state.clone(), &tok, "jamal").await;
         let response = send(
@@ -1316,7 +1322,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_proxy_detail_excludes_password() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         let id = create_user_helper(state.clone(), &tok, "kim").await;
         let response = send(
@@ -1347,7 +1353,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_wg_rejects_malformed_public_key() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         let id = create_user_helper(state.clone(), &tok, "harry").await;
 
@@ -1364,7 +1370,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_proxy_traffic_returns_summary_and_samples() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         let id = create_user_helper(state.clone(), &tok, "trent").await;
 
@@ -1410,7 +1416,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_proxy_traffic_404_without_proxy() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         let id = create_user_helper(state.clone(), &tok, "uma").await;
         let response = send(
@@ -1426,7 +1432,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_wg_traffic_returns_summary_and_samples() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         let id = create_user_helper(state.clone(), &tok, "ivy").await;
 
@@ -1484,7 +1490,7 @@ mod tests {
 
     #[tokio::test]
     async fn users_wg_traffic_404_without_peer() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         let id = create_user_helper(state.clone(), &tok, "june").await;
         // No WG enabled -> 404.
@@ -1501,7 +1507,7 @@ mod tests {
 
     #[tokio::test]
     async fn wg_peer_dto_includes_total_bytes_after_sample() {
-        let state = test_state_full().await;
+        let (_dir, state) = test_state_full().await;
         let tok = token(&state);
         let id = create_user_helper(state.clone(), &tok, "kira").await;
         let response = send(

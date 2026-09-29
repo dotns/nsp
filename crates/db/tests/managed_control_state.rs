@@ -5,15 +5,18 @@ use nsp_db::{
 };
 use serde_json::json;
 
-fn database_path() -> std::path::PathBuf {
-    let dir = std::env::temp_dir().join(format!("managed-control-{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&dir).unwrap();
-    dir.join("state.db")
+fn database_path() -> (tempfile::TempDir, std::path::PathBuf) {
+    let dir = tempfile::Builder::new()
+        .prefix("managed-control-")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("state.db");
+    (dir, path)
 }
 
 #[tokio::test]
 async fn work_survives_crash_and_only_complete_work_advances_cursor() {
-    let path = database_path();
+    let (_dir, path) = database_path();
     let key = DataKey::Encrypted([7; 32]);
     let pool = open(&path).await.unwrap();
     let repo = ManagedControlRepo::new(&pool, &key);
@@ -100,7 +103,7 @@ async fn work_survives_crash_and_only_complete_work_advances_cursor() {
 
 #[tokio::test]
 async fn outbox_retries_and_outcomes_follow_local_sequence() {
-    let path = database_path();
+    let (_dir, path) = database_path();
     let key = DataKey::Encrypted([9; 32]);
     let pool = open(&path).await.unwrap();
     let repo = ManagedControlRepo::new(&pool, &key);
@@ -187,7 +190,7 @@ async fn outbox_retries_and_outcomes_follow_local_sequence() {
 
 #[tokio::test]
 async fn desired_content_is_sealed_and_digest_describes_plaintext() {
-    let path = database_path();
+    let (_dir, path) = database_path();
     let key = DataKey::Encrypted([11; 32]);
     let pool = open(&path).await.unwrap();
     let repo = ManagedControlRepo::new(&pool, &key);
@@ -224,9 +227,11 @@ async fn desired_content_is_sealed_and_digest_describes_plaintext() {
 }
 #[tokio::test]
 async fn later_work_cannot_acknowledge_an_unprocessed_earlier_work() {
-    let dir = std::env::temp_dir().join(format!("managed-order-{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let pool = open(&dir.join("state.db")).await.unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("managed-order-")
+        .tempdir()
+        .unwrap();
+    let pool = open(&dir.path().join("state.db")).await.unwrap();
     let key = DataKey::Encrypted([31; 32]);
     let repo = ManagedControlRepo::new(&pool, &key);
     let first_item = WorkItem::new("user", Some("alice"), None);
@@ -273,9 +278,11 @@ async fn later_work_cannot_acknowledge_an_unprocessed_earlier_work() {
 }
 #[tokio::test]
 async fn expired_claim_cannot_delete_a_report_reclaimed_for_delivery() {
-    let dir = std::env::temp_dir().join(format!("managed-outbox-{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let pool = open(&dir.join("state.db")).await.unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("managed-outbox-")
+        .tempdir()
+        .unwrap();
+    let pool = open(&dir.path().join("state.db")).await.unwrap();
     let key = DataKey::Encrypted([41; 32]);
     let repo = ManagedControlRepo::new(&pool, &key);
     let id = repo
@@ -304,9 +311,11 @@ async fn expired_claim_cannot_delete_a_report_reclaimed_for_delivery() {
 }
 #[tokio::test]
 async fn invalid_outcome_code_cannot_enter_the_failure_set() {
-    let dir = std::env::temp_dir().join(format!("managed-code-{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let pool = open(&dir.join("state.db")).await.unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("managed-code-")
+        .tempdir()
+        .unwrap();
+    let pool = open(&dir.path().join("state.db")).await.unwrap();
     let key = DataKey::Encrypted([51; 32]);
     let repo = ManagedControlRepo::new(&pool, &key);
     let item = WorkItem::new("user", Some("alice"), None);
@@ -369,9 +378,11 @@ async fn invalid_outcome_code_cannot_enter_the_failure_set() {
 
 #[tokio::test]
 async fn reset_disqualifies_completed_work_from_the_previous_epoch() {
-    let dir = std::env::temp_dir().join(format!("managed-reset-order-{}", uuid::Uuid::now_v7()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let path = dir.join("state.db");
+    let dir = tempfile::Builder::new()
+        .prefix("managed-reset-order-")
+        .tempdir()
+        .unwrap();
+    let path = dir.path().join("state.db");
     let pool = open(&path).await.unwrap();
     let key = DataKey::Encrypted([61; 32]);
     let repo = ManagedControlRepo::new(&pool, &key);

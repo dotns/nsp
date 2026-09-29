@@ -774,21 +774,22 @@ mod tests {
         Arc::new(MasterKey::from_base64(&b64).expect("decode master key"))
     }
 
-    async fn pool() -> nsp_db::Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-ss-api-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        nsp_db::open(&dir.join("test.db")).await.expect("open db")
+    async fn pool() -> (tempfile::TempDir, nsp_db::Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-ss-api-test-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
-    async fn test_state() -> Arc<AppState> {
+    async fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
         test_state_with_port(4433).await
     }
 
-    async fn test_state_with_port(port: u16) -> Arc<AppState> {
+    async fn test_state_with_port(port: u16) -> (tempfile::TempDir, Arc<AppState>) {
         test_state_with_port_range(port, PortRange::default(), 1).await
     }
 
@@ -796,7 +797,7 @@ mod tests {
         port: u16,
         port_range: PortRange,
         debounce_ms: u64,
-    ) -> Arc<AppState> {
+    ) -> (tempfile::TempDir, Arc<AppState>) {
         test_state_with_config(
             SsDriverConfig::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -809,13 +810,13 @@ mod tests {
         .await
     }
 
-    async fn test_state_with_config(cfg: SsDriverConfig) -> Arc<AppState> {
-        let db = pool().await;
+    async fn test_state_with_config(cfg: SsDriverConfig) -> (tempfile::TempDir, Arc<AppState>) {
+        let (dir, db) = pool().await;
         let master_key = master_key();
         let mut state = AppState::new(db.clone(), master_key.clone(), 60, "test");
         let ss = SsDriver::new(cfg, db, master_key);
         state = state.with_ss_driver(ss);
-        Arc::new(state)
+        (dir, Arc::new(state))
     }
 
     fn token(state: &AppState) -> String {
@@ -922,7 +923,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_port_accepts_in_range() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         create_ss_user(&state, "u1", "alice", 1).await;
         let tok = token(&state);
 
@@ -947,7 +948,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_user_port_null_accepts_when_rate_zero() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         create_ss_user_with_port(&state, "u1", "alice", 1, Some(4500)).await;
         let tok = token(&state);
 
@@ -972,7 +973,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_user_port_null_returns_409_when_rate_nonzero() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         create_ss_user_with_port(&state, "u1", "alice", 1, Some(4500)).await;
         let repo = SsRepo::new(&state.db);
         assert!(repo.set_rate("u1", 768).await.expect("seed rate"));
@@ -1003,7 +1004,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_port_rejects_missing_port_field_without_clearing_override() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         create_ss_user_with_port(&state, "u1", "alice", 1, Some(4500)).await;
         let tok = token(&state);
 
@@ -1030,7 +1031,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_port_rejects_default_port() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         create_ss_user(&state, "u1", "alice", 1).await;
         let tok = token(&state);
 
@@ -1050,7 +1051,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_port_rejects_out_of_range() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         create_ss_user(&state, "u1", "alice", 1).await;
         let tok = token(&state);
 
@@ -1070,7 +1071,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_port_rejects_collision() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         create_ss_user_with_port(&state, "u1", "alice", 1, Some(4500)).await;
         create_ss_user(&state, "u2", "bob", 2).await;
         let tok = token(&state);
@@ -1094,7 +1095,8 @@ mod tests {
         let ports = distinct_free_tcp_udp_ports(2);
         let default_port = ports[0];
         let new_default = ports[1];
-        let state = test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
+        let (_dir, state) =
+            test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
         create_ss_user(&state, "u1", "alice", 1).await;
         SettingsRepo::new(&state.db)
             .patch(SettingsPatch {
@@ -1132,7 +1134,8 @@ mod tests {
         let default_port = ports[0];
         let old_port = ports[1];
         let new_port = ports[2];
-        let state = test_state_with_port_range(default_port, range_for_ports(&ports), 300).await;
+        let (_dir, state) =
+            test_state_with_port_range(default_port, range_for_ports(&ports), 300).await;
         create_ss_user_with_port(&state, "u1", "alice", 1, Some(old_port)).await;
         let ss = state.ss_driver.as_ref().expect("ss driver");
         ss.start().await.expect("start ss");
@@ -1206,7 +1209,8 @@ mod tests {
         let old_port = ports[1];
         let failed_port = ports[2];
         let survivor_port = ports[3];
-        let state = test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
+        let (_dir, state) =
+            test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
         let user_id = "race-user";
         create_ss_user_with_port(&state, user_id, "race", 1, Some(old_port)).await;
         let tok = token(&state);
@@ -1264,7 +1268,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_user_rate_returns_409_for_shared_port_user_with_nonzero_kbps() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         create_ss_user(&state, "u1", "alice", 1).await;
         let tok = token(&state);
 
@@ -1291,7 +1295,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_user_rate_accepts_zero_kbps_for_shared_port_user() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         create_ss_user(&state, "u1", "alice", 1).await;
         let tok = token(&state);
 
@@ -1319,7 +1323,8 @@ mod tests {
         let ports = distinct_free_tcp_udp_ports(2);
         let default_port = ports[0];
         let user_port = ports[1];
-        let state = test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
+        let (_dir, state) =
+            test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
         create_ss_user_with_port(&state, "u1", "alice", 1, Some(user_port)).await;
         let ss = state.ss_driver.as_ref().expect("ss driver");
         ss.start().await.expect("start ss");
@@ -1358,7 +1363,8 @@ mod tests {
         let ports = distinct_free_tcp_udp_ports(2);
         let default_port = ports[0];
         let user_port = ports[1];
-        let state = test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
+        let (_dir, state) =
+            test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
         let user_id = "rate-rollback-user";
         create_ss_user_with_port(&state, user_id, "alice", 1, Some(user_port)).await;
         let repo = SsRepo::new(&state.db);
@@ -1409,7 +1415,8 @@ mod tests {
         let ports = distinct_free_tcp_udp_ports(2);
         let default_port = ports[0];
         let user_port = ports[1];
-        let state = test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
+        let (_dir, state) =
+            test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
         create_ss_user_with_port(&state, "u1", "alice", 1, Some(user_port)).await;
         let ss = state.ss_driver.as_ref().expect("ss driver");
         ss.start().await.expect("start ss");
@@ -1454,7 +1461,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_user_rate_rejects_over_1_000_000() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         create_ss_user(&state, "u1", "alice", 1).await;
         let tok = token(&state);
 
@@ -1474,7 +1481,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_user_rate_rejects_negative_via_deserialize() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         create_ss_user(&state, "u1", "alice", 1).await;
         let tok = token(&state);
 
@@ -1497,7 +1504,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_user_rate_returns_404_when_user_missing() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         let tok = token(&state);
 
         let response = send(
@@ -1516,7 +1523,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_user_rate_returns_zero_when_no_row() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         UsersRepo::new(&state.db)
             .create("u1", "alice", None, None)
             .await
@@ -1539,7 +1546,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_user_rate_round_trip() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         create_ss_user_with_port(&state, "u1", "alice", 1, Some(4500)).await;
         let tok = token(&state);
 
@@ -1621,7 +1628,7 @@ mod tests {
         let ports = distinct_free_tcp_udp_ports(2);
         let default_port = ports[0];
         let user_port = ports[1];
-        let state = test_state_with_config(
+        let (_dir, state) = test_state_with_config(
             SsDriverConfig::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 default_port,
@@ -1660,7 +1667,7 @@ mod tests {
 
     #[tokio::test]
     async fn port_preflight_rejects_collision_without_persisting() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         create_ss_user_with_port(&state, "u1", "alice", 1, Some(4500)).await;
         create_ss_user_with_port(&state, "u2", "bob", 2, Some(4502)).await;
         let tok = token(&state);
@@ -1691,7 +1698,8 @@ mod tests {
         let ports = distinct_free_tcp_udp_ports(2);
         let default_port = ports[0];
         let candidate_port = ports[1];
-        let state = test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
+        let (_dir, state) =
+            test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
         create_ss_user(&state, "u1", "alice", 1).await;
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, candidate_port))
             .await
@@ -1715,7 +1723,7 @@ mod tests {
 
     #[tokio::test]
     async fn port_preflight_returns_ok_for_free_port() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         create_ss_user(&state, "u1", "alice", 1).await;
         let tok = token(&state);
 
@@ -1742,7 +1750,8 @@ mod tests {
         let ports = distinct_free_tcp_udp_ports(2);
         let default_port = ports[0];
         let own_port = ports[1];
-        let state = test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
+        let (_dir, state) =
+            test_state_with_port_range(default_port, range_for_ports(&ports), 1).await;
         create_ss_user_with_port(&state, "u1", "alice", 1, Some(own_port)).await;
         let ss = state.ss_driver.as_ref().expect("ss driver");
         ss.start().await.expect("start ss");
@@ -1771,7 +1780,7 @@ mod tests {
         while override_port == default_port {
             override_port = free_local_port().await;
         }
-        let state = test_state_with_port(default_port).await;
+        let (_dir, state) = test_state_with_port(default_port).await;
         create_ss_user(&state, "u1", "zeta", 1).await;
         create_ss_user(&state, "u2", "alpha", 2).await;
         create_ss_user_with_port(&state, "u3", "beta", 3, Some(override_port)).await;

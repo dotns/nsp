@@ -33,14 +33,15 @@ use tokio::{
 };
 use uuid::Uuid;
 
-async fn ephemeral_pool() -> nsp_db::Pool {
-    let dir = std::env::temp_dir().join(format!(
-        "nsp-proxy-apply-{}-{}",
-        std::process::id(),
-        Uuid::now_v7()
-    ));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    nsp_db::open(&dir.join("test.db")).await.expect("open db")
+async fn ephemeral_pool() -> (tempfile::TempDir, nsp_db::Pool) {
+    let dir = tempfile::Builder::new()
+        .prefix("nsp-proxy-apply-")
+        .tempdir()
+        .expect("temp dir");
+    let pool = nsp_db::open(&dir.path().join("test.db"))
+        .await
+        .expect("open db");
+    (dir, pool)
 }
 
 fn fresh_config() -> ProxyDriverConfig {
@@ -111,7 +112,7 @@ async fn create_user(pool: &nsp_db::Pool, name: &str) -> String {
 /// returned 200 + new credential while the auth map kept the old.
 #[tokio::test]
 async fn apply_failure_propagates_to_caller() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let master = Arc::new(MasterKey::generate());
     let driver = ProxyDriver::new(fresh_config(), pool.clone(), master);
 
@@ -142,7 +143,7 @@ async fn apply_failure_propagates_to_caller() {
 
 #[tokio::test]
 async fn apply_completion_drop_returns_apply_aborted() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let master = Arc::new(MasterKey::generate());
     let driver = ProxyDriver::new(fresh_config_with_debounce(200), pool.clone(), master);
 
@@ -177,7 +178,7 @@ async fn apply_completion_drop_returns_apply_aborted() {
 /// only happens because we touched state we shouldn't have.
 #[tokio::test]
 async fn reconciler_trait_is_noop_when_driver_stopped() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let master = Arc::new(MasterKey::generate());
     let driver = ProxyDriver::new(fresh_config(), pool.clone(), master);
 
@@ -222,7 +223,7 @@ async fn reconciler_trait_is_noop_when_driver_stopped() {
 /// deterministic differentiator.
 #[tokio::test]
 async fn parallel_reconciler_does_not_resurrect_disabled_user() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let master = Arc::new(MasterKey::generate());
     let driver = ProxyDriver::new(fresh_config(), pool.clone(), master);
 
@@ -335,7 +336,7 @@ async fn socks5_connect(
 #[tokio::test]
 async fn rotate_blocking_apply_makes_new_password_immediately_usable() {
     let echo = spawn_echo().await;
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let master = Arc::new(MasterKey::generate());
     let driver = ProxyDriver::new(fresh_config(), pool.clone(), master);
     let user_id = create_user(&pool, "carol").await;
@@ -379,7 +380,7 @@ async fn rotate_blocking_apply_makes_new_password_immediately_usable() {
 
 #[tokio::test]
 async fn same_user_rotations_do_not_update_db_while_prior_apply_is_pending() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let master = Arc::new(MasterKey::generate());
     let driver = ProxyDriver::new(
         fresh_config_with_debounce(300),
