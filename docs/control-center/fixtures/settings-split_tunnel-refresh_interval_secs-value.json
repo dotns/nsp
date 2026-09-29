@@ -23,7 +23,7 @@
     "split_tunnel": {
       "enabled": true,
       "source": "file:///etc/nsp/cn-routes.txt",
-      "refresh_interval_secs": 9,
+      "refresh_interval_secs": 60,
       "mark_cn": 256,
       "mark_default": 257,
       "mark_outbound_proxies": true
@@ -38,5 +38,5 @@
       "hello_rate_global_per_min": 600
     }
   },
-  "expected_digest": "23047abd64fc161a4e8cd6d63a2fefe7a059ddce9fdf845de7f9d3de54b9b350"
+  "expected_digest": "3dba5b5bd3e607cb0106d3f992cf9b659fe0c8aa38b6bf7e8b39fdb5eaa753e6"
 }

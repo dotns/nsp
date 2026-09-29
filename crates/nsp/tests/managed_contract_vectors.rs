@@ -98,6 +98,7 @@ fn kind_ok(kind: &str, value: &Value) -> bool {
         }),
         "port" => value.as_u64().is_some_and(|n| (1..=65535).contains(&n)),
         "uint" => value.as_u64().is_some(),
+        "uint32" => value.as_u64().is_some_and(|n| n <= u64::from(u32::MAX)),
         "int" => value.as_i64().is_some(),
         "bool" => value.is_boolean(),
         x if x.starts_with("array<") => value.is_array(),
@@ -371,6 +372,34 @@ fn validate(
                 return Err("invalid split tunnel source".into());
             }
         }
+        let split = &settings["split_tunnel"];
+        let mark_cn = split["mark_cn"].as_u64().unwrap_or(256);
+        let mark_default = split["mark_default"].as_u64().unwrap_or(257);
+        if mark_cn == 0 || mark_default == 0 || mark_cn == mark_default {
+            return Err("invalid split tunnel marks".into());
+        }
+        let refresh = split["refresh_interval_secs"].as_u64().unwrap_or(86_400);
+        if !(60..=86_400 * 365).contains(&refresh) {
+            return Err("invalid split tunnel refresh interval".into());
+        }
+        let quic = &settings["quic"];
+        if quic["enabled"] == true {
+            for field in [
+                "max_conns",
+                "idle_timeout_secs",
+                "max_streams_per_conn",
+                "hello_rate_per_ip_per_min",
+            ] {
+                if quic[field].as_u64() == Some(0) {
+                    return Err(format!("invalid QUIC {field}"));
+                }
+            }
+            if quic["hello_rate_global_per_min"].as_u64()
+                < quic["hello_rate_per_ip_per_min"].as_u64()
+            {
+                return Err("invalid QUIC global Hello limit".into());
+            }
+        }
     }
     if message == "status_request" || message == "registration_request" {
         let svc = &body["service"];
@@ -544,7 +573,7 @@ fn encode(v: &Value, fields: &Schema, path: &str, out: &mut Vec<u8>) {
                 out.push(b'i');
                 out.extend_from_slice(&n.as_i64().expect("signed field range").to_be_bytes());
             }
-            Some("uint" | "port") => {
+            Some("uint" | "uint32" | "port") => {
                 out.push(b'u');
                 out.extend_from_slice(&n.as_u64().expect("unsigned field range").to_be_bytes());
             }
@@ -1117,4 +1146,93 @@ fn managed_policy_and_descriptor_requirements() {
     assert!(DOC.contains("NSP_CONTROL_BOOTSTRAP_TOKEN"));
     assert!(DOC.contains("control.bootstrap_token"));
     assert!(DOC.contains("Cache-Control: no-store"));
+}
+
+#[test]
+fn managed_settings_reject_invalid_split_tunnel_policy_values() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../docs/control-center/fixtures/hash-settings.json"
+    ))
+    .unwrap();
+    let mut accepted = Vec::new();
+    for (name, field, value) in [
+        ("zero China mark", "mark_cn", Value::from(0)),
+        ("zero default mark", "mark_default", Value::from(0)),
+        ("equal marks", "mark_cn", Value::from(257)),
+        ("equal default mark", "mark_default", Value::from(256)),
+        (
+            "mark wider than u32",
+            "mark_cn",
+            Value::from(u64::from(u32::MAX) + 1),
+        ),
+        (
+            "default mark wider than u32",
+            "mark_default",
+            Value::from(u64::from(u32::MAX) + 1),
+        ),
+        ("zero refresh", "refresh_interval_secs", Value::from(0)),
+        (
+            "refresh below minimum",
+            "refresh_interval_secs",
+            Value::from(59),
+        ),
+        (
+            "refresh above maximum",
+            "refresh_interval_secs",
+            Value::from(86_400_u64 * 365 + 1),
+        ),
+    ] {
+        let mut settings = fixture["body"].clone();
+        settings["split_tunnel"][field] = value;
+        if validate("hash_settings", &settings, &tables(), &mut BTreeSet::new()).is_ok() {
+            accepted.push(name);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "invalid split-tunnel policies accepted: {accepted:?}"
+    );
+}
+
+#[test]
+fn managed_settings_reject_invalid_quic_policy_values() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../docs/control-center/fixtures/hash-settings.json"
+    ))
+    .unwrap();
+    let mut accepted = Vec::new();
+    for field in [
+        "max_conns",
+        "idle_timeout_secs",
+        "max_streams_per_conn",
+        "hello_rate_per_ip_per_min",
+        "hello_rate_global_per_min",
+    ] {
+        let mut settings = fixture["body"].clone();
+        settings["quic"][field] = Value::from(u64::from(u32::MAX) + 1);
+        if validate("hash_settings", &settings, &tables(), &mut BTreeSet::new()).is_ok() {
+            accepted.push(format!("{field} wider than u32"));
+        }
+    }
+    for field in [
+        "max_conns",
+        "idle_timeout_secs",
+        "max_streams_per_conn",
+        "hello_rate_per_ip_per_min",
+    ] {
+        let mut settings = fixture["body"].clone();
+        settings["quic"][field] = Value::from(0);
+        if validate("hash_settings", &settings, &tables(), &mut BTreeSet::new()).is_ok() {
+            accepted.push(format!("zero {field}"));
+        }
+    }
+    let mut settings = fixture["body"].clone();
+    settings["quic"]["hello_rate_global_per_min"] = Value::from(29);
+    if validate("hash_settings", &settings, &tables(), &mut BTreeSet::new()).is_ok() {
+        accepted.push("global Hello below per-IP Hello".into());
+    }
+    assert!(
+        accepted.is_empty(),
+        "invalid QUIC policies accepted: {accepted:?}"
+    );
 }
