@@ -1,0 +1,35 @@
+{
+  "message": "hash_settings",
+  "valid": true,
+  "body": {
+    "domain": "node.example.invalid",
+    "wg_subnet": "10.255.1.0/24",
+    "dns": {
+      "enabled": true,
+      "upstreams": [
+        "https://dns.example.invalid/query"
+      ],
+      "timeout_secs": 5
+    },
+    "split_tunnel": {
+      "enabled": true,
+      "source": "https://rules.example.invalid/list",
+      "refresh_interval_secs": 3600,
+      "mark": 1
+    },
+    "quic": {
+      "enabled": true,
+      "mode": "auto",
+      "max_conns": 1024,
+      "idle_timeout_secs": 60,
+      "max_streams_per_conn": 4,
+      "hello_rate_per_ip_per_min": 30,
+      "hello_rate_global_per_min": 600
+    }
+  },
+  "expected_digest": "0757294c5ee7bea336d7948c9281ac62bc2d8e8a2da8e787b1890fd4ecdc0ae4",
+  "host": {
+    "public_host": "another.example.invalid",
+    "ss_shared_port": 9999
+  }
+}

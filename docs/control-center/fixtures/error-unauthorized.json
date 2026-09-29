@@ -1,0 +1,9 @@
+{
+  "message": "error",
+  "valid": true,
+  "body": {
+    "code": "unauthorized",
+    "message": "Synthetic error"
+  },
+  "status": 401
+}
