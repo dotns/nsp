@@ -64,10 +64,12 @@ async fn test_state() -> Arc<AppState> {
         AppState::new(db, master_key, 60, "test")
             .with_wg(wg)
             .with_obfuscation(ObfuscationApiState {
-                enabled: true,
-                listen: "0.0.0.0:443".parse().expect("listen"),
-                upstream: "127.0.0.1:51820".parse().expect("upstream"),
-                mode: nsp_core::config::ObfuscationMode::Auto,
+                policy: Arc::new(std::sync::RwLock::new(
+                    nsp_core::config::ObfuscationConfig {
+                        enabled: true,
+                        ..Default::default()
+                    },
+                )),
                 cert_source: "self-signed",
             }),
     )

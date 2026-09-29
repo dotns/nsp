@@ -1322,7 +1322,13 @@ async fn get_wg_tunnel_profile_qr(
 }
 
 fn ensure_obfuscation_enabled(state: &AppState) -> Result<(), ApiError> {
-    if !state.obfuscation.enabled {
+    if !state
+        .obfuscation
+        .policy
+        .read()
+        .expect("obfuscation policy lock poisoned")
+        .enabled
+    {
         return Err(ApiError::Unavailable(
             "wireguard QUIC obfuscation disabled".into(),
         ));
@@ -1368,13 +1374,21 @@ async fn tunnel_profile(
     psk: Option<String>,
 ) -> Result<WgTunnelProfile, ApiError> {
     let tunnel_status = d.tunnel_status().await;
-    let host = tunnel_status
-        .obfuscation_endpoint_host
-        .unwrap_or_else(|| state.obfuscation.listen.ip().to_string());
-    let endpoint = format!("{host}:{}", state.obfuscation.listen.port());
-    let local = format!("127.0.0.1:{}", state.obfuscation.upstream.port());
+    let (host, endpoint, local, mode) = {
+        let policy = state
+            .obfuscation
+            .policy
+            .read()
+            .expect("obfuscation policy lock poisoned");
+        let host = tunnel_status
+            .obfuscation_endpoint_host
+            .unwrap_or_else(|| policy.listen.ip().to_string());
+        let endpoint = format!("{host}:{}", policy.listen.port());
+        let local = format!("127.0.0.1:{}", policy.upstream.port());
+        (host, endpoint, local, policy.mode)
+    };
     let server_public_key = d.status_view().await?.server_public_key;
-    let mode = match state.obfuscation.mode {
+    let mode = match mode {
         nsp_core::config::ObfuscationMode::Auto => "auto",
         nsp_core::config::ObfuscationMode::Datagram => "datagram",
         nsp_core::config::ObfuscationMode::Stream => "stream",
@@ -1677,10 +1691,12 @@ mod tests {
             AppState::new(db, master_key, 60, "test")
                 .with_wg(wg)
                 .with_obfuscation(crate::state::ObfuscationApiState {
-                    enabled,
-                    listen: "0.0.0.0:443".parse().expect("listen"),
-                    upstream: "127.0.0.1:51820".parse().expect("upstream"),
-                    mode: nsp_core::config::ObfuscationMode::Auto,
+                    policy: std::sync::Arc::new(std::sync::RwLock::new(
+                        nsp_core::config::ObfuscationConfig {
+                            enabled,
+                            ..Default::default()
+                        },
+                    )),
                     cert_source: "self-signed",
                 }),
         )
