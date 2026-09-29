@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-09-29 11:45 [completed]
+
+DNS API tests now serialize real listener setup, check candidate ports for
+both UDP and TCP availability, and retry reported bind conflicts during
+successful startup. A TCP-only occupancy test and 50 consecutive DNS test
+runs verify the change. See
+[20260929-1145-stabilize-dns-listener-tests](task/20260929-1145-stabilize-dns-listener-tests.md).
+
 ## 2026-09-29 11:14 [completed]
 
 Status now carries the current unresolved managed failure set with outcome
