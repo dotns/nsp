@@ -87,6 +87,7 @@ pub async fn run_migrations(pool: &Pool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[tokio::test]
     async fn open_creates_tables() {
@@ -103,9 +104,36 @@ mod tests {
         drop(pool);
     }
 
+    #[tokio::test]
+    async fn test_database_directories_are_unique() {
+        let mut tasks = tokio::task::JoinSet::new();
+        for _ in 0..64 {
+            tasks.spawn(async {
+                let dir = tempfile_dir();
+                let pool = open(&dir.join("t.db")).await.expect("open db");
+                let migrations: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations")
+                    .fetch_one(&pool)
+                    .await
+                    .expect("query migrations");
+                assert!(migrations.0 > 0);
+                dir
+            });
+        }
+
+        let mut directories = HashSet::new();
+        while let Some(result) = tasks.join_next().await {
+            let dir = result.expect("database task");
+            assert!(directories.insert(dir), "database directory reused");
+        }
+        assert_eq!(directories.len(), 64);
+    }
+
     fn tempfile_dir() -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("nsp-db-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let d = std::env::temp_dir().join(format!(
+            "nsp-db-test-{}-{}",
+            std::process::id(),
+            uuid::Uuid::now_v7()
+        ));
         std::fs::create_dir_all(&d).unwrap();
         d
     }
