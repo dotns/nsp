@@ -49,10 +49,15 @@ pub async fn build(
         let status = wg.status_view().await.context("load WG server identity")?;
         service.insert("wg_port".into(), json!(config.wireguard.port));
         service.insert("wg_public_key".into(), json!(status.server_public_key));
-        service.insert(
-            "wg_reserved_addresses".into(),
-            json!([reserved_address(&config.wireguard.subnet)?]),
-        );
+        let gateway = reserved_address(&config.wireguard.subnet)?;
+        let mut reserved = vec![gateway];
+        if let Some(dns_secondary) = wg.current_dns_secondary().await {
+            let address = dns_secondary.to_string();
+            if !reserved.contains(&address) {
+                reserved.push(address);
+            }
+        }
+        service.insert("wg_reserved_addresses".into(), json!(reserved));
         capabilities.push("wg");
     }
     if config.proxy.enabled {
