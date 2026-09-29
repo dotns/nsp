@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-09-29 20:34 [completed]
+
+Managed status and report machine codes now use a checked first-byte read.
+Empty, malformed, and non-string values receive a consistent path-bearing
+validation error. Short-string tests cover all three code fields while valid
+unknown identifiers remain accepted. See
+[20260929-2034-reject-empty-machine-codes](task/20260929-2034-reject-empty-machine-codes.md).
+
 ## 2026-09-29 20:00 [completed]
 
 API, database, network control, proxy, Shadowsocks, and managed control tests

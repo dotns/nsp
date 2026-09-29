@@ -7,11 +7,11 @@
 
 ## Context
 
-The shared machine-code validator indexes the first byte even for empty input. Status failure codes, report outcome codes, and runtime issues use that validator.
+The shared machine-code validator indexed the first byte, although its string helper already rejected empty input before that access. Public parsing returned a path-bearing error rather than panicking. Status failure codes, report outcome codes, and runtime issues use the validator.
 
 ## Proposal
 
-Add regression coverage for the three field paths and all short strings over an alphabet including non-ASCII. Read the first byte through `first()` and reject absence or any grammar mismatch. Preserve acceptance of unfamiliar but grammatical identifiers.
+Add regression coverage for the three field paths and all short strings over an alphabet including non-ASCII. Read the first byte through `next()` and reject absence or any grammar mismatch. Preserve acceptance of unfamiliar but grammatical identifiers.
 
 ## Risks
 
@@ -23,4 +23,4 @@ The core validator and its contract test.
 
 ## Alternatives
 
-A separate emptiness check would fix the immediate panic but leave the indexing expression in place. A checked first-byte read makes the validator total directly.
+A separate emptiness check would retain the unchecked indexing expression. A checked first-byte read makes the validator total directly.

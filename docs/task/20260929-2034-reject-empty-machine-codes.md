@@ -20,7 +20,7 @@ Adding a regression test and replacing the unsafe first-byte access.
 
 ## Investigation
 
-The shared `code` validator indexes byte zero after checking only the upper length bound. An empty string therefore panics. All three relevant fields call this validator.
+The shared `code` validator indexed byte zero, but its `string()` call already rejected empty input first. Public parsing therefore returned a path-bearing nonempty-string error rather than panicking. Removing the index makes the validator independently total and gives malformed codes one consistent error.
 
 ## Proposal
 
