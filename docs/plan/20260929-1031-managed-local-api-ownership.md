@@ -28,3 +28,5 @@ Per-handler locks would duplicate policy across many paths and make future omiss
 ## Verification
 
 The managed business route matrix, enrollment serialization tests, API status test, API, database, and binary package suites, scoped format and Clippy checks, and UI typecheck, lint, and tests passed. The workspace-wide suite is reserved for integration review.
+
+The route matrix now inventories mounted methods and paths from the router construction source, independently of the classification table. A focused omission test first showed that removing a route from both the table and a copied route list escaped detection; it now passes with the source-derived inventory. The complete matrix passes. An isolated concurrency profile is available for integration verification.

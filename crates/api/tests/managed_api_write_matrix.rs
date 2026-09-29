@@ -1,4 +1,7 @@
-use std::sync::Arc;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 use axum::{
     body::{to_bytes, Body},
@@ -9,63 +12,177 @@ use nsp_core::{auth, crypto::MasterKey};
 use nsp_db::{ManagedEnrollmentRepo, ManagedEnrollmentState};
 use tower::ServiceExt;
 
-const BUSINESS_ROUTES: &str = "\
-PATCH /api/settings
-POST /api/reload
-PUT /api/dns
-PUT /api/split-tunnel
-POST /api/split-tunnel/refresh
-POST /api/protocol/ss/start
-POST /api/protocol/ss/stop
-POST /api/protocol/wg/start
-POST /api/protocol/wg/stop
-POST /api/protocol/proxy/start
-POST /api/protocol/proxy/stop
-PUT /api/users/:id/ss/port
-PUT /api/users/:id/ss/rate
-POST /api/users/
-PATCH /api/users/:id
-DELETE /api/users/:id
-POST /api/users/:id/ss
-DELETE /api/users/:id/ss
-POST /api/users/:id/ss/rotate
-POST /api/users/:id/wg
-DELETE /api/users/:id/wg
-POST /api/users/:id/wg/peers
-DELETE /api/users/:id/wg/peers/:peer_id
-PATCH /api/users/:id/wg/peers/:peer_id
-POST /api/users/:id/wg/peers/:peer_id/tunnel
-DELETE /api/users/:id/wg/peers/:peer_id/tunnel
-POST /api/users/:id/wg/peers/:peer_id/tunnel/rotate
-PUT /api/users/:id/wg/peers/:peer_id/rate
-POST /api/users/:id/wg/peers/:peer_id/rotate
-PUT /api/users/:id/wg/rate
-POST /api/users/:id/wg/rotate
-POST /api/users/:id/proxy
-DELETE /api/users/:id/proxy
-POST /api/users/:id/proxy/rotate
-POST /api/iptables/
-DELETE /api/iptables/:id
-POST /api/iptables/reconcile";
+// Inventory comes from the top-level mounts and route builders, independently
+// of the contract. Unsupported router syntax fails this test rather than
+// silently dropping a route from the inventory.
+fn function_body<'a>(source: &'a str, name: &str) -> &'a str {
+    let signature = format!("pub fn {name}(");
+    let start = source.find(&signature).expect("router function missing");
+    let open = source[start..].find('{').expect("router body missing") + start;
+    let mut depth = 0;
+    for (offset, byte) in source.as_bytes()[open..].iter().enumerate() {
+        match byte {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return &source[open + 1..open + offset];
+                }
+            }
+            _ => {}
+        }
+    }
+    panic!("unterminated router function {name}");
+}
 
-fn business_routes() -> Vec<(Method, String)> {
-    let contract = include_str!("../../../docs/control-center.md");
-    let documented: std::collections::BTreeSet<String> = contract
+fn calls<'a>(source: &'a str, name: &str) -> Vec<&'a str> {
+    let needle = format!(".{name}(");
+    let mut result = Vec::new();
+    let mut offset = 0;
+    while let Some(found) = source[offset..].find(&needle) {
+        let open = offset + found + needle.len();
+        let mut depth = 1;
+        let mut quoted = false;
+        for (index, byte) in source.as_bytes()[open..].iter().enumerate() {
+            match byte {
+                b'"' => quoted = !quoted,
+                b'(' if !quoted => depth += 1,
+                b')' if !quoted => {
+                    depth -= 1;
+                    if depth == 0 {
+                        result.push(&source[open..open + index]);
+                        offset = open + index + 1;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(depth == 0, "unterminated .{name} call");
+    }
+    result
+}
+
+fn route_source(module: &str) -> &'static str {
+    match module {
+        "routes" => include_str!("../src/routes.rs"),
+        "audit" => include_str!("../src/audit.rs"),
+        "asset" => include_str!("../src/asset.rs"),
+        "dns" => include_str!("../src/dns.rs"),
+        "settings" => include_str!("../src/settings.rs"),
+        "obfuscation" => include_str!("../src/obfuscation.rs"),
+        "ss" => include_str!("../src/ss.rs"),
+        "wg" => include_str!("../src/wg.rs"),
+        "split_tunnel" => include_str!("../src/split_tunnel.rs"),
+        "proxy" => include_str!("../src/proxy.rs"),
+        "users" => include_str!("../src/users.rs"),
+        "iptables" => include_str!("../src/iptables.rs"),
+        _ => panic!("unrecognized mounted API module: {module}"),
+    }
+}
+
+fn mounted_routes() -> BTreeSet<String> {
+    let main = function_body(include_str!("../src/lib.rs"), "router");
+    let api = main.split(".layer(").next().expect("API router layer");
+    let mut mounts = Vec::new();
+    for call in calls(api, "merge") {
+        mounts.push(("", call.trim()));
+    }
+    for call in calls(api, "nest") {
+        let start = call.find('"').expect("nest prefix");
+        let end = call[start + 1..].find('"').expect("nest prefix end") + start + 1;
+        mounts.push((
+            &call[start + 1..end],
+            call[end + 1..].trim_start_matches(',').trim(),
+        ));
+    }
+    let mut inventory = BTreeSet::new();
+    for (prefix, mount) in mounts {
+        let (module, function) = mount.split_once("::").expect("mounted module function");
+        let function = function.split('(').next().expect("mounted function");
+        let builder = function.strip_prefix("protected_").unwrap_or(function);
+        let body = function_body(route_source(module), builder);
+        let routes = calls(body, "route");
+        assert!(
+            !routes.is_empty(),
+            "mounted router has no routes: {module}::{builder}"
+        );
+        for route in routes {
+            let start = route.find('"').expect("route path");
+            let end = route[start + 1..].find('"').expect("route path end") + start + 1;
+            let path = &route[start + 1..end];
+            let handler = &route[end + 1..];
+            let mut methods = 0;
+            for (builder, method) in [
+                ("get", "GET"),
+                ("post", "POST"),
+                ("put", "PUT"),
+                ("patch", "PATCH"),
+                ("delete", "DELETE"),
+            ] {
+                if handler.contains(&format!("{builder}(")) {
+                    inventory.insert(format!("{method} {prefix}{path}"));
+                    methods += 1;
+                }
+            }
+            assert!(
+                methods > 0,
+                "route has no recognized method: {module}::{builder} {path}"
+            );
+        }
+    }
+    inventory
+}
+
+fn classified_routes(contract: &str) -> BTreeMap<String, String> {
+    let section = contract
+        .split("## Local API mutation classification")
+        .nth(1)
+        .expect("classification section missing")
+        .split("\n## ")
+        .next()
+        .expect("classification section end");
+    section
         .lines()
         .filter_map(|line| {
             let cells: Vec<_> = line.split('|').map(str::trim).collect();
-            (cells.len() >= 5 && cells[3] == "business")
-                .then(|| format!("{} {}", cells[1], cells[2]))
+            (cells.len() >= 5 && matches!(cells[3], "business" | "host" | "auth" | "read"))
+                .then(|| (format!("{} {}", cells[1], cells[2]), cells[3].to_owned()))
         })
-        .collect();
-    let expected: std::collections::BTreeSet<String> =
-        BUSINESS_ROUTES.lines().map(str::to_owned).collect();
-    assert_eq!(
-        documented, expected,
-        "business route missing from the classification table"
-    );
-    expected
+        .collect()
+}
+
+fn missing_mounted_routes(contract: &str) -> BTreeSet<String> {
+    let classified = classified_routes(contract);
+    mounted_routes()
         .into_iter()
+        .filter(|route| !classified.contains_key(route))
+        .collect()
+}
+
+#[test]
+fn mounted_business_route_omission_is_detected() {
+    let route = "POST /api/users/";
+    let contract = include_str!("../../../docs/control-center.md")
+        .lines()
+        .filter(|line| !line.contains("| POST | /api/users/ |"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(missing_mounted_routes(&contract).contains(route));
+}
+
+fn business_routes() -> Vec<(Method, String)> {
+    let contract = include_str!("../../../docs/control-center.md");
+    let classified = classified_routes(contract);
+    let mounted = mounted_routes();
+    let documented: BTreeSet<_> = classified.keys().cloned().collect();
+    assert_eq!(
+        mounted, documented,
+        "mounted routes differ from the classification table"
+    );
+    mounted
+        .into_iter()
+        .filter(|route| classified[route] == "business")
         .map(|entry| {
             let (method, path) = entry.split_once(' ').expect("method and path");
             (
@@ -335,4 +452,109 @@ async fn enrollment_transition_changes_live_and_restart_ownership() {
         .await
         .unwrap();
     assert_eq!(reloaded.deployment_mode(), "managed");
+}
+
+#[tokio::test]
+#[ignore = "run in an isolated concurrency check"]
+async fn ownership_lock_concurrency_profile() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const WRITERS: usize = 64;
+    // Calibrate the completion counter against an independently known number
+    // of standalone writes before using it to judge blocked writes.
+    let control = state(ManagedEnrollmentState::None).await;
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let mut control_tasks = tokio::task::JoinSet::new();
+    for _ in 0..WRITERS {
+        let state = control.clone();
+        let accepted = accepted.clone();
+        control_tasks.spawn(async move {
+            let _guard = state.business_write().await.expect("standalone write");
+            accepted.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+    while let Some(result) = control_tasks.join_next().await {
+        result.expect("control writer");
+    }
+    assert_eq!(accepted.load(Ordering::SeqCst), WRITERS);
+    assert_eq!(accepted.load(Ordering::SeqCst), WRITERS);
+
+    let state = state(ManagedEnrollmentState::None).await;
+    let in_flight = state.business_write().await.expect("first write");
+    let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let enrolling = state.clone();
+    let exclusive = tokio::spawn(async move {
+        let guard = enrolling.enrollment_exclusive().await;
+        guard
+            .transition(
+                ManagedEnrollmentState::None,
+                ManagedEnrollmentState::Pending,
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("pending transition");
+        acquired_tx
+            .send(())
+            .expect("announce exclusive acquisition");
+        release_rx.await.expect("release exclusive lock");
+        drop(guard);
+    });
+    tokio::task::yield_now().await;
+    assert!(matches!(
+        acquired_rx.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+    ));
+    drop(in_flight);
+    acquired_rx
+        .await
+        .expect("exclusive acquisition after write");
+
+    let started = Arc::new(tokio::sync::Barrier::new(WRITERS + 1));
+    let rejected = Arc::new(AtomicUsize::new(0));
+    let slipped = Arc::new(AtomicUsize::new(0));
+    let mut queued = tokio::task::JoinSet::new();
+    for _ in 0..WRITERS {
+        let state = state.clone();
+        let started = started.clone();
+        let rejected = rejected.clone();
+        let slipped = slipped.clone();
+        queued.spawn(async move {
+            started.wait().await;
+            match state.business_write().await {
+                Err(nsp_api::ApiError::Code {
+                    code: "managed_by_center",
+                    ..
+                }) => {
+                    rejected.fetch_add(1, Ordering::SeqCst);
+                }
+                Ok(_) => {
+                    slipped.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(error) => panic!("unexpected ownership response: {error}"),
+            }
+        });
+    }
+    started.wait().await;
+    tokio::task::yield_now().await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        rejected.load(Ordering::SeqCst) + slipped.load(Ordering::SeqCst),
+        0
+    );
+    assert_eq!(
+        rejected.load(Ordering::SeqCst) + slipped.load(Ordering::SeqCst),
+        0
+    );
+    release_tx.send(()).expect("release exclusive lock");
+    while let Some(result) = queued.join_next().await {
+        result.expect("queued writer");
+    }
+    exclusive.await.expect("enrollment task");
+    assert_eq!(slipped.load(Ordering::SeqCst), 0);
+    assert_eq!(rejected.load(Ordering::SeqCst), WRITERS);
+    assert_eq!(slipped.load(Ordering::SeqCst), 0);
+    assert_eq!(rejected.load(Ordering::SeqCst), WRITERS);
 }
