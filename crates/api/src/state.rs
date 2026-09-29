@@ -1,9 +1,9 @@
 //! Shared router state. Cheap to clone via `Arc`.
 
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use dns_driver::DnsDriver;
-use nsp_core::config::{ApiMode, ObfuscationMode};
+use nsp_core::config::{ApiMode, ObfuscationConfig};
 use nsp_core::crypto::{JwtKey, MasterKey};
 use nsp_core::ReconcilerHandle;
 use nsp_db::Pool;
@@ -65,20 +65,14 @@ pub struct AppState {
 
 #[derive(Debug, Clone)]
 pub struct ObfuscationApiState {
-    pub enabled: bool,
-    pub listen: std::net::SocketAddr,
-    pub upstream: std::net::SocketAddr,
-    pub mode: ObfuscationMode,
+    pub policy: Arc<RwLock<ObfuscationConfig>>,
     pub cert_source: &'static str,
 }
 
 impl Default for ObfuscationApiState {
     fn default() -> Self {
         Self {
-            enabled: false,
-            listen: std::net::SocketAddr::from(([0, 0, 0, 0], 443)),
-            upstream: std::net::SocketAddr::from(([127, 0, 0, 1], 51820)),
-            mode: ObfuscationMode::Auto,
+            policy: Arc::new(RwLock::new(ObfuscationConfig::default())),
             cert_source: "disabled",
         }
     }
