@@ -950,6 +950,13 @@ fn status_managed_failures_require_unique_failure_outcomes() {
 #[test]
 fn node_machine_codes_reject_credentials_and_messages() {
     let all = tables();
+    assert!(DOC.contains(
+        "Producers select node-sent codes from closed enums of fixed strings defined in source."
+    ));
+    assert!(DOC.contains(
+        "They never build a code from credentials, request content, user text, or diagnostics."
+    ));
+    assert!(DOC.contains("Receivers validate the grammar only; grammatical validity is not evidence that a payload is credential-free."));
     for (invalid_name, valid_name, pointer, expected) in [
         (
             "invalid-report-code-credential",
@@ -1034,6 +1041,89 @@ fn node_machine_codes_reject_credentials_and_messages() {
             valid,
             "code {code}"
         );
+    }
+}
+
+#[test]
+fn node_machine_code_boundary_fixtures() {
+    let all = tables();
+    for (base_name, fixture_prefix, pointer, expected_error) in [
+        (
+            "status-managed-failures",
+            "status-managed-failures-code",
+            "/runtime/managed_failures/0/code",
+            "wrong type runtime.managed_failures[].code",
+        ),
+        (
+            "status-issue-code",
+            "status-issue-code",
+            "/runtime/issues/0",
+            "invalid code in runtime.issues",
+        ),
+        (
+            "report",
+            "report-code",
+            "/outcomes/1/code",
+            "wrong type outcomes[].code",
+        ),
+    ] {
+        let read = |name: &str| -> Value {
+            serde_json::from_str(&fs::read_to_string(root().join(format!("{name}.json"))).unwrap())
+                .unwrap()
+        };
+        let base = read(base_name);
+        let message = base["message"].as_str().unwrap();
+        assert!(validate(message, &base["body"], &all, &mut BTreeSet::new()).is_ok());
+
+        for (variant, expected_code) in [
+            ("one", "a".to_owned()),
+            ("max", "a".repeat(64)),
+            ("unknown", "future_policy_code".to_owned()),
+        ] {
+            let name = format!("{fixture_prefix}-{variant}");
+            let fixture = read(&name);
+            assert_eq!(fixture["valid"], true, "{name}");
+            assert_eq!(
+                fixture["body"].pointer(pointer),
+                Some(&Value::String(expected_code))
+            );
+            let mut restored = fixture["body"].clone();
+            *restored.pointer_mut(pointer).unwrap() =
+                base["body"].pointer(pointer).unwrap().clone();
+            assert_eq!(restored, base["body"], "{name}");
+            assert!(
+                validate(message, &fixture["body"], &all, &mut BTreeSet::new()).is_ok(),
+                "{name}"
+            );
+        }
+
+        for (variant, expected_code) in [
+            (
+                "base64",
+                "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=".to_owned(),
+            ),
+            ("empty", String::new()),
+            ("long", "a".repeat(65)),
+        ] {
+            let name = format!("invalid-{fixture_prefix}-{variant}");
+            let fixture = read(&name);
+            assert_eq!(fixture["valid"], false, "{name}");
+            assert_eq!(
+                fixture["body"].pointer(pointer),
+                Some(&Value::String(expected_code))
+            );
+            let mut restored = fixture["body"].clone();
+            *restored.pointer_mut(pointer).unwrap() =
+                base["body"].pointer(pointer).unwrap().clone();
+            assert_eq!(restored, base["body"], "{name}");
+            assert_eq!(
+                validate(message, &fixture["body"], &all, &mut BTreeSet::new())
+                    .err()
+                    .as_deref(),
+                Some(expected_error),
+                "{name}"
+            );
+        }
     }
 }
 
