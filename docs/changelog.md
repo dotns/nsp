@@ -1,5 +1,31 @@
 # Changelog
 
+## 2026-09-29 13:01 [completed]
+
+Core managed-control types now validate message shapes and content during
+deserialization. Canonical hashes match the golden fixtures, secret values
+are redacted in debug output, and event data is bounded by the serialized
+frame size. Wire address parsing accepts valid IPv4 and IPv6 syntax; runtime
+address policy is applied when users and settings are processed. See
+[20260929-1301-managed-contract-core](task/20260929-1301-managed-contract-core.md).
+
+## 2026-09-29 11:45 [completed]
+
+DNS API tests now serialize real listener setup, check candidate ports for
+both UDP and TCP availability, and retry reported bind conflicts during
+successful startup. A TCP-only occupancy test and 50 consecutive DNS test
+runs verify the change. See
+[20260929-1145-stabilize-dns-listener-tests](task/20260929-1145-stabilize-dns-listener-tests.md).
+
+## 2026-09-29 11:14 [completed]
+
+Status now carries the current unresolved managed failure set with outcome
+identities, safe codes, and the cursor of each failure. Node-sent machine codes
+share a bounded grammar, while producers select fixed identifiers that cannot
+contain credentials or diagnostic text. Contract fixtures cover failure
+identities and code boundaries. See
+[20260929-1114-managed-status-failures](task/20260929-1114-managed-status-failures.md).
+
 ## 2026-09-29 09:09 [completed]
 
 The backup end-to-end test now selects the newest hourly snapshot when it

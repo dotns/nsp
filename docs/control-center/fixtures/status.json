@@ -35,7 +35,8 @@
       "wg_running": true,
       "proxy_running": false,
       "quic_running": true,
-      "issues": []
+      "issues": [],
+      "managed_failures": []
     }
   },
   "headers": {

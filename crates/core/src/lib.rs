@@ -10,6 +10,7 @@ pub mod config;
 pub mod crypto;
 pub mod driver;
 pub mod error;
+pub mod managed;
 pub mod model;
 pub mod reconciler;
 
