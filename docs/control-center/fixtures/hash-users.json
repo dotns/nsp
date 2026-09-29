@@ -15,7 +15,7 @@
       "note": "note|line\ncafé",
       "expires_at": 1893456000,
       "ss": {
-        "psk": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
+        "psk": "RkFLRUZBS0VGQUtFRkFLRQ==",
         "port": 20001,
         "rate_kbps": 100
       },
@@ -46,5 +46,5 @@
       ]
     }
   ],
-  "expected_digest": "558ce5bb7fb853a8269df4484b4d78c61d911525881f9fedaa4d0ffcc06809ab"
+  "expected_digest": "97327060ca50fe2eac9c1d0effe31553394437433ffd6a5caea5b7d64aaf02d5"
 }
