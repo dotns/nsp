@@ -15,6 +15,14 @@ test may use. A concurrent regression test checks that each database has its
 own path and applied migrations. See
 [20260929-0830-unique-test-database-directories](task/20260929-0830-unique-test-database-directories.md).
 
+## 2026-09-29 08:01 [completed]
+
+The managed control contract now represents DNS and split tunnel policy,
+service-specific descriptors, report identities, and registration behavior.
+Golden vectors check nullable values, numeric limits, duplicate identities,
+and semantic digests. See
+[20260929-0801-managed-contract-policy-shapes](task/20260929-0801-managed-contract-policy-shapes.md).
+
 ## 2026-09-29 06:48 [completed]
 
 The QUIC gateway now applies validated policy changes while running. Updates
