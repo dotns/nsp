@@ -149,6 +149,244 @@ const EXPECTED_FIXTURES: &[&str] = &[
     "status.json",
 ];
 
+const INVALID_PATHS: &[(&str, &str)] = &[
+    ("invalid-ambiguous.json", "upsert"),
+    (
+        "invalid-descriptor-http_connect-extra.json",
+        "service.http_connect_port",
+    ),
+    (
+        "invalid-descriptor-http_connect-missing.json",
+        "service.http_connect_port",
+    ),
+    ("invalid-descriptor-quic-extra.json", "service.quic_port"),
+    ("invalid-descriptor-quic-missing.json", "service.quic_port"),
+    (
+        "invalid-descriptor-socks5-extra.json",
+        "service.socks5_port",
+    ),
+    (
+        "invalid-descriptor-socks5-missing.json",
+        "service.socks5_port",
+    ),
+    ("invalid-descriptor-ss-extra.json", "service.ss_shared_port"),
+    (
+        "invalid-descriptor-ss-missing.json",
+        "service.ss_shared_port",
+    ),
+    ("invalid-descriptor-wg-extra.json", "service.wg_port"),
+    ("invalid-descriptor-wg-missing.json", "service.wg_port"),
+    (
+        "invalid-duplicate-capability.json",
+        "service.capabilities[1]",
+    ),
+    ("invalid-duplicate-deleted-identity.json", "delete[1]"),
+    ("invalid-duplicate-firewall-hash-id.json", "[1].id"),
+    ("invalid-duplicate-firewall-id.json", "firewall[1].id"),
+    ("invalid-duplicate-peer.json", "users[1].wg_peers[2].id"),
+    (
+        "invalid-duplicate-report-outcome.json",
+        "outcomes[3].section",
+    ),
+    (
+        "invalid-duplicate-reserved-address.json",
+        "service.wg_reserved_addresses[1]",
+    ),
+    ("invalid-duplicate-user.json", "users[2].id"),
+    ("invalid-malformed-key.json", "users[1].ss.psk"),
+    ("invalid-old-mode.json", "mode"),
+    ("invalid-removed-field.json", "settings.ss_listen_port"),
+    ("invalid-report-code-base64.json", "outcomes[1].code"),
+    ("invalid-report-code-credential.json", "outcomes[1].code"),
+    ("invalid-report-code-empty.json", "outcomes[1].code"),
+    ("invalid-report-code-long.json", "outcomes[1].code"),
+    ("invalid-report-code-message.json", "outcomes[1].code"),
+    (
+        "invalid-report-firewall-identity.json",
+        "outcomes[0].user_id",
+    ),
+    (
+        "invalid-report-settings-identity.json",
+        "outcomes[0].user_id",
+    ),
+    ("invalid-report-user-identity.json", "outcomes[0].user_id"),
+    ("invalid-scalar-firewall.json", "firewall[1]"),
+    ("invalid-scalar-hash-firewall.json", "[1]"),
+    (
+        "invalid-settings-dns-query_timeout_ms-absent.json",
+        "dns.query_timeout_ms",
+    ),
+    ("invalid-settings-domain-absent.json", "domain"),
+    ("invalid-settings-host-dns-port.json", "dns.port"),
+    (
+        "invalid-settings-host-dns-primary_bind.json",
+        "dns.primary_bind",
+    ),
+    (
+        "invalid-settings-host-dns-secondary_bind.json",
+        "dns.secondary_bind",
+    ),
+    (
+        "invalid-settings-host-split_tunnel-interface_cn.json",
+        "split_tunnel.interface_cn",
+    ),
+    (
+        "invalid-settings-host-split_tunnel-interface_default.json",
+        "split_tunnel.interface_default",
+    ),
+    (
+        "invalid-settings-quic-hello_rate_global_per_min-below-per-ip.json",
+        "quic.hello_rate_global_per_min",
+    ),
+    (
+        "invalid-settings-quic-hello_rate_global_per_min-overflow.json",
+        "quic.hello_rate_global_per_min",
+    ),
+    (
+        "invalid-settings-quic-hello_rate_per_ip_per_min-overflow.json",
+        "quic.hello_rate_per_ip_per_min",
+    ),
+    (
+        "invalid-settings-quic-hello_rate_per_ip_per_min-zero.json",
+        "quic.hello_rate_per_ip_per_min",
+    ),
+    (
+        "invalid-settings-quic-idle_timeout_secs-overflow.json",
+        "quic.idle_timeout_secs",
+    ),
+    (
+        "invalid-settings-quic-idle_timeout_secs-zero.json",
+        "quic.idle_timeout_secs",
+    ),
+    (
+        "invalid-settings-quic-max_conns-overflow.json",
+        "quic.max_conns",
+    ),
+    (
+        "invalid-settings-quic-max_conns-zero.json",
+        "quic.max_conns",
+    ),
+    (
+        "invalid-settings-quic-max_streams_per_conn-overflow.json",
+        "quic.max_streams_per_conn",
+    ),
+    (
+        "invalid-settings-quic-max_streams_per_conn-zero.json",
+        "quic.max_streams_per_conn",
+    ),
+    (
+        "invalid-settings-split_tunnel-enabled-absent.json",
+        "split_tunnel.enabled",
+    ),
+    (
+        "invalid-settings-split_tunnel-mark_cn-absent.json",
+        "split_tunnel.mark_cn",
+    ),
+    (
+        "invalid-settings-split_tunnel-mark_cn-overflow.json",
+        "split_tunnel.mark_cn",
+    ),
+    (
+        "invalid-settings-split_tunnel-mark_cn-zero.json",
+        "split_tunnel.mark_cn",
+    ),
+    (
+        "invalid-settings-split_tunnel-mark_default-absent.json",
+        "split_tunnel.mark_default",
+    ),
+    (
+        "invalid-settings-split_tunnel-mark_default-overflow.json",
+        "split_tunnel.mark_default",
+    ),
+    (
+        "invalid-settings-split_tunnel-mark_default-zero.json",
+        "split_tunnel.mark_default",
+    ),
+    (
+        "invalid-settings-split_tunnel-mark_outbound_proxies-absent.json",
+        "split_tunnel.mark_outbound_proxies",
+    ),
+    (
+        "invalid-settings-split_tunnel-marks-equal-null-default.json",
+        "split_tunnel.mark_default",
+    ),
+    (
+        "invalid-settings-split_tunnel-marks-equal.json",
+        "split_tunnel.mark_default",
+    ),
+    (
+        "invalid-settings-split_tunnel-refresh-above-maximum.json",
+        "split_tunnel.refresh_interval_secs",
+    ),
+    (
+        "invalid-settings-split_tunnel-refresh-below-minimum.json",
+        "split_tunnel.refresh_interval_secs",
+    ),
+    (
+        "invalid-settings-split_tunnel-refresh-zero.json",
+        "split_tunnel.refresh_interval_secs",
+    ),
+    (
+        "invalid-settings-split_tunnel-refresh_interval_secs-absent.json",
+        "split_tunnel.refresh_interval_secs",
+    ),
+    (
+        "invalid-settings-split_tunnel-source-absent.json",
+        "split_tunnel.source",
+    ),
+    ("invalid-settings-wg_subnet-absent.json", "wg_subnet"),
+    ("invalid-ss-rate-without-port.json", "[1].ss.port"),
+    ("invalid-status-issue-code-base64.json", "runtime.issues[0]"),
+    (
+        "invalid-status-issue-code-credential.json",
+        "runtime.issues[0]",
+    ),
+    ("invalid-status-issue-code-empty.json", "runtime.issues[0]"),
+    ("invalid-status-issue-code-long.json", "runtime.issues[0]"),
+    (
+        "invalid-status-issue-code-message.json",
+        "runtime.issues[0]",
+    ),
+    (
+        "invalid-status-managed-failures-code-base64.json",
+        "runtime.managed_failures[0].code",
+    ),
+    (
+        "invalid-status-managed-failures-code-empty.json",
+        "runtime.managed_failures[0].code",
+    ),
+    (
+        "invalid-status-managed-failures-code-long.json",
+        "runtime.managed_failures[0].code",
+    ),
+    (
+        "invalid-status-managed-failures-completed.json",
+        "runtime.managed_failures[0].result",
+    ),
+    (
+        "invalid-status-managed-failures-credential.json",
+        "runtime.managed_failures[0].code",
+    ),
+    (
+        "invalid-status-managed-failures-duplicate.json",
+        "runtime.managed_failures[2].section",
+    ),
+    (
+        "invalid-status-managed-failures-message.json",
+        "runtime.managed_failures[0].code",
+    ),
+    (
+        "invalid-status-managed-failures-rejected-digest.json",
+        "runtime.managed_failures[0].content_digest",
+    ),
+    (
+        "invalid-status-managed-failures-settings-identity.json",
+        "runtime.managed_failures[1].user_id",
+    ),
+    ("invalid-unknown-field.json", "stranger"),
+    ("invalid-upsert-delete-overlap.json", "upsert[0].id"),
+];
+
 fn fixtures() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/control-center/fixtures")
 }
@@ -171,12 +409,43 @@ fn every_contract_fixture_validates() {
         .map(|name| (*name).to_owned())
         .collect();
     assert_eq!(actual, expected, "fixture inventory changed");
+    let invalid_names: std::collections::BTreeSet<_> = EXPECTED_FIXTURES
+        .iter()
+        .copied()
+        .filter(|name| name.starts_with("invalid-"))
+        .collect();
+    let mapped_names: std::collections::BTreeSet<_> =
+        INVALID_PATHS.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        invalid_names, mapped_names,
+        "invalid fixture path map is incomplete"
+    );
+    for control in [
+        "config-full.json",
+        "register-request.json",
+        "report.json",
+        "status.json",
+        "hash-users.json",
+        "hash-settings.json",
+        "hash-firewall.json",
+    ] {
+        let item = fixture(control);
+        assert!(
+            parse_message(item["message"].as_str().unwrap(), item["body"].clone()).is_ok(),
+            "valid control {control}"
+        );
+    }
     for name in EXPECTED_FIXTURES {
         let item = fixture(name);
         let result = parse_message(item["message"].as_str().unwrap(), item["body"].clone());
         if name.starts_with("invalid-") {
             let error = result.expect_err(name);
-            assert!(!error.path.is_empty(), "{name}: missing error path");
+            let expected_path = INVALID_PATHS
+                .iter()
+                .find(|(fixture, _)| *fixture == *name)
+                .unwrap_or_else(|| panic!("missing path expectation for {name}"))
+                .1;
+            assert_eq!(error.path, expected_path, "{name}");
         } else {
             assert!(result.is_ok(), "{name}: {result:?}");
         }
@@ -188,6 +457,7 @@ fn section_hashes_match_golden_vectors() {
         ("hash-users.json", hash_users as fn(&Value) -> _),
         ("hash-settings.json", hash_settings),
         ("hash-firewall.json", hash_firewall),
+        ("hash-firewall-comment.json", hash_firewall),
     ] {
         let item = fixture(name);
         assert_eq!(
@@ -197,15 +467,25 @@ fn section_hashes_match_golden_vectors() {
         );
     }
     let full = fixture("config-full.json");
+    let request = fixture("config-request.json");
     for (field, hash) in [
         ("users", hash_users as fn(&Value) -> _),
         ("settings", hash_settings),
         ("firewall", hash_firewall),
     ] {
         let gold = fixture(&format!("hash-{field}.json"));
+        let computed = hash(&full["body"][field]).unwrap();
         assert_eq!(
-            hash(&full["body"][field]).unwrap(),
-            gold["expected_digest"].as_str().unwrap()
+            computed,
+            gold["expected_digest"].as_str().unwrap(),
+            "full {field} golden vector"
+        );
+        assert_eq!(
+            computed,
+            request["body"]["state"][format!("{field}_hash")]
+                .as_str()
+                .unwrap(),
+            "config request {field} hash"
         );
     }
     let mut users = fixture("hash-users.json")["body"].clone();
