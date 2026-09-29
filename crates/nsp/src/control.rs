@@ -1832,6 +1832,7 @@ async fn apply_settings(
 struct Client {
     http: reqwest::Client,
     base_url: String,
+    node_url_base: String,
     node_id: String,
 }
 
@@ -1850,6 +1851,17 @@ fn build_client(cfg: &ControlConfig, identity: &crate::enroll::Identity) -> Resu
         ));
     }
     let node_id = identity.node_id.clone();
+    if node_id == "." || node_id == ".." {
+        return Err(anyhow!(
+            "center assigned a dot-segment node ID that cannot be represented safely in a URL path"
+        ));
+    }
+    let mut node_url = reqwest::Url::parse(&format!("{url}/api/v1/nodes/"))?;
+    node_url
+        .path_segments_mut()
+        .map_err(|_| anyhow!("control URL cannot contain node paths"))?
+        .pop_if_empty()
+        .push(&node_id);
 
     let mut headers = HeaderMap::new();
     let mut auth = HeaderValue::try_from(format!("Bearer {}", identity.bearer))
@@ -1873,21 +1885,22 @@ fn build_client(cfg: &ControlConfig, identity: &crate::enroll::Identity) -> Resu
     Ok(Client {
         http,
         base_url: url,
+        node_url_base: node_url.into(),
         node_id,
     })
 }
 
 impl Client {
     fn config_url(&self) -> String {
-        format!("{}/api/v1/nodes/{}/config", self.base_url, self.node_id)
+        format!("{}/config", self.node_url_base)
     }
 
     fn status_url(&self) -> String {
-        format!("{}/api/v1/nodes/{}/status", self.base_url, self.node_id)
+        format!("{}/status", self.node_url_base)
     }
 
     fn report_url(&self) -> String {
-        format!("{}/api/v1/nodes/{}/report", self.base_url, self.node_id)
+        format!("{}/report", self.node_url_base)
     }
 
     /// Send the node's `/config` self-report and return the server's
