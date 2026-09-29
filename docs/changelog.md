@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-09-29 04:32 [completed]
+
+The docker end-to-end suite passes again under the login throttle. Every
+phase file used to log in on its own, about thirty logins from one
+tester address against a limit of ten per minute, so the four full-suite
+modes failed with HTTP 429. Phase files now share one admin session and
+log in again only when nsp stops accepting it, for example after the
+password rotation phase. The throttle is unchanged. See [20260929-0414-e2e-login-throttle](task/20260929-0414-e2e-login-throttle.md).
+
 ## 2026-09-29 02:58 [decision]
 
 Approved plan 20260928-1331-managed-node-mode: a node enrolled with
