@@ -126,14 +126,15 @@ mod tests {
         None
     }
 
-    async fn pool() -> nsp_db::Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-netctl-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        nsp_db::open(&dir.join("t.db")).await.expect("open db")
+    async fn pool() -> (tempfile::TempDir, nsp_db::Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-netctl-test-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = nsp_db::open(&dir.path().join("t.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
     fn wg_spec() -> RuleSpec {
@@ -146,7 +147,7 @@ mod tests {
 
     #[tokio::test]
     async fn register_persists_and_installs_rule() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend.clone(), pool);
 
@@ -171,7 +172,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_filter_by_source_round_trip() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend, pool);
 
@@ -211,7 +212,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_by_source_uninstalls_and_deletes() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend.clone(), pool);
 
@@ -229,7 +230,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_non_user_rule_is_forbidden() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend, pool);
 
@@ -243,7 +244,7 @@ mod tests {
 
     #[tokio::test]
     async fn ssh_guard_blocks_user_drop_on_port_22() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend, pool);
 
@@ -261,7 +262,7 @@ mod tests {
 
     #[tokio::test]
     async fn wg_driver_source_bypasses_ssh_guard() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend, pool);
 
@@ -275,7 +276,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_reinserts_missing_and_prunes_stale() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend.clone(), pool);
 
@@ -309,7 +310,7 @@ mod tests {
 
     #[tokio::test]
     async fn register_rolls_back_on_backend_failure() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend.clone(), pool);
         backend.arm_append_failure("synthetic failure").await;
@@ -326,7 +327,7 @@ mod tests {
 
     #[tokio::test]
     async fn validate_rejects_shell_metacharacters() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend, pool);
 
@@ -340,7 +341,7 @@ mod tests {
 
     #[tokio::test]
     async fn validate_rejects_dangerous_options() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend.clone(), pool);
 
@@ -368,7 +369,7 @@ mod tests {
 
     #[tokio::test]
     async fn validate_rejects_unknown_table_and_chain() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend, pool);
 
@@ -391,7 +392,7 @@ mod tests {
 
     #[tokio::test]
     async fn validate_accepts_internal_mangle_and_nat_specs() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend.clone(), pool);
 

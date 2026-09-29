@@ -42,13 +42,10 @@ async fn api_psk_drives_companion_roundtrip_and_metrics() -> TestResult<()> {
     let metrics_handle = recorder.handle();
     let _local_recorder = metrics::set_default_local_recorder(&recorder);
 
-    let dir = std::env::temp_dir().join(format!(
-        "nsp-api-wg-quic-e2e-{}-{}",
-        std::process::id(),
-        uuid::Uuid::now_v7()
-    ));
-    std::fs::create_dir_all(&dir)?;
-    let db = nsp_db::open(&dir.join("test.db")).await?;
+    let dir = tempfile::Builder::new()
+        .prefix("nsp-api-wg-quic-e2e-")
+        .tempdir()?;
+    let db = nsp_db::open(&dir.path().join("test.db")).await?;
     let master_key = master_key();
     let (tls_quic, pin) = test_tls()?;
     let echo = spawn_echo_upstream().await?;

@@ -225,9 +225,12 @@ async fn settings_snapshot(state: &AppState) -> (String, String, i64, i64, i64, 
     .expect("settings snapshot")
 }
 
-async fn state(mode: ManagedEnrollmentState) -> Arc<AppState> {
-    let dir = std::env::temp_dir().join(format!("nsp-managed-api-{}", uuid::Uuid::now_v7()));
-    let db = nsp_db::open(&dir.join("test.db"))
+async fn state(mode: ManagedEnrollmentState) -> (tempfile::TempDir, Arc<AppState>) {
+    let dir = tempfile::Builder::new()
+        .prefix("nsp-managed-api-")
+        .tempdir()
+        .expect("temp dir");
+    let db = nsp_db::open(&dir.path().join("test.db"))
         .await
         .expect("open database");
     let repo = ManagedEnrollmentRepo::new(&db);
@@ -254,10 +257,13 @@ async fn state(mode: ManagedEnrollmentState) -> Arc<AppState> {
         .expect("set enrolled state");
     }
     let key = Arc::new(MasterKey::generate());
-    Arc::new(
-        AppState::from_db(db, key, 60, "test")
-            .await
-            .expect("load state"),
+    (
+        dir,
+        Arc::new(
+            AppState::from_db(db, key, 60, "test")
+                .await
+                .expect("load state"),
+        ),
     )
 }
 
@@ -296,7 +302,7 @@ async fn managed_business_write_is_rejected() {
         ManagedEnrollmentState::Pending,
         ManagedEnrollmentState::Enrolled,
     ] {
-        let state = state(mode).await;
+        let (_dir, state) = state(mode).await;
         let before = snapshot(&state).await;
         let (_, runtime_before) = send(state.clone(), Method::GET, "/api/status", "").await;
         for (method, path) in business_routes() {
@@ -323,7 +329,7 @@ async fn settings_body_over_limit_is_rejected_without_effects() {
     ] {
         let body = format!("{prefix}{}", " ".repeat(2_097_153 - prefix.len()));
         assert_eq!(body.len(), 2_097_153);
-        let state = state(ManagedEnrollmentState::Enrolled).await;
+        let (_dir, state) = state(ManagedEnrollmentState::Enrolled).await;
         let before = settings_snapshot(&state).await;
         let (_, runtime_before) = send(state.clone(), Method::GET, "/api/status", "").await;
         let (status, response) = send(state.clone(), Method::PATCH, "/api/settings", &body).await;
@@ -337,7 +343,7 @@ async fn settings_body_over_limit_is_rejected_without_effects() {
 
 #[tokio::test]
 async fn managed_host_only_and_boundary_password_updates_succeed() {
-    let state = state(ManagedEnrollmentState::Enrolled).await;
+    let (_dir, state) = state(ManagedEnrollmentState::Enrolled).await;
     let (_, _, _, _, ss_port, wg_port) = settings_snapshot(&state).await;
     for body in [
         format!(r#"{{"ss_listen_port":{}}}"#, ss_port + 1),
@@ -366,7 +372,7 @@ async fn managed_host_only_and_boundary_password_updates_succeed() {
 
 #[tokio::test]
 async fn standalone_settings_above_login_limit_reach_the_handler_unchanged() {
-    let state = state(ManagedEnrollmentState::None).await;
+    let (_dir, state) = state(ManagedEnrollmentState::None).await;
     let prefix = r#"{"domain":"standalone.example"}"#;
     let body = format!("{prefix}{}", " ".repeat(65_537 - prefix.len()));
     assert_eq!(body.len(), 65_537);
@@ -377,7 +383,7 @@ async fn standalone_settings_above_login_limit_reach_the_handler_unchanged() {
 
 #[tokio::test]
 async fn standalone_settings_accepts_large_valid_host_patch() {
-    let state = state(ManagedEnrollmentState::None).await;
+    let (_dir, state) = state(ManagedEnrollmentState::None).await;
     let small = String::from(r#"{"ss_listen_port":8388}"#);
     let mut large = String::from(r#"{"ss_listen_port":8389}"#);
     large.push_str(&" ".repeat(65_537 - large.len()));
@@ -391,7 +397,7 @@ async fn standalone_settings_accepts_large_valid_host_patch() {
 
 #[tokio::test]
 async fn managed_mixed_settings_body_is_rejected_atomically() {
-    let state = state(ManagedEnrollmentState::Enrolled).await;
+    let (_dir, state) = state(ManagedEnrollmentState::Enrolled).await;
     let before = settings_snapshot(&state).await;
     let (_, _, _, _, ss_port, _) = before;
     let body = format!(
@@ -405,7 +411,7 @@ async fn managed_mixed_settings_body_is_rejected_atomically() {
 
 #[tokio::test]
 async fn standalone_business_write_and_managed_auth_maintenance() {
-    let standalone = state(ManagedEnrollmentState::None).await;
+    let (_standalone_dir, standalone) = state(ManagedEnrollmentState::None).await;
     let (status, created) = send(
         standalone.clone(),
         Method::POST,
@@ -419,7 +425,7 @@ async fn standalone_business_write_and_managed_auth_maintenance() {
         assert_ne!(body["code"], "managed_by_center", "{path}");
     }
 
-    let managed = state(ManagedEnrollmentState::Enrolled).await;
+    let (_managed_dir, managed) = state(ManagedEnrollmentState::Enrolled).await;
     let (status, _) = send(
         managed.clone(),
         Method::PATCH,
@@ -473,9 +479,8 @@ async fn lockdown_precedes_managed_ownership() {
         (nsp_core::config::ApiMode::Readonly, StatusCode::FORBIDDEN),
         (nsp_core::config::ApiMode::Disabled, StatusCode::NOT_FOUND),
     ] {
-        let mut state = Arc::try_unwrap(state(ManagedEnrollmentState::Enrolled).await)
-            .ok()
-            .unwrap();
+        let (_dir, state) = state(ManagedEnrollmentState::Enrolled).await;
+        let mut state = Arc::try_unwrap(state).ok().unwrap();
         state.api_mode = mode;
         let (status, _) = send(Arc::new(state), Method::POST, "/api/users", "{}").await;
         assert_eq!(status, expected);
@@ -486,7 +491,7 @@ async fn lockdown_precedes_managed_ownership() {
 async fn enrollment_waits_for_business_write_and_blocks_new_writes() {
     use std::{future::Future as _, task::Poll};
 
-    let state = state(ManagedEnrollmentState::None).await;
+    let (_dir, state) = state(ManagedEnrollmentState::None).await;
     let mut control = Box::pin(state.business_write());
     let control_guard =
         match std::future::poll_fn(|cx| Poll::Ready(control.as_mut().poll(cx))).await {
@@ -537,7 +542,7 @@ async fn enrollment_waits_for_business_write_and_blocks_new_writes() {
 
 #[tokio::test]
 async fn enrollment_transition_changes_live_and_restart_ownership() {
-    let state = state(ManagedEnrollmentState::None).await;
+    let (_dir, state) = state(ManagedEnrollmentState::None).await;
     let exclusive = state.enrollment_exclusive().await;
     exclusive
         .transition(
