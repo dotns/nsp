@@ -14,7 +14,7 @@ The node bearer is sent as `Authorization: Bearer <token>` to `/config`, `/statu
 
 ## Wire field tables
 
-Tables in this section are normative. `required` means present and non-null. `optional` means absent is allowed but null is not. `nullable` means present with null is allowed and has the meaning specified below. No additional object keys are permitted. An empty array is distinct from an absent section. Every path below uses `[]` for an array element. All identifiers are nonempty UTF-8 strings, all ports are integers 1..65535, all digests are 64 lowercase hexadecimal characters, and all secret examples are synthetic.
+Tables in this section are normative. `required` means present and non-null. `optional` means absent is allowed but null is not. `nullable` means present with null is allowed and has the meaning specified below. No additional object keys are permitted. An empty array is distinct from an absent section. Every path below uses `[]` for an array element. `uint32` is an unsigned integer in 0..4294967295 and uses the canonical unsigned integer encoding. All identifiers are nonempty UTF-8 strings, all ports are integers 1..65535, all digests are 64 lowercase hexadecimal characters, and all secret examples are synthetic.
 
 ### Registration request
 
@@ -127,18 +127,18 @@ A full settings object contains every field. A delta settings object is also com
 | `split_tunnel` | object | required | Split tunnel policy. |
 | `split_tunnel.enabled` | bool | nullable | Enable policy; null restores the node default of false. |
 | `split_tunnel.source` | enum | nullable | `auto` or a file path (`file://` URI or bare path), matching SplitTunnelSource; null restores `auto`. Empty paths and other URI schemes are invalid. |
-| `split_tunnel.refresh_interval_secs` | uint | nullable | Null restores the node default of 86400 seconds. |
+| `split_tunnel.refresh_interval_secs` | uint | nullable | 60..31536000 seconds; null restores the node default of 86400 seconds. |
 | `split_tunnel.mark_outbound_proxies` | bool | nullable | Null restores the node default of true. |
-| `split_tunnel.mark_cn` | uint | nullable | Null restores the node default of 256; nonzero and distinct from mark_default. |
-| `split_tunnel.mark_default` | uint | nullable | Null restores the node default of 257; nonzero and distinct from mark_cn. |
+| `split_tunnel.mark_cn` | uint32 | nullable | 1..4294967295 and distinct from mark_default; null restores the node default of 256. |
+| `split_tunnel.mark_default` | uint32 | nullable | 1..4294967295 and distinct from mark_cn; null restores the node default of 257. |
 | `quic` | object | required | QUIC policy. |
 | `quic.enabled` | bool | required | Enable policy. |
 | `quic.mode` | enum | required | `auto`, `datagram`, or `stream`. |
-| `quic.max_conns` | uint | required | Maximum connections. |
-| `quic.idle_timeout_secs` | uint | required | Idle timeout. |
-| `quic.max_streams_per_conn` | uint | required | Maximum streams per connection. |
-| `quic.hello_rate_per_ip_per_min` | uint | required | Per-IP Hello limit. |
-| `quic.hello_rate_global_per_min` | uint | required | Global Hello limit. |
+| `quic.max_conns` | uint32 | required | Maximum connections; at least 1 when enabled. |
+| `quic.idle_timeout_secs` | uint32 | required | Idle timeout; at least 1 second when enabled. |
+| `quic.max_streams_per_conn` | uint32 | required | Maximum streams per connection; at least 1 when enabled. |
+| `quic.hello_rate_per_ip_per_min` | uint32 | required | Per-IP Hello limit; at least 1 when enabled. |
+| `quic.hello_rate_global_per_min` | uint32 | required | Global Hello limit; at least the per-IP limit when enabled. |
 
 ### Firewall rule
 
