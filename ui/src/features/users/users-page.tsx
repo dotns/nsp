@@ -5,6 +5,7 @@ import { Link } from '@tanstack/react-router';
 import { ChevronLeft, ChevronRight, KeyRound, Plus, Search, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useManagedMode } from '@/features/managed/managed-mode';
 import { useProxyStatusQuery, useSsStatusQuery, useWgStatusQuery } from '@/features/services/api';
 import {
   useCreateUserMutation,
@@ -45,6 +46,7 @@ import { formatTimestamp } from '@/shared/lib/utils';
 const PAGE_SIZE = 10;
 
 export function UsersPage() {
+  const managed = useManagedMode();
   const toaster = useToaster();
   const { t } = useTranslation();
   const users = useUsersQuery();
@@ -244,7 +246,7 @@ export function UsersPage() {
           <h1 className="text-xl font-semibold tracking-tight">{t('users.heading')}</h1>
           <p className="text-sm text-muted-foreground">{t('users.subtitle')}</p>
         </div>
-        <Button onClick={() => setCreateOpen(true)}>
+        <Button onClick={() => setCreateOpen(true)} disabled={managed}>
           <Plus className="mr-2 h-4 w-4" />
           {t('users.newUser')}
         </Button>
@@ -317,7 +319,7 @@ export function UsersPage() {
                           <Switch
                             checked={row.ss_enabled}
                             disabled={
-                              ssDriverDown
+                              managed || ssDriverDown
                               || enableSs.isPending
                               || disableSs.isPending
                               || deleteUser.isPending
@@ -330,7 +332,7 @@ export function UsersPage() {
                           <Switch
                             checked={row.wg_enabled}
                             disabled={
-                              wgDriverDown
+                              managed || wgDriverDown
                               || enableWg.isPending
                               || disableWg.isPending
                               || deleteUser.isPending
@@ -343,7 +345,7 @@ export function UsersPage() {
                           <Switch
                             checked={row.proxy_enabled}
                             disabled={
-                              proxyDriverDown
+                              managed || proxyDriverDown
                               || enableProxy.isPending
                               || disableProxy.isPending
                               || deleteUser.isPending
@@ -369,7 +371,7 @@ export function UsersPage() {
                             <Button
                               variant="ghost"
                               size="sm"
-                              disabled={deleteUser.isPending}
+                              disabled={managed || deleteUser.isPending}
                               onClick={() => handleDelete(row)}
                               aria-label={t('users.deleteAria', { name: row.name })}
                             >
@@ -525,6 +527,7 @@ function NewUserDialog({
   onWgCreated,
   onProxyCreated,
 }: NewUserDialogProps) {
+  const managed = useManagedMode();
   const toaster = useToaster();
   const { t } = useTranslation();
   const createUser = useCreateUserMutation();
@@ -667,7 +670,7 @@ function NewUserDialog({
               <Switch
                 id="enable-ss"
                 checked={enableSsOnCreate}
-                disabled={!ssAvailable}
+                disabled={managed || !ssAvailable}
                 onCheckedChange={setEnableSsOnCreate}
                 aria-label={t('users.dialog.enableSsAria')}
               />
@@ -677,7 +680,7 @@ function NewUserDialog({
               <Switch
                 id="enable-wg"
                 checked={enableWgOnCreate}
-                disabled={!wgAvailable}
+                disabled={managed || !wgAvailable}
                 onCheckedChange={setEnableWgOnCreate}
                 aria-label={t('users.dialog.enableWgAria')}
               />
@@ -687,7 +690,7 @@ function NewUserDialog({
               <Switch
                 id="enable-proxy"
                 checked={enableProxyOnCreate}
-                disabled={!proxyAvailable}
+                disabled={managed || !proxyAvailable}
                 onCheckedChange={setEnableProxyOnCreate}
                 aria-label={t('users.dialog.enableProxyAria')}
               />
@@ -702,7 +705,7 @@ function NewUserDialog({
             >
               {t('common.cancel')}
             </Button>
-            <Button type="submit" disabled={pending}>
+            <Button type="submit" disabled={managed || pending}>
               {pending ? t('users.dialog.submitting') : t('users.dialog.submit')}
             </Button>
           </DialogFooter>

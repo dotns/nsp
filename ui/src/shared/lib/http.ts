@@ -2,6 +2,7 @@
 // bearer token from `auth.ts`. Errors are normalized to a single `ApiError`
 // type so react-query consumers can render messages uniformly.
 
+import { MANAGED_OWNERSHIP_EVENT, MANAGED_OWNERSHIP_MESSAGE } from '@/features/managed/managed-mode';
 import { authStore } from '../stores/auth';
 
 export class ApiError extends Error {
@@ -10,7 +11,7 @@ export class ApiError extends Error {
     public readonly body: string,
     public readonly code?: string,
   ) {
-    super(`HTTP ${status}: ${code ?? (body || 'request failed')}`);
+    super(code === 'managed_by_center' ? MANAGED_OWNERSHIP_MESSAGE : `HTTP ${status}: ${code ?? (body || 'request failed')}`);
     this.name = 'ApiError';
   }
 
@@ -104,6 +105,8 @@ export async function apiRequest<T>(path: string, options: RequestOptions = {}):
       const obj = json as { error?: string; code?: string };
       code = obj.error ?? obj.code;
     }
+    if (resp.status === 409 && code === 'managed_by_center')
+      window.dispatchEvent(new Event(MANAGED_OWNERSHIP_EVENT));
     throw new ApiError(resp.status, text, code);
   }
 
