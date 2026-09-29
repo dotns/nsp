@@ -15,19 +15,20 @@ use nsp_db::{ProxyRepo, UsersRepo};
 use nsp_proxy_driver::{ProxyDriver, ProxyDriverConfig};
 use uuid::Uuid;
 
-async fn ephemeral_pool() -> nsp_db::Pool {
-    let dir = std::env::temp_dir().join(format!(
-        "nsp-proxy-rec-{}-{}",
-        std::process::id(),
-        Uuid::now_v7()
-    ));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    nsp_db::open(&dir.join("test.db")).await.expect("open db")
+async fn ephemeral_pool() -> (tempfile::TempDir, nsp_db::Pool) {
+    let dir = tempfile::Builder::new()
+        .prefix("nsp-proxy-rec-")
+        .tempdir()
+        .expect("temp dir");
+    let pool = nsp_db::open(&dir.path().join("test.db"))
+        .await
+        .expect("open db");
+    (dir, pool)
 }
 
 #[tokio::test]
 async fn enable_while_stopped_persists_and_start_installs_creds() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let master = Arc::new(MasterKey::generate());
     let cfg = ProxyDriverConfig::new(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -71,7 +72,7 @@ async fn enable_while_stopped_persists_and_start_installs_creds() {
 
 #[tokio::test]
 async fn sync_from_db_swaps_auth_map_after_external_change() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let master = Arc::new(MasterKey::generate());
     let cfg = ProxyDriverConfig::new(
         IpAddr::V4(Ipv4Addr::LOCALHOST),

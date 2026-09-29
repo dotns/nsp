@@ -45,6 +45,7 @@ tracing = { workspace = true }
 uuid = { workspace = true }
 
 [dev-dependencies]
+tempfile = "3"
 nsp-quic-tun = { path = "../quic-tun" }
 metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
