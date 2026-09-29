@@ -7,6 +7,14 @@ paths for each call. A process-wide sequence isolates DNS driver tests, and
 fresh UUIDs isolate the node server tests. Production behavior is unchanged.
 See [20260929-1650-unique-test-database-paths](task/20260929-1650-unique-test-database-paths.md).
 
+## 2026-09-29 16:21 [completed]
+
+The node UI now shows managed ownership and disables business editing across
+users, services, firewall, DNS, split tunnel, and product settings. Read access,
+logout, and password maintenance remain available. A stale write rejected by
+the server displays the ownership message and refreshes deployment mode.
+See [20260929-1621-managed-node-ui](task/20260929-1621-managed-node-ui.md).
+
 ## 2026-09-29 13:23 [completed]
 
 The end-to-end image build now caches Cargo downloads and dependency output
