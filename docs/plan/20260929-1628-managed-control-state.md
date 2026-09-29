@@ -1,0 +1,30 @@
+# Managed control state
+
+- **status**: completed
+- **createdAt**: 2026-09-29 16:28
+- **approvedAt**: 2026-09-29 16:28
+- **relatedTask**: 20260929-1628-managed-control-state
+
+## Context
+
+The database currently stores only the processed cursor in `server_config` and enrollment state separately. Processing progress, desired intent, outcomes, and reports need durable records before the control client consumes them.
+
+## Proposal
+
+Add a migration with work, item, desired state, outcome, and outbox tables. Provide transactional repository operations for receipt, progress, completion, reset, recovery, desired state, failure resolution, and report delivery. Seal secret-bearing content with `DataKey`, and derive semantic digests from validated plaintext content.
+
+## Risks
+
+Cursor advancement must check all expected items inside the same transaction. Outcome freshness must use a local sequence rather than transport arrival. Outbox payloads must be credential-free.
+
+## Scope
+
+One migration, one database module, its export, and focused integration tests.
+
+## Alternatives
+
+The existing `server_config` key remains the cursor store so current readers can use the new processed cursor without a separate migration of cursor state.
+
+## Acceptance
+
+The focused database integration suite passes for recovery, cursor completion, reset, sealed desired content, failure resolution, and outbox retries. Rust formatting, workspace Clippy, workspace tests, and UI typecheck, lint, and tests pass.
