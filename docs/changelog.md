@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-09-29 13:01 [completed]
+
+Core managed-control types now validate message shapes and content during
+deserialization. Canonical hashes match the golden fixtures, secret values
+are redacted in debug output, and event data is bounded by the serialized
+frame size. Wire address parsing accepts valid IPv4 and IPv6 syntax; runtime
+address policy is applied when users and settings are processed. See
+[20260929-1301-managed-contract-core](task/20260929-1301-managed-contract-core.md).
+
 ## 2026-09-29 11:45 [completed]
 
 DNS API tests now serialize real listener setup, check candidate ports for
