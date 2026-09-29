@@ -1,0 +1,9 @@
+{
+  "message": "error",
+  "valid": true,
+  "body": {
+    "code": "node_not_empty",
+    "message": "Synthetic error"
+  },
+  "status": 409
+}
