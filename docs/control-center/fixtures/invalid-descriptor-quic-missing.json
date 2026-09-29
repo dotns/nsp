@@ -1,0 +1,20 @@
+{
+  "message": "registration_request",
+  "valid": false,
+  "body": {
+    "service": {
+      "public_host": "node.example.invalid",
+      "quic_cert_pin": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "quic_profile": {
+        "alpn": "nsp-fake",
+        "server_name": "node.example.invalid"
+      },
+      "capabilities": [
+        "quic"
+      ]
+    }
+  },
+  "headers": {
+    "X-NSP-Bootstrap-Token": "FAKE-BOOTSTRAP-DO-NOT-USE"
+  }
+}

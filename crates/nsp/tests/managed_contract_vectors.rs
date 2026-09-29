@@ -145,7 +145,11 @@ fn check_object(
             }
             let object_elements = matches!(
                 field.kind.as_str(),
-                "array<user>" | "array<peer>" | "array<rule>" | "array<outcome>"
+                "array<user>"
+                    | "array<peer>"
+                    | "array<rule>"
+                    | "array<outcome>"
+                    | "array<upstream>"
             );
             for element in items {
                 if object_elements {
@@ -290,6 +294,7 @@ fn validate(
             if let Some(users) = body.get(group).and_then(Value::as_array) {
                 unique(users, "id")?;
                 for user in users {
+                    check_ss_rate(user)?;
                     unique(user["wg_peers"].as_array().ok_or("missing peers")?, "id")?;
                     for peer in user["wg_peers"].as_array().unwrap() {
                         if !valid_key(peer["public_key"].as_str().unwrap_or("")) {
@@ -337,6 +342,7 @@ fn validate(
         let users = body.as_array().unwrap();
         unique(users, "id")?;
         for user in users {
+            check_ss_rate(user)?;
             unique(user["wg_peers"].as_array().ok_or("missing peers")?, "id")?;
         }
     }
@@ -356,16 +362,26 @@ fn validate(
         {
             return Err("invalid QUIC mode".into());
         }
+        if let Some(source) = settings["split_tunnel"]["source"].as_str() {
+            if source.is_empty()
+                || (source != "auto"
+                    && (source == "file://"
+                        || (source.contains("://") && !source.starts_with("file://"))))
+            {
+                return Err("invalid split tunnel source".into());
+            }
+        }
     }
     if message == "status_request" || message == "registration_request" {
         let svc = &body["service"];
-        if svc["ss_dedicated_port_start"].as_u64() > svc["ss_dedicated_port_end"].as_u64() {
+        if svc.get("ss_dedicated_port_start").is_some()
+            && svc["ss_dedicated_port_start"].as_u64() > svc["ss_dedicated_port_end"].as_u64()
+        {
             return Err("reversed SS port range".into());
         }
-        unique_strings(
-            svc["wg_reserved_addresses"].as_array().unwrap(),
-            "reserved address",
-        )?;
+        if let Some(addresses) = svc["wg_reserved_addresses"].as_array() {
+            unique_strings(addresses, "reserved address")?;
+        }
         let capabilities: Vec<_> = svc["capabilities"]
             .as_array()
             .unwrap()
@@ -374,6 +390,40 @@ fn validate(
             .collect();
         if capabilities.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err("capabilities must be sorted and unique".into());
+        }
+        for (capability, fields) in [
+            (
+                "ss",
+                &[
+                    "ss_shared_port",
+                    "ss_dedicated_port_start",
+                    "ss_dedicated_port_end",
+                    "ss_identity_key",
+                ][..],
+            ),
+            (
+                "wg",
+                &["wg_port", "wg_public_key", "wg_reserved_addresses"][..],
+            ),
+            ("socks5", &["socks5_port"][..]),
+            ("http_connect", &["http_connect_port"][..]),
+            ("quic", &["quic_port", "quic_cert_pin", "quic_profile"][..]),
+        ] {
+            let advertised = capabilities.contains(&capability);
+            if fields
+                .iter()
+                .any(|field| svc.get(*field).is_some() != advertised)
+            {
+                return Err(format!(
+                    "incomplete or unadvertised {capability} descriptor"
+                ));
+            }
+        }
+        if capabilities
+            .iter()
+            .any(|cap| !["ss", "wg", "socks5", "http_connect", "quic"].contains(cap))
+        {
+            return Err("unknown capability".into());
         }
     }
     if message == "error"
@@ -391,20 +441,22 @@ fn validate(
     if message == "report_request" {
         let mut reported = BTreeSet::new();
         for outcome in body["outcomes"].as_array().ok_or("missing outcomes")? {
-            let identity = (
-                outcome["user_id"].as_str().unwrap(),
-                outcome["section"].as_str().unwrap(),
-            );
+            let section = outcome["section"].as_str().ok_or("missing section")?;
+            let user = outcome.get("user_id").and_then(Value::as_str);
+            let rule = outcome.get("rule_id").and_then(Value::as_str);
+            match section {
+                "settings" if user.is_none() && rule.is_none() => (),
+                "firewall" if user.is_none() => (),
+                "user" | "ss" | "proxy" | "wg" | "tunnel" if user.is_some() && rule.is_none() => (),
+                _ => return Err("invalid report identity".into()),
+            }
+            let identity = (section, user.or(rule));
             if !reported.insert(identity) {
-                return Err("duplicate user section outcome".into());
+                return Err("duplicate section outcome".into());
             }
             let result = outcome["result"].as_str().unwrap_or("");
             if !["completed", "rejected", "runtime_failure"].contains(&result) {
                 return Err("invalid outcome".into());
-            }
-            if !["ss", "proxy", "wg", "tunnel"].contains(&outcome["section"].as_str().unwrap_or(""))
-            {
-                return Err("invalid section".into());
             }
             if (result == "rejected") != outcome.get("content_digest").is_some() {
                 return Err("rejected digest mismatch".into());
@@ -426,6 +478,17 @@ fn unique(items: &[Value], key: &str) -> Result<(), String> {
         if !ids.insert(id) {
             return Err(format!("duplicate {key}: {id}"));
         }
+    }
+    Ok(())
+}
+
+fn check_ss_rate(user: &Value) -> Result<(), String> {
+    let ss = &user["ss"];
+    if ss.is_object()
+        && ss["rate_kbps"].as_u64().is_some_and(|rate| rate > 0)
+        && ss.get("port").is_none()
+    {
+        return Err("positive SS rate requires a dedicated port".into());
     }
     Ok(())
 }
@@ -782,6 +845,9 @@ fn managed_contract_vectors() {
                 .is_some_and(|s| s.starts_with("FAKE-")));
             assert!(body.get("bootstrap_token").is_none());
         }
+        if message == "registration_response" && fixture["valid"] == true {
+            assert_eq!(fixture["headers"]["Cache-Control"], "no-store");
+        }
         if [
             "config_request",
             "status_request",
@@ -868,6 +934,10 @@ fn managed_contract_vectors() {
         );
         assert!(fixtures.contains_key(&format!("settings-{}-null", field.replace('.', "-"))));
         assert!(fixtures.contains_key(&format!("settings-{}-value", field.replace('.', "-"))));
+        assert!(fixtures.contains_key(&format!(
+            "invalid-settings-{}-absent",
+            field.replace('.', "-")
+        )));
     }
     for (section, name) in [
         ("users", "hash-users"),
@@ -887,6 +957,12 @@ fn managed_contract_vectors() {
             );
         }
     }
+    let firewall = &fixtures["hash-firewall"];
+    assert_eq!(firewall["body"][0]["priority"], 10);
+    assert_eq!(
+        digest("firewall", &firewall["body"]),
+        firewall["expected_digest"]
+    );
     let mut users = fixtures["hash-users"]["body"].clone();
     users.as_array_mut().unwrap().reverse();
     users[0]["wg_peers"].as_array_mut().unwrap().reverse();
@@ -929,6 +1005,29 @@ fn managed_contract_vectors() {
         digest("settings", &host_changed["body"]),
         host_changed["expected_digest"]
     );
+    for (group, fields) in [
+        ("dns", &["port", "primary_bind", "secondary_bind"][..]),
+        ("split_tunnel", &["interface_cn", "interface_default"][..]),
+    ] {
+        for field in fields {
+            let mut invalid = settings.clone();
+            invalid[group][*field] = Value::String("host-local".into());
+            assert!(validate("hash_settings", &invalid, &all, &mut BTreeSet::new()).is_err());
+        }
+    }
+    for capability in ["ss", "wg", "socks5", "http_connect", "quic"] {
+        for prefix in ["descriptor", "invalid-descriptor"] {
+            assert!(fixtures
+                .keys()
+                .any(|name| name.starts_with(&format!("{prefix}-{capability}"))));
+        }
+    }
+    assert!(fixtures["descriptor-without-proxy-quic"]["valid"] == true);
+    for section in ["settings", "firewall", "user"] {
+        assert!(fixtures[&format!("report-{section}")]["valid"] == true);
+        assert!(fixtures[&format!("invalid-report-{section}-identity")]["valid"] == false);
+    }
+    assert!(fixtures["invalid-ss-rate-without-port"]["valid"] == false);
     check_routes();
     let removed = DOC.split("## Removed configuration").nth(1).unwrap();
     let current = DOC.split("## Removed configuration").next().unwrap();
@@ -942,6 +1041,10 @@ fn managed_contract_vectors() {
         assert!(removed.contains(text), "removed list lacks {text}");
         assert!(!current.contains(text), "superseded term remains: {text}");
     }
+    assert!(current.contains("NSP_CONTROL_BOOTSTRAP_TOKEN"));
+    assert!(current.contains("control.bootstrap_token"));
+    assert!(current.contains("Cache-Control: no-store"));
+    assert!(DOC.contains("firewall digest covers every rule field"));
 }
 
 fn mutate_leaves(value: &Value, output: &mut Vec<Value>) {
@@ -985,4 +1088,33 @@ fn mutate_leaves(value: &Value, output: &mut Vec<Value>) {
         };
         output.push(variant);
     }
+}
+
+#[test]
+fn managed_policy_and_descriptor_requirements() {
+    let all = tables();
+    let settings = schema(&all, "Managed settings");
+    for field in [
+        "dns.primary_upstreams",
+        "dns.primary_upstreams[].url",
+        "dns.primary_upstreams[].tls_insecure",
+        "dns.secondary_upstreams",
+        "dns.secondary_upstreams[].url",
+        "dns.secondary_upstreams[].tls_insecure",
+        "dns.query_timeout_ms",
+        "split_tunnel.mark_outbound_proxies",
+        "split_tunnel.mark_cn",
+        "split_tunnel.mark_default",
+    ] {
+        assert!(
+            settings.contains_key(field),
+            "missing managed field {field}"
+        );
+    }
+    assert!(!settings.contains_key("dns.upstreams"));
+    assert!(!settings.contains_key("dns.timeout_secs"));
+    assert!(!settings.contains_key("split_tunnel.mark"));
+    assert!(DOC.contains("NSP_CONTROL_BOOTSTRAP_TOKEN"));
+    assert!(DOC.contains("control.bootstrap_token"));
+    assert!(DOC.contains("Cache-Control: no-store"));
 }
