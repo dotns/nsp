@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-09-29 06:48 [completed]
+
+The QUIC gateway now applies validated policy changes while running. Updates
+change new connection limits, Hello accounting, and the listener state while
+preserving active tunnels for limits-only changes. The API reads the effective
+policy, and startup publishes the QUIC certificate pin for later enablement.
+See [20260929-0648-runtime-quic-policy](task/20260929-0648-runtime-quic-policy.md).
+
 ## 2026-09-29 06:45 [completed]
 
 The managed control protocol now defines enrollment, node authentication,
