@@ -144,6 +144,12 @@ bun run e2e:all
 NO_BUILD=1 bun run e2e           # skip rebuild, reuse existing nsp:e2e
 ```
 
+The root Dockerfile uses BuildKit cache mounts for Cargo downloads and target
+artifacts. Each image build cleans workspace package release artifacts before
+compilation, so source changes rebuild even when the cached target directory
+comes from another checkout. The final binary is copied out of the cache mount
+before the build stage ends.
+
 Or from the repo root:
 
 ```bash
