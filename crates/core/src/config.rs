@@ -976,6 +976,9 @@ pub struct ControlConfig {
     /// The poller appends `/api/v1/nodes/{node_id}/...` to this base.
     #[serde(default)]
     pub url: Option<String>,
+    /// Permit plain HTTP for local development and tests only.
+    #[serde(default)]
+    pub allow_insecure_http: bool,
     /// Bearer token sent in `Authorization: Bearer <token>` to authenticate
     /// the node against the control center.
     #[serde(
@@ -1042,6 +1045,7 @@ impl Default for ControlConfig {
         Self {
             enabled: false,
             url: None,
+            allow_insecure_http: false,
             token: None,
             node_id: None,
             interval_secs: default_control_interval_secs(),

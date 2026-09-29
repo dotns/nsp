@@ -1876,6 +1876,17 @@ fn build_client(cfg: &ControlConfig) -> Result<Client> {
     if url.is_empty() {
         return Err(anyhow!("control.url is empty"));
     }
+    let parsed = reqwest::Url::parse(&url).context("parse control.url")?;
+    match parsed.scheme() {
+        "https" => {}
+        "http" if cfg.allow_insecure_http => {}
+        "http" => {
+            return Err(anyhow!(
+                "plain HTTP control URL requires NSP_CONTROL_ALLOW_INSECURE_HTTP=true"
+            ))
+        }
+        _ => return Err(anyhow!("control.url must use HTTPS")),
+    }
     let node_id = cfg
         .node_id
         .as_deref()
@@ -1905,6 +1916,7 @@ fn build_client(cfg: &ControlConfig) -> Result<Client> {
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
+        .redirect(reqwest::redirect::Policy::none())
         .default_headers(headers)
         .build()
         .context("build reqwest client")?;
@@ -3442,6 +3454,21 @@ mod tests {
         cfg.token = Some(secrecy::SecretString::from("t".to_owned()));
         let client = build_client(&cfg).expect("client");
         assert!(client.config_url().ends_with("/api/v1/nodes/node-1/config"));
+    }
+
+    #[test]
+    fn managed_enrollment_rejects_plain_http_without_opt_in() {
+        let cfg = ControlConfig {
+            enabled: true,
+            url: Some("http://control.test".into()),
+            node_id: Some("node-1".into()),
+            token: Some(secrecy::SecretString::from("t".to_owned())),
+            ..ControlConfig::default()
+        };
+        assert!(
+            build_client(&cfg).is_err(),
+            "plain HTTP must require explicit opt-in"
+        );
     }
 
     // ---------------- LocalState + hashing ----------------
