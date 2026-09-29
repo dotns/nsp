@@ -271,6 +271,10 @@ pub struct ServeArgs {
     #[arg(long, env = "NSP_CONTROL_URL")]
     pub control_url: Option<String>,
 
+    /// Permit plain HTTP to the control center for local development and tests.
+    #[arg(long, env = "NSP_CONTROL_ALLOW_INSECURE_HTTP")]
+    pub control_allow_insecure_http: Option<bool>,
+
     /// Override `control.token`. Bearer token sent to the control center.
     #[arg(long, env = "NSP_CONTROL_TOKEN")]
     pub control_token: Option<String>,
@@ -480,6 +484,9 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
     }
     if let Some(ref url) = args.control_url {
         cfg.control.url = Some(url.clone());
+    }
+    if let Some(allow) = args.control_allow_insecure_http {
+        cfg.control.allow_insecure_http = allow;
     }
     if let Some(ref token) = args.control_token {
         cfg.control.token = Some(SecretString::from(token.clone()));
