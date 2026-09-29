@@ -545,6 +545,7 @@ mod tests {
     };
     use std::collections::HashSet;
     use std::net::Ipv4Addr;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::net::{TcpListener, UdpSocket};
     use tokio::sync::Mutex as TokioMutex;
 
@@ -592,15 +593,32 @@ mod tests {
         port
     }
 
+    fn test_db_dir() -> std::path::PathBuf {
+        static NEXT_DB: AtomicU64 = AtomicU64::new(0);
+        let sequence = NEXT_DB.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "dns-driver-wg-{}-seq-{sequence}",
+            std::process::id()
+        ))
+    }
+
     async fn pool() -> nsp_db::Pool {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system time")
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("dns-driver-wg-{}-{nanos}", std::process::id()));
+        let dir = test_db_dir();
         std::fs::create_dir_all(&dir).expect("create temp dir");
         nsp_db::open(&dir.join("test.db")).await.expect("open db")
+    }
+
+    #[test]
+    fn test_database_directories_use_unique_sequence() {
+        let prefix = format!("dns-driver-wg-{}-seq-", std::process::id());
+        let mut directories = HashSet::new();
+        for _ in 0..1024 {
+            let dir = test_db_dir();
+            let name = dir.file_name().unwrap().to_str().unwrap();
+            let suffix = name.strip_prefix(&prefix).expect("sequence prefix");
+            suffix.parse::<u64>().expect("sequence number");
+            assert!(directories.insert(dir), "database directory reused");
+        }
     }
 
     #[derive(Debug)]
