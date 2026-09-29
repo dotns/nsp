@@ -21,3 +21,11 @@ The workspace format check, Clippy with warnings denied, all-feature workspace
 tests, UI type check, UI lint, and UI tests pass. A source scan found no
 nanosecond timestamp directory names or test helper that names a directory from
 the process ID alone.
+
+The isolated end-to-end check encountered the known F2 signature,
+`waitUntil timeout after 90000ms: snapshot rewritten after user create`, in
+`logs/nsp/*-7c16353866b7-a1.log` (lines 4753-4765 and 5054-5061).
+The backup restore test can keep inspecting the previous hour's snapshot after
+the writer starts using the current hour's filename. Its repair is tracked
+separately. The required workspace self-check passed again after the branch
+sync.
