@@ -9,6 +9,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 const DOC: &str = include_str!("../../../docs/control-center.md");
+const API_ROUTER: &str = include_str!("../../api/src/lib.rs");
 
 #[derive(Clone)]
 struct Field {
@@ -298,6 +299,22 @@ fn validate(
                 }
             }
         }
+        if let Some(deleted) = body.get("delete").and_then(Value::as_array) {
+            unique_strings(deleted, "deleted user")?;
+            if let Some(upserts) = body.get("upsert").and_then(Value::as_array) {
+                let deleted_ids: BTreeSet<_> =
+                    deleted.iter().map(|id| id.as_str().unwrap()).collect();
+                if upserts
+                    .iter()
+                    .any(|user| deleted_ids.contains(user["id"].as_str().unwrap()))
+                {
+                    return Err("user both upserted and deleted".into());
+                }
+            }
+        }
+        if let Some(rules) = body.get("firewall").and_then(Value::as_array) {
+            unique(rules, "id")?;
+        }
         if let Some(subnet) = body["settings"]["wg_subnet"].as_str() {
             let mut addresses = BTreeSet::new();
             for group in ["users", "upsert"] {
@@ -323,6 +340,9 @@ fn validate(
             unique(user["wg_peers"].as_array().ok_or("missing peers")?, "id")?;
         }
     }
+    if message == "hash_firewall" {
+        unique(body.as_array().unwrap(), "id")?;
+    }
     if message == "hash_settings"
         || (message == "config_response" && body.get("settings").is_some())
     {
@@ -342,6 +362,19 @@ fn validate(
         if svc["ss_dedicated_port_start"].as_u64() > svc["ss_dedicated_port_end"].as_u64() {
             return Err("reversed SS port range".into());
         }
+        unique_strings(
+            svc["wg_reserved_addresses"].as_array().unwrap(),
+            "reserved address",
+        )?;
+        let capabilities: Vec<_> = svc["capabilities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_str().unwrap())
+            .collect();
+        if capabilities.windows(2).any(|pair| pair[0] >= pair[1]) {
+            return Err("capabilities must be sorted and unique".into());
+        }
     }
     if message == "error"
         && ![
@@ -356,7 +389,15 @@ fn validate(
         return Err("unknown error code".into());
     }
     if message == "report_request" {
+        let mut reported = BTreeSet::new();
         for outcome in body["outcomes"].as_array().ok_or("missing outcomes")? {
+            let identity = (
+                outcome["user_id"].as_str().unwrap(),
+                outcome["section"].as_str().unwrap(),
+            );
+            if !reported.insert(identity) {
+                return Err("duplicate user section outcome".into());
+            }
             let result = outcome["result"].as_str().unwrap_or("");
             if !["completed", "rejected", "runtime_failure"].contains(&result) {
                 return Err("invalid outcome".into());
@@ -389,6 +430,17 @@ fn unique(items: &[Value], key: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn unique_strings(items: &[Value], label: &str) -> Result<(), String> {
+    let mut ids = BTreeSet::new();
+    for item in items {
+        let id = item.as_str().ok_or("expected identity string")?;
+        if !ids.insert(id) {
+            return Err(format!("duplicate {label}: {id}"));
+        }
+    }
+    Ok(())
+}
+
 fn inside_slice(ip: &str, cidr: &str) -> bool {
     let Some((network, bits)) = cidr.split_once('/') else {
         return false;
@@ -414,29 +466,38 @@ fn inside_slice(ip: &str, cidr: &str) -> bool {
 fn length(n: usize, out: &mut Vec<u8>) {
     out.extend_from_slice(&(n as u64).to_be_bytes());
 }
-fn encode(v: &Value, out: &mut Vec<u8>) {
+fn encode_string(s: &str, out: &mut Vec<u8>) {
+    out.push(b's');
+    length(s.len(), out);
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn encode(v: &Value, fields: &Schema, path: &str, out: &mut Vec<u8>) {
     match v {
         Value::Null => out.push(b'n'),
         Value::Bool(v) => out.push(if *v { b't' } else { b'f' }),
-        Value::Number(n) => {
-            if let Some(v) = n.as_u64() {
-                out.push(b'u');
-                out.extend_from_slice(&v.to_be_bytes());
-            } else {
+        Value::Number(n) => match fields.get(path).map(|field| field.kind.as_str()) {
+            Some("int") => {
                 out.push(b'i');
-                out.extend_from_slice(&n.as_i64().unwrap().to_be_bytes());
+                out.extend_from_slice(&n.as_i64().expect("signed field range").to_be_bytes());
             }
-        }
-        Value::String(s) => {
-            out.push(b's');
-            length(s.len(), out);
-            out.extend_from_slice(s.as_bytes());
-        }
+            Some("uint" | "port") => {
+                out.push(b'u');
+                out.extend_from_slice(&n.as_u64().expect("unsigned field range").to_be_bytes());
+            }
+            kind => panic!("missing integer encoding for {path}: {kind:?}"),
+        },
+        Value::String(s) => encode_string(s, out),
         Value::Array(a) => {
             out.push(b'a');
             length(a.len(), out);
+            let element_path = if path.is_empty() {
+                String::new()
+            } else {
+                format!("{path}[]")
+            };
             for item in a {
-                encode(item, out);
+                encode(item, fields, &element_path, out);
             }
         }
         Value::Object(m) => {
@@ -445,8 +506,13 @@ fn encode(v: &Value, out: &mut Vec<u8>) {
             let mut keys: Vec<_> = m.keys().collect();
             keys.sort_by(|a, b| a.as_bytes().cmp(b.as_bytes()));
             for key in keys {
-                encode(&Value::String(key.clone()), out);
-                encode(&m[key], out);
+                encode_string(key, out);
+                let field_path = if path.is_empty() {
+                    key.clone()
+                } else {
+                    format!("{path}.{key}")
+                };
+                encode(&m[key], fields, &field_path, out);
             }
         }
     }
@@ -470,9 +536,16 @@ fn digest(section: &str, value: &Value) -> String {
             .unwrap()
             .sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     }
+    let all = tables();
+    let section_schema = match section {
+        "users" => schema(&all, "Rich user"),
+        "settings" => schema(&all, "Managed settings"),
+        "firewall" => schema(&all, "Firewall rule"),
+        _ => panic!("unknown hash section: {section}"),
+    };
     let mut bytes = Vec::new();
-    encode(&Value::String(section.to_owned()), &mut bytes);
-    encode(&sorted, &mut bytes);
+    encode_string(section, &mut bytes);
+    encode(&sorted, section_schema, "", &mut bytes);
     format!("{:x}", Sha256::digest(bytes))
 }
 
@@ -524,7 +597,7 @@ fn source_routes(path: &Path, prefix: &str) -> BTreeSet<(String, String)> {
 fn check_routes() {
     let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../api/src");
     let mut actual = BTreeSet::new();
-    for (file, prefix) in [
+    let sources = [
         ("users.rs", "/api/users"),
         ("ss.rs", ""),
         ("wg.rs", ""),
@@ -535,7 +608,64 @@ fn check_routes() {
         ("obfuscation.rs", ""),
         ("iptables.rs", "/api/iptables"),
         ("routes.rs", ""),
-    ] {
+        ("audit.rs", ""),
+        ("asset.rs", ""),
+    ];
+    let router_body = API_ROUTER
+        .split("pub fn router(state: Arc<AppState>) -> Router {")
+        .nth(1)
+        .expect("top-level API router")
+        .split(".layer(")
+        .next()
+        .unwrap();
+    let mut mounted = BTreeSet::new();
+    for (index, _) in router_body.match_indices("::") {
+        let left = router_body[..index]
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap();
+        let right = router_body[index + 2..]
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap();
+        if right.ends_with("router") {
+            mounted.insert(format!("{left}::{right}"));
+        }
+    }
+    let expected_mounts: BTreeSet<String> = [
+        "routes::public_router",
+        "routes::api_router",
+        "audit::protected_router",
+        "asset::protected_router",
+        "dns::protected_router",
+        "settings::protected_router",
+        "obfuscation::protected_router",
+        "ss::protected_admin_router",
+        "wg::protected_admin_router",
+        "split_tunnel::protected_router",
+        "ss::protected_router",
+        "wg::protected_router",
+        "proxy::protected_router",
+        "users::protected_router",
+        "iptables::protected_router",
+    ]
+    .into_iter()
+    .map(str::to_owned)
+    .collect();
+    assert_eq!(mounted, expected_mounts, "top-level API mounts changed");
+    let source_modules: BTreeSet<_> = sources
+        .iter()
+        .map(|(file, _)| file.trim_end_matches(".rs"))
+        .collect();
+    let mounted_modules: BTreeSet<_> = mounted
+        .iter()
+        .map(|name| name.split_once("::").unwrap().0)
+        .collect();
+    assert_eq!(
+        source_modules, mounted_modules,
+        "mounted router lacks route source"
+    );
+    for (file, prefix) in sources {
         for (method, path) in source_routes(&base.join(file), prefix) {
             if file == "ss.rs" && path.starts_with('/') && !path.starts_with("/api/") {
                 actual.insert((method, format!("/api/protocol/ss{path}")));

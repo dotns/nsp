@@ -30,7 +30,7 @@ Tables in this section are normative. `required` means present and non-null. `op
 | `service.http_connect_port` | port | required | HTTP CONNECT listener. |
 | `service.quic_port` | port | required | QUIC listener. |
 | `service.wg_public_key` | key32 | required | Server public key. |
-| `service.wg_reserved_addresses` | array<ip> | required | WG service addresses reserved within the node slice. |
+| `service.wg_reserved_addresses` | array<ip> | required | Distinct WG service addresses reserved within the node slice. |
 | `service.ss_identity_key` | key32 | required | Client-facing SS identity key; the sole descriptor secret. |
 | `service.quic_cert_pin` | digest | required | SHA-256 certificate pin. |
 | `service.quic_profile` | object | required | Client-facing QUIC profile metadata. |
@@ -66,7 +66,7 @@ Tables in this section are normative. `required` means present and non-null. `op
 
 ### Config response
 
-`kind` is the sole discriminator. `noop` has no content and may echo the current cursor. `full` replaces the complete business state and includes all three sections. `delta` carries whole-user upserts and identity deletes and optional complete settings/firewall sections. A `reset` clears the processed cursor and requires the next pull without one; it carries no business content. A full response is never also a delta or reset. Empty optional delta sections mean a deliberate empty replacement, not omission.
+`kind` is the sole discriminator. `noop` has no content and may echo the current cursor. `full` replaces the complete business state and includes all three sections. `delta` carries whole-user upserts and identity deletes and optional complete settings/firewall sections. A `reset` clears the processed cursor and requires the next pull without one; it carries no business content. A full response is never also a delta or reset. Empty optional delta sections mean a deliberate empty replacement, not omission. User identities in `delete` are unique and cannot also appear in `upsert`; firewall rule identities are unique within each section.
 
 | Field | Type | Presence | Meaning |
 |---|---|---|---|
@@ -159,7 +159,7 @@ A full settings object contains every field. A delta settings object is also com
 
 ### Report request
 
-`POST /api/v1/nodes/{node_id}/report` returns 204. Every outcome is correlated by authenticated node, user, section and cursor. `completed` means applied. `rejected` means content could not be accepted and carries a digest of the rejected plaintext section. `runtime_failure` means accepted content failed to become operational. A later completed outcome for that user and section resolves a prior failure. The center stores an outcome only if its cursor is the same as or later than the latest delivered cursor for that user/section in its own sequence; arrival order never defines freshness. A delayed older report cannot overwrite a newer outcome. The report must contain no credentials.
+`POST /api/v1/nodes/{node_id}/report` returns 204. Every outcome is correlated by authenticated node, user, section and cursor; each `(user_id, section)` pair appears at most once in a report. `completed` means applied. `rejected` means content could not be accepted and carries a digest of the rejected plaintext section. `runtime_failure` means accepted content failed to become operational. A later completed outcome for that user and section resolves a prior failure. The center stores an outcome only if its cursor is the same as or later than the latest delivered cursor for that user/section in its own sequence; arrival order never defines freshness. A delayed older report cannot overwrite a newer outcome. The report must contain no credentials.
 
 | Field | Type | Presence | Meaning |
 |---|---|---|---|
@@ -181,15 +181,15 @@ A full settings object contains every field. A delta settings object is also com
 
 ## Canonical hashes
 
-Each section digest is lowercase hexadecimal SHA-256. Canonical encoding is a typed, length-prefixed byte stream: emit ASCII section tag as a length-prefixed UTF-8 string, then object keys in ascending UTF-8 byte order, each as a length-prefixed string followed by its value. The wire types use one-byte tags: `s` plus unsigned 64-bit big-endian UTF-8 byte length and the exact string bytes; `u` plus unsigned 64-bit big-endian integer; `i` plus signed 64-bit big-endian integer; `t` or `f` for booleans; `n` for null; `a` plus unsigned 64-bit big-endian count and encoded array elements; `o` plus unsigned 64-bit big-endian key count and encoded key/value pairs. An absent optional field has no key/value pair, while null has an `n` value. Objects are keyed in ascending UTF-8 byte order. This distinguishes embedded delimiters, null, absent, and empty text. Reject values outside their declared ranges before hashing. Hash plaintext semantic values in memory; randomized sealing cannot change the digest.
+Each section digest is lowercase hexadecimal SHA-256. Canonical encoding is a typed, length-prefixed byte stream: emit ASCII section tag as a length-prefixed UTF-8 string, then object keys in ascending UTF-8 byte order, each as a length-prefixed string followed by its value. The wire types use one-byte tags: `s` plus unsigned 64-bit big-endian UTF-8 byte length and the exact string bytes; `u` plus unsigned 64-bit big-endian integer; `i` plus signed 64-bit big-endian integer; `t` or `f` for booleans; `n` for null; `a` plus unsigned 64-bit big-endian count and encoded array elements; `o` plus unsigned 64-bit big-endian key count and encoded key/value pairs. Integer tags follow the field table's declared type, including a positive value in an `int` field such as firewall `priority`. An absent optional field has no key/value pair, while null has an `n` value. Objects are keyed in ascending UTF-8 byte order. This distinguishes embedded delimiters, null, absent, and empty text. Reject values outside their declared ranges before hashing. Hash plaintext semantic values in memory; randomized sealing cannot change the digest.
 
-String normalization is the identity function: preserve exact UTF-8 bytes, including case, whitespace, embedded delimiters and Unicode scalar spelling; no trimming or case folding is performed. Users are sorted by `id` UTF-8 byte order, and peers within each user by `id`; duplicate identities are invalid. The users digest covers every rich-user field, including all credentials, absent grant markers and optional fields. Firewall rules are sorted by `id`; the firewall digest covers every rule field. Settings use exactly the managed settings table and exclude every host address, listener and port. DNS upstream order is semantic. Hash fields themselves are never included in their sections. A full/delta ambiguity, malformed key, duplicate identity, unknown business field, old field, or mismatched digest is invalid.
+String normalization is the identity function: preserve exact UTF-8 bytes, including case, whitespace, embedded delimiters and Unicode scalar spelling; no trimming or case folding is performed. Users are sorted by `id` UTF-8 byte order, and peers within each user by `id`; duplicate identities are invalid. The users digest covers every rich-user field, including all credentials, absent grant markers and optional fields. Firewall rules are sorted by `id`, and their IDs are unique in both payloads and hash input; the firewall digest covers every rule field. Settings use exactly the managed settings table and exclude every host address, listener and port. DNS upstream order is semantic. Hash fields themselves are never included in their sections. A full/delta ambiguity, malformed key, duplicate identity, unknown business field, old field, or mismatched digest is invalid.
 
 WG peer addresses are assigned by the center within the node's `wg_subnet` slice. The node validates that each is a single address inside the slice, does not duplicate another peer, and is not one of the descriptor's reserved WG service addresses. The center must choose nonoverlapping node slices. A peer outside its slice or on a reserved address is rejected and reported.
 
 ## Local API mutation classification
 
-In managed mode, business mutations return HTTP 409 with JSON code `managed_by_center`. Host mutations remain local. Auth mutations administer local authentication. Read routes remain readable subject to local API security. A mixed `/api/settings` PATCH with any business field is business, even if it also contains host fields. Protocol start/stop, reload, split-tunnel refresh and firewall reconcile change business operation and are business. The table covers every route declared by the listed local API routers; `:id` and `:peer_id` are path parameters.
+In managed mode, business mutations return HTTP 409 with JSON code `managed_by_center`. Host mutations remain local. Auth mutations administer local authentication. Read routes remain readable subject to local API security. A mixed `/api/settings` PATCH with any business field is business, even if it also contains host fields. Protocol start/stop, reload, split-tunnel refresh and firewall reconcile change business operation and are business. The table covers every mounted local API router; `:id` and `:peer_id` are path parameters.
 
 | Method | Path | Class |
 |---|---|---|
@@ -197,6 +197,8 @@ In managed mode, business mutations return HTTP 409 with JSON code `managed_by_c
 | POST | /api/auth/login | auth |
 | GET | /api/me | auth |
 | GET | /api/status | read |
+| GET | /api/audit | read |
+| GET | /api/assets/nsp-quic-tun | read |
 | GET | /api/settings | read |
 | PATCH | /api/settings | business |
 | POST | /api/reload | business |
