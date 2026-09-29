@@ -484,39 +484,55 @@ async fn lockdown_precedes_managed_ownership() {
 
 #[tokio::test]
 async fn enrollment_waits_for_business_write_and_blocks_new_writes() {
+    use std::{future::Future as _, task::Poll};
+
     let state = state(ManagedEnrollmentState::None).await;
+    let mut control = Box::pin(state.business_write());
+    let control_guard =
+        match std::future::poll_fn(|cx| Poll::Ready(control.as_mut().poll(cx))).await {
+            Poll::Ready(Ok(guard)) => guard,
+            _ => panic!("an uncontended business write must acquire immediately"),
+        };
+    drop(control_guard);
+
     let first = state.business_write().await.unwrap();
-    let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let enrolling = state.clone();
-    let exclusive = tokio::spawn(async move {
-        let guard = enrolling.enrollment_exclusive().await;
-        acquired_tx.send(()).unwrap();
-        release_rx.await.unwrap();
-        drop(guard);
-    });
-    tokio::task::yield_now().await;
-    assert!(matches!(
-        acquired_rx.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    ));
+    let mut exclusive = Box::pin(state.enrollment_exclusive());
+    assert!(
+        std::future::poll_fn(|cx| Poll::Ready(exclusive.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    let mut second = Box::pin(state.business_write());
+    assert!(
+        std::future::poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
     drop(first);
-    acquired_rx.await.unwrap();
-    let (second_tx, mut second_rx) = tokio::sync::oneshot::channel();
-    let writing = state.clone();
-    let second = tokio::spawn(async move {
-        let _guard = writing.business_write().await.unwrap();
-        second_tx.send(()).unwrap();
-    });
-    tokio::task::yield_now().await;
+    let guard = exclusive.await;
+    assert!(
+        std::future::poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx)))
+            .await
+            .is_pending()
+    );
+    guard
+        .transition(
+            ManagedEnrollmentState::None,
+            ManagedEnrollmentState::Pending,
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    drop(guard);
     assert!(matches!(
-        second_rx.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
+        second.await,
+        Err(nsp_api::ApiError::Code {
+            code: "managed_by_center",
+            ..
+        })
     ));
-    release_tx.send(()).unwrap();
-    second_rx.await.unwrap();
-    exclusive.await.unwrap();
-    second.await.unwrap();
 }
 
 #[tokio::test]
@@ -549,109 +565,4 @@ async fn enrollment_transition_changes_live_and_restart_ownership() {
         .await
         .unwrap();
     assert_eq!(reloaded.deployment_mode(), "managed");
-}
-
-#[tokio::test]
-#[ignore = "run in an isolated concurrency check"]
-async fn ownership_lock_concurrency_profile() {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    const WRITERS: usize = 64;
-    // Calibrate the completion counter against an independently known number
-    // of standalone writes before using it to judge blocked writes.
-    let control = state(ManagedEnrollmentState::None).await;
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let mut control_tasks = tokio::task::JoinSet::new();
-    for _ in 0..WRITERS {
-        let state = control.clone();
-        let accepted = accepted.clone();
-        control_tasks.spawn(async move {
-            let _guard = state.business_write().await.expect("standalone write");
-            accepted.fetch_add(1, Ordering::SeqCst);
-        });
-    }
-    while let Some(result) = control_tasks.join_next().await {
-        result.expect("control writer");
-    }
-    assert_eq!(accepted.load(Ordering::SeqCst), WRITERS);
-    assert_eq!(accepted.load(Ordering::SeqCst), WRITERS);
-
-    let state = state(ManagedEnrollmentState::None).await;
-    let in_flight = state.business_write().await.expect("first write");
-    let (acquired_tx, mut acquired_rx) = tokio::sync::oneshot::channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-    let enrolling = state.clone();
-    let exclusive = tokio::spawn(async move {
-        let guard = enrolling.enrollment_exclusive().await;
-        guard
-            .transition(
-                ManagedEnrollmentState::None,
-                ManagedEnrollmentState::Pending,
-                None,
-                None,
-                None,
-            )
-            .await
-            .expect("pending transition");
-        acquired_tx
-            .send(())
-            .expect("announce exclusive acquisition");
-        release_rx.await.expect("release exclusive lock");
-        drop(guard);
-    });
-    tokio::task::yield_now().await;
-    assert!(matches!(
-        acquired_rx.try_recv(),
-        Err(tokio::sync::oneshot::error::TryRecvError::Empty)
-    ));
-    drop(in_flight);
-    acquired_rx
-        .await
-        .expect("exclusive acquisition after write");
-
-    let started = Arc::new(tokio::sync::Barrier::new(WRITERS + 1));
-    let rejected = Arc::new(AtomicUsize::new(0));
-    let slipped = Arc::new(AtomicUsize::new(0));
-    let mut queued = tokio::task::JoinSet::new();
-    for _ in 0..WRITERS {
-        let state = state.clone();
-        let started = started.clone();
-        let rejected = rejected.clone();
-        let slipped = slipped.clone();
-        queued.spawn(async move {
-            started.wait().await;
-            match state.business_write().await {
-                Err(nsp_api::ApiError::Code {
-                    code: "managed_by_center",
-                    ..
-                }) => {
-                    rejected.fetch_add(1, Ordering::SeqCst);
-                }
-                Ok(_) => {
-                    slipped.fetch_add(1, Ordering::SeqCst);
-                }
-                Err(error) => panic!("unexpected ownership response: {error}"),
-            }
-        });
-    }
-    started.wait().await;
-    tokio::task::yield_now().await;
-    tokio::task::yield_now().await;
-    assert_eq!(
-        rejected.load(Ordering::SeqCst) + slipped.load(Ordering::SeqCst),
-        0
-    );
-    assert_eq!(
-        rejected.load(Ordering::SeqCst) + slipped.load(Ordering::SeqCst),
-        0
-    );
-    release_tx.send(()).expect("release exclusive lock");
-    while let Some(result) = queued.join_next().await {
-        result.expect("queued writer");
-    }
-    exclusive.await.expect("enrollment task");
-    assert_eq!(slipped.load(Ordering::SeqCst), 0);
-    assert_eq!(rejected.load(Ordering::SeqCst), WRITERS);
-    assert_eq!(slipped.load(Ordering::SeqCst), 0);
-    assert_eq!(rejected.load(Ordering::SeqCst), WRITERS);
 }
