@@ -1,0 +1,16 @@
+{
+  "message": "registration_request",
+  "valid": true,
+  "body": {
+    "service": {
+      "public_host": "node.example.invalid",
+      "socks5_port": 1080,
+      "capabilities": [
+        "socks5"
+      ]
+    }
+  },
+  "headers": {
+    "X-NSP-Bootstrap-Token": "FAKE-BOOTSTRAP-DO-NOT-USE"
+  }
+}

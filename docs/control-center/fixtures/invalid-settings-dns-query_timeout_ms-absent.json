@@ -1,21 +1,31 @@
 {
   "message": "hash_settings",
-  "valid": true,
+  "valid": false,
   "body": {
     "domain": "node.example.invalid",
     "wg_subnet": "10.255.1.0/24",
     "dns": {
       "enabled": true,
-      "upstreams": [
-        "https://dns.example.invalid/query"
+      "primary_upstreams": [
+        {
+          "url": "https://dns.example.invalid/query",
+          "tls_insecure": false
+        }
       ],
-      "timeout_secs": null
+      "secondary_upstreams": [
+        {
+          "url": "tls://secondary.example.invalid",
+          "tls_insecure": true
+        }
+      ]
     },
     "split_tunnel": {
       "enabled": true,
-      "source": "https://rules.example.invalid/list",
+      "source": "file:///etc/nsp/cn-routes.txt",
       "refresh_interval_secs": 3600,
-      "mark": 1
+      "mark_cn": 256,
+      "mark_default": 257,
+      "mark_outbound_proxies": true
     },
     "quic": {
       "enabled": true,
@@ -26,6 +36,5 @@
       "hello_rate_per_ip_per_min": 30,
       "hello_rate_global_per_min": 600
     }
-  },
-  "expected_digest": "751f97729e404d83b8969c203bf7958e4d8edc1076530cb42463dc2a6f07b388"
+  }
 }

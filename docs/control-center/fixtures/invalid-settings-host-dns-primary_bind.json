@@ -1,0 +1,46 @@
+{
+  "message": "hash_settings",
+  "valid": false,
+  "body": {
+    "domain": "node.example.invalid",
+    "wg_subnet": "10.255.1.0/24",
+    "dns": {
+      "enabled": true,
+      "primary_upstreams": [
+        {
+          "url": "https://dns.example.invalid/query",
+          "tls_insecure": false
+        }
+      ],
+      "secondary_upstreams": [
+        {
+          "url": "tls://secondary.example.invalid",
+          "tls_insecure": true
+        }
+      ],
+      "query_timeout_ms": 5000,
+      "primary_bind": "127.0.0.1"
+    },
+    "split_tunnel": {
+      "enabled": true,
+      "source": "file:///etc/nsp/cn-routes.txt",
+      "refresh_interval_secs": 3600,
+      "mark_cn": 256,
+      "mark_default": 257,
+      "mark_outbound_proxies": true
+    },
+    "quic": {
+      "enabled": true,
+      "mode": "auto",
+      "max_conns": 1024,
+      "idle_timeout_secs": 60,
+      "max_streams_per_conn": 4,
+      "hello_rate_per_ip_per_min": 30,
+      "hello_rate_global_per_min": 600
+    }
+  },
+  "host": {
+    "public_host": "another.example.invalid",
+    "ss_shared_port": 9999
+  }
+}
