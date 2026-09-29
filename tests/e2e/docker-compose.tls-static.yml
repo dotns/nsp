@@ -29,7 +29,12 @@
 
 services:
   tls-init:
-    image: alpine:3.20
+    # The tester image carries openssl from its build, so certificate
+    # generation needs no package mirror at test time.
+    build:
+      context: .
+      dockerfile: Dockerfile.tester
+    image: nsp-e2e-tester:latest
     container_name: nsp-e2e-tls-init
     labels:
       nsp.e2e: "true"
@@ -42,7 +47,6 @@ services:
       - -c
       - |
         set -e
-        apk add --no-cache openssl >/dev/null 2>&1
         cd /certs
         # Idempotent: skip generation when the named volume already
         # carries valid material (e.g. mid-run debugging). Per-run

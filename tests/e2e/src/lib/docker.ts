@@ -12,6 +12,13 @@ import { sh, type ShResult } from "./sh.ts";
 /** Container name set on the nsp service in `docker-compose.yml`. */
 export const NSP_CONTAINER = "nsp-e2e";
 
+/**
+ * Image of the tester service in `docker-compose.yml`. It carries the
+ * sqlite CLI from its build, so one-shot helpers need no package install
+ * (and no package mirror) at test time.
+ */
+export const TESTER_IMAGE = "nsp-e2e-tester:latest";
+
 /** Run `docker exec <NSP_CONTAINER>` with the given argv. */
 export async function dockerExec(
   argv: readonly string[],
@@ -50,9 +57,8 @@ export async function dockerCpFromNsp(
 }
 
 /**
- * Run a one-shot alpine container with nsp-e2e's anonymous /work
- * volume mounted, install sqlite, and run the given SQL against
- * `/work/data/proxy.db`. Used by phases 16 and 18 to inject audit
+ * Run a one-shot tester-image container with nsp-e2e's anonymous /work
+ * volume mounted and run the given SQL against `/work/data/proxy.db`. Used by phases 16 and 18 to inject audit
  * rows / restore proxy.db from a snapshot — `docker exec` can't help
  * because the production nsp image ships no sqlite CLI.
  */
@@ -60,7 +66,6 @@ export async function sqliteAgainstNspDb(
   sql: string,
   options: { failOk?: boolean } = {},
 ): Promise<ShResult> {
-  const script = `apk add --quiet sqlite >/dev/null && sqlite3 /work/data/proxy.db ${shellQuote(sql)}`;
   return sh(
     [
       "docker",
@@ -68,16 +73,12 @@ export async function sqliteAgainstNspDb(
       "--rm",
       "--volumes-from",
       NSP_CONTAINER,
-      "alpine:3.20",
-      "sh",
-      "-c",
-      script,
+      "--entrypoint",
+      "sqlite3",
+      TESTER_IMAGE,
+      "/work/data/proxy.db",
+      sql,
     ],
     { failOk: options.failOk },
   );
-}
-
-/** Single-quote a string for `sh -c`. */
-function shellQuote(s: string): string {
-  return `'${s.replace(/'/g, "'\\''")}'`;
 }

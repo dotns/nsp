@@ -48,3 +48,4 @@ Each task is a single line linking to its detail file. All detailed information 
 ### End-to-end suite maintenance
 
 - [x] [**20260929-0414-e2e-login-throttle Keep the docker end-to-end suite under the login throttle**](20260929-0414-e2e-login-throttle.md) `P1`
+- [x] [**20260929-0509-e2e-offline-tools Stop the end-to-end suite installing tools from the network at test time**](20260929-0509-e2e-offline-tools.md) `P1`

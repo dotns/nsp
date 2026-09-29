@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-09-29 05:14 [completed]
+
+The docker end-to-end suite no longer installs packages at test time. The
+SQL helper used by the audit and backup phases and the certificate step
+of the static TLS mode ran `apk add` in a throwaway Alpine container on
+every run, so a package mirror hiccup failed a whole check. Both now run
+the tester image, which carries sqlite and openssl from its cached build.
+See [20260929-0509-e2e-offline-tools](task/20260929-0509-e2e-offline-tools.md).
+
 ## 2026-09-29 04:32 [completed]
 
 The docker end-to-end suite passes again under the login throttle. Every
