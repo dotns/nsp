@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-09-29 21:51 [completed]
+
+Center-assigned node identifiers now use a path-safe ASCII grammar in the
+managed contract. Registration responses reject dot segments, path separators,
+spaces, empty identifiers, and values over 64 characters. Other managed
+identifiers retain their existing rules. See
+[20260929-2151-path-safe-node-identifiers](task/20260929-2151-path-safe-node-identifiers.md).
+
 ## 2026-09-29 20:34 [completed]
 
 Managed status and report machine codes now use a checked first-byte read.
