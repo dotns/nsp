@@ -12,11 +12,13 @@ use thiserror::Error;
 
 pub mod dns;
 pub mod iptables;
+pub mod managed;
 pub mod repo;
 pub mod settings;
 pub mod traffic;
 
 pub use iptables::{IptablesRepo, IptablesRuleInsert, IptablesRuleRow};
+pub use managed::{ManagedEnrollment, ManagedEnrollmentRepo, ManagedEnrollmentState};
 pub use repo::{
     tunnel_psk_lookup_hash, AuditLogRow, AuditRepo, ExpireSweep, ProxyCredentialRow, ProxyRepo,
     ServerConfigRepo, SsRepo, SsUserRow, TunnelLookup, UserRow, UserSource, UsersRepo,

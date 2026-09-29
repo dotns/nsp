@@ -4,8 +4,9 @@ use std::sync::Arc;
 
 use axum::extract::Request;
 use axum::{
+    body::{to_bytes, Body},
     extract::State,
-    http::StatusCode,
+    http::{Method, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -16,6 +17,9 @@ use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
 use crate::{error::ApiError, state::AppState};
+
+const MAX_LOGIN_BODY_BYTES: usize = 64 * 1024;
+const MAX_MANAGED_SETTINGS_BODY_BYTES: usize = 2 * 1024 * 1024;
 
 pub fn public_router() -> Router<Arc<AppState>> {
     Router::new().route("/api/healthz", get(healthz))
@@ -41,6 +45,7 @@ async fn healthz() -> Response {
 #[derive(Serialize)]
 struct StatusResponse {
     version: &'static str,
+    deployment_mode: &'static str,
     ss_enabled: bool,
     wg_enabled: bool,
     proxy_enabled: bool,
@@ -67,6 +72,7 @@ async fn status(State(state): State<Arc<AppState>>) -> Json<StatusResponse> {
     };
     Json(StatusResponse {
         version: state.version,
+        deployment_mode: state.deployment_mode(),
         ss_enabled,
         wg_enabled,
         proxy_enabled,
@@ -104,7 +110,7 @@ async fn login(
 
     // Credentials are tiny; cap the body so a large payload can't be used to
     // amplify the cost of a throttled-through request.
-    let bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+    let bytes = axum::body::to_bytes(req.into_body(), MAX_LOGIN_BODY_BYTES)
         .await
         .map_err(|_| ApiError::BadRequest("request body too large".into()))?;
     let req: LoginRequest = serde_json::from_slice(&bytes)
@@ -166,5 +172,57 @@ pub async fn require_auth(
         return Err(ApiError::Unauthorized);
     }
     req.extensions_mut().insert(decoded.claims);
+    let path = req
+        .extensions()
+        .get::<axum::extract::OriginalUri>()
+        .map(|original| original.0.path())
+        .unwrap_or_else(|| req.uri().path())
+        .to_owned();
+    if req.method() == Method::PATCH && path == "/api/settings" {
+        let _guard = state.ownership_read().await;
+        if state.deployment_mode() == "standalone" {
+            return Ok(next.run(req).await);
+        }
+        let (parts, body) = req.into_parts();
+        let bytes = to_bytes(body, MAX_MANAGED_SETTINGS_BODY_BYTES)
+            .await
+            .map_err(|_| ApiError::Code {
+                code: "payload_too_large",
+                status: StatusCode::PAYLOAD_TOO_LARGE,
+            })?;
+        let business = serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| value.as_object().cloned())
+            .is_some_and(|fields| {
+                ["domain", "wg_subnet"]
+                    .iter()
+                    .any(|field| fields.contains_key(*field))
+            });
+        req = Request::from_parts(parts, Body::from(bytes));
+        if business {
+            return Err(ApiError::Code {
+                code: "managed_by_center",
+                status: StatusCode::CONFLICT,
+            });
+        }
+        return Ok(next.run(req).await);
+    } else if is_business_mutation(req.method(), &path) {
+        let _guard = state.business_write().await?;
+        return Ok(next.run(req).await);
+    }
     Ok(next.run(req).await)
+}
+
+fn is_business_mutation(method: &Method, path: &str) -> bool {
+    if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
+        return false;
+    }
+    // These POST endpoints inspect state without changing business operation.
+    if *method == Method::POST
+        && (path == "/api/iptables/verify"
+            || path.starts_with("/api/ss/users/") && path.ends_with("/port-preflight"))
+    {
+        return false;
+    }
+    true
 }
