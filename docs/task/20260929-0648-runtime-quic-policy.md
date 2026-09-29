@@ -1,6 +1,6 @@
 # Runtime QUIC gateway policy
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **owner**: gateway runtime
 - **createdAt**: 2026-09-29 06:48
@@ -40,4 +40,6 @@ The runtime gateway tests pass for connection and stream limits, idle timeout, H
 
 When TLS is available and the initial QUIC policy is disabled, startup now publishes the certificate source and pin to WireGuard before a later runtime enable. QUIC metric registration and refresh also follow TLS availability, so they are ready for later enablement. The bridge reap channel, TLS bundle, and gateway construction already followed TLS availability. API status and tunnel provisioning already read current policy, and tunnel profiles read the WireGuard tunnel status pin.
 
-A direct gateway-construction regression test still reports a missing pin because its fixture does not execute startup certificate publication. Formatting and Clippy pass; the workspace test run stops at that assertion. The fixture must exercise the certificate publication path before completion can be recorded.
+The certificate pin regression test was moved into the existing server test module. Its first run failed with a missing pin (`certificate-pin-inline-failing.log`). Production startup and the test now call the same certificate publication function before enabling the gateway. The subsequent run passed (`certificate-pin-inline-passing.log`), and the API roundtrip test confirms the pin appears in the client-facing profile.
+
+The final formatting, Clippy, all-features workspace tests, UI type checking, UI lint, and UI test chain passed. The node tests reported 86 passed, the gateway runtime suite reported 5 passed, and the UI suite reported 62 passed.

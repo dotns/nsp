@@ -152,6 +152,7 @@ async fn api_psk_drives_companion_roundtrip_and_metrics() -> TestResult<()> {
         StatusCode::CREATED,
     )
     .await?;
+    assert_eq!(tunnel["profile"]["pin"], hex_lower(&pin));
     let psk = decode_psk(tunnel["psk"].as_str().expect("psk"))?;
 
     let client_cancel = CancellationToken::new();
