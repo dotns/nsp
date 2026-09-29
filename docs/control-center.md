@@ -153,7 +153,7 @@ A full settings object contains every field. A delta settings object is also com
 
 ### Status request
 
-`POST /api/v1/nodes/{node_id}/status` returns 204. It carries the service descriptor defined above on every call, including changes to node-local public endpoints. Telemetry has no credential fields. The optional cursor is the last processed cursor.
+`POST /api/v1/nodes/{node_id}/status` returns 204. It carries the service descriptor defined above on every call, including changes to node-local public endpoints. Telemetry has no credential fields. The optional cursor is the last processed cursor. `runtime.managed_failures` is the node's current unresolved managed failure set, empty on a standalone node. `/report` remains the delivery path for outcomes; the status set lets the center reconcile after lost reports. Each failure uses the report outcome identity rules, appears at most once per identity, and disappears when a later completed outcome for the same identity resolves it. Each entry records the processed cursor at which its failure was recorded and contains no credentials.
 
 | Field | Type | Presence | Meaning |
 |---|---|---|---|
@@ -165,6 +165,14 @@ A full settings object contains every field. A delta settings object is also com
 | `runtime.proxy_running` | bool | required | Proxy service state. |
 | `runtime.quic_running` | bool | required | QUIC service state. |
 | `runtime.issues` | array<string> | required | Stable host capability issue codes. |
+| `runtime.managed_failures` | array<managed_failure> | required | Currently unresolved managed failures; empty when none exist. |
+| `runtime.managed_failures[].section` | enum | required | `settings`, `firewall`, `user`, `ss`, `proxy`, `wg`, or `tunnel`. |
+| `runtime.managed_failures[].user_id` | string | user/grant sections | Required for `user`, `ss`, `proxy`, `wg`, and `tunnel`; absent otherwise. |
+| `runtime.managed_failures[].rule_id` | string | optional firewall | Individual firewall rule identity; absent for other sections. |
+| `runtime.managed_failures[].result` | enum | required | `rejected` or `runtime_failure`. |
+| `runtime.managed_failures[].code` | string | required | Stable safe error code. |
+| `runtime.managed_failures[].cursor` | string | required | Processed cursor at which the failure was recorded. |
+| `runtime.managed_failures[].content_digest` | digest | rejected only | Digest of rejected plaintext section; absent for runtime failures. |
 
 ### Report request
 
