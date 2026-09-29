@@ -4,7 +4,7 @@ This document is the sole wire specification for managed nsp nodes under `/api/v
 
 ## Transport and enrollment
 
-HTTPS with certificate validation is mandatory. `NSP_CONTROL_ALLOW_INSECURE_HTTP=true` permits plain HTTP only for explicit local development and tests. Redirects to another origin MUST NOT carry bootstrap or bearer credentials. Tokens MUST NOT appear in URLs, logs, status, reports, or events. `POST /api/v1/nodes/register` takes `X-NSP-Bootstrap-Token: <token>` and a service descriptor. The center stores only a token hash, issues a token for one node, and consumes it only on successful enrollment. Default lifetime is 10 minutes; issuance MUST cap lifetime at 15 minutes. Issuing a replacement invalidates earlier unused tokens for that node. A lost successful response is recovered only with newly issued bootstrap credentials. The response returns an assigned `node_id` and node bearer. The node stores the bearer sealed.
+HTTPS with certificate validation is mandatory. `NSP_CONTROL_ALLOW_INSECURE_HTTP=true` permits plain HTTP only for explicit local development and tests. Redirects to another origin MUST NOT carry bootstrap or bearer credentials. Tokens MUST NOT appear in URLs, logs, status, reports, or events. The node reads its bootstrap input from `NSP_CONTROL_BOOTSTRAP_TOKEN` or TOML `control.bootstrap_token` at enrollment only; it is never persisted or logged. `POST /api/v1/nodes/register` takes `X-NSP-Bootstrap-Token: <token>` and a service descriptor. The center stores only a token hash, issues a token for one node, and consumes it only on successful enrollment. Default lifetime is 10 minutes; issuance MUST cap lifetime at 15 minutes. Issuing a replacement invalidates earlier unused tokens for that node. A lost successful response is recovered only with newly issued bootstrap credentials. The response returns an assigned `node_id` and node bearer with `Cache-Control: no-store`. The node stores the bearer sealed.
 
 The center rejects registration with `bootstrap_expired` (410), `bootstrap_consumed` (409), `bootstrap_unknown` (401, including a replaced token), or `node_not_empty` (409). These codes have JSON error bodies. A token never authorizes a different node.
 
@@ -14,7 +14,7 @@ The node bearer is sent as `Authorization: Bearer <token>` to `/config`, `/statu
 
 ## Wire field tables
 
-Tables in this section are normative. `required` means present and non-null. `optional` means absent is allowed but null is not. `nullable` means present with null is allowed and has the meaning specified below. No additional object keys are permitted. An empty array is distinct from an absent section. Every path below uses `[]` for an array element. All identifiers are nonempty UTF-8 strings, all ports are integers 1..65535, all digests are 64 lowercase hexadecimal characters, and all secret examples are synthetic.
+Tables in this section are normative. `required` means present and non-null. `optional` means absent is allowed but null is not. `nullable` means present with null is allowed and has the meaning specified below. No additional object keys are permitted. An empty array is distinct from an absent section. Every path below uses `[]` for an array element. `uint32` is an unsigned integer in 0..4294967295 and uses the canonical unsigned integer encoding. All identifiers are nonempty UTF-8 strings, all ports are integers 1..65535, all digests are 64 lowercase hexadecimal characters, and all secret examples are synthetic.
 
 ### Registration request
 
@@ -22,21 +22,23 @@ Tables in this section are normative. `required` means present and non-null. `op
 |---|---|---|---|
 | `service` | object | required | Node service descriptor. |
 | `service.public_host` | string | required | Public DNS name or IP. |
-| `service.ss_shared_port` | port | required | Shared SS listener. |
-| `service.ss_dedicated_port_start` | port | required | First dedicated SS port. |
-| `service.ss_dedicated_port_end` | port | required | Last dedicated SS port; not below start. |
-| `service.wg_port` | port | required | WG listener. |
-| `service.socks5_port` | port | required | SOCKS5 listener. |
-| `service.http_connect_port` | port | required | HTTP CONNECT listener. |
-| `service.quic_port` | port | required | QUIC listener. |
-| `service.wg_public_key` | key32 | required | Server public key. |
-| `service.wg_reserved_addresses` | array<ip> | required | Distinct WG service addresses reserved within the node slice. |
-| `service.ss_identity_key` | key32 | required | Client-facing SS identity key; the sole descriptor secret. |
-| `service.quic_cert_pin` | digest | required | SHA-256 certificate pin. |
-| `service.quic_profile` | object | required | Client-facing QUIC profile metadata. |
+| `service.ss_shared_port` | port | ss capability | Shared SS listener. |
+| `service.ss_dedicated_port_start` | port | ss capability | First dedicated SS port. |
+| `service.ss_dedicated_port_end` | port | ss capability | Last dedicated SS port; not below start. |
+| `service.wg_port` | port | wg capability | WG listener. |
+| `service.socks5_port` | port | socks5 capability | SOCKS5 listener. |
+| `service.http_connect_port` | port | http_connect capability | HTTP CONNECT listener. |
+| `service.quic_port` | port | quic capability | QUIC listener. |
+| `service.wg_public_key` | key32 | wg capability | Server public key. |
+| `service.wg_reserved_addresses` | array<ip> | wg capability | Distinct WG service addresses reserved within the node slice. |
+| `service.ss_identity_key` | key32 | ss capability | Client-facing SS identity key; the sole descriptor secret. |
+| `service.quic_cert_pin` | digest | quic capability | SHA-256 certificate pin. |
+| `service.quic_profile` | object | quic capability | Client-facing QUIC profile metadata. |
 | `service.quic_profile.alpn` | string | required | ALPN identifier. |
 | `service.quic_profile.server_name` | string | required | TLS server name. |
 | `service.capabilities` | array<string> | required | Supported protocol capabilities, sorted and unique. |
+
+The only capabilities are `ss`, `wg`, `socks5`, `http_connect`, and `quic`. Each service field is present exactly when its named capability is advertised and absent otherwise; this includes all nested QUIC profile fields. A descriptor advertising a capability without all its fields, or carrying a field without its capability, is invalid. The center blocks a grant or export that needs an absent capability or an incomplete descriptor and gives an explicit reason. SS grants need `ss`, proxy grants need the corresponding SOCKS5 or HTTP CONNECT capability, WG peers need `wg`, and tunnel exports need `quic` and `wg`.
 
 ### Registration response
 
@@ -80,7 +82,7 @@ Tables in this section are normative. `required` means present and non-null. `op
 
 ### Rich user
 
-Grant object omission disables that grant and removes it on reconcile. A delta upsert replaces the whole user. WG client private keys never enter either server. Expiry is a Unix timestamp in seconds. A rate of zero means unlimited. `ss.port` is assigned by the center within the advertised range only when dedicated accounting or rate control is required; omission uses the shared listener.
+Grant object omission disables that grant and removes it on reconcile. A delta upsert replaces the whole user. WG client private keys never enter either server. Expiry is a Unix timestamp in seconds. A rate of zero means unlimited. `ss.port` is assigned by the center within the advertised range only when dedicated accounting or rate control is required; omission uses the shared listener. An SS grant with `rate_kbps > 0` and no `port` is invalid.
 
 | Field | Type | Presence | Meaning |
 |---|---|---|---|
@@ -107,7 +109,7 @@ Grant object omission disables that grant and removes it on reconcile. A delta u
 
 ### Managed settings
 
-A full settings object contains every field. A delta settings object is also complete. For every nullable field, absence is invalid *inside* settings, JSON null clears the value, and a value replaces it. Omission of the entire delta `settings` section leaves all settings unchanged. For non-nullable fields, null is invalid. Host addresses, interfaces, bind and listen ports, TLS/ACME, storage, security API, master key, backup, metrics and logging remain node-local. QUIC `listen` and loopback `upstream` remain host-local.
+A full settings object contains every field. A delta settings object is also complete. For every nullable field, absence is invalid *inside* settings, JSON null clears the value, and a value replaces it. Omission of the entire delta `settings` section leaves all settings unchanged. For non-nullable fields, null is invalid. DNS `port`, `primary_bind`, and `secondary_bind`, and split tunnel `interface_cn` and `interface_default` are node-local and excluded from settings and its digest. Other host addresses, interfaces, bind and listen ports, TLS/ACME, storage, security API, master key, backup, metrics and logging remain node-local. QUIC `listen` and loopback `upstream` remain host-local.
 
 | Field | Type | Presence | Meaning |
 |---|---|---|---|
@@ -115,21 +117,28 @@ A full settings object contains every field. A delta settings object is also com
 | `wg_subnet` | cidr | nullable | Center-assigned node slice. |
 | `dns` | object | required | DNS policy. |
 | `dns.enabled` | bool | required | DNS service policy. |
-| `dns.upstreams` | array<string> | required | Ordered upstream endpoints. |
-| `dns.timeout_secs` | uint | nullable | Null restores the node default. |
+| `dns.primary_upstreams` | array<upstream> | required | Ordered primary upstream resolvers. |
+| `dns.primary_upstreams[].url` | string | required | Resolver URL. |
+| `dns.primary_upstreams[].tls_insecure` | bool | required | Permit invalid upstream TLS certificates. |
+| `dns.secondary_upstreams` | array<upstream> | required | Ordered secondary upstream resolvers. |
+| `dns.secondary_upstreams[].url` | string | required | Resolver URL. |
+| `dns.secondary_upstreams[].tls_insecure` | bool | required | Permit invalid upstream TLS certificates. |
+| `dns.query_timeout_ms` | uint | nullable | Per-query timeout in milliseconds; null restores the node default of 2500 ms. |
 | `split_tunnel` | object | required | Split tunnel policy. |
-| `split_tunnel.enabled` | bool | required | Enable policy. |
-| `split_tunnel.source` | string | nullable | Null clears the source. |
-| `split_tunnel.refresh_interval_secs` | uint | nullable | Null restores the default. |
-| `split_tunnel.mark` | uint | nullable | Null clears the mark. |
+| `split_tunnel.enabled` | bool | nullable | Enable policy; null restores the node default of false. |
+| `split_tunnel.source` | enum | nullable | `auto` or a file path (`file://` URI or bare path), matching SplitTunnelSource; null restores `auto`. Empty paths and other URI schemes are invalid. |
+| `split_tunnel.refresh_interval_secs` | uint | nullable | 60..31536000 seconds; null restores the node default of 86400 seconds. |
+| `split_tunnel.mark_outbound_proxies` | bool | nullable | Null restores the node default of true. |
+| `split_tunnel.mark_cn` | uint32 | nullable | 1..4294967295 and distinct from mark_default; null restores the node default of 256. |
+| `split_tunnel.mark_default` | uint32 | nullable | 1..4294967295 and distinct from mark_cn; null restores the node default of 257. |
 | `quic` | object | required | QUIC policy. |
 | `quic.enabled` | bool | required | Enable policy. |
 | `quic.mode` | enum | required | `auto`, `datagram`, or `stream`. |
-| `quic.max_conns` | uint | required | Maximum connections. |
-| `quic.idle_timeout_secs` | uint | required | Idle timeout. |
-| `quic.max_streams_per_conn` | uint | required | Maximum streams per connection. |
-| `quic.hello_rate_per_ip_per_min` | uint | required | Per-IP Hello limit. |
-| `quic.hello_rate_global_per_min` | uint | required | Global Hello limit. |
+| `quic.max_conns` | uint32 | required | Maximum connections; at least 1 when enabled. |
+| `quic.idle_timeout_secs` | uint32 | required | Idle timeout; at least 1 second when enabled. |
+| `quic.max_streams_per_conn` | uint32 | required | Maximum streams per connection; at least 1 when enabled. |
+| `quic.hello_rate_per_ip_per_min` | uint32 | required | Per-IP Hello limit; at least 1 when enabled. |
+| `quic.hello_rate_global_per_min` | uint32 | required | Global Hello limit; at least the per-IP limit when enabled. |
 
 ### Firewall rule
 
@@ -159,14 +168,17 @@ A full settings object contains every field. A delta settings object is also com
 
 ### Report request
 
-`POST /api/v1/nodes/{node_id}/report` returns 204. Every outcome is correlated by authenticated node, user, section and cursor; each `(user_id, section)` pair appears at most once in a report. `completed` means applied. `rejected` means content could not be accepted and carries a digest of the rejected plaintext section. `runtime_failure` means accepted content failed to become operational. A later completed outcome for that user and section resolves a prior failure. The center stores an outcome only if its cursor is the same as or later than the latest delivered cursor for that user/section in its own sequence; arrival order never defines freshness. A delayed older report cannot overwrite a newer outcome. The report must contain no credentials.
+`POST /api/v1/nodes/{node_id}/report` returns 204. Every outcome is correlated by authenticated node, section, the applicable `user_id` or `rule_id`, and cursor. Each `(section, user_id or rule_id)` identity appears at most once in a report; settings and firewall without a rule ID use the section alone. `completed` means applied. `rejected` means content could not be accepted and carries a digest of the rejected plaintext section. `runtime_failure` means accepted content failed to become operational. A later completed outcome for the same identity resolves a prior failure. The center stores an outcome only if its cursor is the same as or later than the latest delivered cursor for that identity in its own sequence; arrival order never defines freshness. A delayed older report cannot overwrite a newer outcome. The report must contain no credentials. The `user` section rejects a whole user whose invalid content cannot be attributed to one grant, including an out-of-slice peer address or invalid expiry.
+
+`settings` requires no identity key; `firewall` permits `rule_id` to name one rule and otherwise applies to the section; `user`, `ss`, `proxy`, `wg`, and `tunnel` require `user_id`. No other identity keys are allowed. Every section requires `section` and `result`; `rejected` also requires `content_digest` and `code`, `runtime_failure` requires `code`, and `completed` requires neither. The other result-specific keys are absent.
 
 | Field | Type | Presence | Meaning |
 |---|---|---|---|
 | `cursor` | string | required | Processed config cursor. |
-| `outcomes` | array<outcome> | required | Per-user outcomes. |
-| `outcomes[].user_id` | string | required | User identity. |
-| `outcomes[].section` | enum | required | `ss`, `proxy`, `wg`, or `tunnel`. |
+| `outcomes` | array<outcome> | required | Section outcomes. |
+| `outcomes[].user_id` | string | user/grant sections | Required for `user`, `ss`, `proxy`, `wg`, and `tunnel`; absent otherwise. |
+| `outcomes[].rule_id` | string | optional firewall | Individual firewall rule identity; absent for other sections. |
+| `outcomes[].section` | enum | required | `settings`, `firewall`, `user`, `ss`, `proxy`, `wg`, or `tunnel`. |
 | `outcomes[].result` | enum | required | `completed`, `rejected`, `runtime_failure`. |
 | `outcomes[].content_digest` | digest | rejected only | Digest of rejected section. |
 | `outcomes[].code` | string | non-completed only | Stable safe error code. |
@@ -268,4 +280,4 @@ In managed mode, business mutations return HTTP 409 with JSON code `managed_by_c
 
 ## Removed configuration
 
-The old `NSP_CONTROL_NODE_ID`, `NSP_CONTROL_TOKEN`, and `NSP_CONTROL_CONFLICT_POLICY` environment variables and the `control.node_id`, `control.token`, and `control.conflict_policy` TOML keys are removed. The replacement is a per-node bootstrap token supplied in the registration request header, then the sealed assigned node identity and bearer. Static node credentials, conflict policy, additive ownership modes, and merge/replace mode are absent from this protocol.
+The old `NSP_CONTROL_NODE_ID`, `NSP_CONTROL_TOKEN`, and `NSP_CONTROL_CONFLICT_POLICY` environment variables and the `control.node_id`, `control.token`, and `control.conflict_policy` TOML keys are removed. The replacement node-side bootstrap input is env `NSP_CONTROL_BOOTSTRAP_TOKEN` or TOML `control.bootstrap_token`, read only at enrollment and never persisted or logged; it is supplied in the registration request header. The assigned node identity and bearer are then stored sealed. Static node credentials, conflict policy, additive ownership modes, and merge/replace mode are absent from this protocol.

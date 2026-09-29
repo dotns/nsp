@@ -98,6 +98,7 @@ fn kind_ok(kind: &str, value: &Value) -> bool {
         }),
         "port" => value.as_u64().is_some_and(|n| (1..=65535).contains(&n)),
         "uint" => value.as_u64().is_some(),
+        "uint32" => value.as_u64().is_some_and(|n| n <= u64::from(u32::MAX)),
         "int" => value.as_i64().is_some(),
         "bool" => value.is_boolean(),
         x if x.starts_with("array<") => value.is_array(),
@@ -145,7 +146,11 @@ fn check_object(
             }
             let object_elements = matches!(
                 field.kind.as_str(),
-                "array<user>" | "array<peer>" | "array<rule>" | "array<outcome>"
+                "array<user>"
+                    | "array<peer>"
+                    | "array<rule>"
+                    | "array<outcome>"
+                    | "array<upstream>"
             );
             for element in items {
                 if object_elements {
@@ -290,6 +295,7 @@ fn validate(
             if let Some(users) = body.get(group).and_then(Value::as_array) {
                 unique(users, "id")?;
                 for user in users {
+                    check_ss_rate(user)?;
                     unique(user["wg_peers"].as_array().ok_or("missing peers")?, "id")?;
                     for peer in user["wg_peers"].as_array().unwrap() {
                         if !valid_key(peer["public_key"].as_str().unwrap_or("")) {
@@ -337,6 +343,7 @@ fn validate(
         let users = body.as_array().unwrap();
         unique(users, "id")?;
         for user in users {
+            check_ss_rate(user)?;
             unique(user["wg_peers"].as_array().ok_or("missing peers")?, "id")?;
         }
     }
@@ -356,16 +363,54 @@ fn validate(
         {
             return Err("invalid QUIC mode".into());
         }
+        if let Some(source) = settings["split_tunnel"]["source"].as_str() {
+            if source.is_empty()
+                || (source != "auto"
+                    && (source == "file://"
+                        || (source.contains("://") && !source.starts_with("file://"))))
+            {
+                return Err("invalid split tunnel source".into());
+            }
+        }
+        let split = &settings["split_tunnel"];
+        let mark_cn = split["mark_cn"].as_u64().unwrap_or(256);
+        let mark_default = split["mark_default"].as_u64().unwrap_or(257);
+        if mark_cn == 0 || mark_default == 0 || mark_cn == mark_default {
+            return Err("invalid split tunnel marks".into());
+        }
+        let refresh = split["refresh_interval_secs"].as_u64().unwrap_or(86_400);
+        if !(60..=86_400 * 365).contains(&refresh) {
+            return Err("invalid split tunnel refresh interval".into());
+        }
+        let quic = &settings["quic"];
+        if quic["enabled"] == true {
+            for field in [
+                "max_conns",
+                "idle_timeout_secs",
+                "max_streams_per_conn",
+                "hello_rate_per_ip_per_min",
+            ] {
+                if quic[field].as_u64() == Some(0) {
+                    return Err(format!("invalid QUIC {field}"));
+                }
+            }
+            if quic["hello_rate_global_per_min"].as_u64()
+                < quic["hello_rate_per_ip_per_min"].as_u64()
+            {
+                return Err("invalid QUIC global Hello limit".into());
+            }
+        }
     }
     if message == "status_request" || message == "registration_request" {
         let svc = &body["service"];
-        if svc["ss_dedicated_port_start"].as_u64() > svc["ss_dedicated_port_end"].as_u64() {
+        if svc.get("ss_dedicated_port_start").is_some()
+            && svc["ss_dedicated_port_start"].as_u64() > svc["ss_dedicated_port_end"].as_u64()
+        {
             return Err("reversed SS port range".into());
         }
-        unique_strings(
-            svc["wg_reserved_addresses"].as_array().unwrap(),
-            "reserved address",
-        )?;
+        if let Some(addresses) = svc["wg_reserved_addresses"].as_array() {
+            unique_strings(addresses, "reserved address")?;
+        }
         let capabilities: Vec<_> = svc["capabilities"]
             .as_array()
             .unwrap()
@@ -374,6 +419,40 @@ fn validate(
             .collect();
         if capabilities.windows(2).any(|pair| pair[0] >= pair[1]) {
             return Err("capabilities must be sorted and unique".into());
+        }
+        for (capability, fields) in [
+            (
+                "ss",
+                &[
+                    "ss_shared_port",
+                    "ss_dedicated_port_start",
+                    "ss_dedicated_port_end",
+                    "ss_identity_key",
+                ][..],
+            ),
+            (
+                "wg",
+                &["wg_port", "wg_public_key", "wg_reserved_addresses"][..],
+            ),
+            ("socks5", &["socks5_port"][..]),
+            ("http_connect", &["http_connect_port"][..]),
+            ("quic", &["quic_port", "quic_cert_pin", "quic_profile"][..]),
+        ] {
+            let advertised = capabilities.contains(&capability);
+            if fields
+                .iter()
+                .any(|field| svc.get(*field).is_some() != advertised)
+            {
+                return Err(format!(
+                    "incomplete or unadvertised {capability} descriptor"
+                ));
+            }
+        }
+        if capabilities
+            .iter()
+            .any(|cap| !["ss", "wg", "socks5", "http_connect", "quic"].contains(cap))
+        {
+            return Err("unknown capability".into());
         }
     }
     if message == "error"
@@ -391,20 +470,22 @@ fn validate(
     if message == "report_request" {
         let mut reported = BTreeSet::new();
         for outcome in body["outcomes"].as_array().ok_or("missing outcomes")? {
-            let identity = (
-                outcome["user_id"].as_str().unwrap(),
-                outcome["section"].as_str().unwrap(),
-            );
+            let section = outcome["section"].as_str().ok_or("missing section")?;
+            let user = outcome.get("user_id").and_then(Value::as_str);
+            let rule = outcome.get("rule_id").and_then(Value::as_str);
+            match section {
+                "settings" if user.is_none() && rule.is_none() => (),
+                "firewall" if user.is_none() => (),
+                "user" | "ss" | "proxy" | "wg" | "tunnel" if user.is_some() && rule.is_none() => (),
+                _ => return Err("invalid report identity".into()),
+            }
+            let identity = (section, user.or(rule));
             if !reported.insert(identity) {
-                return Err("duplicate user section outcome".into());
+                return Err("duplicate section outcome".into());
             }
             let result = outcome["result"].as_str().unwrap_or("");
             if !["completed", "rejected", "runtime_failure"].contains(&result) {
                 return Err("invalid outcome".into());
-            }
-            if !["ss", "proxy", "wg", "tunnel"].contains(&outcome["section"].as_str().unwrap_or(""))
-            {
-                return Err("invalid section".into());
             }
             if (result == "rejected") != outcome.get("content_digest").is_some() {
                 return Err("rejected digest mismatch".into());
@@ -426,6 +507,17 @@ fn unique(items: &[Value], key: &str) -> Result<(), String> {
         if !ids.insert(id) {
             return Err(format!("duplicate {key}: {id}"));
         }
+    }
+    Ok(())
+}
+
+fn check_ss_rate(user: &Value) -> Result<(), String> {
+    let ss = &user["ss"];
+    if ss.is_object()
+        && ss["rate_kbps"].as_u64().is_some_and(|rate| rate > 0)
+        && ss.get("port").is_none()
+    {
+        return Err("positive SS rate requires a dedicated port".into());
     }
     Ok(())
 }
@@ -481,7 +573,7 @@ fn encode(v: &Value, fields: &Schema, path: &str, out: &mut Vec<u8>) {
                 out.push(b'i');
                 out.extend_from_slice(&n.as_i64().expect("signed field range").to_be_bytes());
             }
-            Some("uint" | "port") => {
+            Some("uint" | "uint32" | "port") => {
                 out.push(b'u');
                 out.extend_from_slice(&n.as_u64().expect("unsigned field range").to_be_bytes());
             }
@@ -782,6 +874,9 @@ fn managed_contract_vectors() {
                 .is_some_and(|s| s.starts_with("FAKE-")));
             assert!(body.get("bootstrap_token").is_none());
         }
+        if message == "registration_response" && fixture["valid"] == true {
+            assert_eq!(fixture["headers"]["Cache-Control"], "no-store");
+        }
         if [
             "config_request",
             "status_request",
@@ -868,6 +963,10 @@ fn managed_contract_vectors() {
         );
         assert!(fixtures.contains_key(&format!("settings-{}-null", field.replace('.', "-"))));
         assert!(fixtures.contains_key(&format!("settings-{}-value", field.replace('.', "-"))));
+        assert!(fixtures.contains_key(&format!(
+            "invalid-settings-{}-absent",
+            field.replace('.', "-")
+        )));
     }
     for (section, name) in [
         ("users", "hash-users"),
@@ -887,6 +986,12 @@ fn managed_contract_vectors() {
             );
         }
     }
+    let firewall = &fixtures["hash-firewall"];
+    assert_eq!(firewall["body"][0]["priority"], 10);
+    assert_eq!(
+        digest("firewall", &firewall["body"]),
+        firewall["expected_digest"]
+    );
     let mut users = fixtures["hash-users"]["body"].clone();
     users.as_array_mut().unwrap().reverse();
     users[0]["wg_peers"].as_array_mut().unwrap().reverse();
@@ -929,6 +1034,29 @@ fn managed_contract_vectors() {
         digest("settings", &host_changed["body"]),
         host_changed["expected_digest"]
     );
+    for (group, fields) in [
+        ("dns", &["port", "primary_bind", "secondary_bind"][..]),
+        ("split_tunnel", &["interface_cn", "interface_default"][..]),
+    ] {
+        for field in fields {
+            let mut invalid = settings.clone();
+            invalid[group][*field] = Value::String("host-local".into());
+            assert!(validate("hash_settings", &invalid, &all, &mut BTreeSet::new()).is_err());
+        }
+    }
+    for capability in ["ss", "wg", "socks5", "http_connect", "quic"] {
+        for prefix in ["descriptor", "invalid-descriptor"] {
+            assert!(fixtures
+                .keys()
+                .any(|name| name.starts_with(&format!("{prefix}-{capability}"))));
+        }
+    }
+    assert!(fixtures["descriptor-without-proxy-quic"]["valid"] == true);
+    for section in ["settings", "firewall", "user"] {
+        assert!(fixtures[&format!("report-{section}")]["valid"] == true);
+        assert!(fixtures[&format!("invalid-report-{section}-identity")]["valid"] == false);
+    }
+    assert!(fixtures["invalid-ss-rate-without-port"]["valid"] == false);
     check_routes();
     let removed = DOC.split("## Removed configuration").nth(1).unwrap();
     let current = DOC.split("## Removed configuration").next().unwrap();
@@ -942,6 +1070,10 @@ fn managed_contract_vectors() {
         assert!(removed.contains(text), "removed list lacks {text}");
         assert!(!current.contains(text), "superseded term remains: {text}");
     }
+    assert!(current.contains("NSP_CONTROL_BOOTSTRAP_TOKEN"));
+    assert!(current.contains("control.bootstrap_token"));
+    assert!(current.contains("Cache-Control: no-store"));
+    assert!(DOC.contains("firewall digest covers every rule field"));
 }
 
 fn mutate_leaves(value: &Value, output: &mut Vec<Value>) {
@@ -985,4 +1117,122 @@ fn mutate_leaves(value: &Value, output: &mut Vec<Value>) {
         };
         output.push(variant);
     }
+}
+
+#[test]
+fn managed_policy_and_descriptor_requirements() {
+    let all = tables();
+    let settings = schema(&all, "Managed settings");
+    for field in [
+        "dns.primary_upstreams",
+        "dns.primary_upstreams[].url",
+        "dns.primary_upstreams[].tls_insecure",
+        "dns.secondary_upstreams",
+        "dns.secondary_upstreams[].url",
+        "dns.secondary_upstreams[].tls_insecure",
+        "dns.query_timeout_ms",
+        "split_tunnel.mark_outbound_proxies",
+        "split_tunnel.mark_cn",
+        "split_tunnel.mark_default",
+    ] {
+        assert!(
+            settings.contains_key(field),
+            "missing managed field {field}"
+        );
+    }
+    assert!(!settings.contains_key("dns.upstreams"));
+    assert!(!settings.contains_key("dns.timeout_secs"));
+    assert!(!settings.contains_key("split_tunnel.mark"));
+    assert!(DOC.contains("NSP_CONTROL_BOOTSTRAP_TOKEN"));
+    assert!(DOC.contains("control.bootstrap_token"));
+    assert!(DOC.contains("Cache-Control: no-store"));
+}
+
+#[test]
+fn managed_settings_reject_invalid_split_tunnel_policy_values() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../docs/control-center/fixtures/hash-settings.json"
+    ))
+    .unwrap();
+    let mut accepted = Vec::new();
+    for (name, field, value) in [
+        ("zero China mark", "mark_cn", Value::from(0)),
+        ("zero default mark", "mark_default", Value::from(0)),
+        ("equal marks", "mark_cn", Value::from(257)),
+        ("equal default mark", "mark_default", Value::from(256)),
+        (
+            "mark wider than u32",
+            "mark_cn",
+            Value::from(u64::from(u32::MAX) + 1),
+        ),
+        (
+            "default mark wider than u32",
+            "mark_default",
+            Value::from(u64::from(u32::MAX) + 1),
+        ),
+        ("zero refresh", "refresh_interval_secs", Value::from(0)),
+        (
+            "refresh below minimum",
+            "refresh_interval_secs",
+            Value::from(59),
+        ),
+        (
+            "refresh above maximum",
+            "refresh_interval_secs",
+            Value::from(86_400_u64 * 365 + 1),
+        ),
+    ] {
+        let mut settings = fixture["body"].clone();
+        settings["split_tunnel"][field] = value;
+        if validate("hash_settings", &settings, &tables(), &mut BTreeSet::new()).is_ok() {
+            accepted.push(name);
+        }
+    }
+    assert!(
+        accepted.is_empty(),
+        "invalid split-tunnel policies accepted: {accepted:?}"
+    );
+}
+
+#[test]
+fn managed_settings_reject_invalid_quic_policy_values() {
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../docs/control-center/fixtures/hash-settings.json"
+    ))
+    .unwrap();
+    let mut accepted = Vec::new();
+    for field in [
+        "max_conns",
+        "idle_timeout_secs",
+        "max_streams_per_conn",
+        "hello_rate_per_ip_per_min",
+        "hello_rate_global_per_min",
+    ] {
+        let mut settings = fixture["body"].clone();
+        settings["quic"][field] = Value::from(u64::from(u32::MAX) + 1);
+        if validate("hash_settings", &settings, &tables(), &mut BTreeSet::new()).is_ok() {
+            accepted.push(format!("{field} wider than u32"));
+        }
+    }
+    for field in [
+        "max_conns",
+        "idle_timeout_secs",
+        "max_streams_per_conn",
+        "hello_rate_per_ip_per_min",
+    ] {
+        let mut settings = fixture["body"].clone();
+        settings["quic"][field] = Value::from(0);
+        if validate("hash_settings", &settings, &tables(), &mut BTreeSet::new()).is_ok() {
+            accepted.push(format!("zero {field}"));
+        }
+    }
+    let mut settings = fixture["body"].clone();
+    settings["quic"]["hello_rate_global_per_min"] = Value::from(29);
+    if validate("hash_settings", &settings, &tables(), &mut BTreeSet::new()).is_ok() {
+        accepted.push("global Hello below per-IP Hello".into());
+    }
+    assert!(
+        accepted.is_empty(),
+        "invalid QUIC policies accepted: {accepted:?}"
+    );
 }

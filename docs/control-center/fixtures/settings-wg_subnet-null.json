@@ -6,16 +6,27 @@
     "wg_subnet": null,
     "dns": {
       "enabled": true,
-      "upstreams": [
-        "https://dns.example.invalid/query"
+      "primary_upstreams": [
+        {
+          "url": "https://dns.example.invalid/query",
+          "tls_insecure": false
+        }
       ],
-      "timeout_secs": 5
+      "secondary_upstreams": [
+        {
+          "url": "tls://secondary.example.invalid",
+          "tls_insecure": true
+        }
+      ],
+      "query_timeout_ms": 5000
     },
     "split_tunnel": {
       "enabled": true,
-      "source": "https://rules.example.invalid/list",
+      "source": "file:///etc/nsp/cn-routes.txt",
       "refresh_interval_secs": 3600,
-      "mark": 1
+      "mark_cn": 256,
+      "mark_default": 257,
+      "mark_outbound_proxies": true
     },
     "quic": {
       "enabled": true,
@@ -27,5 +38,5 @@
       "hello_rate_global_per_min": 600
     }
   },
-  "expected_digest": "783e8a125bd5bf50f26895b7834a083450ec5272328ed467a65ddbaf818bf25c"
+  "expected_digest": "004bda3703d8462c96bb9a7463d4bce781e3dddcfe4c1006032aab837d01f844"
 }
