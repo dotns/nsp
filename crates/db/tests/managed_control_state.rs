@@ -191,9 +191,10 @@ async fn desired_content_is_sealed_and_digest_describes_plaintext() {
     let key = DataKey::Encrypted([11; 32]);
     let pool = open(&path).await.unwrap();
     let repo = ManagedControlRepo::new(&pool, &key);
+    let ss_psk = "AAAAAAAAAAAAAAAAAAAAAA==";
     let user = json!({
         "id": "alice", "name": "Alice", "note": null, "expires_at": null,
-        "ss": {"psk": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="},
+        "ss": {"psk": ss_psk},
         "wg_peers": []
     });
     let digest = repo.put_desired_user("alice", &user).await.unwrap();
@@ -218,8 +219,8 @@ async fn desired_content_is_sealed_and_digest_describes_plaintext() {
     drop(pool);
     let raw = std::fs::read(&path).unwrap();
     assert!(!raw
-        .windows(b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".len())
-        .any(|window| window == b"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="));
+        .windows(ss_psk.len())
+        .any(|window| window == ss_psk.as_bytes()));
 }
 #[tokio::test]
 async fn later_work_cannot_acknowledge_an_unprocessed_earlier_work() {
