@@ -193,12 +193,11 @@ and CLI flags:
 | `expiry.interval_secs`   | `NSP_EXPIRY_INTERVAL_SECS`  | `--expiry-interval-secs`    |
 | `control.enabled`        | `NSP_CONTROL`               | `--control-enabled`         |
 | `control.url`            | `NSP_CONTROL_URL`           | `--control-url`             |
-| `control.token`          | `NSP_CONTROL_TOKEN`         | `--control-token`           |
-| `control.node_id`        | `NSP_CONTROL_NODE_ID`       | `--control-node-id`         |
+| `control.bootstrap_token` | `NSP_CONTROL_BOOTSTRAP_TOKEN` | `--control-bootstrap-token` |
+| `control.allow_insecure_http` | `NSP_CONTROL_ALLOW_INSECURE_HTTP` | `--control-allow-insecure-http` |
 | `control.interval_secs`  | `NSP_CONTROL_INTERVAL_SECS` | `--control-interval-secs`   |
 | `control.timeout_secs`   | `NSP_CONTROL_TIMEOUT_SECS`  | `--control-timeout-secs`    |
 | `control.status_interval_secs` | `NSP_CONTROL_STATUS_INTERVAL_SECS` | `--control-status-interval-secs` |
-| `control.conflict_policy`| `NSP_CONTROL_CONFLICT_POLICY` | `--control-conflict-policy` |
 
 ---
 
@@ -335,20 +334,21 @@ cp /work/backups/nsp-20260420-07.sqlite /work/data/proxy.db
 
 ## Reverse API (control center)
 
-Set `NSP_CONTROL=true` together with `NSP_CONTROL_URL`,
-`NSP_CONTROL_NODE_ID`, and `NSP_CONTROL_TOKEN` to have nsp run as a
-node managed by a remote control plane. Each tick the node POSTs a
-self-report (cursor + content hashes for settings/users/iptables +
-service running state) and applies the reconcile directives in the
-response — no separate heartbeat needed.
+Set `NSP_CONTROL=true` with `NSP_CONTROL_URL` and a per-node
+`NSP_CONTROL_BOOTSTRAP_TOKEN` on an empty node. Enrollment requires an active
+`NSP_MASTER_KEY`; the assigned identity and bearer are sealed in the database.
+Later restarts use that durable identity without another bootstrap token.
+Disabling control on an enrolled database is a startup error. HTTPS is required
+unless `NSP_CONTROL_ALLOW_INSECURE_HTTP=true` is explicitly set for local tests.
+The node posts configuration state and runtime status to the center on
+separate intervals. Every status includes its current service descriptor.
 
-The control center can drive **all** node configuration this way:
+The control center can drive business configuration this way:
 the singleton settings row, the user list (full or delta), and the
 control-source iptables rules.
 
-The full protocol — request/response shape, sync modes (`merge` vs
-`replace`), reset signal, hashing rules, and a server-side decision
-tree — is in [`docs/control-center.md`](./docs/control-center.md).
+The full registration and synchronization protocol is in
+[`docs/control-center.md`](./docs/control-center.md).
 
 ---
 
