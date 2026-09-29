@@ -1,5 +1,8 @@
-use nsp_core::managed::{hash_firewall, hash_settings, hash_users, parse_message, Message};
-use serde_json::Value;
+use nsp_core::managed::{
+    hash_firewall, hash_settings, hash_users, parse_message, ConfigResponse, Descriptor, Message,
+    SsGrant,
+};
+use serde_json::{json, Value};
 use std::{fs, path::PathBuf};
 const EXPECTED_FIXTURES: &[&str] = &[
     "config-delta.json",
@@ -503,12 +506,12 @@ fn cursor_secret_and_code_boundaries() {
     let Message::ConfigResponse(response) = message else {
         panic!("wrong type")
     };
-    assert_eq!(response.cursor.as_deref(), Some("opaque|\ncafé"));
+    assert_eq!(response.cursor().as_deref(), Some("opaque|\ncafé"));
     assert_eq!(
         serde_json::to_value(&response).unwrap()["cursor"],
         "opaque|\ncafé"
     );
-    assert!(!format!("{:?}", response.users.as_ref().unwrap()[1]).contains("FAKE-PASSWORD"));
+    assert!(!format!("{:?}", response.users().as_ref().unwrap()[1]).contains("FAKE-PASSWORD"));
     let mut ipv6 = fixture("hash-users.json")["body"].clone();
     ipv6[1]["wg_peers"][0]["allowed_ip"] = "2001:db8::1".into();
     assert!(parse_message("hash_users", ipv6)
@@ -523,4 +526,196 @@ fn cursor_secret_and_code_boundaries() {
         .unwrap_err()
         .path
         .contains("code"));
+}
+
+#[test]
+fn config_response_type_rejects_unknown_kind() {
+    let valid = json!({ "kind": "noop" });
+    assert!(serde_json::from_value::<ConfigResponse>(valid).is_ok());
+
+    let invalid = json!({ "kind": "unexpected" });
+    assert!(serde_json::from_value::<ConfigResponse>(invalid).is_err());
+}
+
+#[test]
+fn descriptor_type_rejects_incomplete_capability() {
+    let valid = json!({ "public_host": "example.test", "capabilities": [] });
+    assert!(serde_json::from_value::<Descriptor>(valid).is_ok());
+
+    let invalid = json!({ "public_host": "example.test", "capabilities": ["wg"] });
+    assert!(serde_json::from_value::<Descriptor>(invalid).is_err());
+}
+
+#[test]
+fn ss_grant_type_rejects_malformed_key_and_missing_rate_port() {
+    let valid = json!({ "psk": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=" });
+    assert!(serde_json::from_value::<SsGrant>(valid).is_ok());
+
+    let invalid = json!({ "psk": "short", "rate_kbps": 1 });
+    assert!(serde_json::from_value::<SsGrant>(invalid).is_err());
+}
+
+#[test]
+fn public_construction_requires_validation() {
+    let invalid = json!({ "kind": "unexpected" });
+    assert!(ConfigResponse::try_from(invalid).is_err());
+    let valid = ConfigResponse::try_from(json!({ "kind": "noop" })).unwrap();
+    assert_eq!(
+        serde_json::to_value(valid).unwrap(),
+        json!({ "kind": "noop" })
+    );
+}
+
+fn direct_type_check<T: serde::de::DeserializeOwned>(
+    name: &str,
+    mut valid: Value,
+    invalidate: impl FnOnce(&mut Value),
+) {
+    assert!(
+        serde_json::from_value::<T>(valid.clone()).is_ok(),
+        "valid {name} control"
+    );
+    invalidate(&mut valid);
+    assert!(
+        serde_json::from_value::<T>(valid).is_err(),
+        "invalid {name} was accepted"
+    );
+}
+
+#[test]
+fn every_public_wire_type_checks_its_own_subtree() {
+    use nsp_core::managed::*;
+    let registration = fixture("register-request.json")["body"].clone();
+    let response = fixture("register-response.json")["body"].clone();
+    let config = fixture("config-full.json")["body"].clone();
+    let request = fixture("config-request.json")["body"].clone();
+    let report = fixture("report.json")["body"].clone();
+    let status = fixture("status-managed-failures.json")["body"].clone();
+    let settings = fixture("hash-settings.json")["body"].clone();
+    let user = config["users"][1].clone();
+    let peer = user["wg_peers"][1].clone();
+
+    direct_type_check::<Secret>("Secret", json!("credential"), |v| *v = json!(""));
+    direct_type_check::<Descriptor>("Descriptor", registration["service"].clone(), |v| {
+        v.as_object_mut().unwrap().remove("wg_port");
+    });
+    direct_type_check::<QuicProfile>(
+        "QuicProfile",
+        registration["service"]["quic_profile"].clone(),
+        |v| v["alpn"] = json!(""),
+    );
+    direct_type_check::<RegistrationRequest>("RegistrationRequest", registration, |v| {
+        v["service"]["capabilities"][0] = json!("unknown")
+    });
+    direct_type_check::<RegistrationResponse>("RegistrationResponse", response, |v| {
+        v["bearer"] = json!("")
+    });
+    direct_type_check::<ErrorResponse>(
+        "ErrorResponse",
+        fixture("error-unauthorized.json")["body"].clone(),
+        |v| v["code"] = json!("unknown"),
+    );
+    direct_type_check::<ConfigRequest>("ConfigRequest", request.clone(), |v| {
+        v["state"]["users_hash"] = json!("bad")
+    });
+    direct_type_check::<SectionHashes>("SectionHashes", request["state"].clone(), |v| {
+        v["firewall_hash"] = json!("bad")
+    });
+    direct_type_check::<ConfigResponse>("ConfigResponse", config, |v| {
+        v["kind"] = json!("unexpected")
+    });
+    direct_type_check::<RichUser>("RichUser", user.clone(), |v| {
+        v["ss"].as_object_mut().unwrap().remove("port");
+    });
+    direct_type_check::<SsGrant>("SsGrant", user["ss"].clone(), |v| {
+        v.as_object_mut().unwrap().remove("port");
+    });
+    direct_type_check::<ProxyGrant>("ProxyGrant", user["proxy"].clone(), |v| {
+        v["password"] = json!("")
+    });
+    direct_type_check::<WgPeer>("WgPeer", peer.clone(), |v| {
+        v["allowed_ip"] = json!("2001:db8::1")
+    });
+    direct_type_check::<TunnelGrant>("TunnelGrant", peer["tunnel"].clone(), |v| {
+        v["psk"] = json!("short")
+    });
+    direct_type_check::<ManagedSettings>("ManagedSettings", settings.clone(), |v| {
+        v["split_tunnel"]["mark_cn"] = json!(0)
+    });
+    direct_type_check::<DnsPolicy>("DnsPolicy", settings["dns"].clone(), |v| {
+        v.as_object_mut().unwrap().remove("query_timeout_ms");
+    });
+    direct_type_check::<Upstream>(
+        "Upstream",
+        settings["dns"]["primary_upstreams"][0].clone(),
+        |v| v["url"] = json!(""),
+    );
+    direct_type_check::<SplitPolicy>("SplitPolicy", settings["split_tunnel"].clone(), |v| {
+        v["mark_default"] = json!(256)
+    });
+    direct_type_check::<QuicPolicy>("QuicPolicy", settings["quic"].clone(), |v| {
+        v["mode"] = json!("unknown")
+    });
+    direct_type_check::<FirewallRule>(
+        "FirewallRule",
+        fixture("hash-firewall.json")["body"][0].clone(),
+        |v| v["id"] = json!(""),
+    );
+    direct_type_check::<StatusRequest>("StatusRequest", status.clone(), |v| {
+        v["runtime"]["issues"] = json!(["Bad Code"])
+    });
+    direct_type_check::<Runtime>("Runtime", status["runtime"].clone(), |v| {
+        v["issues"] = json!(["Bad Code"])
+    });
+    direct_type_check::<ManagedFailure>(
+        "ManagedFailure",
+        status["runtime"]["managed_failures"][0].clone(),
+        |v| v["result"] = json!("completed"),
+    );
+    direct_type_check::<ReportRequest>("ReportRequest", report.clone(), |v| {
+        v["outcomes"][1]["code"] = json!("Bad Code")
+    });
+    direct_type_check::<Outcome>("Outcome", report["outcomes"][1].clone(), |v| {
+        v["code"] = json!("Bad Code")
+    });
+    direct_type_check::<EventData>("EventData", fixture("event.json")["body"].clone(), |v| {
+        v["cursor"] = json!("x".repeat(4096))
+    });
+}
+
+#[test]
+fn oversized_event_data_is_rejected_before_use() {
+    let known_frame = "event: config_changed\ndata: {\"cursor\":\"next\"}\n\n";
+    assert_eq!(known_frame.len(), 47);
+    let short = json!({ "cursor": "next" });
+    let serialized = format!(
+        "event: config_changed\ndata: {}\n\n",
+        serde_json::to_string(&short).unwrap()
+    );
+    assert_eq!(serialized.as_bytes(), known_frame.as_bytes());
+    assert!(parse_message("event", short).is_ok());
+
+    let empty_frame = "event: config_changed\ndata: {\"cursor\":\"\"}\n\n";
+    let max_cursor = "x".repeat(4096 - empty_frame.len());
+    let boundary = json!({ "cursor": max_cursor });
+    let boundary_frame = format!(
+        "event: config_changed\ndata: {}\n\n",
+        serde_json::to_string(&boundary).unwrap()
+    );
+    assert_eq!(boundary_frame.len(), 4096);
+    assert!(parse_message("event", boundary).is_ok());
+
+    let oversized = json!({ "cursor": "x".repeat(4096) });
+    let frame = format!(
+        "event: config_changed\ndata: {}\n\n",
+        serde_json::to_string(&oversized).unwrap()
+    );
+    assert!(frame.len() > 4096);
+    let error = parse_message("event", oversized).expect_err("oversized event frame was accepted");
+    assert_eq!(error.path, "cursor");
+
+    let escaped = json!({ "cursor": "\n".repeat(3000) });
+    let escaped_error = parse_message("event", escaped)
+        .expect_err("escaped cursor exceeded the serialized frame limit");
+    assert_eq!(escaped_error.path, "cursor");
 }

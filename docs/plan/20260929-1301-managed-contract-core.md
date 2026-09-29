@@ -29,3 +29,7 @@ A node-local implementation would duplicate policy in each runtime consumer.
 The focused fixture test and the prescribed workspace checks passed.
 
 Golden hash comparisons include the firewall comment case and config-request state. The invalid fixture suite pins each expected error path and verifies valid controls. Focused and workspace checks passed.
+
+## Construction and validation
+
+Public wire types use private raw serde inputs and fallible conversion so direct deserialization enforces subtree rules. Private fields and read-only accessors prevent Rust callers from constructing invalid serializable values. Contextual address checks use node state in the later projection layer; the wire layer rejects IPv6 independently. Focused and workspace checks passed.
