@@ -90,6 +90,7 @@ fn reserved_address(subnet: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    include!("descriptor_includes_dns_secondary_reservation.rs");
     use super::*;
     use nsp_core::crypto::MasterKey;
     use nsp_ss_driver::SsDriverConfig;
