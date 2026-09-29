@@ -82,6 +82,7 @@ fn kind_ok(kind: &str, value: &Value) -> bool {
     match kind {
         "object" | "descriptor" => value.is_object(),
         "string" | "enum" => value.as_str().is_some_and(|s| !s.is_empty()),
+        "code" => value.as_str().is_some_and(safe_code),
         "ip" => value
             .as_str()
             .is_some_and(|s| s.parse::<Ipv4Addr>().is_ok()),
@@ -104,6 +105,14 @@ fn kind_ok(kind: &str, value: &Value) -> bool {
         x if x.starts_with("array<") => value.is_array(),
         _ => false,
     }
+}
+
+fn safe_code(code: &str) -> bool {
+    code.len() <= 64
+        && code.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && code
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
 fn check_object(
@@ -141,6 +150,9 @@ fn check_object(
             if field.kind == "array<string>" && items.iter().any(|x| !kind_ok("string", x)) {
                 return Err(format!("invalid string in {path}"));
             }
+            if field.kind == "array<code>" && items.iter().any(|x| !kind_ok("code", x)) {
+                return Err(format!("invalid code in {path}"));
+            }
             if field.kind == "array<ip>" && items.iter().any(|x| !kind_ok("ip", x)) {
                 return Err(format!("invalid address in {path}"));
             }
@@ -150,6 +162,7 @@ fn check_object(
                     | "array<peer>"
                     | "array<rule>"
                     | "array<outcome>"
+                    | "array<managed_failure>"
                     | "array<upstream>"
             );
             for element in items {
@@ -492,6 +505,33 @@ fn validate(
             }
             if (result != "completed") != outcome.get("code").is_some() {
                 return Err("outcome code mismatch".into());
+            }
+        }
+    }
+    if message == "status_request" {
+        let mut identities = BTreeSet::new();
+        for failure in body["runtime"]["managed_failures"]
+            .as_array()
+            .ok_or("missing managed failures")?
+        {
+            let section = failure["section"].as_str().ok_or("missing section")?;
+            let user = failure.get("user_id").and_then(Value::as_str);
+            let rule = failure.get("rule_id").and_then(Value::as_str);
+            match section {
+                "settings" if user.is_none() && rule.is_none() => (),
+                "firewall" if user.is_none() => (),
+                "user" | "ss" | "proxy" | "wg" | "tunnel" if user.is_some() && rule.is_none() => (),
+                _ => return Err("invalid managed failure identity".into()),
+            }
+            if !identities.insert((section, user.or(rule))) {
+                return Err("duplicate managed failure".into());
+            }
+            let result = failure["result"].as_str().unwrap_or("");
+            if !["rejected", "runtime_failure"].contains(&result) {
+                return Err("invalid managed failure result".into());
+            }
+            if (result == "rejected") != failure.get("content_digest").is_some() {
+                return Err("managed failure digest mismatch".into());
             }
         }
     }
@@ -840,6 +880,249 @@ fn record_coverage(
                         .insert(field.into());
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn status_managed_failures_require_unique_failure_outcomes() {
+    let all = tables();
+    for (name, expected) in [
+        ("status-managed-failures", None),
+        ("status-managed-firewall-failure", None),
+        (
+            "invalid-status-managed-failures-credential",
+            Some("wrong type runtime.managed_failures[].code"),
+        ),
+        (
+            "invalid-status-managed-failures-duplicate",
+            Some("duplicate managed failure"),
+        ),
+        (
+            "invalid-status-managed-failures-completed",
+            Some("invalid managed failure result"),
+        ),
+        (
+            "invalid-status-managed-failures-settings-identity",
+            Some("invalid managed failure identity"),
+        ),
+        (
+            "invalid-status-managed-failures-rejected-digest",
+            Some("managed failure digest mismatch"),
+        ),
+    ] {
+        let fixture: Value =
+            serde_json::from_str(&fs::read_to_string(root().join(format!("{name}.json"))).unwrap())
+                .unwrap();
+        let result = validate(
+            "status_request",
+            &fixture["body"],
+            &all,
+            &mut BTreeSet::new(),
+        );
+        assert_eq!(result.err().as_deref(), expected, "{name}");
+    }
+
+    let valid: Value = serde_json::from_str(
+        &fs::read_to_string(root().join("status-managed-failures.json")).unwrap(),
+    )
+    .unwrap();
+    let invalid: Value = serde_json::from_str(
+        &fs::read_to_string(root().join("invalid-status-managed-failures-credential.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        valid["body"]["runtime"]["managed_failures"][0]["code"],
+        "invalid_policy"
+    );
+    assert_eq!(
+        invalid["body"]["runtime"]["managed_failures"][0]["code"],
+        valid["headers"]["Authorization"]
+    );
+    let mut restored = invalid["body"].clone();
+    restored["runtime"]["managed_failures"][0]["code"] =
+        valid["body"]["runtime"]["managed_failures"][0]["code"].clone();
+    assert_eq!(restored, valid["body"]);
+    assert!(validate("status_request", &restored, &all, &mut BTreeSet::new()).is_ok());
+}
+
+#[test]
+fn node_machine_codes_reject_credentials_and_messages() {
+    let all = tables();
+    assert!(DOC.contains(
+        "Producers select node-sent codes from closed enums of fixed strings defined in source."
+    ));
+    assert!(DOC.contains(
+        "They never build a code from credentials, request content, user text, or diagnostics."
+    ));
+    assert!(DOC.contains("Receivers validate the grammar only; grammatical validity is not evidence that a payload is credential-free."));
+    for (invalid_name, valid_name, pointer, expected) in [
+        (
+            "invalid-report-code-credential",
+            "report",
+            "/outcomes/1/code",
+            "wrong type outcomes[].code",
+        ),
+        (
+            "invalid-report-code-message",
+            "report",
+            "/outcomes/1/code",
+            "wrong type outcomes[].code",
+        ),
+        (
+            "invalid-status-managed-failures-credential",
+            "status-managed-failures",
+            "/runtime/managed_failures/0/code",
+            "wrong type runtime.managed_failures[].code",
+        ),
+        (
+            "invalid-status-managed-failures-message",
+            "status-managed-failures",
+            "/runtime/managed_failures/0/code",
+            "wrong type runtime.managed_failures[].code",
+        ),
+        (
+            "invalid-status-issue-code-credential",
+            "status-issue-code",
+            "/runtime/issues/0",
+            "invalid code in runtime.issues",
+        ),
+        (
+            "invalid-status-issue-code-message",
+            "status-issue-code",
+            "/runtime/issues/0",
+            "invalid code in runtime.issues",
+        ),
+    ] {
+        let read = |name: &str| -> Value {
+            serde_json::from_str(&fs::read_to_string(root().join(format!("{name}.json"))).unwrap())
+                .unwrap()
+        };
+        let valid = read(valid_name);
+        let invalid = read(invalid_name);
+        let message = valid["message"].as_str().unwrap();
+        assert_eq!(valid["valid"], true);
+        assert_eq!(invalid["valid"], false);
+        assert_eq!(invalid["message"], valid["message"]);
+        assert!(validate(message, &valid["body"], &all, &mut BTreeSet::new()).is_ok());
+
+        let invalid_code = invalid["body"].pointer(pointer).unwrap();
+        if invalid_name.ends_with("credential") {
+            assert_eq!(invalid_code, &valid["headers"]["Authorization"]);
+        } else {
+            assert_eq!(invalid_code, "driver failed to apply");
+        }
+        let mut restored = invalid["body"].clone();
+        *restored.pointer_mut(pointer).unwrap() = valid["body"].pointer(pointer).unwrap().clone();
+        assert_eq!(restored, valid["body"]);
+        assert_eq!(
+            validate(message, &invalid["body"], &all, &mut BTreeSet::new())
+                .err()
+                .as_deref(),
+            Some(expected),
+            "{invalid_name}"
+        );
+    }
+
+    let report: Value =
+        serde_json::from_str(&fs::read_to_string(root().join("report.json")).unwrap()).unwrap();
+    for (code, valid) in [
+        ("a".to_owned(), true),
+        ("a".repeat(64), true),
+        ("a".repeat(65), false),
+        ("A".to_owned(), false),
+        ("bad-code".to_owned(), false),
+    ] {
+        let mut body = report["body"].clone();
+        body["outcomes"][1]["code"] = Value::String(code.clone());
+        assert_eq!(
+            validate("report_request", &body, &all, &mut BTreeSet::new()).is_ok(),
+            valid,
+            "code {code}"
+        );
+    }
+}
+
+#[test]
+fn node_machine_code_boundary_fixtures() {
+    let all = tables();
+    for (base_name, fixture_prefix, pointer, expected_error) in [
+        (
+            "status-managed-failures",
+            "status-managed-failures-code",
+            "/runtime/managed_failures/0/code",
+            "wrong type runtime.managed_failures[].code",
+        ),
+        (
+            "status-issue-code",
+            "status-issue-code",
+            "/runtime/issues/0",
+            "invalid code in runtime.issues",
+        ),
+        (
+            "report",
+            "report-code",
+            "/outcomes/1/code",
+            "wrong type outcomes[].code",
+        ),
+    ] {
+        let read = |name: &str| -> Value {
+            serde_json::from_str(&fs::read_to_string(root().join(format!("{name}.json"))).unwrap())
+                .unwrap()
+        };
+        let base = read(base_name);
+        let message = base["message"].as_str().unwrap();
+        assert!(validate(message, &base["body"], &all, &mut BTreeSet::new()).is_ok());
+
+        for (variant, expected_code) in [
+            ("one", "a".to_owned()),
+            ("max", "a".repeat(64)),
+            ("unknown", "future_policy_code".to_owned()),
+        ] {
+            let name = format!("{fixture_prefix}-{variant}");
+            let fixture = read(&name);
+            assert_eq!(fixture["valid"], true, "{name}");
+            assert_eq!(
+                fixture["body"].pointer(pointer),
+                Some(&Value::String(expected_code))
+            );
+            let mut restored = fixture["body"].clone();
+            *restored.pointer_mut(pointer).unwrap() =
+                base["body"].pointer(pointer).unwrap().clone();
+            assert_eq!(restored, base["body"], "{name}");
+            assert!(
+                validate(message, &fixture["body"], &all, &mut BTreeSet::new()).is_ok(),
+                "{name}"
+            );
+        }
+
+        for (variant, expected_code) in [
+            (
+                "base64",
+                "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=".to_owned(),
+            ),
+            ("empty", String::new()),
+            ("long", "a".repeat(65)),
+        ] {
+            let name = format!("invalid-{fixture_prefix}-{variant}");
+            let fixture = read(&name);
+            assert_eq!(fixture["valid"], false, "{name}");
+            assert_eq!(
+                fixture["body"].pointer(pointer),
+                Some(&Value::String(expected_code))
+            );
+            let mut restored = fixture["body"].clone();
+            *restored.pointer_mut(pointer).unwrap() =
+                base["body"].pointer(pointer).unwrap().clone();
+            assert_eq!(restored, base["body"], "{name}");
+            assert_eq!(
+                validate(message, &fixture["body"], &all, &mut BTreeSet::new())
+                    .err()
+                    .as_deref(),
+                Some(expected_error),
+                "{name}"
+            );
         }
     }
 }
