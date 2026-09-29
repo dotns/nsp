@@ -31,7 +31,7 @@ to probe.
   dashboard is the operator's primary admin path.
 * `readonly` — freezes local mutations, including local authentication
   maintenance, while keeping a dashboard for read-only inspection.
-* `disabled` — control-center-only fleets, or when the local
+* `disabled` — enrolled control-center-only fleets, or when the local
   network is hostile and you want zero admin surface. Pair with
   [`docs/control-center.md`](./control-center.md) so the outbound
   poller is the only management channel.
@@ -40,6 +40,8 @@ to probe.
 
 `security.api` (inbound admin surface) and `control.enabled`
 (outbound reverse-API poller) are **two independent switches**.
+An enrolled or pending database requires `control.enabled=true` even when the
+admin API is disabled. Standalone operation requires a separate empty database.
 All six combinations are valid and pinned by a unit test in
 [`crates/core/src/config.rs`](../crates/core/src/config.rs):
 

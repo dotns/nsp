@@ -11,7 +11,7 @@ use figment::{
     providers::{Format, Serialized, Toml},
     Figment,
 };
-use nsp_core::config::{ApiMode, ConflictPolicy, ObfuscationMode, ProxyConfig};
+use nsp_core::config::{ApiMode, ObfuscationMode, ProxyConfig};
 use secrecy::SecretString;
 
 #[derive(Debug, Parser)]
@@ -275,13 +275,9 @@ pub struct ServeArgs {
     #[arg(long, env = "NSP_CONTROL_ALLOW_INSECURE_HTTP")]
     pub control_allow_insecure_http: Option<bool>,
 
-    /// Override `control.token`. Bearer token sent to the control center.
-    #[arg(long, env = "NSP_CONTROL_TOKEN")]
-    pub control_token: Option<String>,
-
-    /// Override `control.node_id`. Logical identifier of this node.
-    #[arg(long, env = "NSP_CONTROL_NODE_ID")]
-    pub control_node_id: Option<String>,
+    /// One-time token used only for enrollment.
+    #[arg(long, env = "NSP_CONTROL_BOOTSTRAP_TOKEN")]
+    pub control_bootstrap_token: Option<String>,
 
     /// Override `control.interval_secs`.
     #[arg(long, env = "NSP_CONTROL_INTERVAL_SECS")]
@@ -296,14 +292,6 @@ pub struct ServeArgs {
     /// value as `interval_secs`.
     #[arg(long, env = "NSP_CONTROL_STATUS_INTERVAL_SECS")]
     pub control_status_interval_secs: Option<u64>,
-
-    /// Override `control.conflict_policy`. Decides what happens to
-    /// local resources (users, control-source iptables rules) that
-    /// the server didn't include in a Full snapshot. `keep` (default)
-    /// preserves them; `prune` deletes them. Server-driven
-    /// `mode: "replace"` always wins per response.
-    #[arg(long, env = "NSP_CONTROL_CONFLICT_POLICY", value_enum)]
-    pub control_conflict_policy: Option<ConflictPolicy>,
 }
 
 /// Merge defaults -> TOML (if present) -> env-backed CLI args -> CLI overrides.
@@ -488,11 +476,8 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
     if let Some(allow) = args.control_allow_insecure_http {
         cfg.control.allow_insecure_http = allow;
     }
-    if let Some(ref token) = args.control_token {
-        cfg.control.token = Some(SecretString::from(token.clone()));
-    }
-    if let Some(ref id) = args.control_node_id {
-        cfg.control.node_id = Some(id.clone());
+    if let Some(ref token) = args.control_bootstrap_token {
+        cfg.control.bootstrap_token = Some(SecretString::from(token.clone()));
     }
     if let Some(secs) = args.control_interval_secs {
         cfg.control.interval_secs = secs;
@@ -502,9 +487,6 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
     }
     if let Some(secs) = args.control_status_interval_secs {
         cfg.control.status_interval_secs = secs;
-    }
-    if let Some(policy) = args.control_conflict_policy {
-        cfg.control.conflict_policy = policy;
     }
     cfg.shadowsocks
         .validate_port_in_range()
@@ -530,6 +512,31 @@ fn apply_listen(cfg: &mut ProxyConfig, listen: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removed_control_cli_options_are_rejected() {
+        for option in [
+            "--control-token",
+            "--control-node-id",
+            "--control-conflict-policy",
+        ] {
+            assert!(Cli::try_parse_from(["nsp", option, "old"]).is_err());
+        }
+    }
+
+    #[test]
+    fn removed_control_toml_keys_do_not_supply_credentials() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nsp.toml");
+        std::fs::write(
+            &path,
+            "[control]\ntoken = 'old'\nnode_id = 'old'\nconflict_policy = 'keep'\n",
+        )
+        .expect("write config");
+        let cli = Cli::try_parse_from(["nsp", "--config", path.to_str().unwrap()]).unwrap();
+        let config = load_config(&cli.serve).unwrap();
+        assert!(config.control.bootstrap_token.is_none());
+    }
 
     #[test]
     fn load_config_rejects_cli_shadowsocks_port_outside_range() {

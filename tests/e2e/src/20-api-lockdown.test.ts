@@ -48,6 +48,7 @@ const BACKUP_DIR = "/work/data/backups";
 const SNAPSHOT_RE = /^nsp-\d{8}-\d{2}\.sqlite$/;
 
 interface ControlCaptures {
+  register: unknown[];
   config: unknown[];
   status: unknown[];
   report: unknown[];
@@ -170,7 +171,7 @@ describe.skipIf(API_MODE !== "disabled")(
       expect(networkError).toBe(true);
     });
 
-    test("control poller posts /config and /status to mock-control", async () => {
+    test("enrolled control poller posts /config and /status to mock-control", async () => {
       // The disabled-mode overlay wires nsp's `NSP_CONTROL_*` env at
       // the mock-control alias. The poller runs in the same process
       // as the (absent) listener — its only job is outbound — so

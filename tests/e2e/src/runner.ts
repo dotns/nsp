@@ -76,9 +76,8 @@ async function loadQuarantine(): Promise<QuarantineCase[]> {
  * One end-to-end run. Each iteration of the runner picks ONE entry
  * from the configured matrix, brings up an isolated compose stack
  * with the listed compose files + extra env, runs the tester, and
- * tears down. The control modes get their own clean nsp boot so
- * `NSP_CONTROL_*` settings (cadence, conflict_policy, …) actually
- * take effect — they're consumed at process startup.
+ * tears down. Managed mode receives a new bootstrap token on a
+ * clean database at process startup.
  */
 interface E2eMode {
   /** Display tag, also used as the JUnit suffix. */
@@ -96,29 +95,14 @@ const MODES: Record<string, E2eMode> = {
     composeFiles: [COMPOSE_FILE],
     env: {},
   },
-  // Reverse-API control center, conflict_policy = keep (the
-  // operator-side default). Phase 13 runs against this stack.
-  "control-keep": {
-    tag: "control-keep",
+  // A clean node enrolls before the managed scenarios run.
+  managed: {
+    tag: "managed",
     composeFiles: [COMPOSE_FILE, COMPOSE_CONTROL_OVERLAY],
     env: {
-      NSP_CONTROL_CONFLICT_POLICY: "keep",
       NSP_CONTROL_INTERVAL_SECS: "2",
       NSP_CONTROL_STATUS_INTERVAL_SECS: "2",
-      E2E_CONTROL_MODE: "control-keep",
-    },
-  },
-  // Reverse-API control center, conflict_policy = prune. Same
-  // scenarios but the policy-tagged subset asserts that local
-  // extras absent from the snapshot are deleted on full sync.
-  "control-prune": {
-    tag: "control-prune",
-    composeFiles: [COMPOSE_FILE, COMPOSE_CONTROL_OVERLAY],
-    env: {
-      NSP_CONTROL_CONFLICT_POLICY: "prune",
-      NSP_CONTROL_INTERVAL_SECS: "2",
-      NSP_CONTROL_STATUS_INTERVAL_SECS: "2",
-      E2E_CONTROL_MODE: "control-prune",
+      E2E_CONTROL_MODE: "managed",
     },
   },
   // Admin surface in `readonly` lockdown: GET/HEAD/OPTIONS pass
@@ -229,8 +213,7 @@ function resolveModes(arg: string): E2eMode[] {
   if (arg === "all") {
     return [
       "default",
-      "control-keep",
-      "control-prune",
+      "managed",
       "api-readonly",
       "api-disabled",
       "wg-userspace",
@@ -240,7 +223,7 @@ function resolveModes(arg: string): E2eMode[] {
     ].map((k) => MODES[k]!);
   }
   if (arg === "control") {
-    return ["control-keep", "control-prune"].map((k) => MODES[k]!);
+    return [MODES["managed"]!];
   }
   if (arg === "lockdown") {
     return ["api-readonly", "api-disabled"].map((k) => MODES[k]!);
@@ -460,6 +443,24 @@ async function runMode(
     ...mode.env,
   };
   const composeArgs = mode.composeFiles.flatMap((f) => ["-f", f]);
+
+  if (mode.tag === "managed" || mode.tag === "api-disabled") {
+    // Compose resolves every service's required variables before selecting
+    // the mock service. Replace this value before nsp is created.
+    env["NSP_CONTROL_BOOTSTRAP_TOKEN"] = "pending-bootstrap";
+    const mock = await run(
+      ["docker", "compose", ...composeArgs, "-p", PROJECT, "up", "-d", "--wait", "--build", "mock-control"],
+      { env },
+    );
+    if (mock.code !== 0) throw new Error(`mock-control startup failed: ${mock.stderr}`);
+    const issued = await run([
+      "docker", "exec", "nsp-e2e-mock-control", "bun", "-e",
+      'const r = await fetch("http://127.0.0.1:9090/__test__/bootstrap", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ node_id: "node-e2e" }) }); if (!r.ok) process.exit(1); console.log(JSON.stringify(await r.json()));',
+    ]);
+    if (issued.code !== 0) throw new Error("bootstrap token issuance failed");
+    const body = JSON.parse(issued.stdout) as { bootstrap_token: string };
+    env["NSP_CONTROL_BOOTSTRAP_TOKEN"] = body.bootstrap_token;
+  }
 
   const up = await run(
     [

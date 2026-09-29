@@ -979,18 +979,13 @@ pub struct ControlConfig {
     /// Permit plain HTTP for local development and tests only.
     #[serde(default)]
     pub allow_insecure_http: bool,
-    /// Bearer token sent in `Authorization: Bearer <token>` to authenticate
-    /// the node against the control center.
+    /// One-time token supplied only while enrolling this node.
     #[serde(
         default,
         deserialize_with = "de_opt_secret",
         serialize_with = "ser_opt_secret"
     )]
-    pub token: Option<SecretString>,
-    /// Logical identifier of this node within the control plane. Required
-    /// when `enabled = true`.
-    #[serde(default)]
-    pub node_id: Option<String>,
+    pub bootstrap_token: Option<SecretString>,
     /// Poll interval in seconds.
     #[serde(default = "default_control_interval_secs")]
     pub interval_secs: u64,
@@ -1003,41 +998,6 @@ pub struct ControlConfig {
     /// Defaults to the same value as `interval_secs`.
     #[serde(default = "default_control_status_interval_secs")]
     pub status_interval_secs: u64,
-    /// What to do with local resources (users, control-source iptables
-    /// rules) that are absent from a Full server snapshot.
-    /// Server-driven `mode: "replace"` always overrides this on a
-    /// per-response basis.
-    #[serde(default)]
-    pub conflict_policy: ConflictPolicy,
-}
-
-/// How to resolve conflicts between local resources and a Full
-/// snapshot from the control center. Applies uniformly to users
-/// AND control-source iptables rules — a single operator decision
-/// for all reconciled resources.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
-#[serde(rename_all = "lowercase")]
-#[clap(rename_all = "lowercase")]
-pub enum ConflictPolicy {
-    /// Additive merge: keep local resources that are absent from the
-    /// snapshot. Safe default — the operator can pre-create resources
-    /// locally and the control center won't delete them. The server
-    /// can still force a hard alignment via `mode: "replace"` per
-    /// response.
-    #[default]
-    Keep,
-    /// Authoritative: delete local resources that are absent from
-    /// the snapshot. Equivalent to the server sending `mode: "replace"`
-    /// on every Full snapshot.
-    Prune,
-}
-
-impl ConflictPolicy {
-    /// True when the policy says "delete local extras."
-    #[must_use]
-    pub fn prunes(self) -> bool {
-        matches!(self, Self::Prune)
-    }
 }
 
 impl Default for ControlConfig {
@@ -1046,12 +1006,10 @@ impl Default for ControlConfig {
             enabled: false,
             url: None,
             allow_insecure_http: false,
-            token: None,
-            node_id: None,
+            bootstrap_token: None,
             interval_secs: default_control_interval_secs(),
             timeout_secs: default_control_timeout_secs(),
             status_interval_secs: default_control_status_interval_secs(),
-            conflict_policy: ConflictPolicy::default(),
         }
     }
 }
