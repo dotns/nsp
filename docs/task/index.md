@@ -44,3 +44,7 @@ Each task is a single line linking to its detail file. All detailed information 
 
 - [~] [**20260522-0000-registry-center-node-integration Registry-center protocol + node-side integration**](20260522-0000-registry-center-node-integration.md) `P1`
 - [-] [**20260928-1331-managed-node-mode Managed node mode: center-authoritative users, credentials and settings**](20260928-1331-managed-node-mode.md) `P1`
+
+### End-to-end suite maintenance
+
+- [x] [**20260929-0414-e2e-login-throttle Keep the docker end-to-end suite under the login throttle**](20260929-0414-e2e-login-throttle.md) `P1`

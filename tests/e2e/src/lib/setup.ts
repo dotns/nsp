@@ -28,16 +28,34 @@ export const env = {
   tlsSkipVerify: process.env["NSP_TLS_SKIP_VERIFY"] === "1",
 } as const;
 
+// Admin session shared by every phase file in this process. nsp limits
+// `POST /api/auth/login` per source IP, and the whole suite runs from one
+// tester container, so a login per phase file exhausts that budget.
+let sharedToken = "";
+
 /**
- * Wait for the API to be reachable, then login as admin and return a
- * fresh authenticated [`Client`]. Each phase file gets its own client
- * so cross-phase token invalidation (phase 10) cannot break tests
- * that were going to login again anyway.
+ * Wait for the API to be reachable, then return a fresh [`Client`]
+ * carrying the shared admin session. The session is checked against
+ * `/api/me` first and replaced by a new login only when nsp no longer
+ * accepts it, for example after password rotation (phase 10) or a
+ * restart that invalidates tokens. Each phase file still gets its own
+ * client, so a phase that swaps its token does not affect the others.
  */
 export async function bootstrapClient(): Promise<Client> {
   const client = new Client(env.base);
   await waitForApi(env.base, 30_000);
-  await client.login(env.adminPassword);
+  if (sharedToken) {
+    client.setToken(sharedToken);
+    const me = await client.status("GET", "/api/me");
+    if (me.status === 200) {
+      return client;
+    }
+    if (me.status !== 401) {
+      throw new Error(`GET /api/me → HTTP ${me.status}: ${me.raw.slice(0, 400)}`);
+    }
+    client.setToken("");
+  }
+  sharedToken = await client.login(env.adminPassword);
   return client;
 }
 
