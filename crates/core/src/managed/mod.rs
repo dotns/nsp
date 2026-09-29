@@ -26,8 +26,32 @@ fn err(path: &str, reason: &str) -> ValidationError {
 }
 
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(try_from = "RawSecret")]
+pub struct Secret(String);
+#[derive(Deserialize)]
 #[serde(transparent)]
-pub struct Secret(pub String);
+struct RawSecret(String);
+impl TryFrom<RawSecret> for Secret {
+    type Error = ValidationError;
+    fn try_from(raw: RawSecret) -> Result<Self> {
+        Self::try_from(raw.0)
+    }
+}
+impl TryFrom<String> for Secret {
+    type Error = ValidationError;
+    fn try_from(value: String) -> Result<Self> {
+        if value.is_empty() {
+            Err(err("secret", "expected nonempty string"))
+        } else {
+            Ok(Self(value))
+        }
+    }
+}
+impl Secret {
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+}
 impl Drop for Secret {
     fn drop(&mut self) {
         self.0.zeroize();
@@ -39,246 +63,281 @@ impl fmt::Debug for Secret {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Descriptor {
-    pub public_host: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ss_shared_port: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ss_dedicated_port_start: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ss_dedicated_port_end: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wg_port: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub socks5_port: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub http_connect_port: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub quic_port: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wg_public_key: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wg_reserved_addresses: Option<Vec<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub ss_identity_key: Option<Secret>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub quic_cert_pin: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub quic_profile: Option<QuicProfile>,
-    pub capabilities: Vec<String>,
+macro_rules! managed_wire_type {
+    ($name:ident, $raw:ident, $raw_name:literal, $validator:ident {
+        $( $(#[$attribute:meta])* $field:ident: $field_type:ty ),* $(,)?
+    }) => {
+        #[derive(Debug, Clone, Serialize, Deserialize)]
+        #[serde(try_from = $raw_name)]
+        pub struct $name {
+            $( $(#[$attribute])* $field: $field_type, )*
+        }
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct $raw(Value);
+        impl TryFrom<$raw> for $name {
+            type Error = ValidationError;
+            fn try_from(raw: $raw) -> Result<Self> {
+                let value = raw.0;
+                $validator(&value, "")?;
+                #[derive(Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Fields {
+                    $( $field: $field_type, )*
+                }
+                let fields: Fields = serde_json::from_value(value)
+                    .map_err(|error| err(stringify!($name), &error.to_string()))?;
+                Ok(Self { $( $field: fields.$field, )* })
+            }
+        }
+        impl TryFrom<Value> for $name {
+            type Error = ValidationError;
+            fn try_from(value: Value) -> Result<Self> {
+                Self::try_from($raw(value))
+            }
+        }
+        impl $name {
+            $( pub fn $field(&self) -> &$field_type { &self.$field } )*
+        }
+    };
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct QuicProfile {
-    pub alpn: String,
-    pub server_name: String,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RegistrationRequest {
-    pub service: Descriptor,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RegistrationResponse {
-    pub node_id: String,
-    pub bearer: Secret,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ErrorResponse {
-    pub code: String,
-    pub message: String,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConfigRequest {
+
+managed_wire_type!(Descriptor, RawDescriptor, "RawDescriptor", descriptor {
+    public_host: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
-    pub state: SectionHashes,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SectionHashes {
-    pub users_hash: String,
-    pub settings_hash: String,
-    pub firewall_hash: String,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ConfigResponse {
-    pub kind: String,
+    ss_shared_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
+    ss_dedicated_port_start: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub users: Option<Vec<RichUser>>,
+    ss_dedicated_port_end: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub upsert: Option<Vec<RichUser>>,
+    wg_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub delete: Option<Vec<String>>,
+    socks5_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub settings: Option<ManagedSettings>,
+    http_connect_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub firewall: Option<Vec<FirewallRule>>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RichUser {
-    pub id: String,
-    pub name: String,
-    pub note: Option<String>,
-    pub expires_at: Option<u64>,
+    quic_port: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub ss: Option<SsGrant>,
+    wg_public_key: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub proxy: Option<ProxyGrant>,
-    pub wg_peers: Vec<WgPeer>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SsGrant {
-    pub psk: Secret,
+    wg_reserved_addresses: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub port: Option<u16>,
+    ss_identity_key: Option<Secret>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rate_kbps: Option<u64>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ProxyGrant {
-    pub username: String,
-    pub password: Secret,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct WgPeer {
-    pub id: String,
-    pub label: String,
-    pub public_key: String,
-    pub psk: Option<Secret>,
-    pub allowed_ip: String,
-    pub rate_kbps: u64,
+    quic_cert_pin: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tunnel: Option<TunnelGrant>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TunnelGrant {
-    pub psk: Secret,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ManagedSettings {
-    pub domain: Option<String>,
-    pub wg_subnet: Option<String>,
-    pub dns: DnsPolicy,
-    pub split_tunnel: SplitPolicy,
-    pub quic: QuicPolicy,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DnsPolicy {
-    pub enabled: bool,
-    pub primary_upstreams: Vec<Upstream>,
-    pub secondary_upstreams: Vec<Upstream>,
-    pub query_timeout_ms: Option<u64>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Upstream {
-    pub url: String,
-    pub tls_insecure: bool,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SplitPolicy {
-    pub enabled: Option<bool>,
-    pub source: Option<String>,
-    pub refresh_interval_secs: Option<u64>,
-    pub mark_outbound_proxies: Option<bool>,
-    pub mark_cn: Option<u32>,
-    pub mark_default: Option<u32>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct QuicPolicy {
-    pub enabled: bool,
-    pub mode: String,
-    pub max_conns: u32,
-    pub idle_timeout_secs: u32,
-    pub max_streams_per_conn: u32,
-    pub hello_rate_per_ip_per_min: u32,
-    pub hello_rate_global_per_min: u32,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct FirewallRule {
-    pub id: String,
-    pub priority: i64,
-    pub table: String,
-    pub chain: String,
-    pub spec: String,
-    pub comment: Option<String>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct StatusRequest {
+    quic_profile: Option<QuicProfile>,
+    capabilities: Vec<String>,
+});
+managed_wire_type!(
+    QuicProfile,
+    RawQuicProfile,
+    "RawQuicProfile",
+    validate_quic_profile {
+        alpn: String,
+        server_name: String,
+    }
+);
+managed_wire_type!(
+    RegistrationRequest,
+    RawRegistrationRequest,
+    "RawRegistrationRequest",
+    registration_request {
+        service: Descriptor,
+    }
+);
+managed_wire_type!(
+    RegistrationResponse,
+    RawRegistrationResponse,
+    "RawRegistrationResponse",
+    registration_response {
+        node_id: String,
+        bearer: Secret,
+    }
+);
+managed_wire_type!(
+    ErrorResponse,
+    RawErrorResponse,
+    "RawErrorResponse",
+    error_response {
+        code: String,
+        message: String,
+    }
+);
+managed_wire_type!(ConfigRequest, RawConfigRequest, "RawConfigRequest", config_request {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub cursor: Option<String>,
-    pub service: Descriptor,
-    pub runtime: Runtime,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Runtime {
-    pub ss_running: bool,
-    pub wg_running: bool,
-    pub proxy_running: bool,
-    pub quic_running: bool,
-    pub issues: Vec<String>,
-    pub managed_failures: Vec<ManagedFailure>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ManagedFailure {
-    pub section: String,
+    cursor: Option<String>,
+    state: SectionHashes,
+});
+managed_wire_type!(
+    SectionHashes,
+    RawSectionHashes,
+    "RawSectionHashes",
+    validate_section_hashes {
+        users_hash: String,
+        settings_hash: String,
+        firewall_hash: String,
+    }
+);
+managed_wire_type!(ConfigResponse, RawConfigResponse, "RawConfigResponse", config_response {
+    kind: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<String>,
+    cursor: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rule_id: Option<String>,
-    pub result: String,
-    pub code: String,
-    pub cursor: String,
+    users: Option<Vec<RichUser>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content_digest: Option<String>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ReportRequest {
-    pub cursor: String,
-    pub outcomes: Vec<Outcome>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Outcome {
-    pub section: String,
+    upsert: Option<Vec<RichUser>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<String>,
+    delete: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub rule_id: Option<String>,
-    pub result: String,
+    settings: Option<ManagedSettings>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content_digest: Option<String>,
+    firewall: Option<Vec<FirewallRule>>,
+});
+managed_wire_type!(RichUser, RawRichUser, "RawRichUser", rich_user {
+    id: String,
+    name: String,
+    note: Option<String>,
+    expires_at: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub code: Option<String>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EventData {
-    pub cursor: String,
-}
+    ss: Option<SsGrant>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    proxy: Option<ProxyGrant>,
+    wg_peers: Vec<WgPeer>,
+});
+managed_wire_type!(SsGrant, RawSsGrant, "RawSsGrant", validate_ss_grant {
+    psk: Secret,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rate_kbps: Option<u64>,
+});
+managed_wire_type!(
+    ProxyGrant,
+    RawProxyGrant,
+    "RawProxyGrant",
+    validate_proxy_grant {
+        username: String,
+        password: Secret,
+    }
+);
+managed_wire_type!(WgPeer, RawWgPeer, "RawWgPeer", validate_wg_peer {
+    id: String,
+    label: String,
+    public_key: String,
+    psk: Option<Secret>,
+    allowed_ip: String,
+    rate_kbps: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tunnel: Option<TunnelGrant>,
+});
+managed_wire_type!(
+    TunnelGrant,
+    RawTunnelGrant,
+    "RawTunnelGrant",
+    validate_tunnel_grant { psk: Secret }
+);
+managed_wire_type!(ManagedSettings, RawManagedSettings, "RawManagedSettings", settings {
+    domain: Option<String>,
+    wg_subnet: Option<String>,
+    dns: DnsPolicy,
+    split_tunnel: SplitPolicy,
+    quic: QuicPolicy,
+});
+managed_wire_type!(DnsPolicy, RawDnsPolicy, "RawDnsPolicy", validate_dns_policy {
+    enabled: bool,
+    primary_upstreams: Vec<Upstream>,
+    secondary_upstreams: Vec<Upstream>,
+    query_timeout_ms: Option<u64>,
+});
+managed_wire_type!(
+    Upstream,
+    RawUpstream,
+    "RawUpstream",
+    validate_upstream {
+        url: String,
+        tls_insecure: bool,
+    }
+);
+managed_wire_type!(SplitPolicy, RawSplitPolicy, "RawSplitPolicy", validate_split_policy {
+    enabled: Option<bool>,
+    source: Option<String>,
+    refresh_interval_secs: Option<u64>,
+    mark_outbound_proxies: Option<bool>,
+    mark_cn: Option<u32>,
+    mark_default: Option<u32>,
+});
+managed_wire_type!(
+    QuicPolicy,
+    RawQuicPolicy,
+    "RawQuicPolicy",
+    validate_quic_policy {
+        enabled: bool,
+        mode: String,
+        max_conns: u32,
+        idle_timeout_secs: u32,
+        max_streams_per_conn: u32,
+        hello_rate_per_ip_per_min: u32,
+        hello_rate_global_per_min: u32,
+    }
+);
+managed_wire_type!(FirewallRule, RawFirewallRule, "RawFirewallRule", validate_firewall_rule {
+    id: String,
+    priority: i64,
+    table: String,
+    chain: String,
+    spec: String,
+    comment: Option<String>,
+});
+managed_wire_type!(StatusRequest, RawStatusRequest, "RawStatusRequest", status_request {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor: Option<String>,
+    service: Descriptor,
+    runtime: Runtime,
+});
+managed_wire_type!(Runtime, RawRuntime, "RawRuntime", validate_runtime {
+    ss_running: bool,
+    wg_running: bool,
+    proxy_running: bool,
+    quic_running: bool,
+    issues: Vec<String>,
+    managed_failures: Vec<ManagedFailure>,
+});
+managed_wire_type!(ManagedFailure, RawManagedFailure, "RawManagedFailure", validate_managed_failure {
+    section: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule_id: Option<String>,
+    result: String,
+    code: String,
+    cursor: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_digest: Option<String>,
+});
+managed_wire_type!(ReportRequest, RawReportRequest, "RawReportRequest", report_request {
+    cursor: String,
+    outcomes: Vec<Outcome>,
+});
+managed_wire_type!(Outcome, RawOutcome, "RawOutcome", validate_outcome {
+    section: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    user_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule_id: Option<String>,
+    result: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    content_digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    code: Option<String>,
+});
+managed_wire_type!(
+    EventData,
+    RawEventData,
+    "RawEventData",
+    event { cursor: String }
+);
 #[derive(Debug)]
 pub enum Message {
     RegistrationRequest(RegistrationRequest),
@@ -506,6 +565,260 @@ fn unique_strings(items: &[Value], p: &str) -> Result<()> {
     }
     Ok(())
 }
+fn validate_quic_profile(v: &Value, p: &str) -> Result<()> {
+    let m = object(v, p, &["alpn", "server_name"], &["alpn", "server_name"])?;
+    for k in ["alpn", "server_name"] {
+        string(field(m, k, p)?, &path(p, k))?;
+    }
+    Ok(())
+}
+fn validate_section_hashes(v: &Value, p: &str) -> Result<()> {
+    let keys = ["users_hash", "settings_hash", "firewall_hash"];
+    let m = object(v, p, &keys, &keys)?;
+    for k in keys {
+        digest(field(m, k, p)?, &path(p, k))?;
+    }
+    Ok(())
+}
+fn validate_ss_grant(v: &Value, p: &str) -> Result<()> {
+    let m = object(v, p, &["psk", "port", "rate_kbps"], &["psk"])?;
+    key32(field(m, "psk", p)?, &path(p, "psk"))?;
+    if let Some(value) = m.get("port") {
+        port(value, &path(p, "port"))?;
+    }
+    if let Some(value) = m.get("rate_kbps") {
+        if unsigned(value, &path(p, "rate_kbps"))? > 0 && !m.contains_key("port") {
+            return Err(err(&path(p, "port"), "required for positive rate"));
+        }
+    }
+    Ok(())
+}
+fn validate_proxy_grant(v: &Value, p: &str) -> Result<()> {
+    let keys = ["username", "password"];
+    let m = object(v, p, &keys, &keys)?;
+    for k in keys {
+        string(field(m, k, p)?, &path(p, k))?;
+    }
+    Ok(())
+}
+fn validate_tunnel_grant(v: &Value, p: &str) -> Result<()> {
+    let m = object(v, p, &["psk"], &["psk"])?;
+    key32(field(m, "psk", p)?, &path(p, "psk"))
+}
+fn validate_wg_peer(v: &Value, p: &str) -> Result<()> {
+    let keys = [
+        "id",
+        "label",
+        "public_key",
+        "psk",
+        "allowed_ip",
+        "rate_kbps",
+        "tunnel",
+    ];
+    let m = object(
+        v,
+        p,
+        &keys,
+        &[
+            "id",
+            "label",
+            "public_key",
+            "psk",
+            "allowed_ip",
+            "rate_kbps",
+        ],
+    )?;
+    for k in ["id", "label"] {
+        string(field(m, k, p)?, &path(p, k))?;
+    }
+    key32(field(m, "public_key", p)?, &path(p, "public_key"))?;
+    nullable(field(m, "psk", p)?, &path(p, "psk"), key32)?;
+    ipv4(field(m, "allowed_ip", p)?, &path(p, "allowed_ip"))?;
+    unsigned(field(m, "rate_kbps", p)?, &path(p, "rate_kbps"))?;
+    if let Some(tunnel) = m.get("tunnel") {
+        validate_tunnel_grant(tunnel, &path(p, "tunnel"))?;
+    }
+    Ok(())
+}
+fn validate_upstream(v: &Value, p: &str) -> Result<()> {
+    let keys = ["url", "tls_insecure"];
+    let m = object(v, p, &keys, &keys)?;
+    string(field(m, "url", p)?, &path(p, "url"))?;
+    bool_field(field(m, "tls_insecure", p)?, &path(p, "tls_insecure"))
+}
+fn validate_dns_policy(v: &Value, p: &str) -> Result<()> {
+    let keys = [
+        "enabled",
+        "primary_upstreams",
+        "secondary_upstreams",
+        "query_timeout_ms",
+    ];
+    let m = object(v, p, &keys, &keys)?;
+    bool_field(field(m, "enabled", p)?, &path(p, "enabled"))?;
+    for k in ["primary_upstreams", "secondary_upstreams"] {
+        let q = path(p, k);
+        for (i, item) in array(field(m, k, p)?, &q)?.iter().enumerate() {
+            validate_upstream(item, &format!("{q}[{i}]"))?;
+        }
+    }
+    nullable(
+        field(m, "query_timeout_ms", p)?,
+        &path(p, "query_timeout_ms"),
+        unsigned_unit,
+    )
+}
+fn validate_split_policy(v: &Value, p: &str) -> Result<()> {
+    let keys = [
+        "enabled",
+        "source",
+        "refresh_interval_secs",
+        "mark_outbound_proxies",
+        "mark_cn",
+        "mark_default",
+    ];
+    let m = object(v, p, &keys, &keys)?;
+    for k in ["enabled", "mark_outbound_proxies"] {
+        nullable(field(m, k, p)?, &path(p, k), bool_field)?;
+    }
+    let source = field(m, "source", p)?;
+    nullable(source, &path(p, "source"), positive_string)?;
+    if let Some(source) = source.as_str() {
+        if source != "auto"
+            && (source == "file://" || source.contains("://") && !source.starts_with("file://"))
+        {
+            return Err(err(&path(p, "source"), "invalid source"));
+        }
+    }
+    let refresh = field(m, "refresh_interval_secs", p)?;
+    nullable(refresh, &path(p, "refresh_interval_secs"), unsigned_unit)?;
+    if let Some(n) = refresh.as_u64() {
+        if !(60..=31_536_000).contains(&n) {
+            return Err(err(
+                &path(p, "refresh_interval_secs"),
+                "outside refresh range",
+            ));
+        }
+    }
+    for k in ["mark_cn", "mark_default"] {
+        let value = field(m, k, p)?;
+        nullable(value, &path(p, k), uint32_unit)?;
+        if value.as_u64() == Some(0) {
+            return Err(err(&path(p, k), "zero mark"));
+        }
+    }
+    if m["mark_cn"].as_u64().unwrap_or(256) == m["mark_default"].as_u64().unwrap_or(257) {
+        return Err(err(&path(p, "mark_default"), "marks must differ"));
+    }
+    Ok(())
+}
+fn validate_quic_policy(v: &Value, p: &str) -> Result<()> {
+    let keys = [
+        "enabled",
+        "mode",
+        "max_conns",
+        "idle_timeout_secs",
+        "max_streams_per_conn",
+        "hello_rate_per_ip_per_min",
+        "hello_rate_global_per_min",
+    ];
+    let m = object(v, p, &keys, &keys)?;
+    bool_field(field(m, "enabled", p)?, &path(p, "enabled"))?;
+    let mode = string(field(m, "mode", p)?, &path(p, "mode"))?;
+    if !["auto", "datagram", "stream"].contains(&mode) {
+        return Err(err(&path(p, "mode"), "invalid mode"));
+    }
+    for k in [
+        "max_conns",
+        "idle_timeout_secs",
+        "max_streams_per_conn",
+        "hello_rate_per_ip_per_min",
+        "hello_rate_global_per_min",
+    ] {
+        let n = uint32(field(m, k, p)?, &path(p, k))?;
+        if m["enabled"] == true && n == 0 && k != "hello_rate_global_per_min" {
+            return Err(err(&path(p, k), "zero limit"));
+        }
+    }
+    if m["enabled"] == true
+        && m["hello_rate_global_per_min"].as_u64() < m["hello_rate_per_ip_per_min"].as_u64()
+    {
+        return Err(err(
+            &path(p, "hello_rate_global_per_min"),
+            "below per-IP limit",
+        ));
+    }
+    Ok(())
+}
+fn validate_firewall_rule(v: &Value, p: &str) -> Result<()> {
+    let keys = ["id", "priority", "table", "chain", "spec", "comment"];
+    let m = object(v, p, &keys, &keys)?;
+    for k in ["id", "table", "chain", "spec"] {
+        string(field(m, k, p)?, &path(p, k))?;
+    }
+    signed(field(m, "priority", p)?, &path(p, "priority"))?;
+    nullable(
+        field(m, "comment", p)?,
+        &path(p, "comment"),
+        positive_string,
+    )
+}
+fn validate_outcome(v: &Value, p: &str) -> Result<()> {
+    object(
+        v,
+        p,
+        &[
+            "section",
+            "user_id",
+            "rule_id",
+            "result",
+            "content_digest",
+            "code",
+        ],
+        &["section", "result"],
+    )?;
+    outcome_identity(v, p, false).map(|_| ())
+}
+fn validate_managed_failure(v: &Value, p: &str) -> Result<()> {
+    object(
+        v,
+        p,
+        &[
+            "section",
+            "user_id",
+            "rule_id",
+            "result",
+            "code",
+            "cursor",
+            "content_digest",
+        ],
+        &["section", "result", "code", "cursor"],
+    )?;
+    outcome_identity(v, p, true).map(|_| ())
+}
+fn validate_runtime(v: &Value, p: &str) -> Result<()> {
+    let keys = [
+        "ss_running",
+        "wg_running",
+        "proxy_running",
+        "quic_running",
+        "issues",
+        "managed_failures",
+    ];
+    let m = object(v, p, &keys, &keys)?;
+    for k in ["ss_running", "wg_running", "proxy_running", "quic_running"] {
+        bool_field(field(m, k, p)?, &path(p, k))?;
+    }
+    let q = path(p, "issues");
+    for (i, item) in array(field(m, "issues", p)?, &q)?.iter().enumerate() {
+        code(item, &format!("{q}[{i}]"))?;
+    }
+    outcomes(
+        field(m, "managed_failures", p)?,
+        &path(p, "managed_failures"),
+        true,
+    )
+}
+
 fn descriptor(v: &Value, p: &str) -> Result<()> {
     let fields = [
         "public_host",
@@ -1002,39 +1315,6 @@ fn config_response(v: &Value, p: &str) -> Result<()> {
     }
     if let Some(x) = m.get("firewall") {
         firewall(x, &path(p, "firewall"))?;
-    }
-    if let Some(subnet) = m.get("settings").and_then(|s| s["wg_subnet"].as_str()) {
-        let (network, bits) = subnet
-            .split_once('/')
-            .ok_or_else(|| err(&path(p, "settings.wg_subnet"), "invalid subnet"))?;
-        let network = u32::from(
-            network
-                .parse::<Ipv4Addr>()
-                .map_err(|_| err(&path(p, "settings.wg_subnet"), "invalid subnet"))?,
-        );
-        let bits: u32 = bits
-            .parse()
-            .map_err(|_| err(&path(p, "settings.wg_subnet"), "invalid subnet"))?;
-        let mask = if bits == 0 {
-            0
-        } else {
-            u32::MAX << (32 - bits)
-        };
-        let mut addresses = BTreeSet::new();
-        for group in ["users", "upsert"] {
-            if let Some(us) = m.get(group).and_then(Value::as_array) {
-                for (i, user) in us.iter().enumerate() {
-                    for (j, peer) in user["wg_peers"].as_array().unwrap().iter().enumerate() {
-                        let q = format!("{}[{i}].wg_peers[{j}].allowed_ip", path(p, group));
-                        let address = peer["allowed_ip"].as_str().unwrap();
-                        let ip = u32::from(address.parse::<Ipv4Addr>().unwrap());
-                        if ip & mask != network & mask || !addresses.insert(address) {
-                            return Err(err(&q, "outside or duplicate node slice address"));
-                        }
-                    }
-                }
-            }
-        }
     }
     Ok(())
 }
