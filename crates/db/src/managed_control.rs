@@ -81,18 +81,35 @@ impl Outcome {
     }
 
     fn validate(&self) -> Result<()> {
-        let valid = match self.result {
+        let fields_match = match self.result {
             OutcomeResult::Completed => self.code.is_none() && self.content_digest.is_none(),
             OutcomeResult::Rejected => self.code.is_some() && self.content_digest.is_some(),
             OutcomeResult::RuntimeFailure => self.code.is_some() && self.content_digest.is_none(),
         };
-        if valid {
-            Ok(())
-        } else {
-            Err(DbError::Invalid(
+        if !fields_match {
+            return Err(DbError::Invalid(
                 "outcome fields do not match result".into(),
-            ))
+            ));
         }
+        if self.code.as_deref().is_some_and(|code| {
+            code.is_empty()
+                || code.len() > 64
+                || !code.as_bytes()[0].is_ascii_lowercase()
+                || !code
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+        }) {
+            return Err(DbError::Invalid("invalid outcome code".into()));
+        }
+        if self.content_digest.as_deref().is_some_and(|digest| {
+            digest.len() != 64
+                || !digest
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        }) {
+            return Err(DbError::Invalid("invalid outcome digest".into()));
+        }
+        Ok(())
     }
 }
 
@@ -113,6 +130,7 @@ pub struct OutboxReport {
     pub id: i64,
     pub payload: Vec<u8>,
     pub attempts: i64,
+    pub claim_generation: i64,
 }
 
 type OutcomeRow = (
@@ -295,14 +313,14 @@ impl<'a> ManagedControlRepo<'a> {
 
     pub async fn complete(&self, work_id: i64) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let row: Option<(String,)> =
-            sqlx::query_as("SELECT cursor FROM managed_config_work WHERE id = ? AND completed = 0")
+        let exists: Option<(i64,)> =
+            sqlx::query_as("SELECT id FROM managed_config_work WHERE id = ? AND completed = 0")
                 .bind(work_id)
                 .fetch_optional(&mut *tx)
                 .await?;
-        let cursor = row
-            .ok_or_else(|| DbError::Invalid("work is not incomplete".into()))?
-            .0;
+        if exists.is_none() {
+            return Err(DbError::Invalid("work is not incomplete".into()));
+        }
         let missing: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM managed_work_items WHERE work_id = ? AND (attempted = 0 OR result IS NULL)",
         )
@@ -316,21 +334,33 @@ impl<'a> ManagedControlRepo<'a> {
             .bind(work_id)
             .execute(&mut *tx)
             .await?;
-        let advanced = sqlx::query(
-            "UPDATE managed_control_state SET processed_sequence = ? WHERE singleton = 1 AND processed_sequence < ?",
+        let next_incomplete: (Option<i64>,) =
+            sqlx::query_as("SELECT MIN(id) FROM managed_config_work WHERE completed = 0")
+                .fetch_one(&mut *tx)
+                .await?;
+        let acknowledged: Option<(i64, String)> = sqlx::query_as(
+            "SELECT id, cursor FROM managed_config_work WHERE completed = 1 AND id < ? ORDER BY id DESC LIMIT 1",
         )
-        .bind(work_id)
-        .bind(work_id)
-        .execute(&mut *tx)
+        .bind(next_incomplete.0.unwrap_or(i64::MAX))
+        .fetch_optional(&mut *tx)
         .await?;
-        if advanced.rows_affected() == 1 {
-            sqlx::query(
-                "INSERT INTO server_config(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        if let Some((sequence, cursor)) = acknowledged {
+            let advanced = sqlx::query(
+                "UPDATE managed_control_state SET processed_sequence = ? WHERE singleton = 1 AND processed_sequence < ?",
             )
-            .bind(CURSOR_KEY)
-            .bind(cursor.as_bytes())
+            .bind(sequence)
+            .bind(sequence)
             .execute(&mut *tx)
             .await?;
+            if advanced.rows_affected() == 1 {
+                sqlx::query(
+                    "INSERT INTO server_config(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                )
+                .bind(CURSOR_KEY)
+                .bind(cursor.as_bytes())
+                .execute(&mut *tx)
+                .await?;
+            }
         }
         tx.commit().await?;
         Ok(())
@@ -471,8 +501,8 @@ impl<'a> ManagedControlRepo<'a> {
             return Ok(Vec::new());
         }
         let mut tx = self.pool.begin().await?;
-        let rows: Vec<(i64, Vec<u8>, i64)> = sqlx::query_as(
-            "SELECT id, payload, attempts FROM managed_report_outbox
+        let rows: Vec<(i64,)> = sqlx::query_as(
+            "SELECT id FROM managed_report_outbox
              WHERE next_attempt_at <= ? AND claimed_until <= ? ORDER BY id LIMIT ?",
         )
         .bind(now)
@@ -480,55 +510,65 @@ impl<'a> ManagedControlRepo<'a> {
         .bind(limit)
         .fetch_all(&mut *tx)
         .await?;
-        for (id, _, _) in &rows {
-            sqlx::query("UPDATE managed_report_outbox SET claimed_until = ? WHERE id = ?")
-                .bind(now.saturating_add(60))
-                .bind(id)
-                .execute(&mut *tx)
-                .await?;
+        let mut claimed = Vec::with_capacity(rows.len());
+        for (id,) in rows {
+            let row: (Vec<u8>, i64, i64) = sqlx::query_as(
+                "UPDATE managed_report_outbox
+                 SET claimed_until = ?, claim_generation = claim_generation + 1
+                 WHERE id = ? AND next_attempt_at <= ? AND claimed_until <= ?
+                 RETURNING payload, attempts, claim_generation",
+            )
+            .bind(now.saturating_add(60))
+            .bind(id)
+            .bind(now)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+            claimed.push(OutboxReport {
+                id,
+                payload: row.0,
+                attempts: row.1,
+                claim_generation: row.2,
+            });
         }
         tx.commit().await?;
-        Ok(rows
-            .into_iter()
-            .map(|(id, payload, attempts)| OutboxReport {
-                id,
-                payload,
-                attempts,
-            })
-            .collect())
+        Ok(claimed)
     }
 
-    pub async fn reschedule_report(&self, id: i64, now: i64) -> Result<i64> {
+    pub async fn reschedule_report(&self, report: &OutboxReport, now: i64) -> Result<i64> {
         let mut tx = self.pool.begin().await?;
-        let row: Option<(i64,)> =
-            sqlx::query_as("SELECT attempts FROM managed_report_outbox WHERE id = ?")
-                .bind(id)
-                .fetch_optional(&mut *tx)
-                .await?;
-        let attempts = row.ok_or(DbError::NotFound)?.0.saturating_add(1);
+        let attempts = report.attempts.saturating_add(1);
         let shift = attempts.saturating_sub(1).min(7) as u32;
         let delay = (30_i64 << shift).min(3600);
         let next = now.saturating_add(delay);
-        sqlx::query(
-            "UPDATE managed_report_outbox SET attempts = ?, next_attempt_at = ?, claimed_until = 0 WHERE id = ?",
+        let changed = sqlx::query(
+            "UPDATE managed_report_outbox SET attempts = ?, next_attempt_at = ?, claimed_until = 0,
+             claim_generation = claim_generation + 1 WHERE id = ? AND claim_generation = ? AND claimed_until > 0",
         )
         .bind(attempts)
         .bind(next)
-        .bind(id)
+        .bind(report.id)
+        .bind(report.claim_generation)
         .execute(&mut *tx)
         .await?;
+        if changed.rows_affected() != 1 {
+            return Err(DbError::Invalid("report claim is no longer current".into()));
+        }
         tx.commit().await?;
         Ok(next)
     }
 
-    pub async fn mark_report_delivered(&self, id: i64) -> Result<()> {
+    pub async fn mark_report_delivered(&self, report: &OutboxReport) -> Result<()> {
         let mut tx = self.pool.begin().await?;
-        let changed = sqlx::query("DELETE FROM managed_report_outbox WHERE id = ?")
-            .bind(id)
+        let changed = sqlx::query(
+            "DELETE FROM managed_report_outbox WHERE id = ? AND claim_generation = ? AND claimed_until > 0",
+        )
+            .bind(report.id)
+            .bind(report.claim_generation)
             .execute(&mut *tx)
             .await?;
         if changed.rows_affected() != 1 {
-            return Err(DbError::NotFound);
+            return Err(DbError::Invalid("report claim is no longer current".into()));
         }
         tx.commit().await?;
         Ok(())

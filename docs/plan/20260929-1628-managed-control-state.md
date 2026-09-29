@@ -28,3 +28,7 @@ The existing `server_config` key remains the cursor store so current readers can
 ## Acceptance
 
 The focused database integration suite passes for recovery, cursor completion, reset, sealed desired content, failure resolution, and outbox retries. Rust formatting, workspace Clippy, workspace tests, and UI typecheck, lint, and tests pass.
+
+The cursor update now selects the latest completed work preceding the earliest incomplete work inside the completion transaction. A separate additive migration gives each outbox claim a generation so a reclaimed row cannot be changed by a prior claimant. Outcome validation enforces the wire code and digest grammar before item progress is written. Focused regressions for all three behaviors pass.
+
+The complete Rust and UI self-check passes with these corrections.
