@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-09-29 09:09 [completed]
+
+The backup end-to-end test now selects the newest hourly snapshot when it
+waits for a rewrite and restores the selected file. Focused tests cover a
+UTC hour change and the older retention fixture. See
+[20260929-0909-select-newest-backup-snapshot](task/20260929-0909-select-newest-backup-snapshot.md).
+
 ## 2026-09-29 08:30 [completed]
 
 Database unit tests now create separate directories with a process ID and
