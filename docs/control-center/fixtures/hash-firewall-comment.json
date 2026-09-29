@@ -1,0 +1,15 @@
+{
+  "message": "hash_firewall",
+  "valid": true,
+  "body": [
+    {
+      "id": "r-1",
+      "priority": 10,
+      "table": "filter",
+      "chain": "FORWARD",
+      "spec": "-s 10.255.1.7 -j ACCEPT",
+      "comment": "fake|café"
+    }
+  ],
+  "expected_digest": "599608bccae65ead0af807b96bb959b472260b10b30e26ced43e623ac51e879f"
+}
