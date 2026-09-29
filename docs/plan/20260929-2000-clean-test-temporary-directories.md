@@ -19,7 +19,7 @@ Tests with spawned background work must stop that work before their directory ow
 
 ## Scope
 
-Only the specified test modules, integration tests, three development dependency sections, and this record change. Production behavior remains unchanged.
+The specified test modules, including the managed control state integration tests, the three development dependency sections, the narrow lockfile update, and this record change. Production behavior remains unchanged.
 
 ## Alternatives
 
@@ -32,3 +32,7 @@ The focused cleanup assertion reproduced the directory leak. The source scan and
 The focused test and the targeted five-package tests pass. An isolated marker run found no remaining directories from the changed helpers; excluded tests left 46 directories. Repository-wide zero residual directories depends on the separate cleanup of those excluded helpers.
 
 The complete formatting, lint, Rust test, and UI test chain passes. The changed helpers leave zero directories in the isolated marker run. The broader temporary-directory cleanup depends on excluded helpers.
+
+The managed control state integration tests entered scope after the initial cleanup. All five directory prefixes there now have `TempDir` owners. The final isolated marker run left zero directories with any prefix owned by this plan; remaining test directories belong to the separately assigned cleanup work.
+
+The final full check passes after the added integration test cleanup. The five-package marker run confirms zero residual directories with any prefix owned here; the remaining prefixes and separate task ownership are recorded in the task file.
