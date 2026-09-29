@@ -36,3 +36,4 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20260929-1114-managed-status-failures Managed status failures**](20260929-1114-managed-status-failures.md) `2026-09-29`
 - [x] [**20260929-1145-stabilize-dns-listener-tests Stabilize DNS listener tests**](20260929-1145-stabilize-dns-listener-tests.md) `2026-09-29`
 - [x] [**20260929-1301-managed-contract-core Managed contract core**](20260929-1301-managed-contract-core.md) `2026-09-29`
+- [x] [**20260929-1031-managed-local-api-ownership Managed local API ownership**](20260929-1031-managed-local-api-ownership.md) `2026-09-29`

@@ -26,6 +26,14 @@ contain credentials or diagnostic text. Contract fixtures cover failure
 identities and code boundaries. See
 [20260929-1114-managed-status-failures](task/20260929-1114-managed-status-failures.md).
 
+## 2026-09-29 10:31 [completed]
+
+The local API now uses durable enrollment state to reject business writes
+while enrollment is pending or complete. An ownership lock serializes writes
+with enrollment; host settings and password maintenance remain available.
+The route matrix covers mounted API methods and standalone settings behavior.
+See [20260929-1031-managed-local-api-ownership](task/20260929-1031-managed-local-api-ownership.md).
+
 ## 2026-09-29 09:09 [completed]
 
 The backup end-to-end test now selects the newest hourly snapshot when it
