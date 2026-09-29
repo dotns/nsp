@@ -503,9 +503,9 @@ fn key16(v: &Value, p: &str) -> Result<()> {
     }
 }
 fn code(v: &Value, p: &str) -> Result<()> {
-    let s = string(v, p)?;
+    let s = v.as_str().ok_or_else(|| err(p, "invalid machine code"))?;
     if s.len() <= 64
-        && s.as_bytes()[0].is_ascii_lowercase()
+        && s.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
         && s.bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     {

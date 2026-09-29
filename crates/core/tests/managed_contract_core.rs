@@ -533,6 +533,56 @@ fn cursor_secret_and_code_boundaries() {
 }
 
 #[test]
+fn machine_codes_reject_empty_and_malformed_values_without_panicking() {
+    let cases = [
+        (
+            "status_request",
+            "status-managed-failures.json",
+            "/runtime/managed_failures/0/code",
+            "runtime.managed_failures[0].code",
+        ),
+        (
+            "report_request",
+            "report.json",
+            "/outcomes/1/code",
+            "outcomes[1].code",
+        ),
+        (
+            "status_request",
+            "status-issue-code.json",
+            "/runtime/issues/0",
+            "runtime.issues[0]",
+        ),
+    ];
+
+    let mut codes = vec![String::new()];
+    let alphabet = ["a", "0", "_", "A", "é"];
+    for first in alphabet {
+        codes.push(first.to_owned());
+        for second in alphabet {
+            codes.push(format!("{first}{second}"));
+        }
+    }
+
+    for (kind, name, pointer, path) in cases {
+        let control = fixture(name)["body"].clone();
+        for candidate in &codes {
+            let mut body = control.clone();
+            *body.pointer_mut(pointer).expect("code field exists") = json!(candidate);
+            let result = parse_message(kind, body);
+            let valid = ["a", "aa", "a0", "a_"].contains(&candidate.as_str());
+            if valid {
+                assert!(result.is_ok(), "{path}: {candidate:?}: {result:?}");
+            } else {
+                let error = result.unwrap_err();
+                assert_eq!(error.path, path, "{candidate:?}");
+                assert_eq!(error.reason, "invalid machine code", "{candidate:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn config_response_type_rejects_unknown_kind() {
     let valid = json!({ "kind": "noop" });
     assert!(serde_json::from_value::<ConfigResponse>(valid).is_ok());
