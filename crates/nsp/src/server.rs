@@ -23,6 +23,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::tls::Acceptor;
 
+#[cfg(test)]
+mod runtime_enabled_profile_has_certificate_pin;
+
 pub struct ObfuscationGateway {
     pub config: ObfuscationConfig,
     pub policy: Arc<RwLock<ObfuscationConfig>>,
