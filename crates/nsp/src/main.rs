@@ -723,7 +723,7 @@ async fn hydrate_config_from_settings(
     let row = if seed.is_empty() {
         row
     } else {
-        repo.patch(seed).await?
+        repo.patch_host_seed(seed).await?
     };
 
     if let Some(d) = row.domain.as_ref() {
@@ -876,6 +876,28 @@ mod tests {
             .expect("hydrate settings");
 
         assert_eq!(config.shadowsocks.port, 5000);
+    }
+
+    #[tokio::test]
+    async fn managed_enrollment_host_seed_does_not_mark_business_override() {
+        let mut config = ProxyConfig::default();
+        config.http.domain = Some("node.example.invalid".into());
+        config.wireguard.subnet = "10.99.99.0/24".into();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        hydrate_config_from_settings(&pool, &mut config)
+            .await
+            .expect("hydrate settings");
+
+        let marker: i64 =
+            sqlx::query_scalar("SELECT business_override_written FROM settings WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("read business override marker");
+        assert_eq!(marker, 0);
     }
 
     #[test]
