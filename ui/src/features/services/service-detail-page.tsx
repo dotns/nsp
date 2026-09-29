@@ -4,6 +4,7 @@ import { Link, useParams } from '@tanstack/react-router';
 import { ArrowLeft, Play, Square } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useManagedMode } from '@/features/managed/managed-mode';
 import {
   useProxyStartMutation,
   useProxyStatusQuery,
@@ -234,6 +235,7 @@ function ServiceDetailLayout({
   usersLoading,
   extras,
 }: ServiceDetailLayoutProps) {
+  const managed = useManagedMode();
   const { t } = useTranslation();
   const toaster = useToaster();
   const busy = starting || stopping;
@@ -390,7 +392,7 @@ function ServiceDetailLayout({
           variant="outline"
           size="sm"
           onClick={handleStart}
-          disabled={driverDown || busy || running || !available}
+          disabled={managed || driverDown || busy || running || !available}
           aria-label={t('services.startAria', { name })}
         >
           <Play className="mr-2 h-4 w-4" />
@@ -400,7 +402,7 @@ function ServiceDetailLayout({
           variant="outline"
           size="sm"
           onClick={handleStop}
-          disabled={driverDown || busy || !running}
+          disabled={managed || driverDown || busy || !running}
           aria-label={t('services.stopAria', { name })}
         >
           <Square className="mr-2 h-4 w-4" />

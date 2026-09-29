@@ -13,6 +13,7 @@ use thiserror::Error;
 pub mod dns;
 pub mod iptables;
 pub mod managed;
+pub mod managed_control;
 pub mod repo;
 pub mod settings;
 pub mod traffic;

@@ -15,6 +15,7 @@ import { zhCN } from '@/app/locales/zh-CN';
 import { routeTree } from '@/app/routeTree.gen';
 import { ThemeProvider } from '@/shared/components/theme-provider';
 import { ToasterProvider } from '@/shared/components/ui/toast';
+import { queryKeys } from '@/shared/lib/query-keys';
 import { authStore } from '@/shared/stores/auth';
 
 beforeAll(async () => {
@@ -38,6 +39,13 @@ beforeAll(async () => {
 async function renderApp(initialPath: string) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
+  });
+  queryClient.setQueryData(queryKeys.status, {
+    version: 'test',
+    deployment_mode: 'standalone',
+    ss_enabled: false,
+    wg_enabled: false,
+    proxy_enabled: false,
   });
   const router = createRouter({
     routeTree,

@@ -37,3 +37,7 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20260929-1145-stabilize-dns-listener-tests Stabilize DNS listener tests**](20260929-1145-stabilize-dns-listener-tests.md) `2026-09-29`
 - [x] [**20260929-1301-managed-contract-core Managed contract core**](20260929-1301-managed-contract-core.md) `2026-09-29`
 - [x] [**20260929-1031-managed-local-api-ownership Managed local API ownership**](20260929-1031-managed-local-api-ownership.md) `2026-09-29`
+- [x] [**20260929-1650-unique-test-database-paths Unique test database paths**](20260929-1650-unique-test-database-paths.md) `2026-09-29`
+- [x] [**20260929-1621-managed-node-ui Managed node UI**](20260929-1621-managed-node-ui.md) `2026-09-29`
+- [x] [**20260929-1628-managed-control-state Managed control state**](20260929-1628-managed-control-state.md) `2026-09-29`
+- [x] [**20260929-1628-shadowsocks-managed-keys Managed Shadowsocks keys**](20260929-1628-shadowsocks-managed-keys.md) `2026-09-29`

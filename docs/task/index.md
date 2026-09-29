@@ -58,3 +58,8 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20260929-1145-stabilize-dns-listener-tests Stabilize DNS listener tests**](20260929-1145-stabilize-dns-listener-tests.md) `P1`
 - [x] [**20260929-1301-managed-contract-core Add managed contract types and canonical hashes**](20260929-1301-managed-contract-core.md) `P1`
 - [x] [**20260929-1031-managed-local-api-ownership Enforce managed ownership on the local API**](20260929-1031-managed-local-api-ownership.md) `P1`
+- [x] [**20260929-1323-cache-e2e-cargo-build Cache Cargo dependencies in the end-to-end image build**](20260929-1323-cache-e2e-cargo-build.md) `P1`
+- [x] [**20260929-1650-unique-test-database-paths Give the remaining test databases unique paths**](20260929-1650-unique-test-database-paths.md) `P1`
+- [x] [**20260929-1621-managed-node-ui Show managed ownership in the node UI**](20260929-1621-managed-node-ui.md) `P1`
+- [x] [**20260929-1628-managed-control-state Persist managed work, desired state, outcomes and reports**](20260929-1628-managed-control-state.md) `P1`
+- [x] [**20260929-1628-shadowsocks-managed-keys Type managed Shadowsocks keys as 16-byte keys**](20260929-1628-shadowsocks-managed-keys.md) `P1`
