@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-09-29 06:45 [completed]
+
+The managed control protocol now defines enrollment, node authentication,
+configuration messages, semantic hashes, outcome reports, event delivery,
+and local API mutation classes. Golden fixtures and an independent validator
+check signed hash encoding, all mounted routes, duplicate identities, invalid
+payloads, and the documented field tables. See
+[20260929-0645-managed-control-contract](task/20260929-0645-managed-control-contract.md).
+
 ## 2026-09-29 05:14 [completed]
 
 The docker end-to-end suite no longer installs packages at test time. The
