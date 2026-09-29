@@ -1,6 +1,6 @@
 # Managed status failures
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **owner**: managed contract implementation
 - **createdAt**: 2026-09-29 11:14 UTC
@@ -24,6 +24,6 @@ The status request currently has only service state and host capability issues. 
 
 The focused test first failed with `unknown field runtime.managed_failures` when given a valid failure set. The finished contract requires the array and documents report-compatible identities, failure details, and resolution. A second valid vector covers the optional firewall rule identity. Each invalid vector is rejected for its stated reason. The focused contract suite passed all five tests. Rust formatting, Clippy, workspace tests, UI typecheck, lint, and UI tests passed; the UI suite reported 15 files and 62 tests.
 
-A later focused test showed that status accepted a bearer credential as a failure code. The status rule now requires a fixed non-secret identifier matching `^[a-z][a-z0-9_]{0,63}$`, and the contract vectors retain a valid safe-code control alongside a bearer-credential rejection. Replacing only the invalid fixture's code with the valid control restores the same valid body. The merged focused suite passed all five tests. Report outcome codes and runtime issue codes have separate contract scope and remain unchanged.
+A focused test showed that status accepted a bearer credential as a failure code. The shared `code` wire type now applies to status managed failures, report outcomes, and runtime issues. It accepts 1 to 64 characters matching `^[a-z][a-z0-9_]*$`; the error response retains its closed enum. Six invalid fixtures cover bearer-shaped and sentence-shaped values for the three fields. Replacing only an invalid code with a valid control restores each valid body. The focused contract suite passes all six tests.
 
-The latest complete check passed formatting and Clippy, then stopped at `dns::tests::put_dns_success_marks_initialized` in the API crate: the response was 500 rather than 200. That test is outside the status contract scope. The remaining workspace tests and UI checks did not run, so this revision awaits a clean complete check.
+The new test first failed because a report outcome accepted a bearer credential as its code. The finished contract suite passed all six tests. Formatting, Clippy, all Rust workspace tests, UI typecheck, lint, and UI tests passed; the UI suite passed 15 files and 62 tests. An earlier complete check stopped at `dns::tests::put_dns_success_marks_initialized` in the API crate when the response was 500 rather than 200; it passed in the complete check for this revision without any change to that API code.
