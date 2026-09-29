@@ -2,6 +2,7 @@ import type { ServiceDescriptor } from '@/features/services/descriptors';
 import { Link } from '@tanstack/react-router';
 import { ChevronRight, Play, Square } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { useManagedMode } from '@/features/managed/managed-mode';
 import { serviceDescriptors } from '@/features/services/descriptors';
 import { Badge } from '@/shared/components/ui/badge';
 import { Button, buttonVariants } from '@/shared/components/ui/button';
@@ -44,6 +45,7 @@ export function ServicesPage() {
 }
 
 function ServiceCard({ svc }: { svc: ServiceDescriptor }) {
+  const managed = useManagedMode();
   const toaster = useToaster();
   const { t } = useTranslation();
   const status = svc.useStatusQuery();
@@ -160,7 +162,7 @@ function ServiceCard({ svc }: { svc: ServiceDescriptor }) {
           variant="outline"
           size="sm"
           onClick={onStart}
-          disabled={driverDown || busy || running || !available}
+          disabled={managed || driverDown || busy || running || !available}
           aria-label={t('services.startAria', { name: svc.name })}
         >
           <Play className="mr-2 h-4 w-4" />
@@ -170,7 +172,7 @@ function ServiceCard({ svc }: { svc: ServiceDescriptor }) {
           variant="outline"
           size="sm"
           onClick={onStop}
-          disabled={driverDown || busy || !running}
+          disabled={managed || driverDown || busy || !running}
           aria-label={t('services.stopAria', { name: svc.name })}
         >
           <Square className="mr-2 h-4 w-4" />

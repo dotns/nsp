@@ -16,6 +16,7 @@ import { Download, Globe, KeyRound, QrCode, RefreshCw, ShieldOff } from 'lucide-
 import QRCode from 'qrcode';
 import { useEffect, useId, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useManagedMode } from '@/features/managed/managed-mode';
 import {
   useDisableUserWgPeerTunnelMutation,
   useUserWgPeerProfileQuery,
@@ -47,6 +48,7 @@ interface QuicTunnelSectionProps {
 }
 
 export function QuicTunnelSection({ userId, peer, unavailable }: QuicTunnelSectionProps) {
+  const managed = useManagedMode();
   const { t } = useTranslation();
   const toaster = useToaster();
   const qc = useQueryClient();
@@ -218,7 +220,7 @@ export function QuicTunnelSection({ userId, peer, unavailable }: QuicTunnelSecti
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={unavailable || mutationPending}
+                    disabled={managed || unavailable || mutationPending}
                     onClick={handleRotate}
                   >
                     <RefreshCw
@@ -230,7 +232,7 @@ export function QuicTunnelSection({ userId, peer, unavailable }: QuicTunnelSecti
                     type="button"
                     size="sm"
                     variant="destructive"
-                    disabled={unavailable || mutationPending}
+                    disabled={managed || unavailable || mutationPending}
                     onClick={handleDisable}
                     aria-label={t('userDetail.wireguard.peers.tunnel.disable')}
                   >
@@ -242,7 +244,7 @@ export function QuicTunnelSection({ userId, peer, unavailable }: QuicTunnelSecti
             : null}
           <Switch
             checked={tunnelEnabled}
-            disabled={unavailable || mutationPending}
+            disabled={managed || unavailable || mutationPending}
             onCheckedChange={(next) => {
               if (next && !tunnelEnabled)
                 handleEnable();
@@ -400,6 +402,7 @@ interface PrivateKeyPromptDialogProps {
 }
 
 function PrivateKeyPromptDialog({ open, onSubmit, onCancel }: PrivateKeyPromptDialogProps) {
+  const managed = useManagedMode();
   const { t } = useTranslation();
   const [draft, setDraft] = useState('');
   const inputId = useId();
@@ -470,7 +473,7 @@ function PrivateKeyPromptDialog({ open, onSubmit, onCancel }: PrivateKeyPromptDi
           <Button
             type="button"
             size="sm"
-            disabled={invalid || trimmed.length === 0}
+            disabled={managed || invalid || trimmed.length === 0}
             onClick={submitDraft}
           >
             {t('userDetail.wireguard.peers.tunnel.substitute')}

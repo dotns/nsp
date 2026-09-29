@@ -13,6 +13,7 @@ import type { UserWgEnabled, WgPeer } from '@/shared/types';
 import { KeyRound, Pencil, RefreshCw, Trash2 } from 'lucide-react';
 import { Fragment, useEffect, useId, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useManagedMode } from '@/features/managed/managed-mode';
 import {
   useAddUserWgPeerMutation,
   useDeleteUserWgPeerMutation,
@@ -72,6 +73,7 @@ export function WgPeerCard({
   onPeerCreated,
   onPeerRotated,
 }: WgPeerCardProps) {
+  const managed = useManagedMode();
   const { t } = useTranslation();
   const toaster = useToaster();
 
@@ -142,7 +144,7 @@ export function WgPeerCard({
           checked={wgEnabled}
           onCheckedChange={onToggle}
           disabled={
-            unavailable
+            managed || unavailable
             || addPeer.isPending
             || disableWg.isPending
             || (wgEnabled && !peersReadyForDisable)
@@ -181,7 +183,7 @@ export function WgPeerCard({
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={unavailable || addPeer.isPending}
+                  disabled={managed || unavailable || addPeer.isPending}
                   onClick={() => setAddOpen(true)}
                   className="justify-self-start"
                 >
@@ -216,6 +218,7 @@ function WgPeerTable({
   onAdd,
   onPeerRotated,
 }: WgPeerTableProps) {
+  const managed = useManagedMode();
   const { t } = useTranslation();
 
   if (peers.length === 0) {
@@ -228,7 +231,7 @@ function WgPeerTable({
           type="button"
           size="sm"
           variant="outline"
-          disabled={unavailable}
+          disabled={managed || unavailable}
           onClick={onAdd}
           className="justify-self-start"
         >
@@ -245,7 +248,7 @@ function WgPeerTable({
           type="button"
           size="sm"
           variant="outline"
-          disabled={unavailable}
+          disabled={managed || unavailable}
           onClick={onAdd}
         >
           {t('userDetail.wireguard.peers.addDevice')}
@@ -304,6 +307,7 @@ interface WgPeerRowProps {
 }
 
 export function WgPeerRow({ userId, peer, unavailable, onPeerRotated }: WgPeerRowProps) {
+  const managed = useManagedMode();
   const { t } = useTranslation();
   const toaster = useToaster();
   const deletePeer = useDeleteUserWgPeerMutation();
@@ -408,7 +412,7 @@ export function WgPeerRow({ userId, peer, unavailable, onPeerRotated }: WgPeerRo
                   <Button
                     type="button"
                     size="sm"
-                    disabled={labelMut.isPending}
+                    disabled={managed || labelMut.isPending}
                     onClick={onSaveLabel}
                   >
                     {t('userDetail.wireguard.peers.save')}
@@ -439,7 +443,7 @@ export function WgPeerRow({ userId, peer, unavailable, onPeerRotated }: WgPeerRo
                   variant="ghost"
                   className="h-7 w-7 p-0"
                   aria-label={t('userDetail.wireguard.peers.edit')}
-                  disabled={unavailable}
+                  disabled={managed || unavailable}
                   onClick={() => setEditingLabel(true)}
                 >
                   <Pencil className="h-3.5 w-3.5" />
@@ -462,7 +466,7 @@ export function WgPeerRow({ userId, peer, unavailable, onPeerRotated }: WgPeerRo
             type="button"
             size="sm"
             variant="outline"
-            disabled={unavailable || rotatePeer.isPending}
+            disabled={managed || unavailable || rotatePeer.isPending}
             onClick={onRotate}
           >
             <RefreshCw
@@ -474,7 +478,7 @@ export function WgPeerRow({ userId, peer, unavailable, onPeerRotated }: WgPeerRo
             type="button"
             size="sm"
             variant="destructive"
-            disabled={unavailable || deletePeer.isPending}
+            disabled={managed || unavailable || deletePeer.isPending}
             onClick={onDelete}
             aria-label={t('userDetail.wireguard.peers.delete')}
           >
@@ -493,6 +497,7 @@ interface WgPeerRateCellProps {
 }
 
 export function WgPeerRateCell({ userId, peerId, unavailable }: WgPeerRateCellProps) {
+  const managed = useManagedMode();
   const { t } = useTranslation();
   const toaster = useToaster();
   const rateQuery = useUserWgPeerRateQuery(userId, peerId);
@@ -550,7 +555,7 @@ export function WgPeerRateCell({ userId, peerId, unavailable }: WgPeerRateCellPr
           value={draft}
           className="h-8 w-24 font-mono text-xs"
           aria-label={t('userDetail.wireguard.peers.peerRateInputAria')}
-          disabled={unavailable || inFlight}
+          disabled={managed || unavailable || inFlight}
           onChange={(e) => {
             setDraft(e.target.value);
             setTouched(true);
@@ -559,7 +564,7 @@ export function WgPeerRateCell({ userId, peerId, unavailable }: WgPeerRateCellPr
         <Button
           type="button"
           size="sm"
-          disabled={unavailable || inFlight || invalid || !dirty}
+          disabled={managed || unavailable || inFlight || invalid || !dirty}
           onClick={onSave}
         >
           {t('userDetail.wireguard.peers.save')}
@@ -589,6 +594,7 @@ export function WgAddDeviceDialog({
   pending,
   onSubmit,
 }: WgAddDeviceDialogProps) {
+  const managed = useManagedMode();
   const { t } = useTranslation();
   const [label, setLabel] = useState('');
   const [publicKey, setPublicKey] = useState('');
@@ -683,7 +689,7 @@ export function WgAddDeviceDialog({
           <Button
             type="button"
             size="sm"
-            disabled={pending || publicKeyInvalid || labelInvalid}
+            disabled={managed || pending || publicKeyInvalid || labelInvalid}
             onClick={submit}
           >
             {pending
