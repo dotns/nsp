@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-09-29 20:00 [completed]
+
+API, database, network control, proxy, Shadowsocks, and managed control tests
+now retain temporary directory owners until their files are no longer needed.
+The affected test directories are removed at test completion, including on
+panic. Existing test behavior and production code remain unchanged. See
+[20260929-2000-clean-test-temporary-directories](task/20260929-2000-clean-test-temporary-directories.md).
+
 ## 2026-09-29 16:50 [completed]
 
 The remaining DNS driver and node server test databases now receive distinct

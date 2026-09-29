@@ -63,3 +63,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20260929-1621-managed-node-ui Show managed ownership in the node UI**](20260929-1621-managed-node-ui.md) `P1`
 - [x] [**20260929-1628-managed-control-state Persist managed work, desired state, outcomes and reports**](20260929-1628-managed-control-state.md) `P1`
 - [x] [**20260929-1628-shadowsocks-managed-keys Type managed Shadowsocks keys as 16-byte keys**](20260929-1628-shadowsocks-managed-keys.md) `P1`
+- [x] [**20260929-2000-clean-test-temporary-directories Clean test temporary directories**](20260929-2000-clean-test-temporary-directories.md) `P1`
