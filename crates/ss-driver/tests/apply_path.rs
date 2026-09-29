@@ -24,14 +24,15 @@ use nsp_db::SsRepo;
 use nsp_ss_driver::{driver::PSK_LEN, SsDriver, SsDriverConfig, SsError};
 use tokio::net::{TcpListener, TcpStream};
 
-async fn ephemeral_pool() -> nsp_db::Pool {
-    let dir = std::env::temp_dir().join(format!(
-        "nsp-ss-apply-{}-{}",
-        std::process::id(),
-        uuid::Uuid::now_v7()
-    ));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    nsp_db::open(&dir.join("test.db")).await.expect("open db")
+async fn ephemeral_pool() -> (tempfile::TempDir, nsp_db::Pool) {
+    let dir = tempfile::Builder::new()
+        .prefix("nsp-ss-apply-")
+        .tempdir()
+        .expect("temp dir");
+    let pool = nsp_db::open(&dir.path().join("test.db"))
+        .await
+        .expect("open db");
+    (dir, pool)
 }
 
 fn fresh_config() -> SsDriverConfig {
@@ -93,7 +94,7 @@ fn reserve_tcp_port() -> u16 {
 /// did not know about the user.
 #[tokio::test]
 async fn apply_failure_propagates_to_caller() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let driver = SsDriver::new(
         fresh_config(),
         pool.clone(),
@@ -125,7 +126,7 @@ async fn apply_failure_propagates_to_caller() {
 
 #[tokio::test]
 async fn apply_completion_drop_returns_apply_aborted() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let driver = SsDriver::new(
         fresh_config_with_debounce(200),
         pool,
@@ -159,7 +160,7 @@ async fn apply_completion_drop_returns_apply_aborted() {
 /// stopped driver is a true no-op.
 #[tokio::test]
 async fn reconciler_trait_is_noop_when_driver_stopped() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let driver = SsDriver::new(
         fresh_config(),
         pool.clone(),
@@ -198,7 +199,7 @@ async fn reconciler_trait_is_noop_when_driver_stopped() {
 /// as a contract check.
 #[tokio::test]
 async fn parallel_reconciler_does_not_resurrect_removed_user() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let driver = SsDriver::new(
         fresh_config(),
         pool.clone(),
@@ -239,7 +240,7 @@ async fn parallel_reconciler_does_not_resurrect_removed_user() {
 /// the server config against the post-mutation DB.
 #[tokio::test]
 async fn blocking_apply_keeps_user_count_in_sync_with_db() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let driver = SsDriver::new(
         fresh_config(),
         pool.clone(),
@@ -267,7 +268,7 @@ async fn blocking_apply_keeps_user_count_in_sync_with_db() {
 
 #[tokio::test]
 async fn same_user_rotations_do_not_update_db_while_prior_apply_is_pending() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let master = Arc::new(MasterKey::generate());
     let driver = SsDriver::new(
         fresh_config_with_debounce(300),
@@ -310,7 +311,7 @@ async fn same_user_rotations_do_not_update_db_while_prior_apply_is_pending() {
 
 #[tokio::test]
 async fn failed_port_swap_restores_previous_listener() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let old_port = reserve_tcp_port();
     let occupied = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .await

@@ -1543,14 +1543,15 @@ mod tests {
         }
     }
 
-    async fn pool() -> Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-netctl-tc-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        nsp_db::open(&dir.join("t.db")).await.expect("open db")
+    async fn pool() -> (tempfile::TempDir, Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-netctl-tc-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = nsp_db::open(&dir.path().join("t.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
     fn manager(pool: Pool, kernel: Arc<MockTcKernel>) -> ShellTcManager {
@@ -1790,7 +1791,7 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_dev_root_returns_false_when_tc_unavailable() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         kernel.set_dev_root_available("eth0", false).await;
         let mgr = manager(pool, kernel);
@@ -1800,7 +1801,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_persists_full_desired_set_for_owner() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool.clone(), kernel);
 
@@ -1846,7 +1847,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_runs_device_setup_once_for_multiple_classes_on_same_device() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool, kernel.clone());
 
@@ -1873,7 +1874,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_accepts_tcp_and_udp_filters_sharing_one_class_id() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool.clone(), kernel.clone());
 
@@ -1914,7 +1915,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_runs_ifb_setup_once_for_multiple_ingress_classes_on_same_pair() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool, kernel.clone());
 
@@ -1940,7 +1941,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_rejects_class_id_outside_owner_range() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool.clone(), kernel.clone());
 
@@ -1967,7 +1968,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_deletes_kernel_row_with_no_db_row() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool, kernel.clone());
         kernel
@@ -1982,7 +1983,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_installs_db_row_missing_from_kernel() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool, kernel.clone());
 
@@ -2002,7 +2003,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_prunes_owner_after_desired_set_becomes_empty() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool.clone(), kernel.clone());
 
@@ -2047,7 +2048,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_accepts_exact_owner_capacity_and_rejects_one_past_range() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool.clone(), kernel.clone());
         let ranges = ShellTcManager::owner_ranges(TcOwner::SsDriver);
@@ -2099,7 +2100,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_owner_drops_db_rows_only_for_that_owner() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool.clone(), kernel.clone());
 
@@ -2145,7 +2146,7 @@ mod tests {
 
     #[tokio::test]
     async fn clearing_last_ingress_classes_removes_real_dev_redirect() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool, kernel.clone());
 
@@ -2171,7 +2172,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_owner_cleans_ingress_redirect_when_ifb_becomes_empty() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool, kernel.clone());
 
