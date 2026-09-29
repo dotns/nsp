@@ -1188,7 +1188,13 @@ fn report_request(v: &Value, p: &str) -> Result<()> {
 }
 fn event(v: &Value, p: &str) -> Result<()> {
     let m = object(v, p, &["cursor"], &["cursor"])?;
-    cursor(field(m, "cursor", p)?, &path(p, "cursor"))
+    cursor(field(m, "cursor", p)?, &path(p, "cursor"))?;
+    const FRAME_OVERHEAD: usize = b"event: config_changed\ndata: \n\n".len();
+    let data = serde_json::to_string(v).expect("JSON value serialization cannot fail");
+    if FRAME_OVERHEAD + data.len() > 4096 {
+        return Err(err(&path(p, "cursor"), "event frame exceeds 4096 bytes"));
+    }
+    Ok(())
 }
 
 fn length(n: usize, out: &mut Vec<u8>) {
