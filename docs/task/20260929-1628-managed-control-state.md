@@ -24,3 +24,7 @@ The Rust formatting check, workspace Clippy, workspace tests, UI typecheck, UI l
 The claim generation column was folded into the initial managed-control migration while that migration remained unapplied. The follow-up migration was removed; the three behavioral regression tests remain in the focused suite.
 
 After the migration consolidation, the focused database suite passed all six tests. The Rust formatting check, workspace Clippy, workspace tests, UI typecheck, UI lint, and UI tests passed; the UI suite reported 15 files and 62 tests passed.
+
+A reset regression first showed that completed but unacknowledged work from before reset could restore its cursor while newer work remained incomplete. The failure output was retained outside the repository, and the assertion now lives in the focused suite. Reset records the highest received work sequence as a durable acknowledgment boundary in the same transaction that clears incomplete work and the cursor. Completion can then advance only across a contiguous prefix of work received after reset. The focused suite passes all seven tests, including a database reopen after reset.
+
+The Rust formatting check, workspace Clippy, workspace tests, UI typecheck, UI lint, and UI tests pass with the reset boundary. The UI suite reported 15 files and 62 tests passed.

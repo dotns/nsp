@@ -368,6 +368,14 @@ impl<'a> ManagedControlRepo<'a> {
 
     pub async fn reset(&self) -> Result<()> {
         let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE managed_control_state
+             SET processed_sequence = MAX(processed_sequence,
+                 COALESCE((SELECT MAX(id) FROM managed_config_work), 0))
+             WHERE singleton = 1",
+        )
+        .execute(&mut *tx)
+        .await?;
         sqlx::query("DELETE FROM managed_config_work WHERE completed = 0")
             .execute(&mut *tx)
             .await?;
