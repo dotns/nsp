@@ -15,6 +15,7 @@ import type { SplitTunnelIpSetStatus, SplitTunnelSettings, SplitTunnelStatus } f
 import { AlertTriangle, RefreshCw, Route, Save, Undo2 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useManagedMode } from '@/features/managed/managed-mode';
 import {
   useRefreshSplitTunnelMutation,
   useSplitTunnelStatusQuery,
@@ -189,6 +190,7 @@ function truncateHash(hash: string): string {
 }
 
 export function SplitTunnelPage() {
+  const managed = useManagedMode();
   const { t } = useTranslation();
   const toaster = useToaster();
   const status = useSplitTunnelStatusQuery();
@@ -269,190 +271,194 @@ export function SplitTunnelPage() {
         <StatusBadges status={status.data} />
       </div>
 
-      <Card>
-        <CardHeader className="flex flex-row items-start justify-between gap-4 space-y-0">
-          <div className="grid gap-1.5">
-            <CardTitle className="flex items-center gap-2 text-base">
-              <Route className="h-4 w-4" />
-              {t('splitTunnel.splitTunnelEnable')}
-            </CardTitle>
-            <CardDescription>{t('splitTunnel.splitTunnelEnableHelp')}</CardDescription>
-          </div>
-          <Switch
-            checked={form.enabled}
-            onCheckedChange={(v) => updateForm('enabled', Boolean(v))}
-            aria-label={t('splitTunnel.splitTunnelEnable')}
-          />
-        </CardHeader>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">{t('splitTunnel.interfaces.title')}</CardTitle>
-          <CardDescription>{t('splitTunnel.interfaces.subtitle')}</CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-4 sm:grid-cols-2">
-          <div className="grid gap-2">
-            <Label htmlFor="split-iface-cn">{t('splitTunnel.splitTunnelInterfaceCn')}</Label>
-            <Input
-              id="split-iface-cn"
-              value={form.interfaceCn}
-              placeholder={t('splitTunnel.splitTunnelInterfaceCnPlaceholder')}
-              onChange={(e) => updateForm('interfaceCn', e.target.value)}
-              aria-invalid={errors.interfaceCn ? true : undefined}
-            />
-            {errors.interfaceCn
-              ? <p className="text-xs text-destructive">{errors.interfaceCn}</p>
-              : null}
-          </div>
-          <div className="grid gap-2">
-            <Label htmlFor="split-iface-default">{t('splitTunnel.splitTunnelInterfaceDefault')}</Label>
-            <Input
-              id="split-iface-default"
-              value={form.interfaceDefault}
-              onChange={(e) => updateForm('interfaceDefault', e.target.value)}
-              aria-invalid={errors.interfaceDefault ? true : undefined}
-            />
-            {errors.interfaceDefault
-              ? <p className="text-xs text-destructive">{errors.interfaceDefault}</p>
-              : <p className="text-xs text-muted-foreground">{t('splitTunnel.splitTunnelInterfaceDefaultHelp')}</p>}
-          </div>
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">{t('splitTunnel.source.title')}</CardTitle>
-          <CardDescription>{t('splitTunnel.source.subtitle')}</CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-4">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="grid gap-2">
-              <Label htmlFor="split-source-kind">{t('splitTunnel.splitTunnelSourceKind')}</Label>
-              <Select
-                id="split-source-kind"
-                value={form.sourceKind}
-                onChange={(e) => updateForm('sourceKind', e.target.value as SourceKind)}
-              >
-                <option value="auto">{t('splitTunnel.splitTunnelSourceKindAuto')}</option>
-                <option value="file">{t('splitTunnel.splitTunnelSourceKindFile')}</option>
-              </Select>
+      <fieldset disabled={managed} className="grid gap-4">
+        <Card>
+          <CardHeader className="flex flex-row items-start justify-between gap-4 space-y-0">
+            <div className="grid gap-1.5">
+              <CardTitle className="flex items-center gap-2 text-base">
+                <Route className="h-4 w-4" />
+                {t('splitTunnel.splitTunnelEnable')}
+              </CardTitle>
+              <CardDescription>{t('splitTunnel.splitTunnelEnableHelp')}</CardDescription>
             </div>
-            {form.sourceKind === 'file'
-              ? (
-                  <div className="grid gap-2">
-                    <Label htmlFor="split-source-path">
-                      {t('splitTunnel.splitTunnelSourceFilePath')}
-                    </Label>
-                    <Input
-                      id="split-source-path"
-                      value={form.sourceFilePath}
-                      placeholder={t('splitTunnel.splitTunnelSourceFilePathPlaceholder')}
-                      onChange={(e) => updateForm('sourceFilePath', e.target.value)}
-                      aria-invalid={errors.sourceFilePath ? true : undefined}
-                    />
-                    {errors.sourceFilePath
-                      ? <p className="text-xs text-destructive">{errors.sourceFilePath}</p>
-                      : null}
-                  </div>
-                )
-              : null}
-          </div>
-
-          <IpSetStatusPanel
-            ipset={status.data?.ipset ?? null}
-            onRefresh={onRefresh}
-            refreshing={refresh.isPending}
-          />
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">{t('splitTunnel.refresh.title')}</CardTitle>
-          <CardDescription>{t('splitTunnel.refresh.subtitle')}</CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-2">
-          <Label htmlFor="split-refresh-interval">
-            {t('splitTunnel.splitTunnelRefreshIntervalSecs')}
-          </Label>
-          <Input
-            id="split-refresh-interval"
-            type="number"
-            min={MIN_REFRESH_INTERVAL_SECS}
-            value={form.refreshIntervalSecs}
-            onChange={(e) => updateForm('refreshIntervalSecs', e.target.value)}
-            aria-invalid={errors.refreshIntervalSecs ? true : undefined}
-          />
-          {errors.refreshIntervalSecs
-            ? <p className="text-xs text-destructive">{errors.refreshIntervalSecs}</p>
-            : <p className="text-xs text-muted-foreground">{t('splitTunnel.splitTunnelRefreshIntervalHelp')}</p>}
-        </CardContent>
-      </Card>
-
-      <Card>
-        <CardHeader>
-          <CardTitle className="text-base">{t('splitTunnel.marks.title')}</CardTitle>
-          <CardDescription>{t('splitTunnel.marks.subtitle')}</CardDescription>
-        </CardHeader>
-        <CardContent className="grid gap-4">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="grid gap-2">
-              <Label htmlFor="split-mark-cn">{t('splitTunnel.splitTunnelMarkCn')}</Label>
-              <Input
-                id="split-mark-cn"
-                type="number"
-                min={1}
-                value={form.markCn}
-                onChange={(e) => updateForm('markCn', e.target.value)}
-                aria-invalid={errors.marks ? true : undefined}
-              />
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="split-mark-default">{t('splitTunnel.splitTunnelMarkDefault')}</Label>
-              <Input
-                id="split-mark-default"
-                type="number"
-                min={1}
-                value={form.markDefault}
-                onChange={(e) => updateForm('markDefault', e.target.value)}
-                aria-invalid={errors.marks ? true : undefined}
-              />
-            </div>
-          </div>
-          {errors.marks
-            ? <p className="text-xs text-destructive">{errors.marks}</p>
-            : null}
-          <label className="flex items-center gap-2 text-sm">
             <Switch
-              checked={form.markOutboundProxies}
-              onCheckedChange={(v) => updateForm('markOutboundProxies', Boolean(v))}
-              aria-label={t('splitTunnel.splitTunnelMarkOutboundProxies')}
+              checked={form.enabled}
+              disabled={managed}
+              onCheckedChange={(v) => updateForm('enabled', Boolean(v))}
+              aria-label={t('splitTunnel.splitTunnelEnable')}
             />
-            {t('splitTunnel.splitTunnelMarkOutboundProxies')}
-          </label>
-        </CardContent>
-      </Card>
+          </CardHeader>
+        </Card>
 
-      <div className="flex items-center justify-end gap-2">
-        <Button
-          type="button"
-          variant="ghost"
-          onClick={onDiscard}
-          disabled={!dirty || update.isPending}
-        >
-          <Undo2 className="mr-2 h-4 w-4" />
-          {t('splitTunnel.discard')}
-        </Button>
-        <Button
-          type="button"
-          onClick={onSave}
-          disabled={!dirty || hasErrors(errors) || update.isPending}
-        >
-          <Save className="mr-2 h-4 w-4" />
-          {update.isPending ? t('splitTunnel.saving') : t('splitTunnel.save')}
-        </Button>
-      </div>
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">{t('splitTunnel.interfaces.title')}</CardTitle>
+            <CardDescription>{t('splitTunnel.interfaces.subtitle')}</CardDescription>
+          </CardHeader>
+          <CardContent className="grid gap-4 sm:grid-cols-2">
+            <div className="grid gap-2">
+              <Label htmlFor="split-iface-cn">{t('splitTunnel.splitTunnelInterfaceCn')}</Label>
+              <Input
+                id="split-iface-cn"
+                value={form.interfaceCn}
+                placeholder={t('splitTunnel.splitTunnelInterfaceCnPlaceholder')}
+                onChange={(e) => updateForm('interfaceCn', e.target.value)}
+                aria-invalid={errors.interfaceCn ? true : undefined}
+              />
+              {errors.interfaceCn
+                ? <p className="text-xs text-destructive">{errors.interfaceCn}</p>
+                : null}
+            </div>
+            <div className="grid gap-2">
+              <Label htmlFor="split-iface-default">{t('splitTunnel.splitTunnelInterfaceDefault')}</Label>
+              <Input
+                id="split-iface-default"
+                value={form.interfaceDefault}
+                onChange={(e) => updateForm('interfaceDefault', e.target.value)}
+                aria-invalid={errors.interfaceDefault ? true : undefined}
+              />
+              {errors.interfaceDefault
+                ? <p className="text-xs text-destructive">{errors.interfaceDefault}</p>
+                : <p className="text-xs text-muted-foreground">{t('splitTunnel.splitTunnelInterfaceDefaultHelp')}</p>}
+            </div>
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">{t('splitTunnel.source.title')}</CardTitle>
+            <CardDescription>{t('splitTunnel.source.subtitle')}</CardDescription>
+          </CardHeader>
+          <CardContent className="grid gap-4">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="grid gap-2">
+                <Label htmlFor="split-source-kind">{t('splitTunnel.splitTunnelSourceKind')}</Label>
+                <Select
+                  id="split-source-kind"
+                  value={form.sourceKind}
+                  onChange={(e) => updateForm('sourceKind', e.target.value as SourceKind)}
+                >
+                  <option value="auto">{t('splitTunnel.splitTunnelSourceKindAuto')}</option>
+                  <option value="file">{t('splitTunnel.splitTunnelSourceKindFile')}</option>
+                </Select>
+              </div>
+              {form.sourceKind === 'file'
+                ? (
+                    <div className="grid gap-2">
+                      <Label htmlFor="split-source-path">
+                        {t('splitTunnel.splitTunnelSourceFilePath')}
+                      </Label>
+                      <Input
+                        id="split-source-path"
+                        value={form.sourceFilePath}
+                        placeholder={t('splitTunnel.splitTunnelSourceFilePathPlaceholder')}
+                        onChange={(e) => updateForm('sourceFilePath', e.target.value)}
+                        aria-invalid={errors.sourceFilePath ? true : undefined}
+                      />
+                      {errors.sourceFilePath
+                        ? <p className="text-xs text-destructive">{errors.sourceFilePath}</p>
+                        : null}
+                    </div>
+                  )
+                : null}
+            </div>
+
+            <IpSetStatusPanel
+              ipset={status.data?.ipset ?? null}
+              onRefresh={onRefresh}
+              refreshing={refresh.isPending}
+            />
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">{t('splitTunnel.refresh.title')}</CardTitle>
+            <CardDescription>{t('splitTunnel.refresh.subtitle')}</CardDescription>
+          </CardHeader>
+          <CardContent className="grid gap-2">
+            <Label htmlFor="split-refresh-interval">
+              {t('splitTunnel.splitTunnelRefreshIntervalSecs')}
+            </Label>
+            <Input
+              id="split-refresh-interval"
+              type="number"
+              min={MIN_REFRESH_INTERVAL_SECS}
+              value={form.refreshIntervalSecs}
+              onChange={(e) => updateForm('refreshIntervalSecs', e.target.value)}
+              aria-invalid={errors.refreshIntervalSecs ? true : undefined}
+            />
+            {errors.refreshIntervalSecs
+              ? <p className="text-xs text-destructive">{errors.refreshIntervalSecs}</p>
+              : <p className="text-xs text-muted-foreground">{t('splitTunnel.splitTunnelRefreshIntervalHelp')}</p>}
+          </CardContent>
+        </Card>
+
+        <Card>
+          <CardHeader>
+            <CardTitle className="text-base">{t('splitTunnel.marks.title')}</CardTitle>
+            <CardDescription>{t('splitTunnel.marks.subtitle')}</CardDescription>
+          </CardHeader>
+          <CardContent className="grid gap-4">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="grid gap-2">
+                <Label htmlFor="split-mark-cn">{t('splitTunnel.splitTunnelMarkCn')}</Label>
+                <Input
+                  id="split-mark-cn"
+                  type="number"
+                  min={1}
+                  value={form.markCn}
+                  onChange={(e) => updateForm('markCn', e.target.value)}
+                  aria-invalid={errors.marks ? true : undefined}
+                />
+              </div>
+              <div className="grid gap-2">
+                <Label htmlFor="split-mark-default">{t('splitTunnel.splitTunnelMarkDefault')}</Label>
+                <Input
+                  id="split-mark-default"
+                  type="number"
+                  min={1}
+                  value={form.markDefault}
+                  onChange={(e) => updateForm('markDefault', e.target.value)}
+                  aria-invalid={errors.marks ? true : undefined}
+                />
+              </div>
+            </div>
+            {errors.marks
+              ? <p className="text-xs text-destructive">{errors.marks}</p>
+              : null}
+            <label className="flex items-center gap-2 text-sm">
+              <Switch
+                checked={form.markOutboundProxies}
+                disabled={managed}
+                onCheckedChange={(v) => updateForm('markOutboundProxies', Boolean(v))}
+                aria-label={t('splitTunnel.splitTunnelMarkOutboundProxies')}
+              />
+              {t('splitTunnel.splitTunnelMarkOutboundProxies')}
+            </label>
+          </CardContent>
+        </Card>
+
+        <div className="flex items-center justify-end gap-2">
+          <Button
+            type="button"
+            variant="ghost"
+            onClick={onDiscard}
+            disabled={!dirty || update.isPending}
+          >
+            <Undo2 className="mr-2 h-4 w-4" />
+            {t('splitTunnel.discard')}
+          </Button>
+          <Button
+            type="button"
+            onClick={onSave}
+            disabled={!dirty || hasErrors(errors) || update.isPending}
+          >
+            <Save className="mr-2 h-4 w-4" />
+            {update.isPending ? t('splitTunnel.saving') : t('splitTunnel.save')}
+          </Button>
+        </div>
+      </fieldset>
     </div>
   );
 }

@@ -339,10 +339,16 @@ mod tests {
         let db_path = std::env::temp_dir().join(format!(
             "nsp-quic-policy-{}-{}.db",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
+            uuid::Uuid::now_v7()
         ));
+        let suffix = db_path
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix(&format!("nsp-quic-policy-{}-", std::process::id()))
+            .unwrap();
+        assert_eq!(uuid::Uuid::parse_str(suffix)?.get_version_num(), 7);
         let pool = nsp_db::open(&db_path).await?;
         let current = ObfuscationConfig {
             listen,
@@ -432,10 +438,16 @@ mod tests {
         let db_path = std::env::temp_dir().join(format!(
             "nsp-enabled-pin-{}-{}.db",
             std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
+            uuid::Uuid::now_v7()
         ));
+        let suffix = db_path
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix(&format!("nsp-enabled-pin-{}-", std::process::id()))
+            .unwrap();
+        assert_eq!(uuid::Uuid::parse_str(suffix)?.get_version_num(), 7);
         let pool = nsp_db::open(&db_path).await?;
         let master_key = Arc::new(MasterKey::generate());
         let wg_config = WireguardConfig::default();

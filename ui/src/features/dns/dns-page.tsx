@@ -11,6 +11,7 @@ import { AlertTriangle, Globe2, Loader2, Plus, RefreshCw, Save, Trash2 } from 'l
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useDnsQuery, useUpdateDnsMutation } from '@/features/dns/api';
+import { useManagedMode } from '@/features/managed/managed-mode';
 import { EmptyState } from '@/shared/components/empty-state';
 import { Button } from '@/shared/components/ui/button';
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/shared/components/ui/card';
@@ -107,6 +108,7 @@ interface FormState {
 }
 
 export function DnsPage() {
+  const managed = useManagedMode();
   const { t } = useTranslation();
   const toaster = useToaster();
   const dns = useDnsQuery();
@@ -285,138 +287,141 @@ export function DnsPage() {
     <div className="grid gap-4">
       {heading}
 
-      {staleRefreshError
-        ? (
-            <div
-              role="status"
-              className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200"
-            >
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>{t('dns.staleWarning', { message: staleRefreshError.message })}</span>
-            </div>
-          )
-        : null}
+      <fieldset disabled={managed} className="grid gap-4">
+        {staleRefreshError
+          ? (
+              <div
+                role="status"
+                className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{t('dns.staleWarning', { message: staleRefreshError.message })}</span>
+              </div>
+            )
+          : null}
 
-      {enabledWithoutUpstreams
-        ? (
-            <div
-              role="alert"
-              className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200"
-            >
-              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-              <span>{t('dns.errorEnabledNoUpstreams')}</span>
-            </div>
-          )
-        : null}
+        {enabledWithoutUpstreams
+          ? (
+              <div
+                role="alert"
+                className="flex items-start gap-2 rounded-md border border-amber-300 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-500/40 dark:bg-amber-500/10 dark:text-amber-200"
+              >
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{t('dns.errorEnabledNoUpstreams')}</span>
+              </div>
+            )
+          : null}
 
-      <Card>
-        <CardHeader className="flex flex-row items-start justify-between gap-4 space-y-0">
-          <div className="grid gap-1.5">
-            <CardTitle className="flex items-center gap-2 text-base">
-              <Globe2 className="h-4 w-4" />
-              {t('dns.runtime.title')}
-            </CardTitle>
-            <CardDescription>{t('dns.runtime.subtitle')}</CardDescription>
-          </div>
-          <Switch
-            checked={form.enabled}
-            onCheckedChange={(v) => updateForm('enabled', Boolean(v))}
-            aria-label={t('dns.enabled')}
-          />
-        </CardHeader>
-        <CardContent className="grid gap-4">
-          <div className="grid gap-4 sm:grid-cols-2">
-            <div className="grid gap-2">
-              <Label htmlFor="dns-port">{t('dns.port')}</Label>
-              <Input
-                id="dns-port"
-                type="number"
-                min={1}
-                max={65535}
-                placeholder="53"
-                value={form.port}
-                onChange={(e) => updateForm('port', e.target.value)}
+        <Card>
+          <CardHeader className="flex flex-row items-start justify-between gap-4 space-y-0">
+            <div className="grid gap-1.5">
+              <CardTitle className="flex items-center gap-2 text-base">
+                <Globe2 className="h-4 w-4" />
+                {t('dns.runtime.title')}
+              </CardTitle>
+              <CardDescription>{t('dns.runtime.subtitle')}</CardDescription>
+            </div>
+            <Switch
+              checked={form.enabled}
+              disabled={managed}
+              onCheckedChange={(v) => updateForm('enabled', Boolean(v))}
+              aria-label={t('dns.enabled')}
+            />
+          </CardHeader>
+          <CardContent className="grid gap-4">
+            <div className="grid gap-4 sm:grid-cols-2">
+              <div className="grid gap-2">
+                <Label htmlFor="dns-port">{t('dns.port')}</Label>
+                <Input
+                  id="dns-port"
+                  type="number"
+                  min={1}
+                  max={65535}
+                  placeholder="53"
+                  value={form.port}
+                  onChange={(e) => updateForm('port', e.target.value)}
+                />
+                <p className="text-xs text-muted-foreground">{t('dns.portHelp')}</p>
+              </div>
+              <div className="grid gap-2">
+                <Label htmlFor="dns-timeout">{t('dns.queryTimeoutMs')}</Label>
+                <Input
+                  id="dns-timeout"
+                  type="number"
+                  min={50}
+                  max={60000}
+                  placeholder="2500"
+                  value={form.queryTimeoutMs}
+                  onChange={(e) => updateForm('queryTimeoutMs', e.target.value)}
+                />
+                <p className="text-xs text-muted-foreground">{t('dns.queryTimeoutMsHelp')}</p>
+              </div>
+            </div>
+
+            <Separator />
+
+            <div className="grid gap-4 sm:grid-cols-2">
+              <BindField
+                id="dns-primary-bind"
+                label={t('dns.primaryBind')}
+                value={form.primaryBind}
+                onChange={(v) => updateForm('primaryBind', v)}
+                help={t('dns.bindHelp')}
+                wildcardError={primaryBindWildcard ? t('dns.errorWildcardBind') : null}
               />
-              <p className="text-xs text-muted-foreground">{t('dns.portHelp')}</p>
-            </div>
-            <div className="grid gap-2">
-              <Label htmlFor="dns-timeout">{t('dns.queryTimeoutMs')}</Label>
-              <Input
-                id="dns-timeout"
-                type="number"
-                min={50}
-                max={60000}
-                placeholder="2500"
-                value={form.queryTimeoutMs}
-                onChange={(e) => updateForm('queryTimeoutMs', e.target.value)}
+              <BindField
+                id="dns-secondary-bind"
+                label={t('dns.secondaryBind')}
+                value={form.secondaryBind}
+                onChange={(v) => updateForm('secondaryBind', v)}
+                help={t('dns.bindHelp')}
+                wildcardError={secondaryBindWildcard ? t('dns.errorWildcardBind') : null}
               />
-              <p className="text-xs text-muted-foreground">{t('dns.queryTimeoutMsHelp')}</p>
             </div>
-          </div>
+          </CardContent>
+        </Card>
 
-          <Separator />
+        <UpstreamTableCard
+          title={t('dns.primaryUpstreams')}
+          description={t('dns.primaryUpstreamsHelp')}
+          rows={form.primaryUpstreams}
+          onChange={(i, patch) => updateUpstream('primaryUpstreams', i, patch)}
+          onAdd={() => addUpstream('primaryUpstreams')}
+          onRemove={(i) => removeUpstream('primaryUpstreams', i)}
+          idPrefix="dns-up-primary"
+        />
 
-          <div className="grid gap-4 sm:grid-cols-2">
-            <BindField
-              id="dns-primary-bind"
-              label={t('dns.primaryBind')}
-              value={form.primaryBind}
-              onChange={(v) => updateForm('primaryBind', v)}
-              help={t('dns.bindHelp')}
-              wildcardError={primaryBindWildcard ? t('dns.errorWildcardBind') : null}
-            />
-            <BindField
-              id="dns-secondary-bind"
-              label={t('dns.secondaryBind')}
-              value={form.secondaryBind}
-              onChange={(v) => updateForm('secondaryBind', v)}
-              help={t('dns.bindHelp')}
-              wildcardError={secondaryBindWildcard ? t('dns.errorWildcardBind') : null}
-            />
-          </div>
-        </CardContent>
-      </Card>
+        <UpstreamTableCard
+          title={t('dns.secondaryUpstreams')}
+          description={t('dns.secondaryUpstreamsHelp')}
+          rows={form.secondaryUpstreams}
+          onChange={(i, patch) => updateUpstream('secondaryUpstreams', i, patch)}
+          onAdd={() => addUpstream('secondaryUpstreams')}
+          onRemove={(i) => removeUpstream('secondaryUpstreams', i)}
+          idPrefix="dns-up-secondary"
+        />
 
-      <UpstreamTableCard
-        title={t('dns.primaryUpstreams')}
-        description={t('dns.primaryUpstreamsHelp')}
-        rows={form.primaryUpstreams}
-        onChange={(i, patch) => updateUpstream('primaryUpstreams', i, patch)}
-        onAdd={() => addUpstream('primaryUpstreams')}
-        onRemove={(i) => removeUpstream('primaryUpstreams', i)}
-        idPrefix="dns-up-primary"
-      />
+        <div className="flex items-center justify-end gap-2">
+          <Button
+            type="button"
+            onClick={onSaveClick}
+            disabled={!dirty || blocked || update.isPending}
+          >
+            <Save className="mr-2 h-4 w-4" />
+            {update.isPending ? t('dns.savingProgress') : t('dns.save')}
+          </Button>
+        </div>
 
-      <UpstreamTableCard
-        title={t('dns.secondaryUpstreams')}
-        description={t('dns.secondaryUpstreamsHelp')}
-        rows={form.secondaryUpstreams}
-        onChange={(i, patch) => updateUpstream('secondaryUpstreams', i, patch)}
-        onAdd={() => addUpstream('secondaryUpstreams')}
-        onRemove={(i) => removeUpstream('secondaryUpstreams', i)}
-        idPrefix="dns-up-secondary"
-      />
-
-      <div className="flex items-center justify-end gap-2">
-        <Button
-          type="button"
-          onClick={onSaveClick}
-          disabled={!dirty || blocked || update.isPending}
-        >
-          <Save className="mr-2 h-4 w-4" />
-          {update.isPending ? t('dns.savingProgress') : t('dns.save')}
-        </Button>
-      </div>
-
-      {confirmOpen
-        ? (
-            <ConfirmDialog
-              submitting={update.isPending}
-              onCancel={() => setConfirmOpen(false)}
-              onConfirm={onConfirm}
-            />
-          )
-        : null}
+        {confirmOpen
+          ? (
+              <ConfirmDialog
+                submitting={update.isPending}
+                onCancel={() => setConfirmOpen(false)}
+                onConfirm={onConfirm}
+              />
+            )
+          : null}
+      </fieldset>
     </div>
   );
 }
@@ -467,6 +472,7 @@ function UpstreamTableCard({
   onRemove,
   idPrefix,
 }: UpstreamTableCardProps) {
+  const managed = useManagedMode();
   const { t } = useTranslation();
   return (
     <Card>
@@ -524,7 +530,7 @@ function UpstreamTableCard({
                             id={`${idPrefix}-sni-${i}`}
                             value={row.tls_server_name ?? ''}
                             placeholder={tls ? 'one.one.one.one' : t('dns.tlsServerNameDisabled')}
-                            disabled={!tls}
+                            disabled={managed || !tls}
                             onChange={(e) => onChange(i, { tls_server_name: e.target.value })}
                           />
                         </div>
@@ -535,7 +541,7 @@ function UpstreamTableCard({
                           <Switch
                             id={`${idPrefix}-insecure-${i}`}
                             checked={Boolean(row.tls_insecure)}
-                            disabled={!tls}
+                            disabled={managed || !tls}
                             onCheckedChange={(v) => onChange(i, { tls_insecure: Boolean(v) })}
                             aria-label={t('dns.tlsInsecure')}
                           />
@@ -565,6 +571,7 @@ interface ConfirmDialogProps {
 }
 
 function ConfirmDialog({ submitting, onCancel, onConfirm }: ConfirmDialogProps) {
+  const managed = useManagedMode();
   const { t } = useTranslation();
   return (
     <Dialog open onOpenChange={(v) => !v && !submitting && onCancel()}>
@@ -583,7 +590,7 @@ function ConfirmDialog({ submitting, onCancel, onConfirm }: ConfirmDialogProps) 
           <Button
             type="button"
             variant="destructive"
-            disabled={submitting}
+            disabled={managed || submitting}
             onClick={onConfirm}
           >
             {submitting ? t('dns.savingProgress') : t('dns.confirmAction')}

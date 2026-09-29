@@ -10,6 +10,7 @@ import { useNavigate } from '@tanstack/react-router';
 import { RefreshCw, Save } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { Trans, useTranslation } from 'react-i18next';
+import { useManagedMode } from '@/features/managed/managed-mode';
 import { useSsStatusQuery, useWgStatusQuery } from '@/features/services/api';
 import { useReloadMutation, useSettingsQuery, useUpdateSettingsMutation } from '@/features/settings/api';
 import { Button } from '@/shared/components/ui/button';
@@ -47,6 +48,7 @@ function formatTimestamp(seconds: number): string {
 }
 
 export function SettingsPage() {
+  const managed = useManagedMode();
   const toaster = useToaster();
   const { t } = useTranslation();
   const navigate = useNavigate();
@@ -95,12 +97,12 @@ export function SettingsPage() {
     const patch: ServerSettingsPatch = {};
     const currentDomain = settings.data?.domain ?? null;
     const nextDomain = hostname.trim() === '' ? null : hostname.trim();
-    if (nextDomain !== currentDomain)
+    if (!managed && nextDomain !== currentDomain)
       patch.domain = nextDomain;
 
     const currentSubnet = settings.data?.wg_subnet ?? null;
     const nextSubnet = wgSubnet.trim() === '' ? null : wgSubnet.trim();
-    if (nextSubnet !== currentSubnet)
+    if (!managed && nextSubnet !== currentSubnet)
       patch.wg_subnet = nextSubnet;
 
     const parsedSsPort = Number.parseInt(ssPort, 10);
@@ -185,7 +187,7 @@ export function SettingsPage() {
             type="button"
             variant="outline"
             onClick={onReload}
-            disabled={reload.isPending}
+            disabled={managed || reload.isPending}
             aria-label={t('settings.reload')}
           >
             <RefreshCw className={`mr-2 h-4 w-4 ${reload.isPending ? 'animate-spin' : ''}`} />
@@ -208,6 +210,7 @@ export function SettingsPage() {
               <Label htmlFor="hostname">{t('settings.network.domainLabel')}</Label>
               <Input
                 id="hostname"
+                disabled={managed}
                 value={hostname}
                 onChange={(e) => setHostname(e.target.value)}
                 placeholder={t('settings.network.domainPlaceholder')}
@@ -218,6 +221,7 @@ export function SettingsPage() {
               <Label htmlFor="wg-subnet">{t('settings.network.subnetLabel')}</Label>
               <Input
                 id="wg-subnet"
+                disabled={managed}
                 value={wgSubnet}
                 onChange={(e) => setWgSubnet(e.target.value)}
                 placeholder={t('settings.network.subnetPlaceholder')}

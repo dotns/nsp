@@ -5,6 +5,7 @@ import { Link, useNavigate, useParams } from '@tanstack/react-router';
 import { ArrowLeft, Check, KeyRound, RefreshCw, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { useManagedMode } from '@/features/managed/managed-mode';
 import { useProxyStatusQuery, useSsStatusQuery, useWgStatusQuery } from '@/features/services/api';
 import {
   useDeleteUserMutation,
@@ -35,6 +36,7 @@ import { useToaster } from '@/shared/components/ui/toast';
 import { formatTimestamp } from '@/shared/lib/utils';
 
 export function UserDetailPage() {
+  const managed = useManagedMode();
   const { name } = useParams({ from: '/_auth/users/$name' });
   const navigate = useNavigate();
   const toaster = useToaster();
@@ -242,9 +244,9 @@ export function UserDetailPage() {
                       userName={user.name}
                       slots={ssStatus.data?.slots ?? null}
                       defaultPort={ssStatus.data?.listen_port ?? null}
-                      disabled={ssUnavailable}
+                      disabled={managed || ssUnavailable}
                     />
-                    <SsRateRow userId={user.id} disabled={ssUnavailable} />
+                    <SsRateRow userId={user.id} disabled={managed || ssUnavailable} />
                   </div>
                 )
               : null
@@ -280,8 +282,8 @@ export function UserDetailPage() {
             });
           }}
           actionPending={enableSs.isPending || rotateSs.isPending}
-          togglePending={ssUnavailable || enableSs.isPending || disableSs.isPending}
-          actionDisabled={ssUnavailable}
+          togglePending={managed || ssUnavailable || enableSs.isPending || disableSs.isPending}
+          actionDisabled={managed || ssUnavailable}
           pausedNotice={ssPaused ? t('userDetail.paused') : undefined}
         />
 
@@ -328,8 +330,8 @@ export function UserDetailPage() {
             });
           }}
           actionPending={enableProxy.isPending || rotateProxy.isPending}
-          togglePending={proxyUnavailable || enableProxy.isPending || disableProxy.isPending}
-          actionDisabled={proxyUnavailable}
+          togglePending={managed || proxyUnavailable || enableProxy.isPending || disableProxy.isPending}
+          actionDisabled={managed || proxyUnavailable}
           pausedNotice={proxyPaused ? t('userDetail.paused') : undefined}
         />
       </div>
@@ -343,7 +345,7 @@ export function UserDetailPage() {
         onPeerRotated={(m) => showWg(m, 'rotated')}
       />
 
-      <ExpiryCard userId={user.id} expiresAt={user.expires_at ?? null} readOnly={user.source === 'control'} />
+      <ExpiryCard userId={user.id} expiresAt={user.expires_at ?? null} readOnly={managed || user.source === 'control'} />
 
       <Card className="border-destructive/40">
         <CardHeader>
@@ -356,7 +358,7 @@ export function UserDetailPage() {
           <Button
             variant="destructive"
             size="sm"
-            disabled={deleteUser.isPending}
+            disabled={managed || deleteUser.isPending}
             onClick={() => {
               if (!window.confirm(t('userDetail.danger.confirm', { name: user.name })))
                 return;
@@ -687,6 +689,7 @@ export function SsPortRow({
                   min={1}
                   max={65535}
                   value={draft}
+                  disabled={disabled}
                   className="w-32 font-mono"
                   aria-label={t('userDetail.shadowsocks.ssPortInputAria')}
                   onChange={(e) => {
@@ -714,7 +717,7 @@ export function SsPortRow({
                 <Button
                   type="button"
                   size="sm"
-                  disabled={!saveReady || savePort.isPending}
+                  disabled={disabled || !saveReady || savePort.isPending}
                   onClick={onSave}
                 >
                   {savePort.isPending
@@ -734,7 +737,7 @@ export function SsPortRow({
                   type="button"
                   size="sm"
                   variant="ghost"
-                  disabled={savePort.isPending}
+                  disabled={disabled || savePort.isPending}
                   onClick={onClear}
                 >
                   {t('userDetail.shadowsocks.ssPortClear')}

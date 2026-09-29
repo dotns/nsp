@@ -1,5 +1,29 @@
 # Changelog
 
+## 2026-09-29 16:50 [completed]
+
+The remaining DNS driver and node server test databases now receive distinct
+paths for each call. A process-wide sequence isolates DNS driver tests, and
+fresh UUIDs isolate the node server tests. Production behavior is unchanged.
+See [20260929-1650-unique-test-database-paths](task/20260929-1650-unique-test-database-paths.md).
+
+## 2026-09-29 16:28 [completed]
+
+Managed control work, desired state, outcomes, and report retries now have
+durable storage. Cursor advancement waits for a contiguous sequence of
+completed work and preserves the reset boundary; report claims use a durable
+generation to prevent stale delivery or rescheduling. Secret content is sealed
+before storage. See
+[20260929-1628-managed-control-state](task/20260929-1628-managed-control-state.md).
+
+## 2026-09-29 16:21 [completed]
+
+The node UI now shows managed ownership and disables business editing across
+users, services, firewall, DNS, split tunnel, and product settings. Read access,
+logout, and password maintenance remain available. A stale write rejected by
+the server displays the ownership message and refreshes deployment mode.
+See [20260929-1621-managed-node-ui](task/20260929-1621-managed-node-ui.md).
+
 ## 2026-09-29 13:23 [completed]
 
 The end-to-end image build now caches Cargo downloads and dependency output

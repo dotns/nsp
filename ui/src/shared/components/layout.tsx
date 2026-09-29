@@ -12,6 +12,7 @@ import {
   Users,
 } from 'lucide-react';
 import { useTranslation } from 'react-i18next';
+import { ManagedBanner, ManagedModeProvider } from '@/features/managed/managed-mode';
 import { useStatusQuery } from '@/features/services/api';
 import { LanguageSwitcher } from '@/shared/components/language-switcher';
 import { Logo } from '@/shared/components/logo';
@@ -23,6 +24,7 @@ import { authStore } from '@/shared/stores/auth';
 export function Layout() {
   const navigate = useNavigate();
   const { t } = useTranslation();
+  const status = useStatusQuery();
 
   const handleLogout = () => {
     authStore.clear();
@@ -30,85 +32,89 @@ export function Layout() {
   };
 
   return (
-    <div className="flex min-h-full flex-col bg-background text-foreground">
-      <header className="border-b border-border bg-card/40">
-        <div className="mx-auto flex h-14 w-full max-w-6xl items-center justify-between px-4">
-          <Link to="/users" className="flex items-center gap-2 transition-opacity hover:opacity-80">
-            <Logo width={22} height={22} />
-            <span className="text-base font-semibold tracking-tight">{t('common.appName')}</span>
-          </Link>
-          <nav className="flex items-center gap-1">
-            <NavTab
-              to="/users"
-              icon={<Users className="h-4 w-4" />}
-              label={t('common.nav.users')}
-            />
-            <NavTab
-              to="/services"
-              icon={<Server className="h-4 w-4" />}
-              label={t('common.nav.services')}
-            />
-            <NavTab
-              to="/iptables"
-              icon={<ShieldAlert className="h-4 w-4" />}
-              label={t('common.nav.iptables')}
-            />
-            <NavTab
-              to="/dns"
-              icon={<Globe2 className="h-4 w-4" />}
-              label={t('common.nav.dns')}
-            />
-            <NavTab
-              to="/split-tunnel"
-              icon={<RouteIcon className="h-4 w-4" />}
-              label={t('common.nav.splitTunnel')}
-            />
-            <NavTab
-              to="/audit"
-              icon={<FileClock className="h-4 w-4" />}
-              label={t('common.nav.audit')}
-            />
-            <NavTab
-              to="/settings"
-              icon={<Settings className="h-4 w-4" />}
-              label={t('common.nav.settings')}
-            />
-          </nav>
-          <div className="flex items-center gap-1">
-            <ModeToggle />
-            <LanguageSwitcher />
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={handleLogout}
-              aria-label={t('common.signOut')}
-            >
-              <LogOut className="h-4 w-4" />
-              <span className="ml-2">{t('common.signOut')}</span>
-            </Button>
+    <ManagedModeProvider mode={status.data?.deployment_mode ?? 'unknown'}>
+      <div className="flex min-h-full flex-col bg-background text-foreground">
+        <header className="border-b border-border bg-card/40">
+          <div className="mx-auto flex h-14 w-full max-w-6xl items-center justify-between px-4">
+            <Link to="/users" className="flex items-center gap-2 transition-opacity hover:opacity-80">
+              <Logo width={22} height={22} />
+              <span className="text-base font-semibold tracking-tight">{t('common.appName')}</span>
+            </Link>
+            <nav className="flex items-center gap-1">
+              <NavTab
+                to="/users"
+                icon={<Users className="h-4 w-4" />}
+                label={t('common.nav.users')}
+              />
+              <NavTab
+                to="/services"
+                icon={<Server className="h-4 w-4" />}
+                label={t('common.nav.services')}
+              />
+              <NavTab
+                to="/iptables"
+                icon={<ShieldAlert className="h-4 w-4" />}
+                label={t('common.nav.iptables')}
+              />
+              <NavTab
+                to="/dns"
+                icon={<Globe2 className="h-4 w-4" />}
+                label={t('common.nav.dns')}
+              />
+              <NavTab
+                to="/split-tunnel"
+                icon={<RouteIcon className="h-4 w-4" />}
+                label={t('common.nav.splitTunnel')}
+              />
+              <NavTab
+                to="/audit"
+                icon={<FileClock className="h-4 w-4" />}
+                label={t('common.nav.audit')}
+              />
+              <NavTab
+                to="/settings"
+                icon={<Settings className="h-4 w-4" />}
+                label={t('common.nav.settings')}
+              />
+            </nav>
+            <div className="flex items-center gap-1">
+              <ModeToggle />
+              <LanguageSwitcher />
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={handleLogout}
+                aria-label={t('common.signOut')}
+              >
+                <LogOut className="h-4 w-4" />
+                <span className="ml-2">{t('common.signOut')}</span>
+              </Button>
+            </div>
           </div>
-        </div>
-      </header>
+        </header>
 
-      <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6">
-        <Outlet />
-      </main>
+        <ManagedBanner />
 
-      <footer className="border-t border-border py-3">
-        <div className="mx-auto flex w-full max-w-6xl items-center justify-between px-4 text-xs text-muted-foreground">
-          <a
-            href="https://git.pvv.cc/nsiod/nsp"
-            target="_blank"
-            rel="noreferrer noopener"
-            className="inline-flex items-center gap-1.5 transition-colors hover:text-foreground"
-          >
-            <GitBranch className="h-3.5 w-3.5" />
-            nsiod/nsp
-          </a>
-          <ProtocolStatus />
-        </div>
-      </footer>
-    </div>
+        <main className="mx-auto w-full max-w-6xl flex-1 px-4 py-6">
+          <Outlet />
+        </main>
+
+        <footer className="border-t border-border py-3">
+          <div className="mx-auto flex w-full max-w-6xl items-center justify-between px-4 text-xs text-muted-foreground">
+            <a
+              href="https://git.pvv.cc/nsiod/nsp"
+              target="_blank"
+              rel="noreferrer noopener"
+              className="inline-flex items-center gap-1.5 transition-colors hover:text-foreground"
+            >
+              <GitBranch className="h-3.5 w-3.5" />
+              nsiod/nsp
+            </a>
+            <ProtocolStatus />
+          </div>
+        </footer>
+      </div>
+    </ManagedModeProvider>
   );
 }
 
