@@ -20,3 +20,7 @@ The first focused test run failed on the unresolved `nsp_db::managed_control` im
 Further regression cases first showed that a later completed work could advance past an unfinished earlier work, an expired report claimant could delete a newer claim, and an invalid outcome code could enter the failure set. The original failing outputs were retained outside the repository. The tests now live together in the managed control state suite. Completion advances only over the contiguous prefix of completed received work; reset still clears the cursor and discards incomplete work. Report claims carry a durable generation, and delivery and rescheduling require that generation. Outcome codes and rejected digests are checked against the managed wire grammar before progress is committed. The focused suite passes all six tests after these changes.
 
 The Rust formatting check, workspace Clippy, workspace tests, UI typecheck, UI lint, and UI tests pass with the corrections. The UI suite reported 15 files and 62 tests passed.
+
+The claim generation column was folded into the initial managed-control migration while that migration remained unapplied. The follow-up migration was removed; the three behavioral regression tests remain in the focused suite.
+
+After the migration consolidation, the focused database suite passed all six tests. The Rust formatting check, workspace Clippy, workspace tests, UI typecheck, UI lint, and UI tests passed; the UI suite reported 15 files and 62 tests passed.
