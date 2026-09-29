@@ -1,6 +1,6 @@
 # Clean test temporary directories
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-09-29 20:00
 - **approvedAt**: 2026-09-29 20:00
 - **relatedTask**: 20260929-2000-clean-test-temporary-directories
@@ -27,4 +27,8 @@ Explicit directory removal at the end of each test would not run on panic and co
 
 ## Verification
 
-The focused cleanup assertion reproduced the directory leak. The source scan and formatting check pass. Locked compilation awaits a lockfile update within an approved edit scope.
+The focused cleanup assertion reproduced the directory leak. The source scan and formatting check pass. The approved Cargo-generated lockfile update adds only the existing `tempfile` entry to the three affected package dependency arrays; no package or version changed.
+
+The focused test and the targeted five-package tests pass. An isolated marker run found no remaining directories from the changed helpers; excluded tests left 46 directories. Repository-wide zero residual directories depends on the separate cleanup of those excluded helpers.
+
+The complete formatting, lint, Rust test, and UI test chain passes. The changed helpers leave zero directories in the isolated marker run. The broader temporary-directory cleanup depends on excluded helpers.
