@@ -39,3 +39,7 @@ After the validator and fixture changes, `cargo test -p nsp --test managed_contr
 ## Current check result
 
 The moved split tunnel and QUIC tests pass inside `managed_contract_vectors.rs` (four vector tests passed); `local_api_routes_have_ownership_classes` passes. The first workspace all-features Rust run stopped in `nsp-db` at `dns::tests::invalid_bind_string_falls_back_to_none` while opening the test database: `UNIQUE constraint failed: _sqlx_migrations.version`. Its log is `rework-self-check.log` in the external evidence directory; this is a known intermittent test-isolation failure. A complete rerun passed formatting, Clippy with warnings denied, all-features Rust tests, UI typecheck, lint, and all 62 UI tests. Its log is `self-check-rerun.log` in the same directory. The database test isolation is handled separately.
+
+## Final verification
+
+After the test database directories were made unique, the complete repository self-check passed: workspace formatting, Clippy with warnings denied, all-features Rust tests, UI typecheck, lint, and 62 UI tests. The successful output is `self-check-t9.log` in the external evidence directory. The managed contract implementation remains unchanged.
