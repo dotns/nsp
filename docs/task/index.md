@@ -54,3 +54,6 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20260929-0830-unique-test-database-directories Give each database unit test its own directory**](20260929-0830-unique-test-database-directories.md) `P1`
 - [x] [**20260929-0909-select-newest-backup-snapshot Follow the newest hourly backup snapshot**](20260929-0909-select-newest-backup-snapshot.md) `P1`
 - [x] [**20260929-0801-managed-contract-policy-shapes Align managed contract policy and descriptor shapes**](20260929-0801-managed-contract-policy-shapes.md) `P1`
+- [x] [**20260929-1114-managed-status-failures Carry unresolved managed failures in status**](20260929-1114-managed-status-failures.md) `P1`
+- [x] [**20260929-1145-stabilize-dns-listener-tests Stabilize DNS listener tests**](20260929-1145-stabilize-dns-listener-tests.md) `P1`
+- [x] [**20260929-1301-managed-contract-core Add managed contract types and canonical hashes**](20260929-1301-managed-contract-core.md) `P1`
