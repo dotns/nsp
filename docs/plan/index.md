@@ -40,3 +40,4 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20260929-1650-unique-test-database-paths Unique test database paths**](20260929-1650-unique-test-database-paths.md) `2026-09-29`
 - [x] [**20260929-1621-managed-node-ui Managed node UI**](20260929-1621-managed-node-ui.md) `2026-09-29`
 - [x] [**20260929-1628-managed-control-state Managed control state**](20260929-1628-managed-control-state.md) `2026-09-29`
+- [x] [**20260929-1628-shadowsocks-managed-keys Managed Shadowsocks keys**](20260929-1628-shadowsocks-managed-keys.md) `2026-09-29`
