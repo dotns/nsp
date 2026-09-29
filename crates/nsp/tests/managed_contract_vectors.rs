@@ -150,6 +150,7 @@ fn check_object(
                     | "array<peer>"
                     | "array<rule>"
                     | "array<outcome>"
+                    | "array<managed_failure>"
                     | "array<upstream>"
             );
             for element in items {
@@ -492,6 +493,33 @@ fn validate(
             }
             if (result != "completed") != outcome.get("code").is_some() {
                 return Err("outcome code mismatch".into());
+            }
+        }
+    }
+    if message == "status_request" {
+        let mut identities = BTreeSet::new();
+        for failure in body["runtime"]["managed_failures"]
+            .as_array()
+            .ok_or("missing managed failures")?
+        {
+            let section = failure["section"].as_str().ok_or("missing section")?;
+            let user = failure.get("user_id").and_then(Value::as_str);
+            let rule = failure.get("rule_id").and_then(Value::as_str);
+            match section {
+                "settings" if user.is_none() && rule.is_none() => (),
+                "firewall" if user.is_none() => (),
+                "user" | "ss" | "proxy" | "wg" | "tunnel" if user.is_some() && rule.is_none() => (),
+                _ => return Err("invalid managed failure identity".into()),
+            }
+            if !identities.insert((section, user.or(rule))) {
+                return Err("duplicate managed failure".into());
+            }
+            let result = failure["result"].as_str().unwrap_or("");
+            if !["rejected", "runtime_failure"].contains(&result) {
+                return Err("invalid managed failure result".into());
+            }
+            if (result == "rejected") != failure.get("content_digest").is_some() {
+                return Err("managed failure digest mismatch".into());
             }
         }
     }
@@ -841,6 +869,42 @@ fn record_coverage(
                 }
             }
         }
+    }
+}
+
+#[test]
+fn status_managed_failures_require_unique_failure_outcomes() {
+    let all = tables();
+    for (name, expected) in [
+        ("status-managed-failures", None),
+        ("status-managed-firewall-failure", None),
+        (
+            "invalid-status-managed-failures-duplicate",
+            Some("duplicate managed failure"),
+        ),
+        (
+            "invalid-status-managed-failures-completed",
+            Some("invalid managed failure result"),
+        ),
+        (
+            "invalid-status-managed-failures-settings-identity",
+            Some("invalid managed failure identity"),
+        ),
+        (
+            "invalid-status-managed-failures-rejected-digest",
+            Some("managed failure digest mismatch"),
+        ),
+    ] {
+        let fixture: Value =
+            serde_json::from_str(&fs::read_to_string(root().join(format!("{name}.json"))).unwrap())
+                .unwrap();
+        let result = validate(
+            "status_request",
+            &fixture["body"],
+            &all,
+            &mut BTreeSet::new(),
+        );
+        assert_eq!(result.err().as_deref(), expected, "{name}");
     }
 }
 
