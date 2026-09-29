@@ -309,14 +309,15 @@ mod tests {
         }
     }
 
-    async fn pool() -> nsp_db::Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-api-split-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        nsp_db::open(&dir.join("test.db")).await.expect("open db")
+    async fn pool() -> (tempfile::TempDir, nsp_db::Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-api-split-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
     fn master_key() -> Arc<MasterKey> {
@@ -414,7 +415,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_status_renders_when_enabled() {
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let cfg = enabled_config();
         save_settings_to_db(&db, &cfg).await.expect("save settings");
         let last_refresh_at = epoch_seconds() - 3600;
@@ -453,7 +454,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_status_uses_runtime_config_when_db_row_is_missing() {
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let runtime_cfg = SplitTunnelConfig {
             enabled: false,
             interface_cn: "toml-cn0".to_owned(),
@@ -494,7 +495,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_status_renders_when_disabled_with_null_ipset_state() {
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         save_settings_to_db(&db, &SplitTunnelConfig::default())
             .await
             .expect("save settings");
@@ -515,7 +516,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_validates_marks_distinct() {
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let driver = MockSplitDriver::new(SplitStatus::default(), snapshot(&[]));
         let state = test_state(db.clone(), driver.clone()).await;
         let body = json!({
@@ -540,7 +541,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_rejects_refresh_interval_below_db_check() {
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let driver = MockSplitDriver::new(SplitStatus::default(), snapshot(&[]));
         let state = test_state(db.clone(), driver.clone()).await;
         let body = json!({
@@ -572,7 +573,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_rejects_refresh_interval_over_i64_max() {
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let driver = MockSplitDriver::new(SplitStatus::default(), snapshot(&[]));
         let state = test_state(db.clone(), driver.clone()).await;
         let body = json!({
@@ -604,7 +605,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_persists_and_triggers_reload() {
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let driver = MockSplitDriver::new(SplitStatus::default(), snapshot(&[]));
         let state = test_state(db.clone(), driver.clone()).await;
         let cfg = enabled_config();
@@ -629,7 +630,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_restores_previous_db_settings_when_reload_fails() {
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let old = SplitTunnelConfig {
             enabled: true,
             interface_cn: "old-cn0".to_owned(),
@@ -683,7 +684,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_refresh_calls_refresh_now() {
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let driver = MockSplitDriver::new(
             SplitStatus::default(),
             SourceSnapshot {
@@ -709,7 +710,7 @@ mod tests {
 
     #[tokio::test]
     async fn post_refresh_503_on_fetcher_error() {
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let driver = MockSplitDriver::new(SplitStatus::default(), snapshot(&[]));
         driver.refresh_fails.store(true, Ordering::SeqCst);
         let state = test_state(db, driver.clone()).await;

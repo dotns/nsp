@@ -95,7 +95,7 @@ mod tests {
     #[tokio::test]
     async fn open_creates_tables() {
         let dir = tempfile_dir();
-        let path = dir.join("t.db");
+        let path = dir.path().join("t.db");
         let pool = open(&path).await.expect("open db");
         let row: (i64,) = sqlx::query_as(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='users'",
@@ -105,6 +105,11 @@ mod tests {
         .expect("query");
         assert_eq!(row.0, 1);
         drop(pool);
+        drop(dir);
+        assert!(
+            !path.exists(),
+            "database directory remains after the test owner drops"
+        );
     }
 
     #[tokio::test]
@@ -113,13 +118,20 @@ mod tests {
         for _ in 0..64 {
             tasks.spawn(async {
                 let dir = tempfile_dir();
-                let pool = open(&dir.join("t.db")).await.expect("open db");
+                let pool = open(&dir.path().join("t.db")).await.expect("open db");
                 let migrations: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM _sqlx_migrations")
                     .fetch_one(&pool)
                     .await
                     .expect("query migrations");
                 assert!(migrations.0 > 0);
-                dir
+                let path = dir.path().to_path_buf();
+                drop(pool);
+                drop(dir);
+                assert!(
+                    !path.exists(),
+                    "database directory remains after the test owner drops"
+                );
+                path
             });
         }
 
@@ -131,13 +143,10 @@ mod tests {
         assert_eq!(directories.len(), 64);
     }
 
-    fn tempfile_dir() -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!(
-            "nsp-db-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&d).unwrap();
-        d
+    fn tempfile_dir() -> tempfile::TempDir {
+        tempfile::Builder::new()
+            .prefix("nsp-db-test-")
+            .tempdir()
+            .expect("temp dir")
     }
 }

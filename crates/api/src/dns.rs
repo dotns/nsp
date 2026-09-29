@@ -135,14 +135,15 @@ mod tests {
 
     static DNS_LISTENER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    async fn pool() -> nsp_db::Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-api-dns-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        nsp_db::open(&dir.join("test.db")).await.expect("open db")
+    async fn pool() -> (tempfile::TempDir, nsp_db::Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-api-dns-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
     fn master_key() -> Arc<MasterKey> {
@@ -347,7 +348,7 @@ mod tests {
     /// missing wiring.
     #[tokio::test]
     async fn put_dns_503_when_driver_unwired() {
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let state = Arc::new(AppState::new(db.clone(), master_key(), 60, "test"));
         let token = token(&state);
 
@@ -388,7 +389,7 @@ mod tests {
     #[tokio::test]
     async fn put_dns_rollback_when_apply_fails() {
         let _listener_guard = DNS_LISTENER_LOCK.lock().await;
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let driver = DnsDriver::spawn(&DnsConfig::default(), None)
             .await
             .expect("spawn empty driver");
@@ -472,7 +473,7 @@ mod tests {
     #[tokio::test]
     async fn failed_wg_secondary_add_rolls_back_and_does_not_restore_on_restart() {
         let _listener_guard = DNS_LISTENER_LOCK.lock().await;
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let key = master_key();
         let (wg, backend) = wg_with_secondary_recording_backend(db.clone(), key.clone()).await;
         wg.spawn_real().await.expect("start wg");
@@ -540,7 +541,7 @@ mod tests {
     #[tokio::test]
     async fn put_dns_success_marks_initialized() {
         let _listener_guard = DNS_LISTENER_LOCK.lock().await;
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let driver = DnsDriver::spawn(&DnsConfig::default(), None)
             .await
             .expect("spawn empty driver");
@@ -572,7 +573,7 @@ mod tests {
     #[tokio::test]
     async fn same_secondary_bind_reserves_when_secondary_group_becomes_active() {
         let _listener_guard = DNS_LISTENER_LOCK.lock().await;
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let (wg, backend) = wg_with_secondary_recording_backend(db, master_key()).await;
         wg.spawn_real().await.expect("start wg");
         let primary_bind = Ipv4Addr::LOCALHOST;
@@ -636,7 +637,7 @@ mod tests {
     #[tokio::test]
     async fn put_dns_with_omitted_secondary_bind_reserves_wg_derived_address() {
         let _listener_guard = DNS_LISTENER_LOCK.lock().await;
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let key = master_key();
         let (wg, backend) = wg_with_secondary_recording_backend(db.clone(), key.clone()).await;
         wg.spawn_real().await.expect("start wg");
@@ -680,7 +681,7 @@ mod tests {
     #[tokio::test]
     async fn stopped_wg_dns_reapply_retains_secondary_for_restart() {
         let _listener_guard = DNS_LISTENER_LOCK.lock().await;
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let key = master_key();
         let (wg, backend) = wg_with_secondary_recording_backend(db.clone(), key.clone()).await;
         wg.spawn_real().await.expect("start wg");
@@ -751,7 +752,7 @@ mod tests {
     #[tokio::test]
     async fn stopped_unsupported_wg_secondary_add_rolls_back_without_poisoning_restart() {
         let _listener_guard = DNS_LISTENER_LOCK.lock().await;
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let key = master_key();
         let (wg, backend) = wg_with_secondary_recording_backend(db.clone(), key.clone()).await;
         backend.set_supports_secondary_add(false);

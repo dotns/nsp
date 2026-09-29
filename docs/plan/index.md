@@ -41,3 +41,5 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20260929-1621-managed-node-ui Managed node UI**](20260929-1621-managed-node-ui.md) `2026-09-29`
 - [x] [**20260929-1628-managed-control-state Managed control state**](20260929-1628-managed-control-state.md) `2026-09-29`
 - [x] [**20260929-1628-shadowsocks-managed-keys Managed Shadowsocks keys**](20260929-1628-shadowsocks-managed-keys.md) `2026-09-29`
+- [x] [**20260929-2000-clean-test-temporary-directories Clean test temporary directories**](20260929-2000-clean-test-temporary-directories.md) `2026-09-29`
+- [x] [**20260929-2034-reject-empty-machine-codes Reject empty machine codes**](20260929-2034-reject-empty-machine-codes.md) `2026-09-29`
