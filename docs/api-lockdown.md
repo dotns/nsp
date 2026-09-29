@@ -17,7 +17,7 @@ Configured via `security.api` / `NSP_API` / `--security-api`:
 
 | Mode      | Behavior |
 |-----------|----------|
-| `enabled` *(default)* | Full read/write admin surface. Bundled SPA works as expected. |
+| `enabled` *(default)* | Admin surface is available. Durable managed ownership still blocks local business writes. Bundled SPA works as expected. |
 | `readonly`            | `GET` / `HEAD` / `OPTIONS` pass through; **all** other methods on `/api/*` return `403 Forbidden`. SPA still loads and shows current state but cannot mutate it. |
 | `disabled`            | The HTTP listener is **not bound at all** — the admin port doesn't appear in `ss -lntp` / `nmap` output. The process keeps running on background tasks (control poller, backup, metrics refresher) and exits cleanly on SIGINT/SIGTERM. |
 
@@ -29,10 +29,8 @@ to probe.
 
 * `enabled` — single-node deployment, or any node where the local
   dashboard is the operator's primary admin path.
-* `readonly` — recommended default when a control center is
-  configured: operators keep a working dashboard for read-only
-  inspection; mutations are funneled through the control center
-  where they can be audited, versioned, and authorized centrally.
+* `readonly` — freezes local mutations, including local authentication
+  maintenance, while keeping a dashboard for read-only inspection.
 * `disabled` — control-center-only fleets, or when the local
   network is hostile and you want zero admin surface. Pair with
   [`docs/control-center.md`](./control-center.md) so the outbound
@@ -48,9 +46,9 @@ All six combinations are valid and pinned by a unit test in
 | `api`      | `control.enabled` | Listener bound? | Description |
 |------------|:----:|:---:|---|
 | `enabled`  | `false` | yes | **Single-node default.** Standard standalone deployment — admin via local SPA + API only. |
-| `enabled`  | `true`  | yes | **Dual-channel.** Both local admin AND control-center sync are active. Convenient during onboarding/migration. |
+| `enabled`  | `true`  | yes | The admin surface and outbound sync are active; durable enrollment still determines business ownership. |
 | `readonly` | `false` | yes | Standalone with admin frozen — useful while debugging, or a passive read-only dashboard. |
-| `readonly` | `true`  | yes | **Recommended fleet posture.** Operators retain a working dashboard for read-only inspection; mutations are funneled through the control center where they can be audited centrally. |
+| `readonly` | `true`  | yes | Operators retain a dashboard for read-only inspection; all local mutations are frozen. |
 | `disabled` | `false` | **no** | Headless passive node. No inbound surface and no outbound poller — runs only background tasks (backups, metrics gauges) until SIGINT/SIGTERM. Legitimate for pure data-plane workers driven entirely by an external orchestrator. |
 | `disabled` | `true`  | **no** | Headless control-center-managed node. Most locked-down posture: no port bound, all admin via the outbound poller. |
 
@@ -71,9 +69,12 @@ The independence is structural:
    log line `admin surface configured` prints both values side by
    side so operators can verify the combination at a glance.
 
-This separation of concerns keeps the hardening decision firmly
-with whoever has shell access to the node, even if the control
-center is operated by a different team.
+Managed ownership comes from the durable enrollment record, independently of
+`security.api` and center connectivity. Pending and enrolled nodes reject
+local business mutations with `409 managed_by_center` while `security.api` is
+enabled. Read-only and disabled API modes add local restrictions and may reject
+requests earlier. Login, permitted reads, and local admin password maintenance
+remain available under the enabled mode.
 
 ## Cautions
 

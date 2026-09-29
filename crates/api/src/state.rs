@@ -1,12 +1,15 @@
 //! Shared router state. Cheap to clone via `Arc`.
 
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, RwLock,
+};
 
 use dns_driver::DnsDriver;
 use nsp_core::config::{ApiMode, ObfuscationConfig};
 use nsp_core::crypto::{JwtKey, MasterKey};
 use nsp_core::ReconcilerHandle;
-use nsp_db::Pool;
+use nsp_db::{ManagedEnrollmentRepo, ManagedEnrollmentState, Pool};
 use nsp_netctl::IptablesManager;
 use nsp_proxy_driver::ProxyDriver;
 use nsp_split_driver::SplitDriverHandle;
@@ -17,6 +20,8 @@ use crate::throttle::LoginThrottle;
 
 pub struct AppState {
     pub db: Pool,
+    deployment_managed: AtomicBool,
+    business_write_lock: Arc<tokio::sync::RwLock<()>>,
     pub jwt_key: JwtKey,
     /// Master key is retained only for deriving further subkeys on demand.
     pub master_key: Arc<MasterKey>,
@@ -88,6 +93,8 @@ impl AppState {
         let jwt_key = master_key.jwt_key();
         Self {
             db,
+            deployment_managed: AtomicBool::new(false),
+            business_write_lock: Arc::new(tokio::sync::RwLock::new(())),
             jwt_key,
             master_key,
             jwt_ttl_secs,
@@ -103,6 +110,53 @@ impl AppState {
             dns_put_lock: tokio::sync::Mutex::new(()),
             obfuscation: ObfuscationApiState::default(),
             login_throttle: Arc::new(LoginThrottle::new()),
+        }
+    }
+
+    /// Construct the API state from the durable enrollment record.
+    pub async fn from_db(
+        db: Pool,
+        master_key: Arc<MasterKey>,
+        jwt_ttl_secs: u64,
+        version: &'static str,
+    ) -> nsp_db::Result<Self> {
+        let managed = ManagedEnrollmentRepo::new(&db)
+            .get()
+            .await?
+            .state
+            .is_managed();
+        let state = Self::new(db, master_key, jwt_ttl_secs, version);
+        state.deployment_managed.store(managed, Ordering::Release);
+        Ok(state)
+    }
+
+    pub fn deployment_mode(&self) -> &'static str {
+        if self.deployment_managed.load(Ordering::Acquire) {
+            "managed"
+        } else {
+            "standalone"
+        }
+    }
+
+    /// Hold this guard across the entire database and runtime effect of a local business write.
+    pub async fn business_write(
+        &self,
+    ) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, crate::error::ApiError> {
+        let guard = self.business_write_lock.clone().read_owned().await;
+        if self.deployment_managed.load(Ordering::Acquire) {
+            return Err(crate::error::ApiError::Code {
+                code: "managed_by_center",
+                status: axum::http::StatusCode::CONFLICT,
+            });
+        }
+        Ok(guard)
+    }
+
+    /// Enrollment holds this across the emptiness check and state transition.
+    pub async fn enrollment_exclusive(&self) -> EnrollmentGuard<'_> {
+        EnrollmentGuard {
+            state: self,
+            _lock: self.business_write_lock.clone().write_owned().await,
         }
     }
 
@@ -157,5 +211,29 @@ impl AppState {
         if let Some(r) = self.reconciler.as_ref() {
             r.notify();
         }
+    }
+}
+
+pub struct EnrollmentGuard<'a> {
+    state: &'a AppState,
+    _lock: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+impl EnrollmentGuard<'_> {
+    pub async fn transition(
+        &self,
+        expected: ManagedEnrollmentState,
+        target: ManagedEnrollmentState,
+        node_id: Option<&str>,
+        center_url: Option<&str>,
+        sealed_bearer: Option<&[u8]>,
+    ) -> nsp_db::Result<()> {
+        ManagedEnrollmentRepo::new(&self.state.db)
+            .transition(expected, target, node_id, center_url, sealed_bearer)
+            .await?;
+        self.state
+            .deployment_managed
+            .store(target.is_managed(), Ordering::Release);
+        Ok(())
     }
 }

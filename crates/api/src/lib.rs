@@ -292,6 +292,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn status_reports_durable_deployment_mode() {
+        use nsp_db::{ManagedEnrollmentRepo, ManagedEnrollmentState};
+
+        let db = pool().await;
+        let key = master_key();
+        for (record, expected) in [
+            (ManagedEnrollmentState::None, "standalone"),
+            (ManagedEnrollmentState::Pending, "managed"),
+            (ManagedEnrollmentState::Enrolled, "managed"),
+        ] {
+            let repo = ManagedEnrollmentRepo::new(&db);
+            let current = repo.get().await.expect("read enrollment").state;
+            if current != record {
+                repo.transition(
+                    current,
+                    record,
+                    (record == ManagedEnrollmentState::Enrolled).then_some("node-1"),
+                    (record == ManagedEnrollmentState::Enrolled)
+                        .then_some("https://center.example"),
+                    (record == ManagedEnrollmentState::Enrolled).then_some(b"sealed".as_slice()),
+                )
+                .await
+                .expect("transition enrollment");
+            }
+            let state = Arc::new(
+                AppState::from_db(db.clone(), key.clone(), 60, "test")
+                    .await
+                    .expect("load state"),
+            );
+            let token = token(&state);
+            let response = send(state, Method::GET, "/api/status", Some(&token), None).await;
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(body_json(response).await["deployment_mode"], expected);
+        }
+    }
+
+    #[tokio::test]
     async fn login_is_rate_limited_after_burst() {
         // No admin password is seeded in the test DB, so an allowed attempt
         // returns 401. Once the throttle trips, attempts return 429 instead —

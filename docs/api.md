@@ -7,6 +7,12 @@ server runs a UDP QUIC/TLS gateway in front of the WireGuard UDP socket
 and peers opt in one at a time. All endpoints require the normal admin
 JWT unless the API is globally disabled.
 
+`GET /api/status` includes `deployment_mode`, which is `standalone` when the
+durable enrollment state is `none` and `managed` while enrollment is pending
+or complete. This value does not depend on center connectivity. On a managed
+node, authenticated business mutations return `409` with
+`{"code":"managed_by_center"}` when the local API is enabled.
+
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |
 | `GET` | `/api/wg/quic/status` | none | `200 { "enabled": bool, "listen": string, "mode": "auto" \| "datagram" \| "stream", "active_slots": number, "cert_source": string }` |
