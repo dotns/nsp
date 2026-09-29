@@ -53,3 +53,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20260929-0648-runtime-quic-policy Apply QUIC gateway policy at runtime**](20260929-0648-runtime-quic-policy.md) `P1`
 - [x] [**20260929-0830-unique-test-database-directories Give each database unit test its own directory**](20260929-0830-unique-test-database-directories.md) `P1`
 - [x] [**20260929-0909-select-newest-backup-snapshot Follow the newest hourly backup snapshot**](20260929-0909-select-newest-backup-snapshot.md) `P1`
+- [x] [**20260929-0801-managed-contract-policy-shapes Align managed contract policy and descriptor shapes**](20260929-0801-managed-contract-policy-shapes.md) `P1`
