@@ -60,7 +60,7 @@ also run serially.
 | 11 | Cleanup — disable / cascade delete, reconciler converges peer count to 0 |
 | 12 | Error hygiene — unknown user 404, unauthenticated 401 |
 | 13 | **SOCKS5 + HTTP CONNECT proxy** — `/api/protocol/proxy/status`, enable returns both URLs sharing one credential pair, rotate replaces password, stop/start transitions, disable drops user count back to baseline. |
-| 14 | **Reverse-API control center** — *opt-in via `E2E_MODE=control*`*. Full-snapshot reconcile (users tagged `source=control`), local-API 403 on control-source mutations, delta delete, source-boundary id collision (asserts `/report` event), `/status` body shape (services + traffic + cursor), `/config` request hashes, iptables full-snapshot install, **policy-tagged**: `keep` keeps local extras / `prune` evicts them, server-driven `mode: replace` always prunes. Self-skips under the default runner. |
+| 14 | **Managed enrollment** — a fresh node registers with a per-node token, rejects local business writes with 409, and retains ownership after restart and center outage. The default run verifies standalone writes remain available. |
 | 25 | **WireGuard QUIC obfuscation** — *opt-in via `E2E_MODE=quic`*. Boots nsp with static TLS + QUIC obfuscation enabled, mounts the shipped `nsp-quic-tun` companion from the host release build, drives WG traffic through the QUIC bridge, and asserts profile pin/ALPN/PMTU plus prometheus counters, PSK rotation, disable reaping, and wrong-pin failure. |
 
 ## Layout
@@ -122,14 +122,9 @@ bun install                      # one-time, picks up @types/bun + tsc
 # Phase 13 self-skips.
 bun run e2e
 
-# Reverse-API control center suite. Brings up the control overlay
-# (mock-control + NSP_CONTROL_*), runs phase 13. Each control mode
-# is a SEPARATE compose run with its own clean nsp boot — that's
-# the only way NSP_CONTROL_CONFLICT_POLICY actually takes effect
-# (it's read at process startup).
-bun run e2e:control:keep         # policy=keep
-bun run e2e:control:prune        # policy=prune
-bun run e2e:control              # both, back-to-back
+# Managed enrollment suite. The runner requests a per-node bootstrap token
+# from the mock before starting nsp.
+bun run e2e:control
 
 # QUIC obfuscation smoke. Requires a host release companion at
 # ../../target/release/nsp-quic-tun relative to tests/e2e, or set
@@ -138,7 +133,7 @@ bun run e2e:control              # both, back-to-back
 # mode does not invoke cargo.
 bun run e2e:quic
 
-# Default + both control modes:
+# Default + managed mode:
 bun run e2e:all
 
 NO_BUILD=1 bun run e2e           # skip rebuild, reuse existing nsp:e2e
@@ -157,7 +152,7 @@ E2E_MODE=control bun run tests/e2e/src/runner.ts
 ```
 
 The runner reads `E2E_MODE` to pick a mode (`default` /
-`control-keep` / `control-prune` / `quic` / `control` / `all`).
+`managed` / `quic` / `control` / `all`).
 Each mode has its own JUnit report at `results/junit-<mode>.xml`.
 
 ### Adding a runner mode

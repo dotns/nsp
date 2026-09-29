@@ -9,6 +9,8 @@
 mod backup;
 mod cli;
 mod control;
+mod descriptor;
+mod enroll;
 mod expiry;
 mod observability;
 mod server;
@@ -128,6 +130,19 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     let pool = nsp_db::open(&config.storage.db_path)
         .await
         .context("open sqlite")?;
+
+    if !config.control.enabled
+        && nsp_db::ManagedEnrollmentRepo::new(&pool)
+            .get()
+            .await
+            .context("read enrollment state")?
+            .state
+            .is_managed()
+    {
+        return Err(anyhow!(
+            "control is disabled on a managed database; enable control or provision a separate empty database"
+        ));
+    }
 
     bootstrap_admin(&pool, config.security.admin_password.as_ref())
         .await
@@ -465,22 +480,6 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         None
     };
 
-    // Reverse-API control-center poller. Each tick POSTs a
-    // self-report (cursor + content hashes + service state) and
-    // reconciles the response into local DB + iptables. Disabled by
-    // default; enabled with NSP_CONTROL=true plus URL/NODE_ID/TOKEN.
-    // See docs/control-center.md for the full protocol. **Note:**
-    // independent of `security.api` — either, both, or
-    // neither can be on.
-    let control_task = control::spawn(
-        pool.clone(),
-        config.control.clone(),
-        state.reconciler.clone(),
-        iptables.clone(),
-        ss_driver.clone(),
-        wg.clone(),
-    );
-
     let mut tls_bundle = if bind_listener || config.obfuscation.enabled || config.tls.enabled {
         Some(
             tls::build(&config.http, &config.tls)
@@ -490,6 +489,40 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     } else {
         None
     };
+
+    let service = if config.control.enabled {
+        descriptor::build(
+            &config,
+            ss_driver.as_ref(),
+            wg.as_ref(),
+            tls_bundle.as_ref().and_then(|bundle| bundle.pin.as_deref()),
+        )
+        .await
+        .context("build control service descriptor")?
+    } else {
+        serde_json::Value::Null
+    };
+    let identity = enroll::resolve(&state, &config.control, &master_key, &service)
+        .await
+        .context("resolve managed identity")?;
+    config.control.bootstrap_token = None;
+    let control_task = identity
+        .map(|identity| {
+            control::spawn(
+                pool.clone(),
+                control::ServiceSource {
+                    config: config.clone(),
+                    quic_pin: tls_bundle.as_ref().and_then(|bundle| bundle.pin.clone()),
+                },
+                identity,
+                state.reconciler.clone(),
+                iptables.clone(),
+                ss_driver.clone(),
+                wg.clone(),
+            )
+        })
+        .transpose()
+        .context("start managed control client")?;
 
     if let (Some(bundle), Some(wg_driver)) = (tls_bundle.as_ref(), wg.as_ref()) {
         server::publish_quic_certificate_metadata(
@@ -690,7 +723,7 @@ async fn hydrate_config_from_settings(
     let row = if seed.is_empty() {
         row
     } else {
-        repo.patch(seed).await?
+        repo.patch_host_seed(seed).await?
     };
 
     if let Some(d) = row.domain.as_ref() {
@@ -843,6 +876,28 @@ mod tests {
             .expect("hydrate settings");
 
         assert_eq!(config.shadowsocks.port, 5000);
+    }
+
+    #[tokio::test]
+    async fn managed_enrollment_host_seed_does_not_mark_business_override() {
+        let mut config = ProxyConfig::default();
+        config.http.domain = Some("node.example.invalid".into());
+        config.wireguard.subnet = "10.99.99.0/24".into();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        hydrate_config_from_settings(&pool, &mut config)
+            .await
+            .expect("hydrate settings");
+
+        let marker: i64 =
+            sqlx::query_scalar("SELECT business_override_written FROM settings WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("read business override marker");
+        assert_eq!(marker, 0);
     }
 
     #[test]

@@ -82,6 +82,9 @@ impl<'a> ManagedEnrollmentRepo<'a> {
                 ManagedEnrollmentState::Enrolled
             ) | (
                 ManagedEnrollmentState::Pending,
+                ManagedEnrollmentState::Pending
+            ) | (
+                ManagedEnrollmentState::Pending,
                 ManagedEnrollmentState::None
             )
         );
@@ -89,13 +92,14 @@ impl<'a> ManagedEnrollmentRepo<'a> {
             return Err(DbError::Invalid("invalid enrollment transition".into()));
         }
         let result = sqlx::query(
-            "UPDATE managed_enrollment SET state = ?, node_id = ?, center_url = ?, sealed_bearer = ? WHERE singleton = 1 AND state = ?",
+            "UPDATE managed_enrollment SET state = ?, node_id = ?, center_url = ?, sealed_bearer = ? WHERE singleton = 1 AND state = ? AND (? != 'none' OR sealed_bearer IS NULL)",
         )
         .bind(target.as_str())
         .bind(node_id)
         .bind(center_url)
         .bind(sealed_bearer)
         .bind(expected.as_str())
+        .bind(target.as_str())
         .execute(self.pool)
         .await?;
         if result.rows_affected() != 1 {
