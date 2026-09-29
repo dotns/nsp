@@ -1,6 +1,6 @@
 # Select newest backup snapshot
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **owner**: backup suite
 - **createdAt**: 2026-09-29 09:09
@@ -19,10 +19,9 @@ Select the lexically greatest matching filename at each selection point. Compare
 
 ## Acceptance
 
-- The focused selection and new-hour rewrite tests pass without Docker.
-- The repository self-check is running.
-- The Docker end-to-end suite will be checked separately using its fixed-name environment.
+- The focused selection and new-hour rewrite tests pass without Docker or end-to-end environment variables.
+- Rust formatting, linting, and workspace tests pass. UI typechecking, linting, and tests pass.
 
 ## Notes
 
-The task index and changelog are maintained when this change is integrated.
+The focused selection test initially returned the older-hour filename. The new-hour rewrite test initially failed because the rewrite selector was absent. Both failures and the passing focused run are retained in the test evidence.
