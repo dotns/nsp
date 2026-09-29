@@ -7,6 +7,15 @@ paths for each call. A process-wide sequence isolates DNS driver tests, and
 fresh UUIDs isolate the node server tests. Production behavior is unchanged.
 See [20260929-1650-unique-test-database-paths](task/20260929-1650-unique-test-database-paths.md).
 
+## 2026-09-29 16:28 [completed]
+
+Managed control work, desired state, outcomes, and report retries now have
+durable storage. Cursor advancement waits for a contiguous sequence of
+completed work and preserves the reset boundary; report claims use a durable
+generation to prevent stale delivery or rescheduling. Secret content is sealed
+before storage. See
+[20260929-1628-managed-control-state](task/20260929-1628-managed-control-state.md).
+
 ## 2026-09-29 16:21 [completed]
 
 The node UI now shows managed ownership and disables business editing across
