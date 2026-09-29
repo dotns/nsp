@@ -1,6 +1,6 @@
 # Managed contract policy shapes
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-09-29 08:01
 - **approvedAt**: 2026-09-29 08:01
 - **relatedTask**: 20260929-0801-managed-contract-policy-shapes
@@ -39,4 +39,4 @@ The split tunnel validator enforces nonzero distinct u32 marks and a refresh int
 
 ## Current verification
 
-The contract vectors and route classification pass. Workspace formatting and Clippy pass. The workspace Rust test run stops on an SQLite migration uniqueness conflict in an unrelated DNS database test; UI checks pass independently.
+The contract vectors and route classification pass. Workspace formatting and Clippy pass. The first workspace Rust run encountered the known intermittent SQLite migration uniqueness conflict in an unrelated DNS database test. The complete self-check rerun passed formatting, Clippy, all-features Rust tests, UI typecheck, lint, and UI tests. The first and passing logs are `rework-self-check.log` and `self-check-rerun.log` in the external evidence directory.

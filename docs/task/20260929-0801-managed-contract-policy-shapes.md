@@ -1,6 +1,6 @@
 # Managed contract policy shapes
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **owner**: managed contract work
 - **createdAt**: 2026-09-29 08:01
@@ -38,4 +38,4 @@ After the validator and fixture changes, `cargo test -p nsp --test managed_contr
 
 ## Current check result
 
-The moved split tunnel test and the QUIC limit test pass inside `managed_contract_vectors.rs` (four vector tests passed); `local_api_routes_have_ownership_classes` passes. `cargo fmt --all -- --check`, Clippy with warnings denied, UI typecheck, UI lint, and all 62 UI tests pass. The workspace all-features Rust test run stops in `nsp-db` at `dns::tests::invalid_bind_string_falls_back_to_none`: SQLite reports `UNIQUE constraint failed: _sqlx_migrations.version` while opening the test database. This test is outside the changed contract code, so workspace acceptance remains pending.
+The moved split tunnel and QUIC tests pass inside `managed_contract_vectors.rs` (four vector tests passed); `local_api_routes_have_ownership_classes` passes. The first workspace all-features Rust run stopped in `nsp-db` at `dns::tests::invalid_bind_string_falls_back_to_none` while opening the test database: `UNIQUE constraint failed: _sqlx_migrations.version`. Its log is `rework-self-check.log` in the external evidence directory; this is a known intermittent test-isolation failure. A complete rerun passed formatting, Clippy with warnings denied, all-features Rust tests, UI typecheck, lint, and all 62 UI tests. Its log is `self-check-rerun.log` in the same directory. The database test isolation is handled separately.
