@@ -1,0 +1,29 @@
+# Managed contract core
+
+- **status**: completed
+- **createdAt**: 2026-09-29 13:01
+- **approvedAt**: 2026-09-29 13:01
+
+## Context
+
+The managed protocol has closed field tables, cross-field constraints, and typed canonical section hashing. Existing code has no reusable core implementation.
+
+## Proposal
+
+Add a pure managed module with strict typed messages and path-specific validation. Encode section values from validated semantic JSON with declared integer tags, stable identity ordering, and exact UTF-8. Zeroize secret fields and redact their Debug output.
+
+## Risks
+
+Nullable settings require explicit presence checks. Cross-field rules must remain aligned with the wire specification.
+
+## Scope
+
+Core module, public module export, and focused fixture tests.
+
+## Alternatives
+
+A node-local implementation would duplicate policy in each runtime consumer.
+
+## Verification
+
+The focused fixture test and the prescribed workspace checks passed.
