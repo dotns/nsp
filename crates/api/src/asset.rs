@@ -97,16 +97,14 @@ mod tests {
     #[tokio::test]
     async fn companion_asset_endpoint_streams_present_file_and_reports_missing() {
         let previous = std::env::var_os(ASSET_DIR_ENV);
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-quic-assets-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).expect("create asset dir");
-        std::env::set_var(ASSET_DIR_ENV, &dir);
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-quic-assets-")
+            .tempdir()
+            .expect("create asset dir");
+        std::env::set_var(ASSET_DIR_ENV, dir.path());
 
         let target = "x86_64-unknown-linux-musl";
-        let path = dir.join(format!("nsp-quic-tun-{target}"));
+        let path = dir.path().join(format!("nsp-quic-tun-{target}"));
         tokio::fs::write(&path, b"fixture-binary")
             .await
             .expect("write fixture");
@@ -151,6 +149,5 @@ mod tests {
         } else {
             std::env::remove_var(ASSET_DIR_ENV);
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

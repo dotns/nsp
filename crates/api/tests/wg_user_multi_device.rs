@@ -43,14 +43,14 @@ fn wg_config() -> WgConfig {
     }
 }
 
-async fn test_state() -> Arc<AppState> {
-    let dir = std::env::temp_dir().join(format!(
-        "nsp-cli-wg-user-multi-device-{}-{}",
-        std::process::id(),
-        uuid::Uuid::now_v7()
-    ));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    let db = nsp_db::open(&dir.join("test.db")).await.expect("open db");
+async fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
+    let dir = tempfile::Builder::new()
+        .prefix("nsp-cli-wg-user-multi-device-")
+        .tempdir()
+        .expect("create temp dir");
+    let db = nsp_db::open(&dir.path().join("test.db"))
+        .await
+        .expect("open db");
     let master_key = master_key();
     let wg =
         WgDriver::new_with_max_peers_per_user(wg_config(), db.clone(), master_key.clone(), 5, None);
@@ -60,18 +60,21 @@ async fn test_state() -> Arc<AppState> {
         Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".to_owned()),
     )
     .await;
-    Arc::new(
-        AppState::new(db, master_key, 60, "test")
-            .with_wg(wg)
-            .with_obfuscation(ObfuscationApiState {
-                policy: Arc::new(std::sync::RwLock::new(
-                    nsp_core::config::ObfuscationConfig {
-                        enabled: true,
-                        ..Default::default()
-                    },
-                )),
-                cert_source: "self-signed",
-            }),
+    (
+        dir,
+        Arc::new(
+            AppState::new(db, master_key, 60, "test")
+                .with_wg(wg)
+                .with_obfuscation(ObfuscationApiState {
+                    policy: Arc::new(std::sync::RwLock::new(
+                        nsp_core::config::ObfuscationConfig {
+                            enabled: true,
+                            ..Default::default()
+                        },
+                    )),
+                    cert_source: "self-signed",
+                }),
+        ),
     )
 }
 
@@ -168,7 +171,7 @@ fn allowed_ip(peer: &Value) -> &str {
 
 #[tokio::test]
 async fn wg_user_multi_device() {
-    let state = test_state().await;
+    let (_dir, state) = test_state().await;
     let token = token(&state.jwt_key);
     let created = send_json(
         state.clone(),

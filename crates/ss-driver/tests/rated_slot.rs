@@ -24,7 +24,7 @@ const TRANSITION_BODY_BYTES: usize = 64 * 1024;
 
 #[tokio::test]
 async fn rated_slot_caps_loopback_download_throughput() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let port = reserve_port();
     let driver = SsDriver::new(
         SsDriverConfig::new(
@@ -105,7 +105,7 @@ async fn rated_slot_caps_loopback_download_throughput() {
 
 #[tokio::test]
 async fn rated_slot_rate_zero_to_positive_throttles_existing_tcp_stream() {
-    let pool = ephemeral_pool().await;
+    let (_dir, pool) = ephemeral_pool().await;
     let port = reserve_port();
     let driver = SsDriver::new(
         SsDriverConfig::new(
@@ -217,14 +217,15 @@ async fn rated_slot_rate_zero_to_positive_throttles_existing_tcp_stream() {
     );
 }
 
-async fn ephemeral_pool() -> nsp_db::Pool {
-    let dir = std::env::temp_dir().join(format!(
-        "nsp-ss-rated-slot-{}-{}",
-        std::process::id(),
-        uuid::Uuid::now_v7()
-    ));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    nsp_db::open(&dir.join("test.db")).await.expect("open db")
+async fn ephemeral_pool() -> (tempfile::TempDir, nsp_db::Pool) {
+    let dir = tempfile::Builder::new()
+        .prefix("nsp-ss-rated-slot-")
+        .tempdir()
+        .expect("temp dir");
+    let pool = nsp_db::open(&dir.path().join("test.db"))
+        .await
+        .expect("open db");
+    (dir, pool)
 }
 
 fn reserve_port() -> u16 {

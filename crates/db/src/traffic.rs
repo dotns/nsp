@@ -621,14 +621,15 @@ impl<'a> SsTrafficRepo<'a> {
 mod tests {
     use super::*;
 
-    async fn pool() -> Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-traffic-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        crate::open(&dir.join("t.db")).await.expect("open db")
+    async fn pool() -> (tempfile::TempDir, Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-traffic-test-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = crate::open(&dir.path().join("t.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
     async fn create_peer(pool: &Pool, peer_id: &str) {
@@ -666,7 +667,7 @@ mod tests {
 
     #[tokio::test]
     async fn record_first_sample_seeds_totals_and_bucket() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_peer(&pool, "p1").await;
         let repo = WgTrafficRepo::new(&pool);
 
@@ -692,7 +693,7 @@ mod tests {
 
     #[tokio::test]
     async fn record_accumulates_deltas_within_same_bucket() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_peer(&pool, "p1").await;
         let repo = WgTrafficRepo::new(&pool);
         let t = 1_700_000_000;
@@ -714,7 +715,7 @@ mod tests {
 
     #[tokio::test]
     async fn counter_reset_takes_full_value_as_delta() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_peer(&pool, "p1").await;
         let repo = WgTrafficRepo::new(&pool);
         let t = 1_700_000_000;
@@ -734,7 +735,7 @@ mod tests {
 
     #[tokio::test]
     async fn record_splits_into_separate_hour_buckets() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_peer(&pool, "p1").await;
         let repo = WgTrafficRepo::new(&pool);
         let t1 = 1_700_000_000;
@@ -753,7 +754,7 @@ mod tests {
 
     #[tokio::test]
     async fn cascade_delete_removes_traffic_rows() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_peer(&pool, "p1").await;
         let repo = WgTrafficRepo::new(&pool);
         repo.record("p1", 100, 200, None, 1_700_000_000)
@@ -770,7 +771,7 @@ mod tests {
 
     #[tokio::test]
     async fn prune_samples_drops_old_buckets_only() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_peer(&pool, "p1").await;
         let repo = WgTrafficRepo::new(&pool);
         let t1 = 1_700_000_000;
@@ -813,7 +814,7 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_record_first_sample_seeds_totals_and_bucket() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_proxy_user(&pool, "u1").await;
         let repo = ProxyTrafficRepo::new(&pool);
 
@@ -835,7 +836,7 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_record_accumulates_deltas_within_same_bucket() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_proxy_user(&pool, "u1").await;
         let repo = ProxyTrafficRepo::new(&pool);
         let t = 1_700_000_000;
@@ -857,7 +858,7 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_record_splits_into_separate_hour_buckets() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_proxy_user(&pool, "u1").await;
         let repo = ProxyTrafficRepo::new(&pool);
         let t1 = 1_700_000_000;
@@ -876,7 +877,7 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_record_zero_deltas_is_noop_on_samples() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_proxy_user(&pool, "u1").await;
         let repo = ProxyTrafficRepo::new(&pool);
         let outcome = repo.record("u1", 0, 0, 1_700_000_000).await.unwrap();
@@ -888,7 +889,7 @@ mod tests {
 
     #[tokio::test]
     async fn proxy_cascade_delete_removes_traffic_rows() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_proxy_user(&pool, "u1").await;
         let repo = ProxyTrafficRepo::new(&pool);
         repo.record("u1", 100, 200, 1_700_000_000).await.unwrap();
@@ -919,7 +920,7 @@ mod tests {
 
     #[tokio::test]
     async fn ss_record_first_sample_seeds_totals_and_bucket() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_ss_user(&pool, "u1").await;
         let repo = SsTrafficRepo::new(&pool);
 
@@ -941,7 +942,7 @@ mod tests {
 
     #[tokio::test]
     async fn ss_record_accumulates_deltas_within_same_bucket() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_ss_user(&pool, "u1").await;
         let repo = SsTrafficRepo::new(&pool);
         let t = 1_700_000_000;
@@ -963,7 +964,7 @@ mod tests {
 
     #[tokio::test]
     async fn ss_record_splits_into_separate_hour_buckets() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_ss_user(&pool, "u1").await;
         let repo = SsTrafficRepo::new(&pool);
         let t1 = 1_700_000_000;
@@ -982,7 +983,7 @@ mod tests {
 
     #[tokio::test]
     async fn ss_record_zero_deltas_is_noop_on_samples() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_ss_user(&pool, "u1").await;
         let repo = SsTrafficRepo::new(&pool);
         let outcome = repo.record("u1", 0, 0, 1_700_000_000).await.unwrap();
@@ -994,7 +995,7 @@ mod tests {
 
     #[tokio::test]
     async fn ss_cascade_delete_removes_traffic_rows() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         create_ss_user(&pool, "u1").await;
         let repo = SsTrafficRepo::new(&pool);
         repo.record("u1", 100, 200, 1_700_000_000).await.unwrap();
