@@ -21,11 +21,10 @@ services:
       # Outbound poller stays on so phase 20 can verify it.
       NSP_CONTROL: "true"
       NSP_CONTROL_URL: http://mock-control:9090
-      NSP_CONTROL_NODE_ID: node-e2e
-      NSP_CONTROL_TOKEN: ${MOCK_CONTROL_TOKEN:-e2e-control-secret}
+      NSP_CONTROL_BOOTSTRAP_TOKEN: ${NSP_CONTROL_BOOTSTRAP_TOKEN:?issue a bootstrap token}
+      NSP_CONTROL_ALLOW_INSECURE_HTTP: "true"
       NSP_CONTROL_INTERVAL_SECS: "2"
       NSP_CONTROL_STATUS_INTERVAL_SECS: "2"
-      NSP_CONTROL_CONFLICT_POLICY: keep
     healthcheck:
       disable: true
     depends_on:
@@ -45,7 +44,6 @@ services:
       e2e:
         aliases: [mock-control]
     environment:
-      MOCK_CONTROL_TOKEN: ${MOCK_CONTROL_TOKEN:-e2e-control-secret}
       PORT: "9090"
     expose:
       - "9090"
@@ -61,7 +59,6 @@ services:
       E2E_API_MODE: disabled
       MOCK_CONTROL_BASE: http://mock-control:9090
       MOCK_CONTROL_NODE_ID: node-e2e
-      MOCK_CONTROL_TOKEN: ${MOCK_CONTROL_TOKEN:-e2e-control-secret}
     depends_on:
       nsp:
         condition: service_started

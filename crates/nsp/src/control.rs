@@ -36,14 +36,12 @@
 //!   has no cursor state, or when the supplied cursor is too old.
 //!   * Users matched by `id`. Missing rows inserted; existing rows
 //!     have their `name` / `note` updated when they differ.
-//!   * Deletion of local users not in the snapshot is gated by the
-//!     `ConflictPolicy` switch — see *Conflict policy* below.
+//!   * Control-owned users absent from the snapshot are deleted.
 //!
 //! * **Delta** — `users: { upsert, delete }`. The server states
 //!   exactly what changed since the cursor we sent. Upserts
 //!   create-or-update by `id`; deletes always remove (server is
-//!   authoritative for deletes in delta mode — `ConflictPolicy` and
-//!   `mode: "replace"` are irrelevant).
+//!   authoritative for deletes in delta mode).
 //!
 //! ## Iptables
 //!
@@ -51,24 +49,7 @@
 //! set of rules owned by `Source::Control`. Rules from other sources
 //! (`User`, `WgDriver`) are never touched.
 //!
-//! Inserts and content matches are unconditional; whether to delete
-//! existing control-source rules absent from the snapshot is driven
-//! by `ConflictPolicy` — same switch as users.
-//!
-//! ## Conflict policy
-//!
-//! `NSP_CONTROL_CONFLICT_POLICY` (operator-side) governs what happens
-//! to local resources that the server didn't include in a Full
-//! snapshot — uniformly across users AND control-source iptables:
-//!
-//! * `keep` (default) — additive merge. Local extras stay. Pre-seed
-//!   resources locally and the control center won't delete them.
-//! * `prune` — authoritative. Local extras are deleted. Equivalent
-//!   to the server having sent `mode: "replace"` on every Full
-//!   snapshot.
-//!
-//! `mode: "replace"` (server-side, per response) always wins: even
-//! with policy=keep, a single response can request a hard alignment.
+//! Existing control-source rules absent from the snapshot are deleted.
 //!
 //! ## Cursor + reset
 //!
@@ -87,7 +68,7 @@ use std::time::Duration;
 
 use anyhow::{anyhow, Context, Result};
 use nsp_core::{
-    config::{ConflictPolicy, ControlConfig},
+    config::{ControlConfig, ProxyConfig},
     ReconcilerHandle,
 };
 use nsp_db::{
@@ -98,7 +79,6 @@ use nsp_netctl::{IptablesManager, ListFilter, RegisterOptions, RuleSpec, Source,
 use nsp_ss_driver::SsDriver;
 use nsp_wg_driver::WgDriver;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
-use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tokio::task::JoinHandle;
@@ -641,15 +621,7 @@ pub struct Snapshot {
     /// is the fresh starting point."
     #[serde(default)]
     pub reset: bool,
-    /// Drives delete-missing semantics for Full snapshots and the
-    /// declarative iptables list:
-    /// * `Merge` (default) — additive; the operator's
-    ///   `ConflictPolicy` decides whether local extras are kept or
-    ///   pruned.
-    /// * `Replace` — authoritative; local resources absent from the
-    ///   snapshot are deleted regardless of operator policy.
-    ///
-    /// Has no effect on Delta payloads.
+    /// Legacy snapshot mode, ignored by authoritative reconciliation.
     #[serde(default)]
     pub mode: SnapshotMode,
     #[serde(default)]
@@ -827,6 +799,7 @@ struct SyncRequest<'a> {
 #[derive(Debug, Serialize)]
 struct StatusRequest<'a> {
     node_id: &'a str,
+    service: &'a serde_json::Value,
     version: &'static str,
     /// Cursor the node currently has applied — lets the control
     /// center correlate this status report with a specific config
@@ -929,33 +902,32 @@ struct SharedState {
     last_apply: ApplyReport,
 }
 
-/// Spawn the poller. Returns `None` when the configuration is incomplete
-/// or invalid; the caller logs and continues without the feature.
+pub struct ServiceSource {
+    pub config: ProxyConfig,
+    pub quic_pin: Option<String>,
+}
+
+/// Spawn the poller after the durable identity has been loaded.
 ///
 /// Internally the returned task supervises two cooperating loops:
 /// * `/config` loop — paces on `cfg.interval_secs`, POSTs the
 ///   self-report and applies the response.
 /// * `/status` loop — paces on `cfg.status_interval_secs`, POSTs
 ///   runtime observability (services, traffic, issues, last_apply).
-#[must_use]
 pub fn spawn(
     pool: Pool,
-    cfg: ControlConfig,
+    service_source: ServiceSource,
+    identity: crate::enroll::Identity,
     reconciler: Option<ReconcilerHandle>,
     iptables: Option<Arc<dyn IptablesManager>>,
     ss: Option<SsDriver>,
     wg: Option<WgDriver>,
-) -> Option<JoinHandle<()>> {
+) -> Result<JoinHandle<()>> {
+    let cfg = service_source.config.control.clone();
     if !cfg.enabled {
-        return None;
+        return Err(anyhow!("control is disabled for an enrolled identity"));
     }
-    let client = match build_client(&cfg) {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::warn!(%err, "control: poller disabled");
-            return None;
-        }
-    };
+    let client = build_client(&cfg, &identity)?;
     let config_interval = Duration::from_secs(clamp_interval_secs(cfg.interval_secs));
     let status_interval = Duration::from_secs(clamp_interval_secs(cfg.status_interval_secs));
     tracing::info!(
@@ -963,11 +935,6 @@ pub fn spawn(
         node_id = client.node_id.as_str(),
         config_interval_secs = config_interval.as_secs(),
         status_interval_secs = status_interval.as_secs(),
-        conflict_policy = if cfg.conflict_policy.prunes() {
-            "prune"
-        } else {
-            "keep"
-        },
         iptables_available = iptables.is_some(),
         ss_attached = ss.is_some(),
         wg_attached = wg.is_some(),
@@ -983,7 +950,7 @@ pub fn spawn(
     let (report_tx, mut report_rx) = tokio::sync::mpsc::unbounded_channel::<Issue>();
     let _ = REPORTER.set(report_tx);
 
-    Some(tokio::spawn(async move {
+    Ok(tokio::spawn(async move {
         let shared: tokio::sync::Mutex<SharedState> =
             tokio::sync::Mutex::new(SharedState::default());
 
@@ -995,7 +962,6 @@ pub fn spawn(
                 run_config_once(
                     &client,
                     &pool,
-                    &cfg,
                     reconciler.as_ref(),
                     iptables.as_deref(),
                     ss.as_ref(),
@@ -1015,6 +981,7 @@ pub fn spawn(
                     iptables.as_deref(),
                     ss.as_ref(),
                     wg.as_ref(),
+                    &service_source,
                     &shared,
                 )
                 .await;
@@ -1107,7 +1074,6 @@ async fn run_report_loop(
 async fn run_config_once(
     client: &Client,
     pool: &Pool,
-    cfg: &ControlConfig,
     reconciler: Option<&ReconcilerHandle>,
     iptables: Option<&dyn IptablesManager>,
     ss: Option<&SsDriver>,
@@ -1149,15 +1115,7 @@ async fn run_config_once(
         }
     };
 
-    let mut outcome = match reconcile_outcome_with_runtime(
-        pool,
-        &snap,
-        cfg.conflict_policy,
-        iptables,
-        ss,
-    )
-    .await
-    {
+    let mut outcome = match reconcile_outcome_with_runtime(pool, &snap, iptables, ss).await {
         Ok(o) => o,
         Err(err) => {
             tracing::warn!(%err, "control: reconcile failed");
@@ -1240,6 +1198,7 @@ async fn run_status_once(
     iptables: Option<&dyn IptablesManager>,
     ss: Option<&SsDriver>,
     wg: Option<&WgDriver>,
+    service_source: &ServiceSource,
     shared: &tokio::sync::Mutex<SharedState>,
 ) {
     let cursor = match read_cursor(pool).await {
@@ -1254,8 +1213,45 @@ async fn run_status_once(
     let last_apply = shared.lock().await.last_apply.clone();
     let issues = collect_live_issues(iptables, ss, wg);
 
+    let mut effective = service_source.config.clone();
+    let host = match SettingsRepo::new(pool).get().await {
+        Ok(host) => host,
+        Err(err) => {
+            tracing::warn!(%err, "control: read host settings for descriptor failed");
+            return;
+        }
+    };
+    if host.domain.is_some() {
+        effective.http.domain = host.domain;
+    }
+    if let Some(subnet) = host.wg_subnet {
+        effective.wireguard.subnet = subnet;
+    }
+    let (Ok(ss_port), Ok(wg_port)) = (
+        u16::try_from(host.ss_listen_port),
+        u16::try_from(host.wg_listen_port),
+    ) else {
+        tracing::warn!("control: invalid host port in settings; status descriptor omitted");
+        return;
+    };
+    effective.shadowsocks.port = ss_port;
+    effective.wireguard.port = wg_port;
+    let service = match crate::descriptor::build(
+        &effective,
+        ss,
+        wg,
+        service_source.quic_pin.as_deref(),
+    )
+    .await
+    {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(%err, "control: build status descriptor failed");
+            return;
+        }
+    };
     match client
-        .post_status(cursor.as_deref(), &report, &last_apply, &issues)
+        .post_status(cursor.as_deref(), &service, &report, &last_apply, &issues)
         .await
     {
         Ok(()) => {
@@ -1318,10 +1314,9 @@ pub struct ReconcileOutcome {
 pub async fn reconcile(
     pool: &Pool,
     snapshot: &Snapshot,
-    policy: ConflictPolicy,
     iptables: Option<&dyn IptablesManager>,
 ) -> Result<ReconcileStats> {
-    reconcile_outcome(pool, snapshot, policy, iptables)
+    reconcile_outcome(pool, snapshot, iptables)
         .await
         .map(|o| o.stats)
 }
@@ -1334,23 +1329,17 @@ pub async fn reconcile(
 pub async fn reconcile_outcome(
     pool: &Pool,
     snapshot: &Snapshot,
-    policy: ConflictPolicy,
     iptables: Option<&dyn IptablesManager>,
 ) -> Result<ReconcileOutcome> {
-    reconcile_outcome_with_runtime(pool, snapshot, policy, iptables, None).await
+    reconcile_outcome_with_runtime(pool, snapshot, iptables, None).await
 }
 
 async fn reconcile_outcome_with_runtime(
     pool: &Pool,
     snapshot: &Snapshot,
-    policy: ConflictPolicy,
     iptables: Option<&dyn IptablesManager>,
     ss: Option<&SsDriver>,
 ) -> Result<ReconcileOutcome> {
-    // Effective prune flag: the operator policy says so, OR the
-    // server demanded `mode: "replace"` for this response.
-    let prune = policy.prunes() || snapshot.mode == SnapshotMode::Replace;
-
     let mut outcome = ReconcileOutcome::default();
     if let Some(s) = snapshot.settings.as_ref() {
         outcome.stats.settings_changed = apply_settings(pool, s, ss).await?;
@@ -1359,7 +1348,7 @@ async fn reconcile_outcome_with_runtime(
     match snapshot.users.as_ref() {
         Some(UsersSection::Full(list)) => {
             outcome.stats.mode = Some(ReconcileMode::Full);
-            apply_full_users(pool, list, prune, &mut outcome).await?;
+            apply_full_users(pool, list, &mut outcome).await?;
         }
         Some(UsersSection::Delta(delta)) => {
             outcome.stats.mode = Some(ReconcileMode::Delta);
@@ -1370,7 +1359,7 @@ async fn reconcile_outcome_with_runtime(
 
     if let Some(rules) = snapshot.iptables.as_ref() {
         match iptables {
-            Some(mgr) => apply_iptables(pool, mgr, rules, prune, &mut outcome.stats).await?,
+            Some(mgr) => apply_iptables(pool, mgr, rules, &mut outcome.stats).await?,
             None => {
                 tracing::warn!(
                     rules = rules.len(),
@@ -1398,7 +1387,6 @@ async fn reconcile_outcome_with_runtime(
 async fn apply_full_users(
     pool: &Pool,
     list: &[SnapshotUser],
-    prune: bool,
     outcome: &mut ReconcileOutcome,
 ) -> Result<()> {
     let users_repo = UsersRepo::new(pool);
@@ -1406,25 +1394,19 @@ async fn apply_full_users(
         validate_user(incoming)?;
         upsert_user(pool, &users_repo, incoming, outcome).await?;
     }
-    if prune {
-        let snapshot_ids: std::collections::HashSet<&str> =
-            list.iter().map(|u| u.id.as_str()).collect();
-        // Critical: only scan the control-source slice. Local users
-        // (admin-created via /api/users) are structurally off-limits
-        // — the control center's snapshot can't possibly speak to
-        // them, so absence ≠ "delete me."
-        let control_rows = users_repo.list(Some(UserSource::Control)).await?;
-        for row in control_rows {
-            if !snapshot_ids.contains(row.id.as_str()) && users_repo.delete(&row.id).await? {
-                outcome.stats.users_deleted += 1;
-                audit(
-                    pool,
-                    "control.user.delete",
-                    Some(&row.id),
-                    Some("prune (full snapshot)"),
-                )
-                .await;
-            }
+    let snapshot_ids: std::collections::HashSet<&str> =
+        list.iter().map(|u| u.id.as_str()).collect();
+    let control_rows = users_repo.list(Some(UserSource::Control)).await?;
+    for row in control_rows {
+        if !snapshot_ids.contains(row.id.as_str()) && users_repo.delete(&row.id).await? {
+            outcome.stats.users_deleted += 1;
+            audit(
+                pool,
+                "control.user.delete",
+                Some(&row.id),
+                Some("full snapshot"),
+            )
+            .await;
         }
     }
     Ok(())
@@ -1432,10 +1414,8 @@ async fn apply_full_users(
 
 /// Declarative reconcile of `Source::Control` rules. Rules in
 /// `desired` are inserted (if missing) or kept (if already present
-/// with matching content). When `prune` is true, existing
-/// control-source rules absent from `desired` are uninstalled —
-/// otherwise they're left in place (additive merge). Other sources
-/// (`User`, `WgDriver`) are never touched regardless of `prune`.
+/// with matching content). Existing control-source rules absent from
+/// `desired` are uninstalled. Other sources are never touched.
 ///
 /// Matching uses `(table, chain, normalize_ws(spec), priority,
 /// comment)` as the content key, so cosmetic ordering changes from
@@ -1444,7 +1424,6 @@ async fn apply_iptables(
     pool: &Pool,
     mgr: &dyn IptablesManager,
     desired: &[SnapshotRule],
-    prune: bool,
     stats: &mut ReconcileStats,
 ) -> Result<()> {
     for r in desired {
@@ -1472,11 +1451,8 @@ async fn apply_iptables(
         }
     }
 
-    // Pass 2: uninstall existing rules that didn't match anything,
-    // gated on `prune`. In Keep mode the unmatched leftovers stay so
-    // operator-installed extras (e.g. via a future seeding script)
-    // survive a control-center sync.
-    if prune {
+    // Pass 2: uninstall existing control rules that did not match.
+    {
         let mut removed = 0_usize;
         for row in &existing {
             if keep_ids.contains(&row.id) {
@@ -1802,7 +1778,7 @@ async fn apply_settings(
         changed_fields.push("wg_listen_port");
     }
     let updated = repo
-        .patch_checked(
+        .patch_checked_managed(
             patch,
             SettingsPatchOptions {
                 ss_port_range: ss.map(SsDriver::port_range),
@@ -1822,7 +1798,7 @@ async fn apply_settings(
             };
             if let Err(err) = ss.set_listen(None, Some(port), public_host).await {
                 let original = anyhow!(err).context("control: apply SS settings");
-                match repo.patch(rollback_patch).await {
+                match repo.patch_managed(rollback_patch).await {
                     Ok(_) => {
                         tracing::warn!(
                             error = %original,
@@ -1859,7 +1835,7 @@ struct Client {
     node_id: String,
 }
 
-fn build_client(cfg: &ControlConfig) -> Result<Client> {
+fn build_client(cfg: &ControlConfig, identity: &crate::enroll::Identity) -> Result<Client> {
     // reqwest's `rustls-tls-...-no-provider` features expect the caller
     // to have installed a default rustls crypto provider before the
     // client builds its TLS config. `main.rs` does this once at startup
@@ -1867,32 +1843,17 @@ fn build_client(cfg: &ControlConfig) -> Result<Client> {
     // `build_client` self-contained for unit tests.
     crate::tls::install_default_crypto_provider();
 
-    let url = cfg
-        .url
-        .as_deref()
-        .ok_or_else(|| anyhow!("control.url is required when control.enabled = true"))?
-        .trim_end_matches('/')
-        .to_owned();
-    if url.is_empty() {
-        return Err(anyhow!("control.url is empty"));
+    let url = crate::enroll::control_url(cfg)?;
+    if url != identity.center_url {
+        return Err(anyhow!(
+            "enrolled center does not match configured control URL"
+        ));
     }
-    let node_id = cfg
-        .node_id
-        .as_deref()
-        .ok_or_else(|| anyhow!("control.node_id is required when control.enabled = true"))?
-        .trim()
-        .to_owned();
-    if node_id.is_empty() {
-        return Err(anyhow!("control.node_id is empty"));
-    }
-    let token = cfg
-        .token
-        .as_ref()
-        .ok_or_else(|| anyhow!("control.token is required when control.enabled = true"))?;
+    let node_id = identity.node_id.clone();
 
     let mut headers = HeaderMap::new();
-    let mut auth = HeaderValue::try_from(format!("Bearer {}", token.expose_secret()))
-        .map_err(|e| anyhow!("control.token contains invalid header bytes: {e}"))?;
+    let mut auth = HeaderValue::try_from(format!("Bearer {}", identity.bearer))
+        .map_err(|_| anyhow!("enrolled bearer contains invalid header bytes"))?;
     auth.set_sensitive(true);
     headers.insert(AUTHORIZATION, auth);
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -1905,6 +1866,7 @@ fn build_client(cfg: &ControlConfig) -> Result<Client> {
 
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
+        .redirect(reqwest::redirect::Policy::none())
         .default_headers(headers)
         .build()
         .context("build reqwest client")?;
@@ -1961,6 +1923,7 @@ impl Client {
     async fn post_status(
         &self,
         cursor: Option<&str>,
+        service: &serde_json::Value,
         report: &StatusReport,
         last_apply: &ApplyReport,
         issues: &[Issue],
@@ -1968,6 +1931,7 @@ impl Client {
         let url = self.status_url();
         let body = StatusRequest {
             node_id: &self.node_id,
+            service,
             version: VERSION,
             cursor: cursor.map(str::trim).filter(|s| !s.is_empty()),
             report,
@@ -2021,6 +1985,7 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    include!("node_identifier_uses_validated_control_paths.rs");
     use super::*;
     use nsp_core::{config::PortRange, crypto::MasterKey};
     use nsp_db::open;
@@ -2120,9 +2085,7 @@ mod tests {
             user("u1", "alice", Some("team A")),
             user("u2", "bob", None),
         ]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile");
         assert_eq!(stats.mode, Some(ReconcileMode::Full));
         assert_eq!(stats.users_created, 2);
         assert_eq!(stats.users_updated, 0);
@@ -2139,9 +2102,7 @@ mod tests {
         seed_control_user(&pool, "u1", "alice", Some("team A")).await;
 
         let snap = full_snapshot(vec![user("u1", "alice2", Some("team B"))]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile");
         assert_eq!(stats.users_updated, 1);
         assert_eq!(stats.users_created, 0);
 
@@ -2159,9 +2120,7 @@ mod tests {
         let pool = test_pool().await;
         seed_control_user(&pool, "u1", "alice", Some("note")).await;
         let snap = full_snapshot(vec![user("u1", "alice", Some("note"))]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, None)
-            .await
-            .expect("reconcile");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile");
         assert_eq!(stats.users_created, 0);
         assert_eq!(stats.users_updated, 0);
         assert_eq!(stats.users_deleted, 0);
@@ -2170,24 +2129,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn full_reconcile_prunes_only_under_prune_policy() {
+    async fn full_reconcile_removes_missing_control_users() {
         let pool = test_pool().await;
         seed_control_user(&pool, "u1", "alice", None).await;
         seed_control_user(&pool, "u2", "bob", None).await;
 
         let snap = full_snapshot(vec![user("u1", "alice", None)]);
 
-        // Without prune: keep both rows.
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile keep");
-        assert_eq!(stats.users_deleted, 0);
-        assert_eq!(UsersRepo::new(&pool).count().await.unwrap(), 2);
-
-        // With prune: remove the missing row.
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, None)
-            .await
-            .expect("reconcile prune");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile");
         assert_eq!(stats.users_deleted, 1);
         assert_eq!(UsersRepo::new(&pool).count().await.unwrap(), 1);
     }
@@ -2204,9 +2153,7 @@ mod tests {
             }),
             ..Snapshot::default()
         };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile");
         assert!(stats.settings_changed);
         assert_eq!(stats.mode, None);
 
@@ -2216,9 +2163,7 @@ mod tests {
         assert_eq!(row.ss_listen_port, 4500);
 
         // Re-applying the same settings is a no-op.
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile2");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile2");
         assert!(!stats.settings_changed);
     }
 
@@ -2248,10 +2193,9 @@ mod tests {
             ..Snapshot::default()
         };
 
-        let err =
-            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
-                .await
-                .unwrap_err();
+        let err = reconcile_outcome_with_runtime(&pool, &snap, None, Some(&ss))
+            .await
+            .unwrap_err();
 
         assert!(err
             .to_string()
@@ -2306,10 +2250,9 @@ mod tests {
             ..Snapshot::default()
         };
 
-        let err =
-            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
-                .await
-                .unwrap_err();
+        let err = reconcile_outcome_with_runtime(&pool, &snap, None, Some(&ss))
+            .await
+            .unwrap_err();
 
         assert!(err
             .to_string()
@@ -2345,10 +2288,9 @@ mod tests {
             ..Snapshot::default()
         };
 
-        let outcome =
-            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
-                .await
-                .expect("reconcile");
+        let outcome = reconcile_outcome_with_runtime(&pool, &snap, None, Some(&ss))
+            .await
+            .expect("reconcile");
 
         assert!(outcome.stats.settings_changed);
         assert_eq!(ss.listen_port().await, 4500);
@@ -2383,10 +2325,9 @@ mod tests {
             ..Snapshot::default()
         };
 
-        let err =
-            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
-                .await
-                .expect_err("runtime apply should fail");
+        let err = reconcile_outcome_with_runtime(&pool, &snap, None, Some(&ss))
+            .await
+            .expect_err("runtime apply should fail");
 
         assert!(err.to_string().contains("control: apply SS settings"));
         assert_eq!(
@@ -2400,10 +2341,9 @@ mod tests {
         assert_eq!(ss.listen_port().await, old_port);
 
         drop((blocked_tcp, blocked_udp));
-        let outcome =
-            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
-                .await
-                .expect("retry reconcile");
+        let outcome = reconcile_outcome_with_runtime(&pool, &snap, None, Some(&ss))
+            .await
+            .expect("retry reconcile");
         assert!(outcome.stats.settings_changed);
         assert_eq!(
             SettingsRepo::new(&pool)
@@ -2446,10 +2386,9 @@ mod tests {
             }),
             ..Snapshot::default()
         };
-        let outcome =
-            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
-                .await
-                .expect("reconcile");
+        let outcome = reconcile_outcome_with_runtime(&pool, &snap, None, Some(&ss))
+            .await
+            .expect("reconcile");
         assert!(outcome.stats.settings_changed);
         let row = SettingsRepo::new(&pool).get().await.expect("settings");
         assert!(row.domain.is_none());
@@ -2460,9 +2399,7 @@ mod tests {
     async fn full_reconcile_rejects_empty_user_id() {
         let pool = test_pool().await;
         let snap = full_snapshot(vec![user("  ", "alice", None)]);
-        let err = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .unwrap_err();
+        let err = reconcile(&pool, &snap, None).await.unwrap_err();
         assert!(format!("{err}").contains("empty id"));
     }
 
@@ -2480,9 +2417,7 @@ mod tests {
             ],
             vec![],
         );
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile");
         assert_eq!(stats.mode, Some(ReconcileMode::Delta));
         assert_eq!(stats.users_created, 1);
         assert_eq!(stats.users_updated, 1);
@@ -2503,9 +2438,7 @@ mod tests {
 
         let snap = delta_snapshot(vec![], vec!["u1".into()]);
         // policy=Keep on purpose: server-driven deletes still apply.
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile");
         assert_eq!(stats.mode, Some(ReconcileMode::Delta));
         assert_eq!(stats.users_deleted, 1);
         assert_eq!(stats.users_created, 0);
@@ -2517,9 +2450,7 @@ mod tests {
     async fn delta_delete_unknown_id_is_silent() {
         let pool = test_pool().await;
         let snap = delta_snapshot(vec![], vec!["never-existed".into()]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile");
         assert_eq!(stats.users_deleted, 0);
         assert_eq!(stats.mode, Some(ReconcileMode::Delta));
     }
@@ -2529,9 +2460,7 @@ mod tests {
         let pool = test_pool().await;
         seed_control_user(&pool, "u1", "alice", None).await;
         let snap = delta_snapshot(vec![], vec![]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, None)
-            .await
-            .expect("reconcile");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile");
         assert_eq!(stats.users_created, 0);
         assert_eq!(stats.users_updated, 0);
         assert_eq!(stats.users_deleted, 0);
@@ -2543,9 +2472,7 @@ mod tests {
     async fn delta_rejects_empty_delete_id() {
         let pool = test_pool().await;
         let snap = delta_snapshot(vec![], vec!["   ".into()]);
-        let err = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .unwrap_err();
+        let err = reconcile(&pool, &snap, None).await.unwrap_err();
         assert!(format!("{err}").contains("empty id"));
     }
 
@@ -2568,9 +2495,7 @@ mod tests {
             users: Some(UsersSection::Full(vec![user("ctl-1", "ctl-bob", None)])),
             ..Snapshot::default()
         };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, None)
-            .await
-            .expect("reconcile");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile");
         assert_eq!(stats.users_deleted, 1); // only ctl-2 went away
         let repo = UsersRepo::new(&pool);
         assert!(repo.get("admin-1").await.unwrap().is_some()); // local survives
@@ -2587,9 +2512,7 @@ mod tests {
             .expect("seed local");
 
         let snap = delta_snapshot(vec![], vec!["admin-1".into()]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, None)
-            .await
-            .expect("reconcile");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile");
         assert_eq!(stats.users_deleted, 0);
         assert_eq!(stats.users_skipped_local, 1);
         // The local user must still be there.
@@ -2612,9 +2535,7 @@ mod tests {
         // Control center attempts to "own" the same id with different
         // attributes via Full snapshot. Must be refused.
         let snap = full_snapshot(vec![user("shared", "control-bob", Some("control note"))]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile");
         assert_eq!(stats.users_created, 0);
         assert_eq!(stats.users_updated, 0);
         assert_eq!(stats.users_skipped_local, 1);
@@ -2629,9 +2550,7 @@ mod tests {
     async fn newly_created_users_carry_control_source_tag() {
         let pool = test_pool().await;
         let snap = full_snapshot(vec![user("ctl-1", "alice", None)]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile");
         assert_eq!(stats.users_created, 1);
 
         let row = UsersRepo::new(&pool)
@@ -2655,7 +2574,6 @@ mod tests {
         reconcile(
             &pool,
             &full_snapshot(vec![user("ctl-a", "alice", None)]),
-            ConflictPolicy::Keep,
             None,
         )
         .await
@@ -2665,21 +2583,15 @@ mod tests {
         reconcile(
             &pool,
             &full_snapshot(vec![user("ctl-a", "alice-2", Some("note"))]),
-            ConflictPolicy::Keep,
             None,
         )
         .await
         .expect("reconcile update");
 
         // 3. delete via delta
-        reconcile(
-            &pool,
-            &delta_snapshot(vec![], vec!["ctl-a".into()]),
-            ConflictPolicy::Keep,
-            None,
-        )
-        .await
-        .expect("reconcile delete");
+        reconcile(&pool, &delta_snapshot(vec![], vec!["ctl-a".into()]), None)
+            .await
+            .expect("reconcile delete");
 
         let entries = audit.list(50).await.expect("audit list");
         let actions: Vec<&str> = entries.iter().map(|e| e.action.as_str()).collect();
@@ -2829,7 +2741,7 @@ mod tests {
             .expect("seed local");
 
         let snap = full_snapshot(vec![user("shared", "control-bob", None)]);
-        let outcome = reconcile_outcome(&pool, &snap, ConflictPolicy::Keep, None)
+        let outcome = reconcile_outcome(&pool, &snap, None)
             .await
             .expect("reconcile");
         assert_eq!(outcome.stats.users_skipped_local, 1);
@@ -2851,7 +2763,7 @@ mod tests {
             .expect("seed local");
 
         let snap = delta_snapshot(vec![], vec!["admin-1".into()]);
-        let outcome = reconcile_outcome(&pool, &snap, ConflictPolicy::Prune, None)
+        let outcome = reconcile_outcome(&pool, &snap, None)
             .await
             .expect("reconcile");
         let issue = outcome
@@ -2878,7 +2790,7 @@ mod tests {
             }]),
             ..Snapshot::default()
         };
-        let outcome = reconcile_outcome(&pool, &snap, ConflictPolicy::Keep, None)
+        let outcome = reconcile_outcome(&pool, &snap, None)
             .await
             .expect("reconcile");
         assert!(outcome
@@ -2971,7 +2883,7 @@ mod tests {
     // ---------------- replace mode + reset ----------------
 
     #[tokio::test]
-    async fn replace_mode_prunes_missing_users_even_under_keep_policy() {
+    async fn full_snapshot_removes_missing_control_users_with_replace_flag() {
         let pool = test_pool().await;
         seed_control_user(&pool, "u1", "alice", None).await;
         seed_control_user(&pool, "u2", "bob", None).await;
@@ -2982,9 +2894,7 @@ mod tests {
             ..Snapshot::default()
         };
         // policy=Keep on purpose: server's mode:replace should override.
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile");
         assert_eq!(stats.users_deleted, 1);
         assert_eq!(UsersRepo::new(&pool).count().await.unwrap(), 1);
     }
@@ -3139,7 +3049,7 @@ mod tests {
             ]),
             ..Snapshot::default()
         };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, Some(&fake))
+        let stats = reconcile(&pool, &snap, Some(&fake))
             .await
             .expect("reconcile");
         assert_eq!(stats.iptables_added, 2);
@@ -3174,7 +3084,7 @@ mod tests {
             )]),
             ..Snapshot::default()
         };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, Some(&fake))
+        let stats = reconcile(&pool, &snap, Some(&fake))
             .await
             .expect("reconcile");
         assert_eq!(stats.iptables_added, 0);
@@ -3187,7 +3097,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn iptables_under_prune_policy_replaces_changed_rules() {
+    async fn iptables_full_snapshot_replaces_changed_rules() {
         let pool = test_pool().await;
         let fake = FakeIptables::new();
         fake.seed(vec![
@@ -3221,7 +3131,7 @@ mod tests {
             ]),
             ..Snapshot::default()
         };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, Some(&fake))
+        let stats = reconcile(&pool, &snap, Some(&fake))
             .await
             .expect("reconcile");
         assert_eq!(stats.iptables_kept, 1);
@@ -3235,9 +3145,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn iptables_under_keep_policy_keeps_local_extras() {
-        // Same fixtures as the prune test above, but with policy=Keep
-        // the stale ":80" rule must survive.
+    async fn iptables_full_snapshot_removes_missing_control_rules() {
         let pool = test_pool().await;
         let fake = FakeIptables::new();
         fake.seed(vec![StoredRule {
@@ -3259,19 +3167,19 @@ mod tests {
             )]),
             ..Snapshot::default()
         };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, Some(&fake))
+        let stats = reconcile(&pool, &snap, Some(&fake))
             .await
             .expect("reconcile");
         assert_eq!(stats.iptables_added, 1);
-        assert_eq!(stats.iptables_removed, 0); // pre-existing :80 stays
+        assert_eq!(stats.iptables_removed, 1);
         let live = fake.snapshot().await;
         let specs: Vec<&str> = live.iter().map(|r| r.spec.as_str()).collect();
         assert!(specs.contains(&"-p tcp --dport 22 -j ACCEPT"));
-        assert!(specs.contains(&"-p tcp --dport 80 -j ACCEPT"));
+        assert!(!specs.contains(&"-p tcp --dport 80 -j ACCEPT"));
     }
 
     #[tokio::test]
-    async fn iptables_replace_mode_overrides_keep_policy() {
+    async fn iptables_replace_mode_removes_missing_rules() {
         // Server requests `mode: "replace"` even though operator
         // policy is Keep — the server's per-response demand wins.
         let pool = test_pool().await;
@@ -3296,7 +3204,7 @@ mod tests {
             )]),
             ..Snapshot::default()
         };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, Some(&fake))
+        let stats = reconcile(&pool, &snap, Some(&fake))
             .await
             .expect("reconcile");
         assert_eq!(stats.iptables_added, 1);
@@ -3307,7 +3215,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn iptables_empty_list_under_prune_clears_only_control_source() {
+    async fn iptables_empty_list_clears_only_control_source() {
         let pool = test_pool().await;
         let fake = FakeIptables::new();
         fake.seed(vec![
@@ -3338,7 +3246,7 @@ mod tests {
             iptables: Some(vec![]),
             ..Snapshot::default()
         };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, Some(&fake))
+        let stats = reconcile(&pool, &snap, Some(&fake))
             .await
             .expect("reconcile");
         assert_eq!(stats.iptables_removed, 1);
@@ -3364,7 +3272,7 @@ mod tests {
             updated_at: 0,
         }]);
         let snap = Snapshot::default();
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, Some(&fake))
+        let stats = reconcile(&pool, &snap, Some(&fake))
             .await
             .expect("reconcile");
         assert_eq!(stats.iptables_added, 0);
@@ -3382,9 +3290,7 @@ mod tests {
             iptables: Some(vec![snapshot_rule("filter", "INPUT", "  ")]),
             ..Snapshot::default()
         };
-        let err = reconcile(&pool, &snap, ConflictPolicy::Keep, Some(&fake))
-            .await
-            .unwrap_err();
+        let err = reconcile(&pool, &snap, Some(&fake)).await.unwrap_err();
         assert!(format!("{err}").contains("empty spec"));
     }
 
@@ -3399,7 +3305,7 @@ mod tests {
             )]),
             ..Snapshot::default()
         };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
+        let stats = reconcile(&pool, &snap, None)
             .await
             .expect("reconcile should not fail");
         // Counters stay zero — nothing was applied.
@@ -3426,22 +3332,94 @@ mod tests {
     // ---------------- HTTP client ----------------
 
     #[test]
-    fn build_client_requires_url_token_node_id() {
+    fn build_client_requires_url_and_durable_identity() {
         let mut cfg = ControlConfig {
             enabled: true,
             ..ControlConfig::default()
         };
-        assert!(build_client(&cfg).is_err()); // missing url
+        let identity = crate::enroll::Identity {
+            node_id: "node-1".into(),
+            center_url: "https://control.test".into(),
+            bearer: "t".into(),
+        };
+        assert!(build_client(&cfg, &identity).is_err());
 
         cfg.url = Some("https://control.test".into());
-        assert!(build_client(&cfg).is_err()); // missing node_id
-
-        cfg.node_id = Some("node-1".into());
-        assert!(build_client(&cfg).is_err()); // missing token
-
-        cfg.token = Some(secrecy::SecretString::from("t".to_owned()));
-        let client = build_client(&cfg).expect("client");
+        let client = build_client(&cfg, &identity).expect("client");
         assert!(client.config_url().ends_with("/api/v1/nodes/node-1/config"));
+    }
+
+    #[test]
+    fn managed_enrollment_rejects_plain_http_without_opt_in() {
+        let cfg = ControlConfig {
+            enabled: true,
+            url: Some("http://control.test".into()),
+            ..ControlConfig::default()
+        };
+        let identity = crate::enroll::Identity {
+            node_id: "node-1".into(),
+            center_url: "http://control.test".into(),
+            bearer: "t".into(),
+        };
+        assert!(
+            build_client(&cfg, &identity).is_err(),
+            "plain HTTP must require explicit opt-in"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_redirect_does_not_forward_authorization_to_another_origin() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let forwarded = Arc::new(AtomicUsize::new(0));
+        let count = forwarded.clone();
+        let destination = axum::Router::new().route(
+            "/other",
+            axum::routing::post(move |headers: axum::http::HeaderMap| {
+                let count = count.clone();
+                async move {
+                    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                        count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let other = format!("http://{}/other", target.local_addr().unwrap());
+        let target_task =
+            tokio::spawn(async move { axum::serve(target, destination).await.unwrap() });
+        let source = axum::Router::new().route(
+            "/api/v1/nodes/node-1/config",
+            axum::routing::post(move || {
+                let other = other.clone();
+                async move {
+                    (
+                        axum::http::StatusCode::TEMPORARY_REDIRECT,
+                        [(axum::http::header::LOCATION, other)],
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let source_task = tokio::spawn(async move { axum::serve(listener, source).await.unwrap() });
+        let cfg = ControlConfig {
+            enabled: true,
+            url: Some(base.clone()),
+            allow_insecure_http: true,
+            ..Default::default()
+        };
+        let identity = crate::enroll::Identity {
+            node_id: "node-1".into(),
+            center_url: base,
+            bearer: "secret".into(),
+        };
+        let client = build_client(&cfg, &identity).unwrap();
+        let response = client.http.post(client.config_url()).send().await.unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(forwarded.load(Ordering::SeqCst), 0);
+        source_task.abort();
+        target_task.abort();
     }
 
     // ---------------- LocalState + hashing ----------------
@@ -3621,8 +3599,10 @@ mod tests {
     async fn status_request_body_includes_services_traffic_and_apply() {
         let pool = test_pool().await;
         let report = collect_status(&pool, None, None).await;
+        let service = serde_json::json!({"public_host":"node.test","capabilities":[]});
         let body = StatusRequest {
             node_id: "n",
+            service: &service,
             version: VERSION,
             cursor: Some("v42"),
             report: &report,
@@ -3635,6 +3615,7 @@ mod tests {
         };
         let json = serde_json::to_value(&body).expect("serialize");
         assert_eq!(json["cursor"], "v42");
+        assert_eq!(json["service"]["public_host"], "node.test");
         // Services block lives on /status now.
         assert_eq!(json["report"]["services"]["ss_running"], false);
         assert_eq!(json["report"]["services"]["wg_running"], false);
@@ -3651,6 +3632,7 @@ mod tests {
     async fn status_request_body_includes_issues_when_non_empty() {
         let pool = test_pool().await;
         let report = collect_status(&pool, None, None).await;
+        let service = serde_json::json!({"public_host":"node.test","capabilities":[]});
         let issues = vec![
             Issue::capability(
                 "iptables_unavailable",
@@ -3666,6 +3648,7 @@ mod tests {
         ];
         let body = StatusRequest {
             node_id: "n",
+            service: &service,
             version: VERSION,
             cursor: None,
             report: &report,
@@ -3714,11 +3697,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn replace_mode_combined_with_prune_policy_is_idempotent_prune() {
-        // Both layers say "prune"; the outcome must still be a
-        // single prune (no double-deletes, no errors). The local
-        // user is still off-limits because the source-boundary is
-        // structural and unaffected by the policy/mode knobs.
+    async fn full_snapshot_removal_is_idempotent_and_preserves_local_users() {
         let pool = test_pool().await;
         UsersRepo::new(&pool)
             .create("admin-1", "admin-alice", None, None)
@@ -3732,9 +3711,7 @@ mod tests {
             users: Some(UsersSection::Full(vec![user("ctl-1", "ctl-bob", None)])),
             ..Snapshot::default()
         };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, None)
-            .await
-            .expect("reconcile");
+        let stats = reconcile(&pool, &snap, None).await.expect("reconcile");
         assert_eq!(
             stats.users_deleted, 1,
             "only ctl-2 evicted, not the local row"
@@ -3751,11 +3728,14 @@ mod tests {
         let cfg = ControlConfig {
             enabled: true,
             url: Some("https://control.test/".into()),
-            node_id: Some("n".into()),
-            token: Some(secrecy::SecretString::from("t".to_owned())),
             ..ControlConfig::default()
         };
-        let client = build_client(&cfg).expect("client");
+        let identity = crate::enroll::Identity {
+            node_id: "n".into(),
+            center_url: "https://control.test".into(),
+            bearer: "t".into(),
+        };
+        let client = build_client(&cfg, &identity).expect("client");
         assert_eq!(
             client.config_url(),
             "https://control.test/api/v1/nodes/n/config"

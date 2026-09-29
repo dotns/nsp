@@ -98,10 +98,29 @@ impl<'a> SettingsRepo<'a> {
 
     /// Apply `patch` and return the resulting row.
     pub async fn patch(&self, patch: SettingsPatch) -> crate::Result<SettingsRow> {
+        self.patch_with_origin(patch, true).await
+    }
+
+    /// Apply a center-owned patch without marking local business history.
+    pub async fn patch_managed(&self, patch: SettingsPatch) -> crate::Result<SettingsRow> {
+        self.patch_with_origin(patch, false).await
+    }
+
+    /// Seed effective host configuration without recording a local business edit.
+    pub async fn patch_host_seed(&self, patch: SettingsPatch) -> crate::Result<SettingsRow> {
+        self.patch_with_origin(patch, false).await
+    }
+
+    async fn patch_with_origin(
+        &self,
+        patch: SettingsPatch,
+        local: bool,
+    ) -> crate::Result<SettingsRow> {
         if patch.is_empty() {
             return self.get().await;
         }
 
+        let writes_business = local && (patch.domain.is_some() || patch.wg_subnet.is_some());
         let now = chrono::Utc::now().timestamp();
         let mut tx = self.pool.begin().await?;
 
@@ -141,6 +160,11 @@ impl<'a> SettingsRepo<'a> {
             .execute(&mut *tx)
             .await?;
         }
+        if writes_business {
+            sqlx::query("UPDATE settings SET business_override_written = 1 WHERE id = 1")
+                .execute(&mut *tx)
+                .await?;
+        }
         sqlx::query("UPDATE settings SET updated_at = ? WHERE id = 1")
             .bind(now)
             .execute(&mut *tx)
@@ -157,6 +181,23 @@ impl<'a> SettingsRepo<'a> {
         &self,
         patch: SettingsPatch,
         options: SettingsPatchOptions,
+    ) -> crate::Result<SettingsRow> {
+        self.patch_checked_with_origin(patch, options, true).await
+    }
+
+    pub async fn patch_checked_managed(
+        &self,
+        patch: SettingsPatch,
+        options: SettingsPatchOptions,
+    ) -> crate::Result<SettingsRow> {
+        self.patch_checked_with_origin(patch, options, false).await
+    }
+
+    async fn patch_checked_with_origin(
+        &self,
+        patch: SettingsPatch,
+        options: SettingsPatchOptions,
+        local: bool,
     ) -> crate::Result<SettingsRow> {
         if let Some(port) = patch.ss_listen_port {
             let port = db_ss_listen_port_to_u16(port)?;
@@ -180,7 +221,7 @@ impl<'a> SettingsRepo<'a> {
             }
         }
 
-        self.patch(patch).await
+        self.patch_with_origin(patch, local).await
     }
 
     /// Explicitly bump the token generation counter. Handlers call this
@@ -253,6 +294,59 @@ mod tests {
         ));
         std::fs::create_dir_all(&dir).unwrap();
         open(&dir.join("t.db")).await.expect("open db")
+    }
+
+    #[tokio::test]
+    async fn business_override_marker_tracks_writes_even_when_value_is_default() {
+        let pool = test_pool().await;
+        let repo = SettingsRepo::new(&pool);
+        let marker = || async {
+            let (value,): (i64,) =
+                sqlx::query_as("SELECT business_override_written FROM settings WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            value
+        };
+        assert_eq!(marker().await, 0);
+        repo.patch(SettingsPatch {
+            ss_listen_port: Some(4500),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        repo.patch(SettingsPatch {
+            admin_password_hash: Some("hash".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(marker().await, 0);
+        repo.patch(SettingsPatch {
+            domain: Some(None),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(marker().await, 1);
+    }
+
+    #[tokio::test]
+    async fn managed_settings_write_does_not_mark_local_override() {
+        let pool = test_pool().await;
+        SettingsRepo::new(&pool)
+            .patch_managed(SettingsPatch {
+                domain: Some(Some("managed.example".into())),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let marker: i64 =
+            sqlx::query_scalar("SELECT business_override_written FROM settings WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(marker, 0);
     }
 
     #[tokio::test]

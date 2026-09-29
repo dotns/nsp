@@ -1,167 +1,124 @@
 #!/usr/bin/env bun
-// Mock control center for the reverse-API e2e suite.
-//
-// Two faces, both on the same port:
-//
-//   1. **Reverse-API surface** — what nsp actually POSTs against.
-//        POST /api/v1/nodes/:id/config   → returns the scripted Snapshot
-//        POST /api/v1/nodes/:id/status   → 204 + records the request
-//        POST /api/v1/nodes/:id/report   → 204 + records the request
-//      Auth: `Authorization: Bearer <MOCK_CONTROL_TOKEN>` required on all.
-//
-//   2. **Test-control surface** — used by the tester (NOT by nsp) to
-//      drive scenarios from the outside. Auth-free; the mock is on
-//      a private docker network.
-//        GET    /__test__/health      → 200 OK readiness probe
-//        PUT    /__test__/snapshot    → set the next /config response
-//        GET    /__test__/captures    → read accumulated request bodies
-//        DELETE /__test__/captures    → wipe captured requests
-//
-// Defaults to returning `{}` (a no-op snapshot) so the mock can be
-// always-on in compose without polluting other phases' state.
+// Private control-center fixture with per-node, single-use bootstrap tokens.
 
 const PORT = Number(Bun.env.PORT ?? 9090);
-const TOKEN = Bun.env.MOCK_CONTROL_TOKEN ?? "e2e-control-secret";
 
-type Snapshot = {
-  cursor?: string | null;
-  reset?: boolean;
-  mode?: "merge" | "replace";
-  settings?: Record<string, unknown>;
-  users?: unknown; // Vec<...> | { upsert, delete } | absent
-  iptables?: unknown[];
-};
-
-type Capture = {
-  at: number;
+type Capture = { at: number; node_id: string; body: unknown };
+type NodeRecord = {
   node_id: string;
-  body: unknown;
+  tokenHash: string | null;
+  expiresAt: number;
+  bearer: string | null;
+  service: unknown;
 };
 
-interface MockState {
-  scriptedSnapshot: Snapshot;
-  captures: {
-    config: Capture[];
-    status: Capture[];
-    report: Capture[];
-  };
-}
-
-const state: MockState = {
-  scriptedSnapshot: {},
-  captures: { config: [], status: [], report: [] },
+const nodes = new Map<string, NodeRecord>();
+const consumedTokens = new Set<string>();
+const captures: Record<"register" | "config" | "status" | "report", Capture[]> = {
+  register: [], config: [], status: [], report: [],
 };
+let scriptedSnapshot: Record<string, unknown> = {};
 
-function ok(body: unknown, status = 200): Response {
-  return Response.json(body, { status });
+function json(body: unknown, status = 200, headers: HeadersInit = {}): Response {
+  return Response.json(body, { status, headers });
 }
 
-function noContent(): Response {
-  return new Response(null, { status: 204 });
+function error(code: string, message: string, status: number): Response {
+  return json({ code, message }, status);
 }
 
-function unauthorized(): Response {
-  return new Response("missing or invalid bearer token", { status: 401 });
+async function hash(token: string): Promise<string> {
+  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(token));
+  return Buffer.from(bytes).toString("hex");
 }
 
-function notFound(): Response {
-  return new Response("not found", { status: 404 });
-}
-
-function checkAuth(req: Request): boolean {
-  const got = req.headers.get("authorization");
-  return got === `Bearer ${TOKEN}`;
-}
-
-async function readJson<T = unknown>(req: Request): Promise<T> {
-  return (await req.json()) as T;
-}
-
-async function handleReverseApi(
-  req: Request,
-  match: RegExpMatchArray,
-): Promise<Response> {
-  if (!checkAuth(req)) return unauthorized();
-  if (req.method !== "POST") {
-    return new Response("method not allowed", { status: 405 });
+async function register(req: Request): Promise<Response> {
+  if (req.method !== "POST") return new Response(null, { status: 405 });
+  const token = req.headers.get("x-nsp-bootstrap-token");
+  if (!token) return error("bootstrap_unknown", "Unknown bootstrap token", 401);
+  const tokenHash = await hash(token);
+  const node = [...nodes.values()].find((entry) => entry.tokenHash === tokenHash);
+  if (!node) return consumedTokens.has(tokenHash)
+    ? error("bootstrap_consumed", "Bootstrap token was consumed", 409)
+    : error("bootstrap_unknown", "Unknown bootstrap token", 401);
+  if (node.expiresAt <= Date.now()) return error("bootstrap_expired", "Bootstrap token expired", 410);
+  if (node.bearer) return error("bootstrap_consumed", "Bootstrap token was consumed", 409);
+  const body = await req.json() as { service?: unknown };
+  if (!body.service || typeof body.service !== "object") {
+    return error("node_not_empty", "Missing service descriptor", 409);
   }
-  const node_id = match[1] ?? "unknown";
-  const kind = match[2] as "config" | "status" | "report";
-  const body = await readJson(req);
-  state.captures[kind].push({ at: Date.now(), node_id, body });
-
-  switch (kind) {
-    case "config":
-      // Echo the scripted snapshot. Fresh object so the test-driver
-      // can swap out scriptedSnapshot mid-flight without races.
-      return ok({ ...state.scriptedSnapshot });
-    case "status":
-    case "report":
-      return noContent();
-  }
+  node.service = body.service;
+  node.bearer = crypto.randomUUID();
+  consumedTokens.add(tokenHash);
+  node.tokenHash = null;
+  captures.register.push({ at: Date.now(), node_id: node.node_id, body });
+  return json({ node_id: node.node_id, bearer: node.bearer }, 200, { "Cache-Control": "no-store" });
 }
 
-async function handleTestControl(req: Request, path: string): Promise<Response> {
-  if (path === "/__test__/health") {
-    return ok({ status: "ok", port: PORT });
+async function reverseApi(req: Request, nodeId: string, kind: "config" | "status" | "report"): Promise<Response> {
+  if (req.method !== "POST") return new Response(null, { status: 405 });
+  const node = nodes.get(nodeId);
+  if (!node?.bearer || req.headers.get("authorization") !== `Bearer ${node.bearer}`) {
+    return error("unauthorized", "Invalid node bearer", 401);
+  }
+  const body = await req.json();
+  captures[kind].push({ at: Date.now(), node_id: nodeId, body });
+  return kind === "config" ? json(scriptedSnapshot) : new Response(null, { status: 204 });
+}
+
+async function testHook(req: Request, path: string): Promise<Response> {
+  if (path === "/__test__/health") return json({ status: "ok" });
+  if (path === "/__test__/bootstrap" && req.method === "POST") {
+    const body = await req.json() as { node_id?: string };
+    const nodeId = body.node_id;
+    if (!nodeId) return new Response("node_id required", { status: 400 });
+    const token = crypto.randomUUID();
+    nodes.set(nodeId, {
+      node_id: nodeId, tokenHash: await hash(token), expiresAt: Date.now() + 600_000,
+      bearer: null, service: null,
+    });
+    return json({ node_id: nodeId, bootstrap_token: token }, 200, { "Cache-Control": "no-store" });
+  }
+  if (path === "/__test__/nodes" && req.method === "GET") {
+    return json([...nodes.values()].map(({ node_id, bearer, service }) => ({ node_id, enrolled: bearer !== null, service })));
   }
   if (path === "/__test__/snapshot") {
     if (req.method === "PUT") {
-      state.scriptedSnapshot = await readJson<Snapshot>(req);
-      return ok({ ok: true, scripted: state.scriptedSnapshot });
+      scriptedSnapshot = await req.json() as Record<string, unknown>;
+      return json({ ok: true });
     }
-    if (req.method === "GET") {
-      return ok(state.scriptedSnapshot);
-    }
+    if (req.method === "GET") return json(scriptedSnapshot);
     if (req.method === "DELETE") {
-      state.scriptedSnapshot = {};
-      return ok({ ok: true });
+      scriptedSnapshot = {};
+      return json({ ok: true });
     }
-    return new Response("method not allowed", { status: 405 });
   }
   if (path === "/__test__/captures") {
-    if (req.method === "GET") {
-      return ok(state.captures);
-    }
+    if (req.method === "GET") return json(captures);
     if (req.method === "DELETE") {
-      state.captures = { config: [], status: [], report: [] };
-      return ok({ ok: true });
+      for (const key of Object.keys(captures) as Array<keyof typeof captures>) captures[key] = [];
+      return json({ ok: true });
     }
-    return new Response("method not allowed", { status: 405 });
   }
-  return notFound();
+  return new Response(null, { status: 404 });
 }
 
-const REVERSE_API_RE = /^\/api\/v1\/nodes\/([^/]+)\/(config|status|report)$/;
-
+const reversePattern = /^\/api\/v1\/nodes\/([^/]+)\/(config|status|report)$/;
 const server = Bun.serve({
   port: PORT,
   hostname: "0.0.0.0",
   async fetch(req) {
-    const url = new URL(req.url);
-    if (url.pathname.startsWith("/__test__/")) {
-      return handleTestControl(req, url.pathname);
-    }
-    const m = url.pathname.match(REVERSE_API_RE);
-    if (m) {
-      return handleReverseApi(req, m);
-    }
-    return notFound();
+    const path = new URL(req.url).pathname;
+    if (path.startsWith("/__test__/")) return testHook(req, path);
+    if (path === "/api/v1/nodes/register") return register(req);
+    const match = path.match(reversePattern);
+    if (match) return reverseApi(req, match[1]!, match[2] as "config" | "status" | "report");
+    return new Response(null, { status: 404 });
   },
-  error(error) {
-    console.error("mock-control error:", error);
-    return new Response("internal error", { status: 500 });
-  },
+  error() { return new Response("internal error", { status: 500 }); },
 });
 
-// eslint-disable-next-line no-console
-console.log(`mock-control listening on http://0.0.0.0:${server.port}`);
-
-const shutdown = (signal: string) => () => {
-  // eslint-disable-next-line no-console
-  console.log(`mock-control shutting down on ${signal}`);
-  server.stop(true);
-  process.exit(0);
-};
-process.on("SIGINT", shutdown("SIGINT"));
-process.on("SIGTERM", shutdown("SIGTERM"));
+console.log(`mock-control listening on port ${server.port}`);
+for (const signal of ["SIGINT", "SIGTERM"] as const) {
+  process.on(signal, () => server.stop());
+}
