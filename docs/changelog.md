@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-09-29 13:23 [completed]
+
+The end-to-end image build now caches Cargo downloads and dependency output
+across source changes while rebuilding the workspace binary for each image.
+Three image builds verified a temporary source marker appeared only in the
+changed binary and that subsequent release compiles reused cached dependencies.
+See [20260929-1323-cache-e2e-cargo-build](task/20260929-1323-cache-e2e-cargo-build.md).
+
 ## 2026-09-29 13:01 [completed]
 
 Core managed-control types now validate message shapes and content during
