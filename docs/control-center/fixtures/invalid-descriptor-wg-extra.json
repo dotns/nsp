@@ -1,0 +1,35 @@
+{
+  "message": "registration_request",
+  "valid": false,
+  "body": {
+    "service": {
+      "public_host": "node.example.invalid",
+      "ss_shared_port": 8388,
+      "ss_dedicated_port_start": 20000,
+      "ss_dedicated_port_end": 21000,
+      "wg_port": 51820,
+      "socks5_port": 1080,
+      "http_connect_port": 8080,
+      "quic_port": 443,
+      "wg_public_key": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
+      "wg_reserved_addresses": [
+        "10.255.1.1"
+      ],
+      "ss_identity_key": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
+      "quic_cert_pin": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "quic_profile": {
+        "alpn": "nsp-fake",
+        "server_name": "node.example.invalid"
+      },
+      "capabilities": [
+        "http_connect",
+        "quic",
+        "socks5",
+        "ss"
+      ]
+    }
+  },
+  "headers": {
+    "X-NSP-Bootstrap-Token": "FAKE-BOOTSTRAP-DO-NOT-USE"
+  }
+}
