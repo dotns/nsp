@@ -106,6 +106,11 @@ impl<'a> SettingsRepo<'a> {
         self.patch_with_origin(patch, false).await
     }
 
+    /// Seed effective host configuration without recording a local business edit.
+    pub async fn patch_host_seed(&self, patch: SettingsPatch) -> crate::Result<SettingsRow> {
+        self.patch_with_origin(patch, false).await
+    }
+
     async fn patch_with_origin(
         &self,
         patch: SettingsPatch,
