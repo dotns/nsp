@@ -15,12 +15,13 @@ The test selects the first filename matching the hourly snapshot pattern. When t
 
 ## Proposal
 
-Select the lexically greatest matching filename at each selection point. Compare that file's mtime against both the creation timestamp and the baseline, then restore the selected file. Add a focused listing test containing two adjacent hours and the synthetic retention filename. Keep production backup behavior unchanged.
+Select the lexically greatest matching filename at each selection point. Compare that file's mtime against both the creation timestamp and the baseline, then restore the selected file. Add focused tests for the listing and a new-hour snapshot that satisfies the rewrite wait. Keep production backup behavior unchanged.
 
 ## Acceptance
 
-- Pending focused selection test.
-- Pending default end-to-end run and repository self-check.
+- The focused selection and new-hour rewrite tests pass without Docker.
+- The repository self-check is running.
+- The Docker end-to-end suite will be checked separately using its fixed-name environment.
 
 ## Notes
 
