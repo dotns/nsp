@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-09-29 16:50 [completed]
+
+The remaining DNS driver and node server test databases now receive distinct
+paths for each call. A process-wide sequence isolates DNS driver tests, and
+fresh UUIDs isolate the node server tests. Production behavior is unchanged.
+See [20260929-1650-unique-test-database-paths](task/20260929-1650-unique-test-database-paths.md).
+
 ## 2026-09-29 13:23 [completed]
 
 The end-to-end image build now caches Cargo downloads and dependency output
