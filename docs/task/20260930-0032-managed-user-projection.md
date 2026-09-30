@@ -44,11 +44,11 @@ Real encrypted SS, SOCKS5 and HTTP CONNECT connections close on managed removal.
 
 Expiry without center access removes usable grants without changing sealed desired intent. Replays and database reopening retain the expired latch; a later expiry extension restores grants. Protocol startup excludes grants that expired during downtime. Concurrent expiry and extension or deletion preserve the current authoritative intent. Diagnostic and synthetic credential variations yield the same fixed code through serialized outcomes, durable report rescheduling and database reopening.
 
-## Completion
+## Earlier verification
 
 The complete formatter, workspace Clippy with warnings denied, locked all-feature workspace tests, UI typecheck, lint and tests passed. Rust reported 786 passed, no failures and 6 existing ignored cases; the UI suite reported 84 passed across 16 files. Focused protocol acceptance reported 15 passed with zero failures or ignored cases, and the complete self-check repeated those acceptance paths successfully. No dependency or migration changes were needed.
 
-Concurrency and live-removal behavior require additional load-profile validation before integration. Functional implementation and its acceptance checks are complete.
+Concurrency and live-removal behavior require additional load-profile validation before integration. Later shared-listener isolation coverage exposed a remaining correctness defect, recorded below.
 
 ## Revocation and expiry corrections
 
@@ -65,3 +65,21 @@ Shared-port SS isolation remains incomplete. The established-connection regressi
 ## Current verification
 
 The missing-runtime WG regression and failure-aggregating expiry regression each pass, and both pass again in workspace testing. Formatter and workspace Clippy with warnings denied pass. Locked all-feature workspace testing reports 121 passed and 1 failed in the node package, with the shared-port SS regression still failing because Bob's established connection closes. The preceding API package reports 44 passed. The self-check stops at that failure, so subsequent Rust packages and UI checks do not run. The task remains in progress until authenticated SS identity access and user-specific cancellation are implemented and the complete self-check passes.
+
+## Enrolled runtime startup
+
+Construct and retain a managed runtime only after an enrolled identity has been resolved. Reuse the production driver instances, including the existing tunnel-reap sender. Register those instances for local expiry and keep a bounded-interval durable-removal retry alive for the process lifetime. Standalone expiry checks registration and performs only its existing sweep. Behavior tests cover registered expiry, automatic durable retry, and standalone expiry with no managed outcomes.
+
+## Startup acceptance results
+
+The startup entry point constructs the projector from existing production drivers and registers it for local expiry. It retains the gateway reap sender already held by the WireGuard driver. Its owned handle keeps the projector alive and cancels the durable retry worker at shutdown. The retry interval starts immediately and continues every five seconds; pending removals and unresolved runtime outcomes remain durable across failures.
+
+The three startup acceptance cases pass with no ignored tests. Production driver construction registers the runtime, an expired proxy grant is removed by the local expiry sweep with completed section outcomes, and a dropped tunnel acknowledgment is recovered automatically using the same driver's sender after restarting the managed runtime. An unregistered standalone sweep expires its standalone grant without querying managed expiry or recording managed outcomes, even when dormant managed rows are present.
+
+The initial startup test compilation failed because the startup and registration entry points did not exist. After implementation, all three behavior tests passed. The startup call is conditional on an enrolled identity and retains its handle for the serve lifetime; the control client invocation is unchanged. Shared-listener SS isolation remains unresolved, so the overall implementation status remains in progress.
+
+## Latest complete self-check
+
+Formatter and workspace Clippy with warnings denied pass. Locked all-feature workspace tests report 44 passed in the API package and 124 passed, one failed, zero ignored in the node package. The three startup cases pass again within that node run. The sole failure remains shared-port SS isolation: Bob's established connection receives an unexpected end of stream after Alice is removed. The required chain stops at this failure; subsequent Rust packages and UI checks do not execute. The unresolved regression is retained without a skip or protocol stub. Dependency declarations and the lockfile remain unchanged because authenticated SS identity access requires additional edit scope.
+
+The focused QUIC bridge-reap integration suite passes twice on the current source: four passed, zero failed, zero ignored in each run. Acknowledged live-slot removal, acknowledged missing keys and standalone notification behavior remain covered.

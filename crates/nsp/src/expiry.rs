@@ -46,7 +46,11 @@ pub fn spawn(
 /// re-picks up any remaining due users.
 pub async fn run_once(pool: &Pool, reconciler: Option<&ReconcilerHandle>) -> nsp_db::Result<usize> {
     let now = chrono::Utc::now().timestamp();
-    let managed = crate::managed_users::expire_due(pool, now).await;
+    let managed = if crate::managed_users::is_registered(pool) {
+        crate::managed_users::expire_due(pool, now).await
+    } else {
+        Ok(0)
+    };
     let users = UsersRepo::new(pool);
     let mut chunk_index: usize = 0;
     let mut committed_with_work: usize = 0;

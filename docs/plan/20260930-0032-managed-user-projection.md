@@ -48,3 +48,13 @@ Use the authenticated stream identity to register SS sessions under a user lifet
 ## Current verification
 
 The missing-runtime WG regression and failure-aggregating expiry regression each pass, and both pass again in workspace testing. Formatter and workspace Clippy with warnings denied pass. Locked all-feature workspace testing reports 121 passed and 1 failed in the node package, with the shared-port SS regression still failing because Bob's established connection closes. The preceding API package reports 44 passed. The self-check stops at that failure, so subsequent Rust packages and UI checks do not run. The task remains in progress until authenticated SS identity access and user-specific cancellation are implemented and the complete self-check passes.
+
+## Startup integration
+
+Expose one start function that owns the projector and a durable retry task. The enrolled startup branch calls it once, using existing drivers and descriptor reservations, while the control client remains unchanged. A runtime handle keeps registration alive and aborts the retry task on shutdown. Expiry runs managed projection only when a runtime is registered; standalone expiry retains its existing behavior.
+
+## Startup verification
+
+The enrolled startup path retains a runtime handle built from the existing drivers and starts durable removal retries. Three behavior tests pass: registered local expiry, automatic retry after a dropped acknowledgment on the existing reap sender, and standalone expiry without managed outcomes. Shared-listener SS isolation still requires authenticated user identity access from the protocol stream before the complete implementation can pass validation.
+
+The latest complete self-check passes formatting and workspace Clippy, then stops at the known shared-port SS regression: the node package reports 124 passed and one failed. Startup acceptance repeats successfully in that run. The plan remains implementing until per-user SS cancellation can use an authenticated identity exposed by the protocol dependency.
