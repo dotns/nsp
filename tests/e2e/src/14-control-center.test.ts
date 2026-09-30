@@ -5,6 +5,7 @@ import { dockerStop, dockerStart, sqliteAgainstNspDb } from "./lib/docker.ts";
 import { waitForApi, waitUntil } from "./lib/wait.ts";
 import { captures, center, descriptor, managedSettings, publish, richUser } from "./lib/managed-center.ts";
 import { runValue } from "./lib/run-scope.ts";
+import { stageResumeSql } from "./lib/managed-recovery.ts";
 import type { Client } from "./lib/client.ts";
 import type { User } from "./lib/types.ts";
 
@@ -43,7 +44,7 @@ if (managed) describe("managed control processing", () => {
 
   test("report transport retries the same correlated payload after rejection", async () => {
     const before = (await captures()).report.length;
-    await center("transport", "PUT", { reject_reports: 1 });
+    await center("transport", "PUT", { reject_reports: 1, reject_report_cursor: "retry-report" });
     await publish({ kind: "delta", cursor: "retry-report", upsert: [richUser("redelivery")] });
     const repeated = await waitUntil(45_000, async () => {
       const reports = (await captures()).report.slice(before).filter((capture) => capture.body.cursor === "retry-report");
@@ -51,20 +52,38 @@ if (managed) describe("managed control processing", () => {
       return first && reports.filter((capture) => JSON.stringify(capture.body) === JSON.stringify(first.body)).length >= 2 ? reports : false;
     }, { label: "durable report redelivery" });
     expect(repeated[0]!.body.cursor).toBe("retry-report");
+    expect(repeated[0]!.response_status).toBe(503);
+    expect(repeated.find((capture) => capture.response_status === 204 && JSON.stringify(capture.body) === JSON.stringify(repeated[0]!.body))).toBeTruthy();
   });
 
   test("restart resumes incomplete receipt and does not reprocess completed work", async () => {
-    const sealedBefore = await sqliteAgainstNspDb("SELECT id FROM managed_config_work WHERE completed=1 ORDER BY id;");
+    await center("snapshot", "PUT", { kind: "noop" });
     await dockerStop();
-    // Reopen a sealed receipt and its unfinished item; completed items retain their outcomes.
-    await sqliteAgainstNspDb("UPDATE managed_config_work SET completed=0 WHERE cursor LIKE '%full|%'; UPDATE managed_work_items SET attempted=0,result=NULL WHERE section='user' AND user_id='center-after'; DELETE FROM users WHERE id='center-after';");
+    const sealedBefore = await sqliteAgainstNspDb("SELECT id FROM managed_config_work WHERE completed=1 ORDER BY id;");
+    const ids = sealedBefore.stdout.trim().split("\n").map(Number);
+    expect(ids.length).toBeGreaterThan(0);
+    expect(ids.every((id) => Number.isSafeInteger(id) && id > 0)).toBe(true);
+    const completedIds = ids.join(",");
+    const completedItemsSql = `SELECT work_id,section,user_id,rule_id,attempted,result FROM managed_work_items WHERE work_id IN (${completedIds}) ORDER BY work_id,section,user_id,rule_id;`;
+    const completedItemsBefore = await sqliteAgainstNspDb(completedItemsSql);
+    const source = await sqliteAgainstNspDb("SELECT w.id FROM managed_config_work w JOIN managed_work_items i ON i.work_id=w.id WHERE w.kind='full' AND w.completed=1 AND i.section='user' AND i.user_id='center-after' ORDER BY w.id LIMIT 1;");
+    const sourceId = Number(source.stdout.trim());
+    expect(Number.isSafeInteger(sourceId) && sourceId > 0).toBe(true);
+    const resumedCursor = await sqliteAgainstNspDb(`SELECT hex(cursor) FROM managed_config_work WHERE id=${sourceId};`);
+    const cursor = Buffer.from(resumedCursor.stdout.trim(), "hex").toString("utf8");
+    await sqliteAgainstNspDb(stageResumeSql(sourceId, "center-after"));
+    const configBefore = (await captures()).config.length;
     await dockerStart();
     await waitForApi(runValue("NSP_BASE"), 30_000);
     client = await bootstrapClient();
-    await waitUntil(20_000, async () => (await captures()).config.findLast((capture) => capture.body.cursor === "retry-report"), { label: "processed cursor after restart" });
+    await waitUntil(20_000, async () => (await captures()).config.slice(configBefore).find((capture) => capture.body.cursor === cursor), { label: "processed cursor after restart" });
     await waitUntil(20_000, async () => (await client.status("GET", "/api/users/center-after")).status === 200, { label: "unfinished item resumed" });
-    const sealedAfter = await sqliteAgainstNspDb("SELECT id FROM managed_config_work WHERE completed=1 ORDER BY id;");
+    const pending = await sqliteAgainstNspDb("SELECT COUNT(*) FROM managed_config_work WHERE completed=0;");
+    expect(pending.stdout.trim()).toBe("0");
+    const sealedAfter = await sqliteAgainstNspDb(`SELECT id FROM managed_config_work WHERE completed=1 AND id IN (${completedIds}) ORDER BY id;`);
     expect(sealedAfter.stdout).toBe(sealedBefore.stdout);
+    expect((await sqliteAgainstNspDb(completedItemsSql)).stdout).toBe(completedItemsBefore.stdout);
+    expect((await client.status("GET", "/api/users/center-before")).status).toBe(404);
     expect((await captures()).register).toHaveLength(1);
   });
 

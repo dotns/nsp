@@ -1,7 +1,7 @@
 import { runValue } from "./run-scope.ts";
 import { waitUntil } from "./wait.ts";
 
-export type Capture = { at: number; node_id: string; body: Record<string, any> };
+export type Capture = { at: number; node_id: string; body: Record<string, any>; response_status?: number };
 export type Captures = { register: Capture[]; config: Capture[]; status: Capture[]; report: Capture[] };
 
 export async function center(path: string, method = "GET", body?: unknown): Promise<any> {

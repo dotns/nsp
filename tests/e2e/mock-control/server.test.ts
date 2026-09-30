@@ -37,3 +37,14 @@ test("mock authenticates, validates section digests and rejects exactly one repo
   expect((await request("/api/v1/nodes/node-unit/report", "POST", report, bearer)).status).toBe(503);
   expect((await request("/api/v1/nodes/node-unit/report", "POST", report, bearer)).status).toBe(204);
 });
+
+test("report rejection selects the scripted cursor despite older pending reports", async () => {
+  const bootstrap = await (await request("/__test__/bootstrap", "POST", { node_id: "node-correlated" })).json() as { bootstrap_token: string };
+  const registered = await fetch(base + "/api/v1/nodes/register", { method: "POST", headers: { "content-type": "application/json", "x-nsp-bootstrap-token": bootstrap.bootstrap_token }, body: JSON.stringify({ service: { public_host: "node.invalid", capabilities: [] } }) });
+  const { bearer } = await registered.json() as { bearer: string };
+  await request("/__test__/transport", "PUT", { reject_reports: 1, reject_report_cursor: "selected" });
+  const report = (cursor: string) => ({ cursor, outcomes: [{ section: "user", user_id: "example", result: "completed" }] });
+  expect((await request("/api/v1/nodes/node-correlated/report", "POST", report("older"), bearer)).status).toBe(204);
+  expect((await request("/api/v1/nodes/node-correlated/report", "POST", report("selected"), bearer)).status).toBe(503);
+  expect((await request("/api/v1/nodes/node-correlated/report", "POST", report("selected"), bearer)).status).toBe(204);
+});

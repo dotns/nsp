@@ -3,7 +3,7 @@
 
 const PORT = Number(Bun.env.PORT ?? 9090);
 
-type Capture = { at: number; node_id: string; body: unknown };
+type Capture = { at: number; node_id: string; body: unknown; response_status?: number };
 type NodeRecord = {
   node_id: string;
   tokenHash: string | null;
@@ -19,6 +19,7 @@ const captures: Record<"register" | "config" | "status" | "report", Capture[]> =
 };
 let scriptedSnapshot: Record<string, unknown> = { kind: "noop" };
 let rejectedReports = 0;
+let rejectedReportCursor: string | null = null;
 let configOutage = false;
 
 function object(value: unknown, keys: string[], required = keys): Record<string, unknown> {
@@ -133,7 +134,8 @@ async function reverseApi(req: Request, nodeId: string, kind: "config" | "status
   }
   const body = await req.json() as Record<string, unknown>;
   assertRequest(kind, body);
-  captures[kind].push({ at: Date.now(), node_id: nodeId, body });
+  const capture: Capture = { at: Date.now(), node_id: nodeId, body };
+  captures[kind].push(capture);
   if (kind === "config") {
     if (configOutage) return new Response(null, { status: 503 });
     if (scriptedSnapshot["kind"] === "reset") {
@@ -143,10 +145,12 @@ async function reverseApi(req: Request, nodeId: string, kind: "config" | "status
     if (scriptedSnapshot["cursor"] === body["cursor"] || scriptedSnapshot["kind"] === "noop") return json({ kind: "noop" });
     return json(scriptedSnapshot);
   }
-  if (kind === "report" && rejectedReports > 0) {
+  if (kind === "report" && rejectedReports > 0 && (rejectedReportCursor === null || body["cursor"] === rejectedReportCursor)) {
     rejectedReports--;
+    capture.response_status = 503;
     return new Response(null, { status: 503 });
   }
+  capture.response_status = 204;
   return new Response(null, { status: 204 });
 }
 
@@ -188,8 +192,11 @@ async function testHook(req: Request, path: string): Promise<Response> {
     }
   }
   if (path === "/__test__/transport" && req.method === "PUT") {
-    const body = await req.json() as { reject_reports?: number; config_outage?: boolean };
-    rejectedReports = body.reject_reports ?? rejectedReports;
+    const body = await req.json() as { reject_reports?: number; reject_report_cursor?: string; config_outage?: boolean };
+    if (body.reject_reports !== undefined) {
+      rejectedReports = body.reject_reports;
+      rejectedReportCursor = body.reject_report_cursor ?? null;
+    }
     configOutage = body.config_outage ?? configOutage;
     return json({ ok: true });
   }
