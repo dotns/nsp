@@ -773,10 +773,217 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-    include!("full_replacement_releases_credentials_before_assignment.rs");
-    include!("full_replacement_clears_removed_rejected_users.rs");
-    include!("section_hashes_track_accepted_intent.rs");
-    include!("reports_remain_pending_after_redirects.rs");
+#[tokio::test]
+async fn control_full_can_transfer_explicit_credential_from_omitted_identity() {
+    let mut previous = user("z-previous");
+    previous["ss"] = json!({"psk":B64.encode([37; 16])});
+    let mut next = user("a-next");
+    next["ss"] = previous["ss"].clone();
+    let f = Fixture::new(vec![
+        full("initial-owner", vec![previous]),
+        full("replacement-owner", vec![next]),
+    ])
+    .await;
+    let client = f.client();
+    client.pull().await.unwrap();
+    assert!(client
+        .repo()
+        .desired_user("z-previous")
+        .await
+        .unwrap()
+        .is_some());
+    client.pull().await.unwrap();
+    assert_eq!(
+        client.repo().processed_cursor().await.unwrap().as_deref(),
+        Some("replacement-owner")
+    );
+    assert!(client
+        .repo()
+        .desired_user("z-previous")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(client.repo().desired_user("a-next").await.unwrap().is_some(), "the valid final full set has one credential owner; an omitted old owner must not cause rejection of the new assignment");
+}
+
+#[tokio::test]
+async fn control_empty_full_resolves_failure_for_never_installed_identity() {
+    let mut rejected = user("never-installed");
+    rejected["ss"] = json!({"psk":"invalid-key"});
+    let f = Fixture::new(vec![
+        full("rejected", vec![rejected]),
+        full("removed", vec![]),
+    ])
+    .await;
+    let client = f.client();
+    client.pull().await.unwrap();
+    assert!(UsersRepo::new(&f.pool)
+        .get("never-installed")
+        .await
+        .unwrap()
+        .is_none());
+    assert!(client
+        .repo()
+        .unresolved_failures()
+        .await
+        .unwrap()
+        .iter()
+        .any(|failure| failure.user_id.as_deref() == Some("never-installed")));
+    client.pull().await.unwrap();
+    assert_eq!(
+        client.repo().processed_cursor().await.unwrap().as_deref(),
+        Some("removed")
+    );
+    client.status().await.unwrap();
+    let status = f
+        .center
+        .state
+        .statuses
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert!(status["runtime"]["managed_failures"].as_array().unwrap().iter().all(|failure| failure["user_id"] != "never-installed"), "full replacement removed the rejected assignment, so its failure must be resolved by a completed deletion outcome");
+}
+
+#[tokio::test]
+async fn control_settings_digest_uses_accepted_intent_during_runtime_failure() {
+    let mut settings = crate::managed_policy::tests::settings();
+    settings["quic"]["enabled"] = true.into();
+    let expected = managed::hash_settings(&settings).unwrap();
+    let f = Fixture::new(vec![
+        json!({"kind":"delta", "cursor":"settings-pending", "settings":settings}),
+    ])
+    .await;
+    let client = f.client();
+    client.pull().await.unwrap();
+    assert!(client
+        .repo()
+        .unresolved_failures()
+        .await
+        .unwrap()
+        .iter()
+        .any(|failure| failure.section == "settings"
+            && failure.result == OutcomeResult::RuntimeFailure));
+    assert_eq!(
+        client
+            .repo()
+            .desired_policy("settings")
+            .await
+            .unwrap()
+            .unwrap()
+            .1,
+        expected
+    );
+    client.pull().await.unwrap();
+    let request = f
+        .center
+        .state
+        .configs
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(request["state"]["settings_hash"], expected, "the config digest describes persisted desired policy even while runtime convergence is pending");
+}
+
+#[tokio::test]
+async fn control_firewall_digest_uses_accepted_intent_without_available_manager() {
+    let rules = json!([{"id":"accepted-rule", "priority":1, "table":"filter", "chain":"INPUT", "spec":"-p tcp --dport 18080 -j ACCEPT", "comment":null}]);
+    let expected = managed::hash_firewall(&rules).unwrap();
+    let f = Fixture::new(vec![
+        json!({"kind":"delta", "cursor":"firewall-pending", "firewall":rules}),
+    ])
+    .await;
+    let client = f.client();
+    client.pull().await.unwrap();
+    assert!(client
+        .repo()
+        .unresolved_failures()
+        .await
+        .unwrap()
+        .iter()
+        .any(|failure| failure.section == "firewall"
+            && failure.result == OutcomeResult::RuntimeFailure));
+    assert_eq!(
+        client
+            .repo()
+            .desired_policy("firewall")
+            .await
+            .unwrap()
+            .unwrap()
+            .1,
+        expected
+    );
+    client.pull().await.unwrap();
+    let request = f
+        .center
+        .state
+        .configs
+        .lock()
+        .unwrap()
+        .last()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        request["state"]["firewall_hash"], expected,
+        "firewall intent survives missing runtime support and must determine the config digest"
+    );
+}
+
+#[tokio::test]
+async fn control_delivery_redirect_keeps_correlated_outcome_pending() {
+    let f = Fixture::new(vec![]).await;
+    let mut client = f.client();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    client.transport.base_url = format!("http://{}", listener.local_addr().unwrap());
+    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let response_status = Arc::new(Mutex::new(StatusCode::SERVICE_UNAVAILABLE));
+    let response = response_status.clone();
+    let app = Router::new().route(
+        "/api/v1/nodes/node-test/report",
+        post(move || {
+            let observed = observed.clone();
+            let response = response.clone();
+            async move {
+                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                *response.lock().unwrap()
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let now = chrono::Utc::now().timestamp();
+    client.repo().enqueue_report(
+        &serde_json::to_vec(&json!({"cursor":"delivery", "outcomes":[{"section":"user", "user_id":"alice", "result":"completed"}]})).unwrap(),
+        now,
+    ).await.unwrap();
+    client.drain_reports(now).await.unwrap();
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+    let unavailable = client
+        .repo()
+        .claim_due_reports(now + 120, 32)
+        .await
+        .unwrap();
+    assert_eq!(
+        unavailable.len(),
+        1,
+        "a genuine service failure preserves the queued report"
+    );
+    *response_status.lock().unwrap() = StatusCode::FOUND;
+    client.drain_reports(now + 240).await.unwrap();
+    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+    let pending = client
+        .repo()
+        .claim_due_reports(now + 360, 32)
+        .await
+        .unwrap();
+    server.abort();
+    assert_eq!(pending.len(), 1, "a 302 response did not accept the report; its durable payload must remain available for retry");
+}
+
     use super::*;
     use axum::{
         extract::State,
