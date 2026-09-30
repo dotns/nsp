@@ -76,6 +76,84 @@ pub struct SettingsRepo<'a> {
 }
 
 impl<'a> SettingsRepo<'a> {
+    /// Nullable managed fields retain their initialization separately from their value.
+    pub async fn managed_field_state(&self) -> crate::Result<(bool, bool)> {
+        let (domain, subnet): (i64, i64) = sqlx::query_as(
+            "SELECT managed_domain_set, managed_subnet_set FROM settings WHERE id = 1",
+        )
+        .fetch_one(self.pool)
+        .await?;
+        Ok((domain != 0, subnet != 0))
+    }
+
+    pub async fn effective_managed_policy(
+        &self,
+    ) -> crate::Result<Option<nsp_core::managed::ManagedSettings>> {
+        let row: Option<(String,)> = sqlx::query_as(
+            "SELECT settings_json FROM managed_effective_policy WHERE singleton = 1",
+        )
+        .fetch_optional(self.pool)
+        .await?;
+        row.map(|(json,)| {
+            serde_json::from_str(&json)
+                .map_err(|_| crate::DbError::Invalid("invalid effective managed policy".into()))
+        })
+        .transpose()
+    }
+
+    /// Publish the effective policy and its API mirrors in a single transaction.
+    pub async fn save_effective_managed_policy(
+        &self,
+        policy: &nsp_core::managed::ManagedSettings,
+        dns: &nsp_core::config::DnsConfig,
+        split: &nsp_core::config::SplitTunnelConfig,
+    ) -> crate::Result<()> {
+        let json = serde_json::to_string(policy)
+            .map_err(|_| crate::DbError::Invalid("invalid effective managed policy".into()))?;
+        let primary = serde_json::to_string(&dns.primary_upstreams)
+            .map_err(|_| crate::DbError::Invalid("invalid DNS policy".into()))?;
+        let secondary = serde_json::to_string(&dns.secondary_upstreams)
+            .map_err(|_| crate::DbError::Invalid("invalid DNS policy".into()))?;
+        let timeout = dns
+            .query_timeout_ms
+            .map(i64::try_from)
+            .transpose()
+            .map_err(|_| crate::DbError::Invalid("DNS timeout out of range".into()))?;
+        let (source_kind, source_value) =
+            match &split.source {
+                nsp_core::config::SplitTunnelSource::Auto => ("auto", None),
+                nsp_core::config::SplitTunnelSource::File(path) => (
+                    "file",
+                    Some(path.to_str().ok_or_else(|| {
+                        crate::DbError::Invalid("invalid split source path".into())
+                    })?),
+                ),
+            };
+        let interval = i64::try_from(split.refresh_interval_secs)
+            .map_err(|_| crate::DbError::Invalid("split interval out of range".into()))?;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("INSERT INTO managed_effective_policy(singleton, settings_json) VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET settings_json = excluded.settings_json")
+            .bind(json).execute(&mut *tx).await?;
+        let updated = sqlx::query("UPDATE settings SET domain = ?, wg_subnet = ?, managed_domain_set = 1, managed_subnet_set = 1, updated_at = strftime('%s','now') WHERE id = 1")
+            .bind(policy.domain()).bind(policy.wg_subnet()).execute(&mut *tx).await?;
+        if updated.rows_affected() != 1 {
+            return Err(crate::DbError::Invalid("settings row missing".into()));
+        }
+        let updated = sqlx::query("UPDATE dns_settings SET enabled = ?, port = ?, primary_bind = ?, secondary_bind = ?, query_timeout_ms = ?, primary_upstreams = ?, secondary_upstreams = ?, initialized = 1, updated_at = strftime('%s','now') WHERE id = 1")
+            .bind(i64::from(dns.enabled)).bind(dns.port.map(i64::from))
+            .bind(dns.primary_bind.map(|ip| ip.to_string())).bind(dns.secondary_bind.map(|ip| ip.to_string()))
+            .bind(timeout).bind(primary).bind(secondary).execute(&mut *tx).await?;
+        if updated.rows_affected() != 1 {
+            return Err(crate::DbError::Invalid("DNS settings row missing".into()));
+        }
+        sqlx::query("INSERT INTO split_tunnel_settings(id, enabled, interface_cn, interface_default, source_kind, source_value, refresh_interval_secs, mark_outbound_proxies, mark_cn, mark_default, initialized, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, strftime('%s','now')) ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, interface_cn = excluded.interface_cn, interface_default = excluded.interface_default, source_kind = excluded.source_kind, source_value = excluded.source_value, refresh_interval_secs = excluded.refresh_interval_secs, mark_outbound_proxies = excluded.mark_outbound_proxies, mark_cn = excluded.mark_cn, mark_default = excluded.mark_default, initialized = 1, updated_at = excluded.updated_at")
+            .bind(i64::from(split.enabled)).bind(&split.interface_cn).bind(&split.interface_default)
+            .bind(source_kind).bind(source_value).bind(interval).bind(i64::from(split.mark_outbound_proxies))
+            .bind(i64::from(split.mark_cn)).bind(i64::from(split.mark_default)).execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub fn new(pool: &'a Pool) -> Self {
         Self { pool }
     }
@@ -98,23 +176,24 @@ impl<'a> SettingsRepo<'a> {
 
     /// Apply `patch` and return the resulting row.
     pub async fn patch(&self, patch: SettingsPatch) -> crate::Result<SettingsRow> {
-        self.patch_with_origin(patch, true).await
+        self.patch_with_origin(patch, true, false).await
     }
 
     /// Apply a center-owned patch without marking local business history.
     pub async fn patch_managed(&self, patch: SettingsPatch) -> crate::Result<SettingsRow> {
-        self.patch_with_origin(patch, false).await
+        self.patch_with_origin(patch, false, true).await
     }
 
     /// Seed effective host configuration without recording a local business edit.
     pub async fn patch_host_seed(&self, patch: SettingsPatch) -> crate::Result<SettingsRow> {
-        self.patch_with_origin(patch, false).await
+        self.patch_with_origin(patch, false, false).await
     }
 
     async fn patch_with_origin(
         &self,
         patch: SettingsPatch,
         local: bool,
+        managed: bool,
     ) -> crate::Result<SettingsRow> {
         if patch.is_empty() {
             return self.get().await;
@@ -123,6 +202,14 @@ impl<'a> SettingsRepo<'a> {
         let writes_business = local && (patch.domain.is_some() || patch.wg_subnet.is_some());
         let now = chrono::Utc::now().timestamp();
         let mut tx = self.pool.begin().await?;
+
+        if managed {
+            sqlx::query("UPDATE settings SET managed_domain_set = MAX(managed_domain_set, ?), managed_subnet_set = MAX(managed_subnet_set, ?) WHERE id = 1")
+                .bind(i64::from(patch.domain.is_some()))
+                .bind(i64::from(patch.wg_subnet.is_some()))
+                .execute(&mut *tx)
+                .await?;
+        }
 
         if let Some(v) = patch.domain {
             sqlx::query("UPDATE settings SET domain = ? WHERE id = 1")
@@ -221,7 +308,7 @@ impl<'a> SettingsRepo<'a> {
             }
         }
 
-        self.patch_with_origin(patch, local).await
+        self.patch_with_origin(patch, local, !local).await
     }
 
     /// Explicitly bump the token generation counter. Handlers call this
@@ -286,19 +373,15 @@ mod tests {
     use super::*;
     use crate::{open, UsersRepo};
 
-    async fn test_pool() -> Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-settings-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        open(&dir.join("t.db")).await.expect("open db")
+    async fn test_pool() -> (tempfile::TempDir, Pool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(&dir.path().join("t.db")).await.unwrap();
+        (dir, pool)
     }
 
     #[tokio::test]
     async fn business_override_marker_tracks_writes_even_when_value_is_default() {
-        let pool = test_pool().await;
+        let (_dir, pool) = test_pool().await;
         let repo = SettingsRepo::new(&pool);
         let marker = || async {
             let (value,): (i64,) =
@@ -333,7 +416,7 @@ mod tests {
 
     #[tokio::test]
     async fn managed_settings_write_does_not_mark_local_override() {
-        let pool = test_pool().await;
+        let (_dir, pool) = test_pool().await;
         SettingsRepo::new(&pool)
             .patch_managed(SettingsPatch {
                 domain: Some(Some("managed.example".into())),
@@ -351,7 +434,7 @@ mod tests {
 
     #[tokio::test]
     async fn defaults_and_round_trip() {
-        let pool = test_pool().await;
+        let (_dir, pool) = test_pool().await;
         let repo = SettingsRepo::new(&pool);
         let row = repo.get().await.unwrap();
         assert_eq!(row.ss_listen_port, 4433);
@@ -379,7 +462,7 @@ mod tests {
 
     #[tokio::test]
     async fn clear_nullable_fields() {
-        let pool = test_pool().await;
+        let (_dir, pool) = test_pool().await;
         let repo = SettingsRepo::new(&pool);
         repo.patch(SettingsPatch {
             domain: Some(Some("x.test".into())),
@@ -402,7 +485,7 @@ mod tests {
 
     #[tokio::test]
     async fn password_change_bumps_token_generation() {
-        let pool = test_pool().await;
+        let (_dir, pool) = test_pool().await;
         let repo = SettingsRepo::new(&pool);
         let before = repo.get().await.unwrap().token_generation;
         let after = repo
@@ -418,7 +501,7 @@ mod tests {
 
     #[tokio::test]
     async fn bump_token_generation_direct() {
-        let pool = test_pool().await;
+        let (_dir, pool) = test_pool().await;
         let repo = SettingsRepo::new(&pool);
         let before = repo.token_generation().await.unwrap();
         let returned = repo.bump_token_generation().await.unwrap();
@@ -428,7 +511,7 @@ mod tests {
 
     #[tokio::test]
     async fn checked_patch_rejects_port_outside_runtime_range() {
-        let pool = test_pool().await;
+        let (_dir, pool) = test_pool().await;
         let repo = SettingsRepo::new(&pool);
         repo.patch(SettingsPatch {
             ss_listen_port: Some(5000),
@@ -461,7 +544,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_default_and_explicit_port_writes_preserve_invariant() {
-        let pool = test_pool().await;
+        let (_dir, pool) = test_pool().await;
         UsersRepo::new(&pool)
             .create("u1", "alice", None, None)
             .await

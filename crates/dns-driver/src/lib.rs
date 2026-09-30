@@ -156,6 +156,10 @@ pub fn validate(cfg: &DnsConfig) -> Result<(), DnsError> {
 }
 
 impl DnsDriver {
+    /// Snapshot the effective policy for managed application and compensation.
+    pub async fn effective_config(&self) -> DnsConfig {
+        self.inner.lock().await.config.clone()
+    }
     /// Spawn the forwarder per `config`.
     ///
     /// Returns an `Arc<Self>` with no listeners when `config.enabled = false`;
@@ -545,7 +549,6 @@ mod tests {
     };
     use std::collections::HashSet;
     use std::net::Ipv4Addr;
-    use std::sync::atomic::{AtomicU64, Ordering};
     use tokio::net::{TcpListener, UdpSocket};
     use tokio::sync::Mutex as TokioMutex;
 
@@ -593,32 +596,28 @@ mod tests {
         port
     }
 
-    fn test_db_dir() -> std::path::PathBuf {
-        static NEXT_DB: AtomicU64 = AtomicU64::new(0);
-        let sequence = NEXT_DB.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "dns-driver-wg-{}-seq-{sequence}",
-            std::process::id()
-        ))
-    }
-
-    async fn pool() -> nsp_db::Pool {
-        let dir = test_db_dir();
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        nsp_db::open(&dir.join("test.db")).await.expect("open db")
+    async fn pool() -> (tempfile::TempDir, nsp_db::Pool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
     #[test]
-    fn test_database_directories_use_unique_sequence() {
-        let prefix = format!("dns-driver-wg-{}-seq-", std::process::id());
+    fn test_database_directories_are_unique_and_removed() {
         let mut directories = HashSet::new();
+        let mut guards = Vec::new();
         for _ in 0..1024 {
-            let dir = test_db_dir();
-            let name = dir.file_name().unwrap().to_str().unwrap();
-            let suffix = name.strip_prefix(&prefix).expect("sequence prefix");
-            suffix.parse::<u64>().expect("sequence number");
-            assert!(directories.insert(dir), "database directory reused");
+            let dir = tempfile::tempdir().unwrap();
+            assert!(
+                directories.insert(dir.path().to_owned()),
+                "database directory reused"
+            );
+            guards.push(dir);
         }
+        drop(guards);
+        assert!(directories.iter().all(|path| !path.exists()));
     }
 
     #[derive(Debug)]
@@ -700,7 +699,8 @@ mod tests {
 
     async fn wg_with_address_applying_backend(
         available: Arc<TokioMutex<HashSet<Ipv4Addr>>>,
-    ) -> WgDriver {
+    ) -> (tempfile::TempDir, WgDriver) {
+        let (dir, pool) = pool().await;
         let backend = Arc::new(AddressApplyingBackend { available });
         let driver = WgDriver::with_backend(
             WgConfig {
@@ -711,7 +711,7 @@ mod tests {
                 wan_interface: None,
                 backend: BackendKind::Kernel,
             },
-            pool().await,
+            pool,
             Arc::new(MasterKey::generate()),
             backend as Arc<dyn WgBackend>,
             ResolvedBackend {
@@ -720,7 +720,7 @@ mod tests {
             },
         );
         driver.spawn_real().await.expect("start wg");
-        driver
+        (dir, driver)
     }
 
     #[tokio::test]
@@ -832,7 +832,7 @@ mod tests {
     #[tokio::test]
     async fn wg_derived_secondary_bind_is_reserved_before_listener_spawn() {
         let available = Arc::new(TokioMutex::new(HashSet::new()));
-        let wg = wg_with_address_applying_backend(available.clone()).await;
+        let (_dir, wg) = wg_with_address_applying_backend(available.clone()).await;
         let spawner = Arc::new(AvailabilityCheckingSpawner {
             available: available.clone(),
             fail_after_available: false,
@@ -869,7 +869,7 @@ mod tests {
     #[tokio::test]
     async fn wg_secondary_reservation_is_retained_when_later_listener_bind_fails() {
         let available = Arc::new(TokioMutex::new(HashSet::new()));
-        let wg = wg_with_address_applying_backend(available.clone()).await;
+        let (_dir, wg) = wg_with_address_applying_backend(available.clone()).await;
         let spawner = Arc::new(AvailabilityCheckingSpawner {
             available: available.clone(),
             fail_after_available: true,

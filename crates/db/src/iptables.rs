@@ -65,6 +65,26 @@ pub struct IptablesRepo<'a> {
 }
 
 impl<'a> IptablesRepo<'a> {
+    /// Bind a contract identity to a manager-owned control row.
+    pub async fn set_managed_rule_id(&self, id: &str, managed_id: &str) -> Result<()> {
+        let result = sqlx::query(
+            "UPDATE iptables_rules SET managed_rule_id = ? WHERE id = ? AND source = 'control'",
+        )
+        .bind(managed_id)
+        .bind(id)
+        .execute(self.pool)
+        .await?;
+        if result.rows_affected() != 1 {
+            return Err(crate::DbError::Invalid("control rule missing".into()));
+        }
+        Ok(())
+    }
+
+    pub async fn managed_rule_ids(&self) -> Result<Vec<(String, String)>> {
+        Ok(sqlx::query_as("SELECT managed_rule_id, id FROM iptables_rules WHERE source = 'control' AND managed_rule_id IS NOT NULL")
+            .fetch_all(self.pool).await?)
+    }
+
     pub fn new(pool: &'a Pool) -> Self {
         Self { pool }
     }
@@ -156,14 +176,10 @@ mod tests {
     use super::*;
     use uuid::Uuid;
 
-    async fn pool() -> Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-db-iptables-{}-{}",
-            std::process::id(),
-            Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        crate::open(&dir.join("t.db")).await.unwrap()
+    async fn pool() -> (tempfile::TempDir, Pool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = crate::open(&dir.path().join("t.db")).await.unwrap();
+        (dir, pool)
     }
 
     fn sample_insert(id: &str, source: &str) -> IptablesRuleInsert {
@@ -180,7 +196,7 @@ mod tests {
 
     #[tokio::test]
     async fn insert_get_delete_round_trip() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let repo = IptablesRepo::new(&pool);
         let id = Uuid::now_v7().to_string();
 
@@ -199,7 +215,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_filter_by_source_tag() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let repo = IptablesRepo::new(&pool);
         let user_id = Uuid::now_v7().to_string();
         let wg_id = Uuid::now_v7().to_string();
