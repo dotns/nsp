@@ -773,6 +773,7 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    include!("full_replacement_releases_credentials_before_assignment.rs");
     include!("full_replacement_clears_removed_rejected_users.rs");
     include!("section_hashes_track_accepted_intent.rs");
     include!("reports_remain_pending_after_redirects.rs");
