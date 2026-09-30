@@ -14,6 +14,7 @@
 
 import { createRunScope, createRunNetwork } from "./lib/run-scope.ts";
 import { prepareManagedCompanion } from "./lib/companion.ts";
+import { captureManagedSetupFailure } from "./lib/managed-setup-diagnostics.ts";
 import { chmod, mkdir, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -507,6 +508,11 @@ async function runMode(
   );
 
   if (up.code !== 0) {
+    if (mode.tag === "managed") {
+      const diagnostic = await captureManagedSetupFailure(env, (argv) => run(argv, { env, failOk: true }));
+      console.error("managed setup dependency diagnostics", JSON.stringify(diagnostic));
+      await Bun.write(join(RESULTS_DIR, "managed-setup-failure.json"), JSON.stringify(diagnostic, null, 2));
+    }
     header(`mode ${mode.tag} FAILED — capturing last 200 lines of nsp logs`);
     await run(
       [
