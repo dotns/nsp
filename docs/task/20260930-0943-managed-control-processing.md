@@ -1,9 +1,8 @@
 # Managed control processing
 
-- **status**: done
+- **status**: in_progress
 - **priority**: P1
 - **createdAt**: 2026-09-30 09:43
-- **completedAt**: 2026-09-30 23:04
 
 ## Description
 
@@ -31,7 +30,7 @@ The wire specification remains unchanged. Docker verification is performed separ
 
 ## Acceptance status
 
-Implementation acceptance is complete. Complete snapshot schema validation, original regressions and corrected temporary-path controls pass. Current managed and default inventories and complete foreground Rust/UI checks pass on identical executable/test/fixture source. Default skipped behavior is excluded from accepted coverage. These inventories are measurement evidence; repository full-check acceptance remains pending after composition.
+Implementation acceptance is in progress. Live rule masks and route next-hop wire shapes require corrected projection and fresh managed and standalone measurements. Earlier inventories cover their recorded source only. Default skipped behavior is excluded from accepted coverage; repository full-check acceptance remains pending after composition.
 
 ## Processing regressions
 
@@ -380,3 +379,21 @@ Default log SHA-256 is `31e73ad990fec844d4f9ce39c72dec8850d59eb0501486b7d834a326
 The complete foreground self-check on committed clean default measured source exited zero with streaming log and actual final exit retained. Formatting, Clippy, locked all-feature workspace Rust tests, UI typecheck, lint and tests pass. Rust totals are 812 passed, zero failed and six existing ignored cases; split-driver is 113 passed with one existing ignored case, node is 105 passed and UI is 84 passed across 16 files. Executing artifacts were hashed. Retained focused managed results are 57 unit and five contract tests passed; 35 reader/reconcile tests pass within split-driver. Complete schema evidence, original numeric/type/mixed-document regressions, all failing-first/audit evidence, lower/upper bounds, operator and alias controls and corrected TempDir helper evidence remain unchanged.
 
 Both records are done with completion metadata. Final changes from the default measured head affect only these two records; all executable, production, test and fixture source remains identical to the managed measured source. Manifests/dependencies, authentication/traffic/packet assertions and quarantine are preserved. No repair, diagnostic import, new test file, include registration or repeated unchanged-source Docker measurement was performed. These passing inventories are measurement evidence, not repository full-check acceptance. Shared indexes/changelog and repository full-check acceptance remain after composition.
+
+## Live policy wire-shape validation
+
+Acceptance is in progress. The shell rule projector previously replaced a separate live `fwmask` with the full mask; the route validator rejected the producer's valid `via` object before filtering foreign tables. Two original shell regressions, retained verbatim after indentation inside the existing test module, each failed with exit 101 on the retained implementation. The mask regression observed zero additions/removals instead of one of each. The route regression observed twelve reading/convergence errors across missing, numeric and named main tables in both document orders. Independent command-error and no-mutation controls are retained. Their local recordings are `live-mask-failing-first-t36.log` and `via-failing-first-t36.log`, with corresponding exit and executing-artifact hashes.
+
+### Producer-derived field inventory
+
+The pinned iproute2 v6.15.0 printers define the consumed wire shapes. [Rule printer](https://raw.githubusercontent.com/iproute2/iproute2/v6.15.0/ip/iprule.c): line 305 opens each rule object, lines 309–312 print numeric u32 priority, lines 351–363 emit separate hexadecimal-string `fwmark` and `fwmask` fields, and lines 480–484 print a named or numeric-text table. A full mask is omitted; a non-full mask is printed separately. [Hexadecimal JSON helper](https://raw.githubusercontent.com/iproute2/iproute2/v6.15.0/lib/json_print.c), lines 250–263, confirms hexadecimal strings. The reader also accepts exact numeric u32 marks/masks and numeric tables. The numeric `pref` alias applies only when priority is absent; both aliases are validated before filtering. Missing/null fields retain their previous semantics, with missing/null mask using the full-mask default. No route mask field is consumed.
+
+[Route printer](https://raw.githubusercontent.com/iproute2/iproute2/v6.15.0/ip/iproute.c): line 823 opens each route object; lines 827–830 print string type, normally omitting unicast; lines 833–854 print destination strings (default, address or prefix); lines 440–445 print string device names, invoked at 899–900; lines 577–594 print scalar gateway addresses, invoked at 893–894; lines 596–608 print `via` objects containing string family and host, invoked at 896–897; lines 902–905 print named/numeric-text tables, omitting main by default. The reader accepts both scalar-address via and the producer object. Family must be inet or inet6, and host must parse into that family, including valid cross-family next hops. All consumed top-level fields and both possible next-hop fields are validated for every row before ownership filters. Unconsumed metadata and nested multipath fields do not supply owned top-level fields.
+
+### Projection and consumer audit
+
+The two whole-document readers are the only live rule/route JSON projectors. Rule priority/pref, fwmark/fwmask and table validation precedes every filter; numeric u32 domains and hexadecimal/decimal mark strings remain strict. Live mask is preserved in DesiredRule, complete equality drives reconciliation, and rule_args carries that mask into real add/delete commands. Desired generators in driver.rs use full masks intentionally.
+
+Route type/destination/device remain typed top-level strings; gateway is a scalar address and via validates scalar/object family and host. Explicit via is retained ahead of gateway after validating both. IpAddr preserves family and host in equality. Foreign rows remain filtered without mutations. Owned cross-family state is replaced by a same-family desired route or deleted with explicit `via inet`/`via inet6` arguments; install validation rejects cross-family desired next hops before any command. Existing same-key replace behavior prevents deleting a newly replaced route. Default destinations use the IPv4 command family; explicit IP destinations carry their parsed family. Driver desired defaults originate from IPv4 /proc/net/route and remain unchanged. Disabled-policy apply, compensation, stop and rollback all use the same corrected readers. No other live-mask reader or pre-filter next-hop decoder exists; no outside-scope repair is needed.
+
+The original numeric/type/mixed-document, cold-table, disabled/compensation and TempDir controls remain. Additional controls cover mask bounds and forbidden domains/types in owned and foreign rows in both orders, scalar and both object address families, hidden invalid via, family/host mismatch, real owned route replacement and deletion commands, and rejection of cross-family installation. Production, traffic fixtures, authentication/packet assertions, dependencies and quarantine are otherwise preserved. Fresh managed and then standalone inventories are required on corrected source; older measurements are historical coverage. Shared indexes/changelog and repository full-check acceptance remain after composition.
