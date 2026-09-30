@@ -61,6 +61,7 @@ services:
       E2E_WG_SUBNET: ${E2E_WG_SUBNET:?}
       E2E_WG_SERVER_IP: ${E2E_WG_SERVER_IP:?}
       E2E_WG_PEER_IP: ${E2E_WG_PEER_IP:?}
+      E2E_WG_CONTROL_IP: ${E2E_WG_CONTROL_IP:?}
     depends_on:
       nsp:
         condition: service_healthy

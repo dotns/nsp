@@ -16,6 +16,8 @@ describe("run scope", () => {
     expect(first.env.E2E_WG_SERVER_IP).toBe(`${wgPrefix}.1`);
     expect(first.env.E2E_WG_PEER_IP).toBe(`${wgPrefix}.3`);
     expect(first.env.E2E_WG_PEER_IP).not.toBe(first.env.E2E_WG_SERVER_IP);
+    expect(first.env.E2E_WG_CONTROL_IP).toBe(`${wgPrefix}.4`);
+    expect(first.env.E2E_WG_CONTROL_IP).not.toBe(first.env.E2E_WG_PEER_IP);
     expect(Object.keys(first.env).sort()).toEqual([
       "E2E_CN_NETWORK", "E2E_CN_TARGET_CONTAINER", "E2E_DEFAULT_TARGET_CONTAINER",
       "E2E_LABEL", "E2E_MOCK_CONTAINER", "E2E_MOCK_IMAGE", "E2E_NETWORK",
@@ -24,7 +26,7 @@ describe("run scope", () => {
       "E2E_QUIC_TESTER_IMAGE", "E2E_QUIC_TLS_CONTAINER", "E2E_QUIC_TLS_VOLUME",
       "E2E_RUN_ID", "E2E_TESTER_CONTAINER", "E2E_TESTER_IMAGE",
       "E2E_TLS_CONTAINER", "E2E_TLS_VOLUME",
-      "E2E_WG_SUBNET", "E2E_WG_SERVER_IP", "E2E_WG_PEER_IP",
+      "E2E_WG_SUBNET", "E2E_WG_SERVER_IP", "E2E_WG_PEER_IP", "E2E_WG_CONTROL_IP",
     ].sort());
   });
 

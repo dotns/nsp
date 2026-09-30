@@ -5,14 +5,18 @@ import { runValue } from "./run-scope.ts";
 import { sh, type ShResult } from "./sh.ts";
 import { waitUntil } from "./wait.ts";
 
-export async function proxyTraffic(service: Record<string, any>, username: string, password: string, http = false): Promise<ShResult> {
+export async function proxyTraffic(service: Record<string, any>, username: string, password: string, http = false): Promise<ShResult & { authenticationRejected: boolean }> {
   const host = runValue("E2E_NSP_IP");
   const target = runValue("NSP_BASE") + "/api/healthz";
   const credentials = `${username}:${password}`;
   const args = http
     ? ["-p", "-x", `http://${host}:${service.http_connect_port}`, "--proxy-user", credentials]
     : ["--socks5-hostname", `${host}:${service.socks5_port}`, "--proxy-user", credentials];
-  return sh(["curl", "-sk", "--max-time", "5", ...args, target], { failOk: true });
+  const result = await sh(["curl", "-sSk", "--max-time", "5", "--write-out", "\nCONNECT_STATUS=%{http_connect}\n", ...args, target], { failOk: true });
+  return { ...result, authenticationRejected: http
+    ? result.code === 56 && result.stdout.endsWith("\nCONNECT_STATUS=407\n")
+    : result.code === 97 && /user was rejected by the SOCKS5 server/i.test(result.stderr) };
+
 }
 
 async function ssLocal(service: Record<string, any>, psk: string) {
@@ -39,6 +43,34 @@ export async function ssTraffic(service: Record<string, any>, psk: string): Prom
   finally { await local.close(); }
 }
 
+export function requireTraffic(result: ShResult): void {
+  if (result.code !== 0 || !result.stdout.includes('"ok":true')) throw new Error("positive traffic control failed");
+}
+
+export async function proxyDenied(service: Record<string, any>, username: string, password: string,
+  control: { username: string; password: string }, http = false): Promise<boolean> {
+  requireTraffic(await proxyTraffic(service, control.username, control.password, http));
+  const result = await proxyTraffic(service, username, password, http);
+  requireTraffic(await proxyTraffic(service, control.username, control.password, http));
+  if (result.code === 0) return false;
+  if (!result.authenticationRejected) throw new Error("proxy failure has no authentication rejection witness");
+  return true;
+}
+
+export async function ssDenied(service: Record<string, any>, psk: string, controlPsk: string): Promise<void> {
+  requireTraffic(await ssTraffic(service, controlPsk));
+  const since = new Date().toISOString();
+  const result = await ssTraffic(service, psk);
+  const logs = await sh(["docker", "logs", "--since", since, runValue("E2E_NSP_CONTAINER")]);
+  requireTraffic(await ssTraffic(service, controlPsk));
+  // AEAD2022 does not send an authentication response. Observe its server-side
+  // identity rejection, rather than inferring denial from a disconnected client.
+  if (![28, 52, 56, 97].includes(result.code)
+    || !(logs.stdout + logs.stderr).split("\n").some((line) => line.includes("ss tcp handshake failed") && line.includes("invalid client user identity"))) {
+    throw new Error("SS failure has no server authentication rejection witness");
+  }
+}
+
 async function liveCurl(args: string[], closeTransport: () => Promise<void>) {
   const proc = Bun.spawn(["curl", "-sNk", "--max-time", "90", ...args, runValue("MOCK_CONTROL_BASE") + "/__test__/stream"], { stdout: "pipe", stderr: "pipe" });
   const reader = proc.stdout.getReader();
@@ -48,8 +80,20 @@ async function liveCurl(args: string[], closeTransport: () => Promise<void>) {
   try {
     const first = await Promise.race([reader.read(), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("live traffic never arrived")), 10_000); })]);
     if (!first.value || !new TextDecoder().decode(first.value).includes("live")) throw new Error("live stream has no traffic");
-    const drain = (async () => { while (!(await reader.read()).done) {} })();
-    return { proc, close: async () => { await close(); await drain.catch(() => undefined); } };
+    let chunks = 1;
+    const drain = (async () => { while (!(await reader.read()).done) chunks++; })();
+    const assertActive = async () => {
+      const before = chunks;
+      await waitUntil(5_000, async () => {
+        if (proc.exitCode !== null) throw new Error("positive live stream control exited");
+        return chunks > before;
+      }, { label: "positive live traffic continues" });
+    };
+    const assertRevoked = async () => {
+      await waitUntil(10_000, async () => proc.exitCode !== null, { label: "live managed session revoked" });
+      if (![0, 18, 52, 56].includes(proc.exitCode!)) throw new Error("live stream ended for an unrelated process failure");
+    };
+    return { proc, assertActive, assertRevoked, close: async () => { await close(); await drain.catch(() => undefined); } };
   } catch (error) { await close(); throw error; }
   finally { if (timer) clearTimeout(timer); }
 }
@@ -87,7 +131,10 @@ export async function wgClient(service: Record<string, any>, privateKey: string,
     await sh(["ip", "route", "replace", `${serverAddress}/32`, "dev", name]);
     return {
       name,
-      ping: () => sh(["ping", "-c", "1", "-W", "2", "-I", name, serverAddress], { failOk: true }),
+      ping: async () => {
+        await sh(["ip", "route", "replace", `${serverAddress}/32`, "dev", name]);
+        return sh(["ping", "-c", "1", "-W", "2", "-I", name, serverAddress], { failOk: true });
+      },
       close: async () => { await sh(["ip", "link", "del", name]); await rm(dir, { recursive: true, force: true }); },
     };
   } catch (error) {
@@ -104,4 +151,10 @@ export function companion(service: Record<string, any>, psk: string, localPort: 
     { stdout: "ignore", stderr: "pipe" });
   const diagnostic = new Response(proc.stderr).text();
   return { proc, diagnostic, close: async () => { proc.kill(); await proc.exited; await diagnostic; } };
+}
+
+export function requireCompanionDenial(code: number | null, diagnostic: string): void {
+  if (code !== 1 || !/(?:HelloDenied\(AuthFailed\)|server denied Hello: AuthFailed)/.test(diagnostic)) {
+    throw new Error("companion exited without an authenticated Hello rejection");
+  }
 }
