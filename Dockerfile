@@ -26,7 +26,7 @@ RUN --mount=type=cache,id=nsp-e2e-cargo-registry,target=/usr/local/cargo/registr
 
 # --- Final image ---
 FROM alpine:3.20
-RUN apk add --no-cache iproute2 iptables ca-certificates tini wireguard-tools \
+RUN apk add --no-cache iproute2 iptables ipset ca-certificates tini wireguard-tools \
  && addgroup -S nsp && adduser -S -G nsp -H -D nsp \
  && mkdir -p /work/data /etc/nsp \
  && chown -R nsp:nsp /work
