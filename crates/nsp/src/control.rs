@@ -773,6 +773,7 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    include!("section_hashes_track_accepted_intent.rs");
     include!("reports_remain_pending_after_redirects.rs");
     use super::*;
     use axum::{
