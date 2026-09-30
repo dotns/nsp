@@ -82,7 +82,7 @@ The only capabilities are `ss`, `wg`, `socks5`, `http_connect`, and `quic`. Each
 
 ### Rich user
 
-Grant object omission disables that grant and removes it on reconcile. A delta upsert replaces the whole user. WG client private keys never enter either server. Expiry is a Unix timestamp in seconds. A rate of zero means unlimited. `ss.port` is assigned by the center within the advertised range only when dedicated accounting or rate control is required; omission uses the shared listener. An SS grant with `rate_kbps > 0` and no `port` is invalid.
+Grant object omission disables that grant and removes it on reconcile. A delta upsert replaces the whole user. WG client private keys never enter either server. Expiry is a Unix timestamp in seconds. A rate of zero means unlimited. `ss.port` is assigned by the center within the advertised range only when dedicated accounting or rate control is required; omission uses the shared listener. An SS grant with `rate_kbps > 0` and no `port` is invalid. A supplied `ss.psk` must differ from the node's SS identity key and every other SS user's PSK on the node, across shared and dedicated ports; a conflict rejects the whole user with `invalid_user` before persistence and preserves prior state.
 
 | Field | Type | Presence | Meaning |
 |---|---|---|---|
