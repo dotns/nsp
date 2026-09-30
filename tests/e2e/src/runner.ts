@@ -101,11 +101,12 @@ const MODES: Record<string, E2eMode> = {
   // A clean node enrolls before the managed scenarios run.
   managed: {
     tag: "managed",
-    composeFiles: [COMPOSE_FILE, COMPOSE_GOTATUN_OVERLAY, COMPOSE_CONTROL_OVERLAY],
+    composeFiles: [COMPOSE_FILE, COMPOSE_GOTATUN_OVERLAY, COMPOSE_QUIC_OVERLAY, COMPOSE_CONTROL_OVERLAY],
     env: {
       NSP_CONTROL_INTERVAL_SECS: "2",
       NSP_CONTROL_STATUS_INTERVAL_SECS: "2",
       E2E_CONTROL_MODE: "managed",
+      E2E_QUIC_TESTER_TARGET: "managed",
       E2E_WG_BACKEND: "userspace",
     },
   },

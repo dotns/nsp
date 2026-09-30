@@ -1,6 +1,6 @@
 # Managed control processing
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-09-30 09:43
 - **approvedAt**: 2026-09-30 09:43
 
@@ -26,4 +26,4 @@ Establish a failing legacy-response rejection test before implementation. Exerci
 
 ## Results
 
-Durable control processing and production projector integration are implemented. The strict-response regression failed before implementation and passes afterward. The focused control tests, complete Rust and UI checks, mock-center unit tests and scoped-resource tests passed. The managed traffic scenarios are written with explicit prerequisites and no skip branches. Their QUIC fixture configuration and Docker execution remain pending.
+Durable control processing and production projector integration are implemented. The strict-response regression failed before implementation and passes afterward. The focused control tests, complete Rust and UI checks, mock-center unit tests and scoped-resource tests passed. The managed traffic scenarios are written with explicit prerequisites and no skip branches. Their managed fixture now includes the existing QUIC gateway and companion overlay alongside userspace WireGuard. The managed tester target retains the companion ABI and supplies the existing traffic tools. Compose configuration validation passed without starting containers, and the original QUIC configuration and build instructions remain equivalent. Docker builds and packet execution remain pending as separate acceptance.
