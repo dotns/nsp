@@ -253,6 +253,12 @@ impl WgBackend for UserspaceBackend {
         )))
     }
 
+    async fn remove_secondary_address(&self, addr: Ipv4Addr, _prefix: u8) -> Result<()> {
+        Err(WgError::Unsupported(format!(
+            "userspace WireGuard backend cannot remove secondary address {addr}"
+        )))
+    }
+
     async fn list_peer_stats(&self) -> Result<Vec<BackendPeerStats>> {
         match &self.mode {
             Mode::Eager { device } => {

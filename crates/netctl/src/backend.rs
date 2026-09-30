@@ -36,6 +36,19 @@ pub trait IptablesBackend: Send + Sync {
     /// `iptables -t <table> -A <chain> <spec>`.
     async fn append(&self, table: &str, chain: &str, spec: &[String]) -> Result<()>;
 
+    /// Insert at a one-based position in the selected table and chain.
+    async fn insert(
+        &self,
+        _table: &str,
+        _chain: &str,
+        _position: usize,
+        _spec: &[String],
+    ) -> Result<()> {
+        Err(NetctlError::Backend(
+            "positional insertion unsupported".into(),
+        ))
+    }
+
     /// `iptables -t <table> -D <chain> <spec>`.
     async fn delete(&self, table: &str, chain: &str, spec: &[String]) -> Result<()>;
 
@@ -113,6 +126,28 @@ impl IptablesBackend for ProcessBackend {
 
     async fn append(&self, table: &str, chain: &str, spec: &[String]) -> Result<()> {
         let (ok, stderr) = self.run(table, "-A", chain, spec).await?;
+        if ok {
+            Ok(())
+        } else {
+            Err(NetctlError::Rejected(stderr.trim().to_owned()))
+        }
+    }
+
+    async fn insert(
+        &self,
+        table: &str,
+        chain: &str,
+        position: usize,
+        spec: &[String],
+    ) -> Result<()> {
+        if position == 0 {
+            return Err(NetctlError::Invalid(
+                "rule position must be positive".into(),
+            ));
+        }
+        let mut positioned = vec![position.to_string()];
+        positioned.extend_from_slice(spec);
+        let (ok, stderr) = self.run(table, "-I", chain, &positioned).await?;
         if ok {
             Ok(())
         } else {

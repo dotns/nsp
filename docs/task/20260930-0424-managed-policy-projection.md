@@ -1,6 +1,6 @@
 # Managed policy projection
 
-- **status**: blocked
+- **status**: done
 - **priority**: P1
 - **createdAt**: 2026-09-30 04:24
 
@@ -10,39 +10,46 @@ Apply complete managed settings and firewall policy to running drivers and persi
 
 ## Implementation
 
-Managed-field merging validates all supplied fields and existing peer allocations before runtime mutation. Nullable initialization markers distinguish explicit null from an unset value. Effective-policy persistence publishes settings, DNS and split mirrors in one transaction. Startup hydrates before constructing drivers and preserves the host HTTP identity for TLS. Runtime application observes driver state for compensation and attempts every restoration after a failure. Firewall reconciliation maps stable contract identifiers to control-owned control rows, preserves baselines and skips unchanged rules. Machine failure identifiers come from a closed enum.
+Managed-field merging validates supplied fields and existing peer allocations before runtime mutation. Nullable initialization markers distinguish explicit null from an unset value. Effective-policy persistence publishes settings, DNS and split mirrors in one transaction. Startup hydrates before driver construction, preserves the host TLS identity, and retains a policy runtime only for an enrolled identity. Runtime application snapshots effective driver state; compensation restores configuration and WG secondary address ownership, attempts every restoration, and emits fixed enum-based failure identifiers.
 
-Allocation validation rejects network, gateway, broadcast, descriptor and prospective DNS secondary reservations before seeding native IPAM with existing leases. It performs no address allocation. Standalone IPAM behavior is unchanged.
+Firewall reconciliation maps stable identifiers to control-owned rows, removes all absent control rows including unmapped rows, inserts changed rules around retained successors in priority order and skips unchanged content. Positional insertion rejects successors from another source or chain. Mutations are serialized during position discovery and insertion. Missing mapped rules and compensation use priority-aware restoration. Standalone append/delete semantics and driver baselines remain intact.
 
-Temporary database helpers retain `tempfile::TempDir` guards for their full lifetime. The DNS directory check verifies live uniqueness and cleanup. The forwarding fixture starts the real DNS listener before creating its client, preventing the client from claiming the selected listener port. Only the existing tempfile dependency was added to the DNS driver's development dependencies and lockfile dependency list; no package or version changed.
+WG compensation removes the live backend secondary address before publishing restored IPAM ownership, without restarting the interface. The kernel backend uses `ip addr del`; userspace explicitly rejects unsupported address removal. Nullable managed subnets retain the WG capability, public key and port with an empty reserved-address array. A later slice updates reservations from live WG state. No address allocation, schema or dependency changes were needed for these corrections.
+
+Temporary database helpers retain `tempfile::TempDir` guards. Forwarding tests start the real listener before creating the client, and startup tests install the executable's TLS crypto provider before constructing the real split driver.
 
 ## Regression evidence
 
-The first restart check failed with `cleared domain was reseeded`, exit 101, in `failing-first.log`. The shifted-subnet gateway regression failed with `subnet 10.0.0.8/29 admitted an invalid existing allocation`, exit 101, in `reserved-address-first.log`. A native-IPAM-only attempt retained that failure in `address-acceptance-v4.log`: idempotent lease seeding required an explicit reservation check. The forwarding fixture returned a runtime failure in `settings-acceptance-v5.log`, exit 101, before its socket creation order was corrected. These outputs remain preserved.
+The initial restart check failed with `cleared domain was reseeded`, exit 101, in `failing-first.log`. The shifted-gateway check failed with `subnet 10.0.0.8/29 admitted an invalid existing allocation`, exit 101, in `reserved-address-first.log`.
+
+Five additional checks each executed once before correction and failed with exit 101. Their assertions remain in the existing policy test module:
+
+- Firewall priority: `priority 1 ACCEPT must precede priority 100 DROP`.
+- Unmapped control removal: `a complete empty policy must remove the old control-owned rule`.
+- DNS compensation: `a reverted DNS policy must not retain its new WireGuard address reservation`.
+- Nullable restart: `a completed nullable subnet policy must permit the startup descriptor before the first pull`.
+- Production startup: `no production module starts ManagedPolicy; live settings and firewall entry points are unreachable`.
+
+Each output is retained in its behavior-named `*-first.log` with a numeric `*-first.exit`. The missing-rule ordering check additionally failed with `restored priority must precede retained control rules`, exit 101, in `reconcile-priority-first.log`. An initial startup fixture failed with `No provider set`; installing the production TLS crypto provider corrected the fixture without bypassing driver logic.
 
 ## Acceptance results
 
-- `cargo test -p nsp managed_settings_apply --locked`: 5 passed, 0 failed, 0 ignored; exit 0. Observes real DNS forwarding, split policy state, QUIC gateway and status policy, persistence compensation, rejected fields, reopened storage, first-driver policy and explicit null hydration.
-- `cargo test -p nsp managed_address_validation --locked`: 1 passed, 0 failed, 0 ignored; exit 0. Covers peer stranding, shifted gateway and descriptor reservations, and IPv6 rejection with persisted state unchanged.
-- `cargo test -p nsp managed_firewall --locked`: 3 passed, 0 failed, 0 ignored; exit 0. Covers stable identity, unchanged-rule kernel call counts, baseline ownership, storage compensation and fixed serialized codes with varied credentials and diagnostic text.
-- `cargo test -p nsp-split-driver managed_settings_apply --locked`: 1 passed, 0 failed, 0 ignored; exit 0. Exercises enabled routing, effective markers, staged settings and compensation through the actual split driver with mocked system boundaries.
+- `cargo test -p nsp managed_settings_apply --locked`: 7 passed, 0 failed, 0 ignored; exit 0. Covers live forwarding and policy, compensation including WG reservations, rejected fields, reopened storage and nullable restart.
+- `cargo test -p nsp managed_address_validation --locked`: 1 passed, 0 failed, 0 ignored; exit 0. Covers peer stranding, reservations and IPv6 rejection.
+- `cargo test -p nsp managed_firewall --locked`: 6 passed, 0 failed, 0 ignored; exit 0. Covers stable IDs, priority order and changes, retained identities and call counts, unmapped removal, baseline ownership, compensation and fixed serialized codes.
+- `cargo test -p nsp-split-driver managed_settings_apply --locked`: 1 passed, 0 failed, 0 ignored; exit 0. Exercises enabled routing, staged settings and compensation.
+- `cargo test -p nsp managed_policy_startup --locked`: 3 passed, 0 failed, 0 ignored; exit 0. Exercises the production start function with hydrated real drivers, absence of construction without enrollment, and null-to-slice descriptor reservations.
+- `cargo test -p nsp-wg-driver managed_settings_apply --locked`: 1 passed, 0 failed, 0 ignored; exit 0. Observes live backend address removal and IPAM restoration, retained ownership after removal failure, and no interface restart.
+- `cargo test -p nsp-netctl managed_firewall --locked`: 2 passed, 0 failed, 0 ignored; exit 0. Verifies source-scoped insertion and priority-aware missing-rule restoration around unchanged rows.
 - `cargo fmt --all -- --check`: exit 0.
 - `cargo clippy --workspace --all-targets --locked -- -D warnings`: exit 0.
-- `cargo test --workspace --all-features --locked`: 804 passed, 0 failed, 6 ignored; exit 0.
+- `cargo test --workspace --all-features --locked`: 815 passed, 0 failed, 6 existing ignored; exit 0.
 - `bun run typecheck`: exit 0.
 - `bun run lint`: exit 0.
 - `bun run test`: 84 passed across 16 files; exit 0.
 
-The final command outputs and numeric exit statuses are retained in the corresponding `*-v6.log` and `*-v6.exit` files. The executed test artifacts are identified by SHA-256 in `tested-artifacts-v6.sha256`. UI setup completed successfully and the generated route tree was restored.
+Final outputs and numeric exits are retained in `*-correction-v2.log` and `*-correction-v2.exit`. The executed source patch matches the final source, with its identity in `verified-source-correction-v2.sha256`. Test artifact hashes are in `tested-artifacts-correction-v2.sha256`; exact counts are in `acceptance-correction-v2.json`.
 
-## Validation review
+## Remaining validation
 
-Storage-failure checks observe actual restored DNS and split state. QUIC compensation observes gateway limits and status, then reconstructs the gateway from reopened storage before any policy pull. All focused acceptance and complete verification commands passed on the final source. Transport consumption of the projector is a separate integration responsibility.
-
-## Additional validation
-
-Complete policy reconciliation must preserve firewall priority order, remove all absent control rows including rows without stable mappings, and restore WireGuard DNS address ownership on compensation. Production startup must retain an enrolled policy runtime. A nullable managed subnet must keep the WireGuard capability available with an empty reserved-address set. Behavior checks are retained in the existing policy test module before these corrections.
-
-The five added behavior checks each ran once and failed with exit status 101. Their assertions expose priority inversion, retained unmapped control rows, retained DNS address ownership, rejected nullable-subnet descriptors and absent production startup. The original passing acceptance remains recorded above, but does not cover these failures.
-
-The current backend interfaces cannot insert firewall rules at a position or remove a live WireGuard secondary address. Fixing ordering without changing retained rules requires extending `crates/netctl/src/manager.rs` and `crates/netctl/src/backend.rs`. Restoring actual secondary addresses requires extending `crates/wg-driver/src/backend/mod.rs` and the kernel implementation, with corresponding backend test support. Those files are outside the implementation scope. Corrections remain blocked until these interfaces are authorized; no production implementation has been changed in this correction.
+Ordered mutations require an isolated concurrency check: repeat `cargo test -p nsp -p nsp-netctl managed_firewall --locked -- --test-threads=8` 20 times. Transport consumption of the projector remains a separate integration responsibility.

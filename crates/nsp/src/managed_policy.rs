@@ -271,6 +271,40 @@ pub struct ManagedPolicy {
     reserved: Vec<Ipv4Addr>,
 }
 
+pub struct ManagedRuntime {
+    pub projector: Arc<ManagedPolicy>,
+}
+
+/// Retain the production drivers and the policy projector for the enrolled node.
+#[allow(clippy::too_many_arguments)]
+pub fn start(
+    enrolled: bool,
+    pool: Pool,
+    config: ProxyConfig,
+    dns: Option<Arc<DnsDriver>>,
+    split: Option<Arc<SplitDriver>>,
+    wg: Option<WgDriver>,
+    ss: Option<SsDriver>,
+    proxy: Option<ProxyDriver>,
+    firewall: Option<Arc<dyn IptablesManager>>,
+    service: &Value,
+) -> Result<Option<ManagedRuntime>, FailureCode> {
+    if !enrolled {
+        return Ok(None);
+    }
+    let reserved = service
+        .get("wg_reserved_addresses")
+        .map(|value| serde_json::from_value(value.clone()))
+        .transpose()
+        .map_err(|_| FailureCode::InvalidSettings)?
+        .unwrap_or_default();
+    Ok(Some(ManagedRuntime {
+        projector: Arc::new(ManagedPolicy::new(
+            pool, config, dns, split, wg, ss, proxy, None, firewall, reserved,
+        )),
+    }))
+}
+
 type QuicSlot = std::sync::RwLock<Option<ObfuscationGatewayPolicyHandle>>;
 fn quic_slot(pool: &Pool) -> Arc<QuicSlot> {
     type Registry = std::collections::HashMap<std::path::PathBuf, std::sync::Weak<QuicSlot>>;
@@ -467,7 +501,11 @@ impl ManagedPolicy {
     }
 
     /// Attempt every compensation even when one driver cannot be restored.
-    async fn restore_runtime(&self, prior: &ProxyConfig) -> Result<(), FailureCode> {
+    async fn restore_runtime(
+        &self,
+        prior: &ProxyConfig,
+        prior_dns_secondary: Option<Ipv4Addr>,
+    ) -> Result<(), FailureCode> {
         let mut failed = false;
         if let Some(wg) = &self.wg {
             let target = if prior.wireguard.subnet.is_empty() {
@@ -481,9 +519,11 @@ impl ManagedPolicy {
                         .map_err(|_| FailureCode::RuntimeRevertFailure)?,
                 )
             };
-            if wg.subnet().await != target && wg.set_subnet(target).await.is_err() {
-                failed = true;
+            if wg.subnet().await != target {
+                failed |= wg.restore_dns_secondary(None).await.is_err();
+                failed |= wg.set_subnet(target).await.is_err();
             }
+            failed |= wg.restore_dns_secondary(prior_dns_secondary).await.is_err();
             wg.set_endpoint_host(prior.http.domain.clone()).await;
         }
         if let Some(quic) = self.quic_handle() {
@@ -564,6 +604,10 @@ impl ManagedPolicy {
         {
             return SectionOutcome::failed(Section::Settings, FailureCode::RuntimeUnavailable);
         }
+        let prior_dns_secondary = match &self.wg {
+            Some(wg) => wg.current_dns_secondary().await,
+            None => None,
+        };
         let mut prior = current.clone();
         if let Some(wg) = &self.wg {
             prior.wireguard.subnet = wg
@@ -582,7 +626,11 @@ impl ManagedPolicy {
             prior.obfuscation = quic.effective_config();
         }
         if let Err(code) = self.apply_runtime(&next).await {
-            let code = if self.restore_runtime(&prior).await.is_err() {
+            let code = if self
+                .restore_runtime(&prior, prior_dns_secondary)
+                .await
+                .is_err()
+            {
                 FailureCode::RuntimeRevertFailure
             } else {
                 code
@@ -594,7 +642,11 @@ impl ManagedPolicy {
             .await
             .is_err()
         {
-            let code = if self.restore_runtime(&prior).await.is_err() {
+            let code = if self
+                .restore_runtime(&prior, prior_dns_secondary)
+                .await
+                .is_err()
+            {
                 FailureCode::RuntimeRevertFailure
             } else {
                 FailureCode::StorageFailure
@@ -684,16 +736,15 @@ impl ManagedPolicy {
             }
         }
         let mut touched = BTreeSet::new();
-        for (id, row_id) in &mappings {
-            let keep = specs.get(id).is_some_and(|spec| {
-                existing
-                    .iter()
-                    .find(|row| &row.id == row_id)
-                    .is_some_and(|row| unchanged(row, spec))
-            });
+        for row in &existing {
+            let keep = mappings
+                .iter()
+                .find(|(_, row_id)| *row_id == &row.id)
+                .and_then(|(id, _)| specs.get(id))
+                .is_some_and(|spec| unchanged(row, spec));
             if !keep {
-                touched.insert(row_id.clone());
-                if manager.remove_control_rule(row_id).await.is_err() {
+                touched.insert(row.id.clone());
+                if manager.remove_control_rule(&row.id).await.is_err() {
                     return self
                         .firewall_failure(
                             manager.as_ref(),
@@ -706,19 +757,24 @@ impl ManagedPolicy {
                 }
             }
         }
-        for (id, spec) in specs {
+        let mut ordered = specs.into_iter().collect::<Vec<_>>();
+        ordered.sort_by(|(id_a, a), (id_b, b)| (a.priority, id_a).cmp(&(b.priority, id_b)));
+        let mut successors: BTreeMap<(String, String), String> = BTreeMap::new();
+        for (id, spec) in ordered.into_iter().rev() {
+            let chain = (spec.table.clone(), spec.chain.clone());
             if mappings
                 .get(&id)
                 .and_then(|row_id| existing.iter().find(|row| &row.id == row_id))
                 .is_some_and(|row| unchanged(row, &spec))
             {
+                successors.insert(chain, mappings[&id].clone());
                 continue;
             }
-            let rows = match manager
-                .register(Source::Control, vec![spec], RegisterOptions { force: true })
+            let row = match manager
+                .register_control_before(spec, successors.get(&chain).map(String::as_str))
                 .await
             {
-                Ok(rows) => rows,
+                Ok(row) => row,
                 Err(_) => {
                     return self
                         .firewall_failure(
@@ -731,18 +787,7 @@ impl ManagedPolicy {
                         .await;
                 }
             };
-            if rows.len() != 1 {
-                return self
-                    .firewall_failure(
-                        manager.as_ref(),
-                        &existing,
-                        &mappings,
-                        &touched,
-                        FailureCode::RuntimeApplyFailure,
-                    )
-                    .await;
-            }
-            if repo.set_managed_rule_id(&rows[0].id, &id).await.is_err() {
+            if repo.set_managed_rule_id(&row.id, &id).await.is_err() {
                 return self
                     .firewall_failure(
                         manager.as_ref(),
@@ -753,6 +798,7 @@ impl ManagedPolicy {
                     )
                     .await;
             }
+            successors.insert(chain, row.id);
         }
         SectionOutcome::completed(Section::Firewall)
     }
@@ -787,8 +833,20 @@ impl ManagedPolicy {
                 }
             }
         }
-        for row in prior.iter().filter(|row| touched.contains(&row.id)) {
+        let identity = |row: &nsp_netctl::StoredRule| {
+            mappings
+                .iter()
+                .find(|(_, value)| *value == &row.id)
+                .map(|(id, _)| id.clone())
+                .unwrap_or_else(|| row.id.clone())
+        };
+        let mut ordered = prior.iter().collect::<Vec<_>>();
+        ordered.sort_by_key(|row| (row.priority, identity(row)));
+        let mut successors: BTreeMap<(String, String), String> = BTreeMap::new();
+        for row in ordered.into_iter().rev() {
+            let chain = (row.table.clone(), row.chain.clone());
             if current.iter().any(|live| live.id == row.id) && !removed.contains(&row.id) {
+                successors.insert(chain, row.id.clone());
                 continue;
             }
             let spec = RuleSpec {
@@ -799,20 +857,21 @@ impl ManagedPolicy {
                 comment: row.comment.clone(),
             };
             match manager
-                .register(Source::Control, vec![spec], RegisterOptions { force: true })
+                .register_control_before(spec, successors.get(&chain).map(String::as_str))
                 .await
             {
-                Ok(restored) if restored.len() == 1 => {
+                Ok(restored) => {
                     if let Some((id, _)) =
                         mappings.iter().find(|(_, prior_id)| *prior_id == &row.id)
                     {
                         failed |= IptablesRepo::new(&self.pool)
-                            .set_managed_rule_id(&restored[0].id, id)
+                            .set_managed_rule_id(&restored.id, id)
                             .await
                             .is_err();
                     }
+                    successors.insert(chain, restored.id);
                 }
-                _ => failed = true,
+                Err(_) => failed = true,
             }
         }
         SectionOutcome::failed(
@@ -1082,6 +1141,41 @@ pub(crate) mod tests {
                 spec: spec.join(" "),
                 comment_tag: spec.last().cloned(),
             });
+            Ok(())
+        }
+        async fn insert(
+            &self,
+            table: &str,
+            chain: &str,
+            position: usize,
+            spec: &[String],
+        ) -> nsp_netctl::Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(text) = self.failure.lock().unwrap().take() {
+                return Err(NetctlError::Backend(text));
+            }
+            let mut rules = self.rules.lock().unwrap();
+            let indices = rules
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.table == table && row.chain == chain)
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            if position == 0 || position > indices.len() + 1 {
+                return Err(nsp_netctl::NetctlError::Invalid(
+                    "invalid rule position".into(),
+                ));
+            }
+            let index = indices.get(position - 1).copied().unwrap_or(rules.len());
+            rules.insert(
+                index,
+                LiveRule {
+                    table: table.into(),
+                    chain: chain.into(),
+                    spec: spec.join(" "),
+                    comment_tag: spec.last().cloned(),
+                },
+            );
             Ok(())
         }
         async fn delete(
@@ -1408,6 +1502,37 @@ pub(crate) mod tests {
                 });
                 Ok(())
             }
+            async fn insert(
+                &self,
+                table: &str,
+                chain: &str,
+                position: usize,
+                spec: &[String],
+            ) -> nsp_netctl::Result<()> {
+                let mut rules = self.rules.lock().unwrap();
+                let indices = rules
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.table == table && row.chain == chain)
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                if position == 0 || position > indices.len() + 1 {
+                    return Err(nsp_netctl::NetctlError::Invalid(
+                        "invalid rule position".into(),
+                    ));
+                }
+                let index = indices.get(position - 1).copied().unwrap_or(rules.len());
+                rules.insert(
+                    index,
+                    LiveRule {
+                        table: table.into(),
+                        chain: chain.into(),
+                        spec: spec.join(" "),
+                        comment_tag: spec.last().cloned(),
+                    },
+                );
+                Ok(())
+            }
             async fn delete(
                 &self,
                 table: &str,
@@ -1492,6 +1617,37 @@ pub(crate) mod tests {
                     spec: spec.join(" "),
                     comment_tag: spec.last().cloned(),
                 });
+                Ok(())
+            }
+            async fn insert(
+                &self,
+                table: &str,
+                chain: &str,
+                position: usize,
+                spec: &[String],
+            ) -> nsp_netctl::Result<()> {
+                let mut rules = self.rules.lock().unwrap();
+                let indices = rules
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, row)| row.table == table && row.chain == chain)
+                    .map(|(index, _)| index)
+                    .collect::<Vec<_>>();
+                if position == 0 || position > indices.len() + 1 {
+                    return Err(nsp_netctl::NetctlError::Invalid(
+                        "invalid rule position".into(),
+                    ));
+                }
+                let index = indices.get(position - 1).copied().unwrap_or(rules.len());
+                rules.insert(
+                    index,
+                    LiveRule {
+                        table: table.into(),
+                        chain: chain.into(),
+                        spec: spec.join(" "),
+                        comment_tag: spec.last().cloned(),
+                    },
+                );
                 Ok(())
             }
             async fn delete(
@@ -1740,5 +1896,195 @@ pub(crate) mod tests {
             policy.contains("ManagedPolicy::new("),
             "the production start function must construct the projector"
         );
+        assert_eq!(main.matches("managed_policy::start(").count(), 1);
+        assert!(main.contains("let _managed_policy_runtime = if identity.is_some()"));
+    }
+    #[tokio::test]
+    async fn managed_policy_startup_retains_hydrated_drivers_and_skips_unenrolled_identity() {
+        crate::tls::install_default_crypto_provider();
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("startup.db")).await.unwrap();
+        let config = ProxyConfig::default();
+        let prior: ManagedSettings = serde_json::from_value(settings()).unwrap();
+        SettingsRepo::new(&pool)
+            .save_effective_managed_policy(&prior, &config.dns, &config.split_tunnel)
+            .await
+            .unwrap();
+        let mut hydrated = config;
+        hydrate(&pool, &mut hydrated).await.unwrap();
+        let dns = DnsDriver::spawn(&hydrated.dns, None).await.unwrap();
+        let manager = Arc::new(DefaultManager::new(
+            Arc::new(CountingBackend::default()),
+            pool.clone(),
+        ));
+        let split = Arc::new(SplitDriver::new(
+            hydrated.split_tunnel.clone(),
+            manager.clone(),
+            pool.clone(),
+            None,
+        ));
+        assert!(start(
+            false,
+            pool.clone(),
+            hydrated.clone(),
+            Some(dns.clone()),
+            Some(split.clone()),
+            None,
+            None,
+            None,
+            Some(manager.clone()),
+            &serde_json::json!({"wg_reserved_addresses":"invalid"})
+        )
+        .unwrap()
+        .is_none());
+        assert_eq!(
+            dns.effective_config().await.query_timeout_ms,
+            hydrated.dns.query_timeout_ms
+        );
+        let runtime = start(
+            true,
+            pool.clone(),
+            hydrated,
+            Some(dns.clone()),
+            Some(split.clone()),
+            None,
+            None,
+            None,
+            Some(manager),
+            &serde_json::json!({}),
+        )
+        .unwrap()
+        .unwrap();
+        let mut policy = settings();
+        policy["dns"]["query_timeout_ms"] = 4321.into();
+        policy["split_tunnel"]["mark_cn"] = 512.into();
+        assert_eq!(
+            runtime.projector.apply_settings(&policy).await.result,
+            ResultKind::Completed
+        );
+        assert_eq!(dns.effective_config().await.query_timeout_ms, Some(4321));
+        assert_eq!(split.status_snapshot().config.mark_cn, 512);
+        dns.abort().await;
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_firewall_priority_changes_preserve_unchanged_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("ordering.db")).await.unwrap();
+        let backend = Arc::new(CountingBackend::default());
+        let manager = Arc::new(DefaultManager::new(backend.clone(), pool.clone()));
+        let runtime = projector(
+            pool.clone(),
+            ProxyConfig::default(),
+            None,
+            None,
+            Some(manager.clone()),
+        );
+        let mut policy = firewall();
+        assert_eq!(
+            runtime.apply_firewall(&policy).await.result,
+            ResultKind::Completed
+        );
+        let ids = IptablesRepo::new(&pool).managed_rule_ids().await.unwrap();
+        let retained_id = ids.iter().find(|(id, _)| id == "rule-b").unwrap().1.clone();
+        let retained_tag = IptablesRepo::new(&pool)
+            .get(&retained_id)
+            .await
+            .unwrap()
+            .unwrap()
+            .id;
+        policy[0]["priority"] = 3.into();
+        let before = backend.calls.load(Ordering::SeqCst);
+        assert_eq!(
+            runtime.apply_firewall(&policy).await.result,
+            ResultKind::Completed
+        );
+        assert_eq!(backend.calls.load(Ordering::SeqCst), before + 3); // verify, remove and append the changed rule
+        let installed = backend.list_all().await.unwrap();
+        assert!(installed[0].spec.contains("--dport 8081"));
+        assert!(installed[1].spec.contains("--dport 8080"));
+        assert!(installed[0]
+            .comment_tag
+            .as_ref()
+            .unwrap()
+            .contains(&retained_tag));
+        policy[0]["priority"] = 1.into();
+        let before = backend.calls.load(Ordering::SeqCst);
+        assert_eq!(
+            runtime.apply_firewall(&policy).await.result,
+            ResultKind::Completed
+        );
+        assert_eq!(backend.calls.load(Ordering::SeqCst), before + 3);
+        let installed = backend.list_all().await.unwrap();
+        assert!(installed[0].spec.contains("--dport 8080"));
+        assert!(installed[1].spec.contains("--dport 8081"));
+        assert_eq!(
+            IptablesRepo::new(&pool)
+                .managed_rule_ids()
+                .await
+                .unwrap()
+                .iter()
+                .find(|(id, _)| id == "rule-b")
+                .unwrap()
+                .1,
+            retained_id
+        );
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn managed_policy_startup_null_subnet_advertises_wireguard_then_live_reservations() {
+        use nsp_core::{crypto::MasterKey, driver::Driver};
+        use nsp_wg_driver::WgConfig;
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("nullable.db")).await.unwrap();
+        let mut config = ProxyConfig::default();
+        config.http.domain = Some("node.example.invalid".into());
+        config.wireguard.enabled = true;
+        config.wireguard.subnet.clear();
+        let wg = WgDriver::new(
+            WgConfig::from_core(&config.wireguard, config.http.domain.clone()).unwrap(),
+            pool.clone(),
+            Arc::new(MasterKey::generate()),
+            None,
+        );
+        wg.spawn().await.unwrap();
+        let descriptor = crate::descriptor::build(&config, None, Some(&wg), None)
+            .await
+            .unwrap();
+        assert_eq!(descriptor["capabilities"], serde_json::json!(["wg"]));
+        assert_eq!(descriptor["wg_port"], config.wireguard.port);
+        assert!(descriptor["wg_public_key"].as_str().is_some());
+        assert_eq!(descriptor["wg_reserved_addresses"], serde_json::json!([]));
+        let runtime = start(
+            true,
+            pool.clone(),
+            config.clone(),
+            None,
+            None,
+            Some(wg.clone()),
+            None,
+            None,
+            None,
+            &descriptor,
+        )
+        .unwrap()
+        .unwrap();
+        let mut policy = settings();
+        policy["domain"] = "node.example.invalid".into();
+        policy["wg_subnet"] = "10.66.66.0/24".into();
+        assert_eq!(
+            runtime.projector.apply_settings(&policy).await.result,
+            ResultKind::Completed
+        );
+        let descriptor = crate::descriptor::build(&config, None, Some(&wg), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            descriptor["wg_reserved_addresses"],
+            serde_json::json!(["10.66.66.1"])
+        );
+        pool.close().await;
     }
 }

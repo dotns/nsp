@@ -526,6 +526,23 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     } else {
         None
     };
+    let _managed_policy_runtime = if identity.is_some() {
+        managed_policy::start(
+            true,
+            pool.clone(),
+            config.clone(),
+            dns_driver.clone(),
+            split_driver.clone(),
+            wg.clone(),
+            ss_driver.clone(),
+            proxy_driver.clone(),
+            iptables.clone(),
+            &service,
+        )
+        .map_err(|code| anyhow::anyhow!(code.as_str()))?
+    } else {
+        None
+    };
     config.control.bootstrap_token = None;
     let control_task = identity
         .map(|identity| {
