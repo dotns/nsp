@@ -773,6 +773,7 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    include!("reports_remain_pending_after_redirects.rs");
     use super::*;
     use axum::{
         extract::State,
