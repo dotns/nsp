@@ -755,7 +755,7 @@ impl SsDriver {
         self.apply_all_blocking().await
     }
 
-    /// Cancel accepted connections on affected slots before rebuilding their auth set.
+    /// Cancel accepted connections on affected shared or dedicated slots before their awaited swap.
     /// Standalone slot swaps keep their current connection lifetime.
     pub async fn revoke_managed_sessions(&self, user_id: &str) {
         let sessions: Vec<_> = self
@@ -786,15 +786,28 @@ impl SsDriver {
             shadowsocks_service::shadowsocks::net::TcpStream,
         >,
     > {
-        use shadowsocks_service::shadowsocks::{
-            config::ServerType, context::Context, relay::tcprelay::ProxyClientStream,
-        };
         let material = self
             .user_client_material(user_id)
             .await
             .map_err(|error| io::Error::other(error.to_string()))?;
-        let config = ServerConfig::from_url(&material.url)
-            .map_err(|error| io::Error::other(error.to_string()))?;
+        Self::connect_acceptance_client_url(&material.url, target).await
+    }
+
+    /// Connect with captured client credentials to verify revocation over the real protocol.
+    #[cfg(debug_assertions)]
+    pub async fn connect_acceptance_client_url(
+        url: &str,
+        target: SocketAddr,
+    ) -> io::Result<
+        shadowsocks_service::shadowsocks::relay::tcprelay::ProxyClientStream<
+            shadowsocks_service::shadowsocks::net::TcpStream,
+        >,
+    > {
+        use shadowsocks_service::shadowsocks::{
+            config::ServerType, context::Context, relay::tcprelay::ProxyClientStream,
+        };
+        let config =
+            ServerConfig::from_url(url).map_err(|error| io::Error::other(error.to_string()))?;
         ProxyClientStream::connect(Context::new_shared(ServerType::Local), &config, target).await
     }
 
