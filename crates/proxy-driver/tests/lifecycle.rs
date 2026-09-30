@@ -438,3 +438,161 @@ async fn driver_lifecycle_idempotent() {
     driver.stop().await.expect("stop twice");
     assert!(!driver.is_running().await);
 }
+
+#[tokio::test]
+async fn managed_revocation_supplied_passwords_authenticate_exactly() {
+    let echo = spawn_echo().await;
+    let (_dir, pool) = ephemeral_pool().await;
+    let master = Arc::new(MasterKey::generate());
+    let mut cfg = ProxyDriverConfig::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        0,
+        0,
+        "127.0.0.1".to_owned(),
+        1,
+    );
+    cfg.allow_loopback_destinations = true;
+    let driver = ProxyDriver::new(cfg, pool.clone(), master.clone());
+    for (index, length) in [12, 40].into_iter().enumerate() {
+        let user = format!("supplied-{index}");
+        let password = "p".repeat(length);
+        UsersRepo::new(&pool)
+            .create(&user, &user, None, None)
+            .await
+            .unwrap();
+        nsp_db::ProxyRepo::new(&pool)
+            .enable_user(
+                &user,
+                &user,
+                &master.data_key().seal(password.as_bytes()).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    driver.start().await.expect("supplied passwords must apply");
+    let socks = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), driver.socks5_port().await);
+    let http = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), driver.http_port().await);
+    for (index, length) in [12, 40].into_iter().enumerate() {
+        let user = format!("supplied-{index}");
+        let password = "p".repeat(length);
+        let mut stream = socks5_connect(socks, &user, &password, echo).await.unwrap();
+        stream.write_all(b"exact").await.unwrap();
+        let mut echoed = [0; 5];
+        stream.read_exact(&mut echoed).await.unwrap();
+        assert_eq!(&echoed, b"exact");
+        assert!(socks5_connect(socks, &user, &"x".repeat(length), echo)
+            .await
+            .is_err());
+        for (supplied, expected_status) in [(password, "200"), ("x".repeat(length), "407")] {
+            let credentials = B64.encode(format!("{user}:{supplied}"));
+            let mut stream = TcpStream::connect(http).await.unwrap();
+            stream
+                .write_all(
+                    format!(
+                "CONNECT {echo} HTTP/1.1\r\nProxy-Authorization: Basic {credentials}\r\n\r\n"
+            )
+                    .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut response = Vec::new();
+            while !response.ends_with(b"\r\n\r\n") {
+                response.push(stream.read_u8().await.unwrap());
+            }
+            assert!(String::from_utf8(response)
+                .unwrap()
+                .starts_with(&format!("HTTP/1.1 {expected_status}")));
+            if expected_status == "200" {
+                stream.write_all(b"exact").await.unwrap();
+                stream.read_exact(&mut echoed).await.unwrap();
+                assert_eq!(&echoed, b"exact");
+            }
+        }
+    }
+    driver.stop().await.unwrap();
+}
+
+#[tokio::test]
+async fn managed_revocation_closes_only_the_removed_users_sessions() {
+    let echo = spawn_echo().await;
+    let (_dir, pool) = ephemeral_pool().await;
+    let master = Arc::new(MasterKey::generate());
+    let mut cfg = ProxyDriverConfig::new(
+        IpAddr::V4(Ipv4Addr::LOCALHOST),
+        0,
+        0,
+        "127.0.0.1".to_owned(),
+        1,
+    );
+    cfg.allow_loopback_destinations = true;
+    let driver = ProxyDriver::new(cfg, pool.clone(), master.clone());
+    let password = "p".repeat(24);
+    for user in ["removed", "retained"] {
+        UsersRepo::new(&pool)
+            .create(user, user, None, None)
+            .await
+            .unwrap();
+        nsp_db::ProxyRepo::new(&pool)
+            .enable_user(
+                user,
+                user,
+                &master.data_key().seal(password.as_bytes()).unwrap(),
+            )
+            .await
+            .unwrap();
+    }
+    driver.start().await.unwrap();
+    let socks = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), driver.socks5_port().await);
+    let mut removed = socks5_connect(socks, "removed", &password, echo)
+        .await
+        .unwrap();
+    let mut retained = socks5_connect(socks, "retained", &password, echo)
+        .await
+        .unwrap();
+    let http = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), driver.http_port().await);
+    let credentials = B64.encode(format!("removed:{password}"));
+    let mut removed_http = TcpStream::connect(http).await.unwrap();
+    removed_http
+        .write_all(
+            format!("CONNECT {echo} HTTP/1.1\r\nProxy-Authorization: Basic {credentials}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut response = Vec::new();
+    while !response.ends_with(b"\r\n\r\n") {
+        response.push(removed_http.read_u8().await.unwrap());
+    }
+    assert!(String::from_utf8(response)
+        .unwrap()
+        .starts_with("HTTP/1.1 200"));
+    nsp_db::ProxyRepo::new(&pool)
+        .disable_user("removed")
+        .await
+        .unwrap();
+    driver.apply_all_blocking().await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        driver.revoke_managed_sessions("removed"),
+    )
+    .await
+    .expect("revocation completes");
+    for stream in [&mut removed, &mut removed_http] {
+        let mut byte = [0];
+        let result = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Ok(0)) || result.is_err(),
+            "revoked stream must close"
+        );
+    }
+    retained.write_all(b"retained").await.unwrap();
+    let mut echoed = [0; 8];
+    retained.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(&echoed, b"retained");
+    assert!(socks5_connect(socks, "removed", &password, echo)
+        .await
+        .is_err());
+    driver.stop().await.unwrap();
+}

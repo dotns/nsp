@@ -101,19 +101,20 @@ mod tests {
     use super::*;
     use nsp_db::{AuditRepo, UsersRepo};
 
-    async fn pool() -> Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-expiry-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        nsp_db::open(&dir.join("t.db")).await.expect("open")
+    async fn pool() -> (tempfile::TempDir, Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-expiry-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = nsp_db::open(&dir.path().join("t.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
     #[tokio::test]
     async fn run_once_soft_disables_expired_user() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         users
             .create("u1", "alice", None, Some(0))
@@ -149,7 +150,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_once_skips_future_and_clear_rows() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         // Future expiry → must remain enabled.
         let future = chrono::Utc::now().timestamp() + 3_600;
@@ -179,7 +180,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_once_idempotent_when_flags_already_clear() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         users.create("u2", "bob", None, Some(0)).await.unwrap();
         // No flags set, so even though the row is past its deadline
@@ -199,7 +200,7 @@ mod tests {
         // still attached (the pre-NSP-005 USR-001 leftover state)
         // must produce both an audit row and a fully-cleaned DB
         // state on the next tick.
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         users
             .create("u-orphan", "orphan", None, Some(0))

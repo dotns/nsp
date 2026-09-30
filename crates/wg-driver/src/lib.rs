@@ -475,6 +475,31 @@ impl WgDriver {
         Ok(TunnelSecrets { psk })
     }
 
+    /// Confirm removal through the same channel used by the production gateway.
+    /// The deadline includes channel capacity and the consumer's acknowledgment.
+    pub async fn confirm_managed_tunnel_reap(&self, hash: [u8; 32]) -> Result<()> {
+        let Some(tx) = self.inner.tunnel_reap_tx.as_ref() else {
+            // With no gateway there is no live QUIC session to remove.
+            return Ok(());
+        };
+        let (acknowledged, answer) = tokio::sync::oneshot::channel();
+        let reap = BridgeReap {
+            bridge_slot_key: BridgeSlotKey(hash),
+            reason: BridgeReapReason::Disabled,
+            acknowledged: Some(acknowledged),
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tx.send(reap)
+                .await
+                .map_err(|_| WgError::Invalid("tunnel reap channel closed".into()))?;
+            answer
+                .await
+                .map_err(|_| WgError::Invalid("tunnel reap acknowledgment dropped".into()))
+        })
+        .await
+        .map_err(|_| WgError::Invalid("tunnel reap acknowledgment timed out".into()))?
+    }
+
     fn try_notify_tunnel_reap(&self, bridge_slot_key: [u8; 32], reason: BridgeReapReason) {
         let Some(tx) = self.inner.tunnel_reap_tx.as_ref() else {
             return;
@@ -482,6 +507,7 @@ impl WgDriver {
         let reap = BridgeReap {
             bridge_slot_key: BridgeSlotKey(bridge_slot_key),
             reason,
+            acknowledged: None,
         };
         match tx.try_send(reap) {
             Ok(()) => {}
@@ -2303,15 +2329,15 @@ mod tests {
         Arc::new(MasterKey::from_base64(&b64).unwrap())
     }
 
-    async fn pool() -> Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-wg-test-{}-{}",
-            std::process::id(),
-            Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("t.db");
-        nsp_db::open(&path).await.expect("open db")
+    async fn pool() -> (tempfile::TempDir, Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-wg-test-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = nsp_db::open(&dir.path().join("t.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
     fn cfg() -> WgConfig {
@@ -2360,8 +2386,67 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn managed_revocation_reap_confirms_through_the_configured_channel() {
+        let (_dir, pool) = pool().await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let driver = WgDriver::new(cfg(), pool, master_key(), Some(tx));
+        let consumer = tokio::spawn(async move {
+            let reap = rx.recv().await.unwrap();
+            assert_eq!(reap.bridge_slot_key, BridgeSlotKey([7; 32]));
+            reap.acknowledged.unwrap().send(()).unwrap();
+        });
+        driver.confirm_managed_tunnel_reap([7; 32]).await.unwrap();
+        consumer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_revocation_reap_closed_channel_fails() {
+        let (_dir, pool) = pool().await;
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let driver = WgDriver::new(cfg(), pool, master_key(), Some(tx));
+        assert!(driver.confirm_managed_tunnel_reap([7; 32]).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn managed_revocation_reap_dropped_acknowledgment_fails() {
+        let (_dir, pool) = pool().await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let driver = WgDriver::new(cfg(), pool, master_key(), Some(tx));
+        let consumer = tokio::spawn(async move {
+            drop(rx.recv().await.unwrap());
+        });
+        assert!(driver.confirm_managed_tunnel_reap([7; 32]).await.is_err());
+        consumer.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn managed_revocation_reap_timeout_fails() {
+        let (_dir, pool) = pool().await;
+        let (tx, mut rx) = mpsc::channel(1);
+        let driver = WgDriver::new(cfg(), pool, master_key(), Some(tx));
+        let revoke = driver.confirm_managed_tunnel_reap([7; 32]);
+        let hold = async {
+            let _reap = rx.recv().await.unwrap();
+            std::future::pending::<()>().await;
+        };
+        tokio::pin!(revoke, hold);
+        tokio::select! {
+            result = &mut revoke => assert!(result.is_err()),
+            _ = &mut hold => panic!("consumer must retain the unanswered acknowledgment"),
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_revocation_reap_without_a_gateway_is_confirmed() {
+        let (_dir, pool) = pool().await;
+        let driver = WgDriver::new(cfg(), pool, master_key(), None);
+        driver.confirm_managed_tunnel_reap([7; 32]).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn disable_peer_tunnel_sends_reap_before_clearing_hash() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let (tx, mut rx) = mpsc::channel(64);
         let driver = WgDriver::new(cfg(), pool.clone(), mk, Some(tx));
@@ -2394,7 +2479,7 @@ mod tests {
 
     #[tokio::test]
     async fn enable_peer_tunnel_reaps_prior_bridge_when_already_enabled() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let (tx, mut rx) = mpsc::channel(64);
         let driver = WgDriver::new(cfg(), pool.clone(), mk, Some(tx));
@@ -2432,12 +2517,13 @@ mod tests {
 
     #[tokio::test]
     async fn rotate_peer_tunnel_drops_reap_when_channel_is_full() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let (tx, mut rx) = mpsc::channel(1);
         tx.try_send(BridgeReap {
             bridge_slot_key: BridgeSlotKey([9; 32]),
             reason: BridgeReapReason::AdminClose,
+            acknowledged: None,
         })
         .expect("fill channel");
         let driver = WgDriver::new(cfg(), pool, mk, Some(tx));
@@ -2544,7 +2630,7 @@ mod tests {
 
     #[tokio::test]
     async fn install_baseline_tc_probes_wg_interface_not_nsp_ifb_prefix() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
         let driver = WgDriver::new(cfg_for_backend(BackendKind::Kernel), pool, mk, None)
@@ -2558,7 +2644,7 @@ mod tests {
 
     #[tokio::test]
     async fn install_baseline_rules_sets_wg_tc_available_false_when_probe_fails() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
         tc.set_dev_root_available("wg-test", false);
@@ -2574,7 +2660,7 @@ mod tests {
 
     #[tokio::test]
     async fn install_baseline_rules_sets_wg_tc_available_true_when_wg_probe_succeeds() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
         tc.set_dev_root_available("nsp-ifb-wg-test", false);
@@ -2590,7 +2676,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_real_skips_tc_probe_on_userspace_backend() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::new());
         let tc = Arc::new(MockTcManager::default());
@@ -2611,7 +2697,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_real_runs_tc_probe_on_kernel_backend() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::with_kind(BackendKind::Kernel));
         let tc = Arc::new(MockTcManager::default());
@@ -2632,7 +2718,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_real_applies_persisted_rates_synchronously_before_returning() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let seed_driver = WgDriver::new(cfg(), pool.clone(), Arc::clone(&mk), None);
         seed_driver.prepare().await.unwrap();
@@ -2669,7 +2755,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_real_degrades_when_persisted_rate_apply_fails() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let seed_driver = WgDriver::new(cfg(), pool.clone(), Arc::clone(&mk), None);
         seed_driver.prepare().await.unwrap();
@@ -2702,7 +2788,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_real_logs_warn_when_userspace_backend_skips_tc() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::new());
         let tc = Arc::new(MockTcManager::default());
@@ -2750,7 +2836,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_apply_emits_tc_desired_classes_for_rated_peer() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
         let driver = WgDriver::new(cfg(), pool.clone(), mk, None).with_tc_manager(tc.clone());
@@ -2796,7 +2882,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_apply_omits_zero_rate_peers_from_desired_set() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
         let driver = WgDriver::new(cfg(), pool, mk, None).with_tc_manager(tc.clone());
@@ -2813,7 +2899,7 @@ mod tests {
 
     #[tokio::test]
     async fn desired_set_rebuild_releases_allocator_entries_for_rate_cleared_peers() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
         let driver = WgDriver::new(cfg(), pool.clone(), mk, None).with_tc_manager(tc.clone());
@@ -2848,7 +2934,7 @@ mod tests {
 
     #[tokio::test]
     async fn desired_set_rebuild_releases_allocator_entries_for_removed_peers() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
         let driver = WgDriver::new(cfg(), pool.clone(), mk, None).with_tc_manager(tc.clone());
@@ -2883,7 +2969,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_apply_releases_class_id_on_remove_peer() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
         let driver = WgDriver::new(cfg(), pool.clone(), mk, None).with_tc_manager(tc.clone());
@@ -2920,7 +3006,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_apply_updates_class_id_when_allowed_ip_changes_for_same_user() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::with_kind(BackendKind::Kernel));
         let tc = Arc::new(MockTcManager::default());
@@ -3000,7 +3086,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_apply_uses_disjoint_class_ids_for_two_concurrent_peers() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
         let driver = WgDriver::new(cfg(), pool.clone(), mk, None).with_tc_manager(tc.clone());
@@ -3049,7 +3135,7 @@ mod tests {
 
     #[tokio::test]
     async fn add_peer_rolls_back_when_tc_apply_fails() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::with_kind(BackendKind::Kernel));
         let tc = Arc::new(MockTcManager::default());
@@ -3087,7 +3173,7 @@ mod tests {
 
     #[tokio::test]
     async fn wg_driver_stop_clears_tc_owner_rules() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::with_kind(BackendKind::Kernel));
         let tc = Arc::new(MockTcManager::default());
@@ -3111,7 +3197,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_apply_stays_uncapped_when_wg_tc_available_is_false() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let tc = Arc::new(MockTcManager::default());
         let driver = WgDriver::new(cfg(), pool.clone(), mk, None).with_tc_manager(tc.clone());
@@ -3126,7 +3212,7 @@ mod tests {
 
     #[tokio::test]
     async fn peer_apply_uncapped_when_backend_is_userspace() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::new());
         let tc = Arc::new(MockTcManager::default());
@@ -3151,7 +3237,7 @@ mod tests {
 
     #[tokio::test]
     async fn prepare_generates_server_key_once() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let driver = WgDriver::new(cfg(), pool, mk, None);
 
@@ -3169,7 +3255,7 @@ mod tests {
 
     #[tokio::test]
     async fn add_and_remove_peer_roundtrip_through_db() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let driver = WgDriver::new(cfg(), pool, mk, None);
         driver.prepare().await.unwrap();
@@ -3203,7 +3289,7 @@ mod tests {
 
     #[tokio::test]
     async fn add_peer_with_caller_public_key_omits_private_key() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let driver = WgDriver::new(cfg(), pool, mk, None);
         driver.prepare().await.unwrap();
@@ -3223,7 +3309,7 @@ mod tests {
 
     #[tokio::test]
     async fn rotate_user_wg_changes_public_key_keeps_ip() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let driver = WgDriver::new(cfg(), pool.clone(), mk, None);
         driver.prepare().await.unwrap();
@@ -3245,7 +3331,7 @@ mod tests {
 
     #[tokio::test]
     async fn rotate_user_wg_accepts_caller_public_key() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let driver = WgDriver::new(cfg(), pool.clone(), mk, None);
         driver.prepare().await.unwrap();
@@ -3266,7 +3352,7 @@ mod tests {
 
     #[tokio::test]
     async fn user_peers_support_multi_peer_sync_and_disable() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::new());
         let driver = WgDriver::with_backend(
@@ -3359,7 +3445,7 @@ mod tests {
 
     #[tokio::test]
     async fn user_peer_rotate_and_delete_validate_peer_identity() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::new());
         let driver = WgDriver::with_backend(
@@ -3460,7 +3546,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_of_unknown_peer_is_not_found() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let driver = WgDriver::new(cfg(), pool, mk, None);
         driver.prepare().await.unwrap();
@@ -3470,7 +3556,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_is_idempotent_without_spawn() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let driver = WgDriver::new(cfg(), pool, mk, None);
 
@@ -3482,7 +3568,7 @@ mod tests {
 
     #[tokio::test]
     async fn hybrid_mode_requires_explicit_ip() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let driver = WgDriver::new(cfg_no_subnet(), pool, mk, None);
         driver.prepare().await.unwrap();
@@ -3524,7 +3610,7 @@ mod tests {
 
     #[tokio::test]
     async fn explicit_ip_in_subnet_consumes_ipam_slot() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let driver = WgDriver::new(cfg(), pool, mk, None);
         driver.prepare().await.unwrap();
@@ -3545,7 +3631,7 @@ mod tests {
 
     #[tokio::test]
     async fn peers_outside_subnet_reports_conflicts() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let driver = WgDriver::new(cfg_no_subnet(), pool, mk, None);
         driver.prepare().await.unwrap();
@@ -3577,7 +3663,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_subnet_rebuilds_ipam() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let driver = WgDriver::new(cfg(), pool, mk, None);
         driver.prepare().await.unwrap();
@@ -3605,7 +3691,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_subnet_re_reserves_dns_secondary_when_still_in_subnet() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let driver = WgDriver::new(cfg(), pool, mk, None);
         driver.prepare().await.unwrap();
@@ -3629,7 +3715,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_endpoint_host_updates_status_view() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let driver = WgDriver::new(cfg(), pool, mk, None);
         driver.prepare().await.unwrap();
@@ -3787,7 +3873,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_real_restores_reserved_dns_secondary_after_stop() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::new());
         let resolved = ResolvedBackend {
@@ -3828,7 +3914,7 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_dns_secondary_reservation_is_restored_on_spawn() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::new());
         let resolved = ResolvedBackend {
@@ -3866,7 +3952,7 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_unsupported_dns_secondary_reservation_is_rejected_without_ipam_poison() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::new());
         backend.set_supports_secondary_add(false);
@@ -3900,7 +3986,7 @@ mod tests {
 
     #[tokio::test]
     async fn failed_dns_secondary_add_is_not_restored_after_restart() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::new());
         let resolved = ResolvedBackend {
@@ -3942,7 +4028,7 @@ mod tests {
 
     #[tokio::test]
     async fn sample_traffic_now_persists_totals_and_samples() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::new());
         let resolved = ResolvedBackend {
@@ -4020,7 +4106,7 @@ mod tests {
 
     #[tokio::test]
     async fn userspace_default_is_lazy_and_skips_eager_seed() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let driver = WgDriver::new(cfg(), pool, mk, None);
         // The lazy userspace backend must opt out of eager peer
@@ -4031,7 +4117,7 @@ mod tests {
 
     #[tokio::test]
     async fn db_peer_resolver_round_trips_inserted_peer() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let mk = master_key();
         let driver = WgDriver::new(cfg(), pool.clone(), Arc::clone(&mk), None);
         driver.prepare().await.unwrap();
