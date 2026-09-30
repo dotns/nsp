@@ -403,7 +403,478 @@ fn is_ss_port_invariant_violation(err: &sqlx::Error) -> bool {
     }
 }
 
+fn managed_constraint(error: sqlx::Error) -> crate::DbError {
+    if is_unique_violation(&error) || is_ss_port_invariant_violation(&error) {
+        crate::DbError::Invalid("invalid managed user".into())
+    } else {
+        crate::DbError::Sqlx(error)
+    }
+}
+
+fn managed_key(value: &str, expected: usize) -> crate::Result<Vec<u8>> {
+    // The pure wire contract has already validated canonical base64; decode without issuance.
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut decoded = Vec::with_capacity(expected);
+    let mut bits = 0u32;
+    let mut count = 0;
+    for byte in value.bytes().take_while(|byte| *byte != b'=') {
+        let index = ALPHABET
+            .iter()
+            .position(|candidate| *candidate == byte)
+            .ok_or_else(|| crate::DbError::Invalid("invalid supplied key".into()))?;
+        bits = (bits << 6) | index as u32;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            decoded.push((bits >> count) as u8);
+        }
+    }
+    if decoded.len() != expected {
+        return Err(crate::DbError::Invalid(
+            "invalid supplied key length".into(),
+        ));
+    }
+    Ok(decoded)
+}
+
+fn managed_key32(value: &str) -> crate::Result<[u8; 32]> {
+    fixed_32(managed_key(value, 32)?, "supplied key")
+}
+
 impl<'a> UsersRepo<'a> {
+    #[cfg(debug_assertions)]
+    pub fn standalone_issuance_count(&self, increment: bool) -> usize {
+        use std::{
+            collections::HashMap,
+            path::PathBuf,
+            sync::{Mutex, OnceLock},
+        };
+        static COUNTS: OnceLock<Mutex<HashMap<PathBuf, usize>>> = OnceLock::new();
+        let mut counts = COUNTS
+            .get_or_init(Mutex::default)
+            .lock()
+            .expect("issuance counters");
+        let count = counts
+            .entry(self.pool.connect_options().get_filename().to_owned())
+            .or_default();
+        if increment {
+            *count += 1;
+        }
+        *count
+    }
+
+    /// Database identity also keys the shared mutation guards across pool clones.
+    pub fn mutation_mutex(&self, user_id: Option<&str>) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        use std::collections::HashMap;
+        use std::sync::{Arc, Mutex, OnceLock, Weak};
+        type Locks = HashMap<(std::path::PathBuf, Option<String>), Weak<tokio::sync::Mutex<()>>>;
+        static LOCKS: OnceLock<Mutex<Locks>> = OnceLock::new();
+        let mut locks = LOCKS
+            .get_or_init(Mutex::default)
+            .lock()
+            .expect("mutation locks");
+        locks.retain(|_, lock| lock.strong_count() > 0);
+        let identity = (
+            self.pool.connect_options().get_filename().to_owned(),
+            user_id.map(str::to_owned),
+        );
+        if let Some(lock) = locks.get(&identity).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(identity, Arc::downgrade(&lock));
+        lock
+    }
+
+    /// Persist supplied grants, desired intent and pending runtime removals together.
+    /// The caller holds the node guard, user guard and driver mutation guards.
+    pub async fn project_managed_user(
+        &self,
+        key: &DataKey,
+        user_id: &str,
+        desired: Option<&nsp_core::managed::RichUser>,
+        addresses: (&str, &[std::net::Ipv4Addr]),
+        now: i64,
+        preserve_intent: bool,
+    ) -> crate::Result<bool> {
+        use std::collections::BTreeSet;
+        use std::net::Ipv4Addr;
+        let invalid = || crate::DbError::Invalid("invalid managed user".into());
+        let mut tx = self.pool.begin().await?;
+        // Acquire SQLite's write reservation before validating node-wide uniqueness.
+        sqlx::query("UPDATE managed_control_state SET outcome_sequence = outcome_sequence WHERE singleton = 1")
+            .execute(&mut *tx).await?;
+        let source: Option<(String,)> = sqlx::query_as("SELECT source FROM users WHERE id = ?")
+            .bind(user_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        if source.as_ref().is_some_and(|(source,)| source != "control") {
+            return Err(invalid());
+        }
+        let content = desired
+            .map(serde_json::to_value)
+            .transpose()
+            .map_err(|_| invalid())?;
+        let digest = content
+            .as_ref()
+            .map(|content| {
+                nsp_core::managed::hash_users(&serde_json::Value::Array(vec![content.clone()]))
+            })
+            .transpose()
+            .map_err(|_| invalid())?;
+        let expiry_key = format!("managed.expired.{user_id}");
+        let expired: Option<(Vec<u8>,)> =
+            sqlx::query_as("SELECT value FROM server_config WHERE key = ?")
+                .bind(&expiry_key)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let latched = expired
+            .map(|(value,)| serde_json::from_slice::<u64>(&value).map_err(|_| invalid()))
+            .transpose()?;
+        let expiry = desired.and_then(|user| *user.expires_at());
+        let extended = latched.is_some_and(|old| expiry.is_none_or(|new| new > old));
+        let active = desired.is_some()
+            && expiry.is_none_or(|expires| expires > now.max(0) as u64)
+            && (latched.is_none() || extended);
+        let mut peer_keys = Vec::new();
+        if let Some(user) = desired {
+            if user.id() != user_id || expiry.is_some_and(|expiry| expiry > i64::MAX as u64) {
+                return Err(invalid());
+            }
+            let mut ips = BTreeSet::new();
+            let mut peer_ids = BTreeSet::new();
+            let mut public_keys = BTreeSet::new();
+            let (subnet, reserved) = addresses;
+            let network = if user.wg_peers().is_empty() {
+                None
+            } else {
+                let (ip, prefix) = subnet.split_once('/').ok_or_else(invalid)?;
+                let ip: Ipv4Addr = ip.parse().map_err(|_| invalid())?;
+                let prefix: u32 = prefix.parse().map_err(|_| invalid())?;
+                if prefix > 32 {
+                    return Err(invalid());
+                }
+                let mask = if prefix == 0 {
+                    0
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                Some((u32::from(ip) & mask, mask))
+            };
+            let occupied: Vec<(String,)> = sqlx::query_as(
+                "SELECT allowed_ip FROM wg_peers WHERE user_id IS NULL OR user_id != ?",
+            )
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut occupied: BTreeSet<Ipv4Addr> = occupied
+                .into_iter()
+                .filter_map(|(ip,)| ip.strip_suffix("/32").unwrap_or(&ip).parse().ok())
+                .collect();
+            // Expiry removes usable rows, while authoritative intent retains its address claims.
+            let intents: Vec<(Vec<u8>,)> = sqlx::query_as(
+                "SELECT sealed_content FROM managed_desired_users WHERE user_id != ?",
+            )
+            .bind(user_id)
+            .fetch_all(&mut *tx)
+            .await?;
+            for (sealed,) in intents {
+                let plaintext = key.open(&sealed).map_err(|_| invalid())?;
+                let intent: nsp_core::managed::RichUser =
+                    serde_json::from_slice(&plaintext).map_err(|_| invalid())?;
+                for peer in intent.wg_peers() {
+                    occupied.insert(peer.allowed_ip().parse().map_err(|_| invalid())?);
+                }
+            }
+            for peer in user.wg_peers() {
+                let ip: Ipv4Addr = peer.allowed_ip().parse().map_err(|_| invalid())?;
+                let (network, mask) = network.ok_or_else(invalid)?;
+                if u32::from(ip) & mask != network
+                    || reserved.contains(&ip)
+                    || occupied.contains(&ip)
+                    || !ips.insert(ip)
+                    || !peer_ids.insert(peer.id())
+                    || *peer.rate_kbps() > 1_000_000
+                {
+                    return Err(invalid());
+                }
+                let public_key = managed_key32(peer.public_key())?;
+                if !public_keys.insert(public_key) {
+                    return Err(invalid());
+                }
+                let owner: Option<(Option<String>,)> =
+                    sqlx::query_as("SELECT user_id FROM wg_peers WHERE id = ? OR public_key = ?")
+                        .bind(peer.id())
+                        .bind(public_key.as_slice())
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if owner.is_some_and(|(owner,)| owner.as_deref() != Some(user_id)) {
+                    return Err(invalid());
+                }
+                peer_keys.push((peer, public_key));
+            }
+            if let Some(ss) = user.ss() {
+                let plain = managed_key(ss.psk().expose(), 16)?;
+                if plain.len() != 16
+                    || ss.rate_kbps().unwrap_or(0) > 1_000_000
+                    || (ss.rate_kbps().unwrap_or(0) > 0 && ss.port().is_none())
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        let old_digest: Option<(String,)> =
+            sqlx::query_as("SELECT semantic_digest FROM managed_desired_users WHERE user_id = ?")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let flags: Option<(i64, i64, i64, i64, i64, i64)> = sqlx::query_as(
+            "SELECT ss_enabled, proxy_enabled, wg_enabled, (SELECT COUNT(*) FROM ss_credentials WHERE user_id=users.id), (SELECT COUNT(*) FROM proxy_credentials WHERE user_id=users.id), (SELECT COUNT(*) FROM wg_peers WHERE user_id=users.id) FROM users WHERE id=?")
+            .bind(user_id).fetch_optional(&mut *tx).await?;
+        let ss_on = active && desired.is_some_and(|user| user.ss().is_some());
+        let proxy_on = active && desired.is_some_and(|user| user.proxy().is_some());
+        let count = if active { peer_keys.len() as i64 } else { 0 };
+        let same = desired.is_some()
+            && old_digest.as_ref().map(|(value,)| value) == digest.as_ref()
+            && flags
+                == Some((
+                    i64::from(ss_on),
+                    i64::from(proxy_on),
+                    i64::from(count > 0),
+                    i64::from(ss_on),
+                    i64::from(proxy_on),
+                    count,
+                ));
+        if same {
+            tx.commit().await?;
+            return Ok(false);
+        }
+        // Keep a recovery marker even for peers without a tunnel or another grant.
+        if count > 0 || flags.is_some_and(|(_, _, _, _, _, peers)| peers > 0) {
+            sqlx::query("INSERT INTO server_config(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+                .bind(format!("managed.wg_apply.{user_id}")).bind(b"1".as_slice()).execute(&mut *tx).await?;
+        }
+        let reap_key = format!("managed.reaps.{user_id}");
+        let old_pending: Option<(Vec<u8>,)> =
+            sqlx::query_as("SELECT value FROM server_config WHERE key=?")
+                .bind(&reap_key)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let mut reaps: BTreeSet<[u8; 32]> = old_pending
+            .map(|(value,)| serde_json::from_slice(&value).map_err(|_| invalid()))
+            .transpose()?
+            .unwrap_or_default();
+        let old_tunnels: Vec<(String, Vec<u8>)> = sqlx::query_as("SELECT id,tunnel_psk_lookup_hash FROM wg_peers WHERE user_id=? AND tunnel_enabled=1 AND tunnel_psk_lookup_hash IS NOT NULL")
+            .bind(user_id).fetch_all(&mut *tx).await?;
+        // The lookup pepper is host security state, not an issued grant secret.
+        let pepper: Option<(Vec<u8>,)> =
+            sqlx::query_as("SELECT value FROM server_config WHERE key='tunnel.lookup_pepper'")
+                .fetch_optional(&mut *tx)
+                .await?;
+        let pepper = match pepper {
+            Some((pepper,)) => fixed_32(pepper, "tunnel lookup pepper")?,
+            None if peer_keys.iter().any(|(peer, _)| peer.tunnel().is_some()) => {
+                let mut pepper = [0; 32];
+                rand::thread_rng().fill_bytes(&mut pepper);
+                sqlx::query(
+                    "INSERT INTO server_config(key,value) VALUES('tunnel.lookup_pepper',?)",
+                )
+                .bind(pepper.as_slice())
+                .execute(&mut *tx)
+                .await?;
+                pepper
+            }
+            None => [0; 32],
+        };
+        let mut tunnel_values = Vec::new();
+        for (peer, _) in &peer_keys {
+            let supplied = peer
+                .tunnel()
+                .as_ref()
+                .map(|grant| managed_key32(grant.psk().expose()))
+                .transpose()?;
+            tunnel_values.push((
+                peer.id().as_str(),
+                supplied.map(|psk| (psk, tunnel_psk_lookup_hash(&pepper, &psk))),
+            ));
+        }
+        for (id, old_hash) in old_tunnels {
+            let old_hash = fixed_32(old_hash, "tunnel lookup hash")?;
+            if !active
+                || !tunnel_values.iter().any(|(peer_id, value)| {
+                    *peer_id == id && value.as_ref().is_some_and(|(_, hash)| *hash == old_hash)
+                })
+            {
+                reaps.insert(old_hash);
+            }
+        }
+        let old_ss: Option<(Vec<u8>,)> =
+            sqlx::query_as("SELECT psk_enc FROM ss_credentials WHERE user_id=?")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let ss_changed = if let Some((sealed,)) = old_ss {
+            !ss_on
+                || desired
+                    .and_then(|user| user.ss().as_ref())
+                    .is_none_or(|ss| {
+                        let supplied = managed_key(ss.psk().expose(), 16).ok();
+                        key.open(&sealed).ok() != supplied
+                    })
+        } else {
+            false
+        };
+        if ss_changed {
+            sqlx::query("INSERT INTO server_config(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+                .bind(format!("managed.ss_revoke.{user_id}")).bind(b"1".as_slice()).execute(&mut *tx).await?;
+        }
+        let old_proxy: Option<(String, Vec<u8>)> =
+            sqlx::query_as("SELECT username,password_enc FROM proxy_credentials WHERE user_id=?")
+                .bind(user_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let proxy_changed = if let Some((username, sealed)) = old_proxy {
+            !proxy_on
+                || desired
+                    .and_then(|user| user.proxy().as_ref())
+                    .is_none_or(|proxy| {
+                        proxy.username() != &username
+                            || key.open(&sealed).ok().as_deref()
+                                != Some(proxy.password().expose().as_bytes())
+                    })
+        } else {
+            false
+        };
+        if proxy_changed {
+            sqlx::query("INSERT INTO server_config(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+                .bind(format!("managed.proxy_revoke.{user_id}")).bind(b"1".as_slice()).execute(&mut *tx).await?;
+        }
+        if !reaps.is_empty() {
+            sqlx::query("INSERT INTO server_config(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+                .bind(&reap_key).bind(serde_json::to_vec(&reaps).map_err(|_| invalid())?).execute(&mut *tx).await?;
+        }
+        if let Some(user) = desired {
+            sqlx::query("INSERT INTO users(id,name,note,source,expires_at,ss_enabled,proxy_enabled,wg_enabled,created_at) VALUES(?,?,?,'control',?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,note=excluded.note,expires_at=excluded.expires_at,ss_enabled=excluded.ss_enabled,proxy_enabled=excluded.proxy_enabled,wg_enabled=excluded.wg_enabled")
+                .bind(user_id).bind(user.name()).bind(user.note()).bind(expiry.map(|expiry| expiry as i64))
+                .bind(ss_on).bind(proxy_on).bind(count>0).bind(now).execute(&mut *tx).await.map_err(managed_constraint)?;
+            for table in ["ss_credentials", "proxy_credentials", "wg_peers"] {
+                sqlx::query(&format!("DELETE FROM {table} WHERE user_id=?"))
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if ss_on {
+                let ss = user.ss().as_ref().ok_or_else(invalid)?;
+                let plain = managed_key(ss.psk().expose(), 16)?;
+                sqlx::query("INSERT INTO ss_credentials(user_id,psk_enc,port,rate_kbps,updated_at) VALUES(?,?,?,?,?)")
+                    .bind(user_id).bind(key.seal(&plain).map_err(|_| invalid())?).bind(*ss.port()).bind(ss.rate_kbps().unwrap_or(0) as i64).bind(now)
+                    .execute(&mut *tx).await.map_err(managed_constraint)?;
+            }
+            if proxy_on {
+                let proxy = user.proxy().as_ref().ok_or_else(invalid)?;
+                sqlx::query("INSERT INTO proxy_credentials(user_id,username,password_enc,created_at,updated_at) VALUES(?,?,?,?,?)")
+                    .bind(user_id).bind(proxy.username()).bind(key.seal(proxy.password().expose().as_bytes()).map_err(|_| invalid())?).bind(now).bind(now)
+                    .execute(&mut *tx).await.map_err(managed_constraint)?;
+            }
+            if active {
+                for (peer, public_key) in peer_keys {
+                    let psk = peer
+                        .psk()
+                        .as_ref()
+                        .map(|secret| managed_key32(secret.expose()))
+                        .transpose()?;
+                    let sealed = psk
+                        .map(|psk| key.seal(&psk))
+                        .transpose()
+                        .map_err(|_| invalid())?;
+                    let tunnel = tunnel_values
+                        .iter()
+                        .find(|(id, _)| *id == peer.id())
+                        .and_then(|(_, value)| value.as_ref());
+                    let tunnel_enc = tunnel
+                        .map(|(psk, _)| key.seal(psk))
+                        .transpose()
+                        .map_err(|_| invalid())?;
+                    sqlx::query("INSERT INTO wg_peers(id,user_id,label,public_key,preshared_key_enc,allowed_ip,rate_kbps,created_at,updated_at,tunnel_enabled,tunnel_psk_enc,tunnel_psk_lookup_hash) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+                        .bind(peer.id()).bind(user_id).bind(peer.label()).bind(public_key.as_slice()).bind(sealed).bind(peer.allowed_ip())
+                        .bind(*peer.rate_kbps() as i64).bind(now).bind(now).bind(tunnel.is_some()).bind(tunnel_enc).bind(tunnel.map(|(_, hash)| hash.as_slice()))
+                        .execute(&mut *tx).await.map_err(managed_constraint)?;
+                }
+            }
+            if !preserve_intent {
+                sqlx::query("INSERT INTO managed_desired_users(user_id,sealed_content,semantic_digest) VALUES(?,?,?) ON CONFLICT(user_id) DO UPDATE SET sealed_content=excluded.sealed_content,semantic_digest=excluded.semantic_digest")
+                    .bind(user_id).bind(key.seal(&serde_json::to_vec(&content).map_err(|_| invalid())?).map_err(|_| invalid())?).bind(digest).execute(&mut *tx).await?;
+            }
+            if !active && expiry.is_some() {
+                sqlx::query("INSERT INTO server_config(key,value) VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value")
+                    .bind(&expiry_key).bind(serde_json::to_vec(&latched.unwrap_or(0).max(expiry.unwrap_or(0))).map_err(|_| invalid())?).execute(&mut *tx).await?;
+            } else if extended {
+                sqlx::query("DELETE FROM server_config WHERE key=?")
+                    .bind(&expiry_key)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+        } else {
+            sqlx::query("DELETE FROM users WHERE id=?")
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
+            if !preserve_intent {
+                sqlx::query("DELETE FROM managed_desired_users WHERE user_id=?")
+                    .bind(user_id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            sqlx::query("DELETE FROM server_config WHERE key=?")
+                .bind(&expiry_key)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn pending_managed_removals(
+        &self,
+        user_id: &str,
+    ) -> crate::Result<(bool, bool, Vec<[u8; 32]>)> {
+        let proxy = ServerConfigRepo::new(self.pool)
+            .get(&format!("managed.proxy_revoke.{user_id}"))
+            .await?
+            .is_some();
+        let reaps = ServerConfigRepo::new(self.pool)
+            .get(&format!("managed.reaps.{user_id}"))
+            .await?
+            .map(|bytes| {
+                serde_json::from_slice(&bytes)
+                    .map_err(|_| crate::DbError::Invalid("invalid pending removals".into()))
+            })
+            .transpose()?
+            .unwrap_or_default();
+        let ss = ServerConfigRepo::new(self.pool)
+            .get(&format!("managed.ss_revoke.{user_id}"))
+            .await?
+            .is_some();
+        Ok((ss, proxy, reaps))
+    }
+
+    pub async fn finish_managed_removals(&self, user_id: &str) -> crate::Result<()> {
+        let mut tx = self.pool.begin().await?;
+        for key in [
+            format!("managed.proxy_revoke.{user_id}"),
+            format!("managed.ss_revoke.{user_id}"),
+            format!("managed.reaps.{user_id}"),
+            format!("managed.wg_apply.{user_id}"),
+        ] {
+            sqlx::query("DELETE FROM server_config WHERE key=?")
+                .bind(key)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
     pub fn new(pool: &'a Pool) -> Self {
         Self { pool }
     }
@@ -639,7 +1110,8 @@ impl<'a> UsersRepo<'a> {
         // renewed/deleted ids drop out cleanly.
         let candidates: Vec<(String,)> = sqlx::query_as(
             "SELECT id FROM users
-              WHERE expires_at IS NOT NULL
+              WHERE NOT EXISTS (SELECT 1 FROM managed_desired_users m WHERE m.user_id = users.id)
+                AND expires_at IS NOT NULL
                 AND expires_at <= ?
                 AND ( ss_enabled = 1
                    OR wg_enabled = 1
@@ -893,7 +1365,9 @@ impl<'a> SsRepo<'a> {
             "SELECT u.id, u.name, c.psk_enc, u.created_at, u.note, c.port, c.rate_kbps
              FROM users u
              INNER JOIN ss_credentials c ON c.user_id = u.id
-             WHERE u.id = ? AND u.ss_enabled = 1",
+             WHERE u.id = ? AND u.ss_enabled = 1
+               AND NOT EXISTS (SELECT 1 FROM managed_desired_users m WHERE m.user_id=u.id
+                   AND u.expires_at IS NOT NULL AND u.expires_at <= unixepoch())",
         )
         .bind(id)
         .fetch_optional(self.pool)
@@ -915,6 +1389,8 @@ impl<'a> SsRepo<'a> {
              FROM users u
              INNER JOIN ss_credentials c ON c.user_id = u.id
              WHERE u.ss_enabled = 1
+               AND NOT EXISTS (SELECT 1 FROM managed_desired_users m WHERE m.user_id=u.id
+                   AND u.expires_at IS NOT NULL AND u.expires_at <= unixepoch())
              ORDER BY u.created_at ASC, u.id ASC",
         )
         .fetch_all(self.pool)
@@ -1211,6 +1687,8 @@ impl<'a> WgRepo<'a> {
                     preshared_key_enc, allowed_ip, endpoint, keepalive,
                     created_at, updated_at, rate_kbps
                FROM wg_peers
+              WHERE NOT EXISTS (SELECT 1 FROM users u JOIN managed_desired_users m ON m.user_id=u.id
+                   WHERE u.id=wg_peers.user_id AND u.expires_at IS NOT NULL AND u.expires_at <= unixepoch())
               ORDER BY created_at ASC, id ASC",
         )
         .fetch_all(self.pool)
@@ -1247,7 +1725,9 @@ impl<'a> WgRepo<'a> {
                     preshared_key_enc, allowed_ip, endpoint, keepalive,
                     created_at, updated_at, rate_kbps
                FROM wg_peers
-              WHERE public_key = ?",
+              WHERE public_key = ?
+                AND NOT EXISTS (SELECT 1 FROM users u JOIN managed_desired_users m ON m.user_id=u.id
+                   WHERE u.id=wg_peers.user_id AND u.expires_at IS NOT NULL AND u.expires_at <= unixepoch())",
         )
         .bind(public_key.as_slice())
         .fetch_optional(self.pool)
@@ -1594,6 +2074,8 @@ impl<'a> WgRepo<'a> {
               WHERE tunnel_enabled = 1
                 AND tunnel_psk_lookup_hash = ?
                 AND tunnel_psk_enc IS NOT NULL
+                AND NOT EXISTS (SELECT 1 FROM users u JOIN managed_desired_users m ON m.user_id=u.id
+                   WHERE u.id=wg_peers.user_id AND u.expires_at IS NOT NULL AND u.expires_at <= unixepoch())
               LIMIT 1",
         )
         .bind(hash.as_slice())
@@ -1928,6 +2410,8 @@ impl<'a> ProxyRepo<'a> {
         let rows: Vec<ProxyTuple> = sqlx::query_as(
             "SELECT user_id, username, password_enc, created_at, updated_at
                FROM proxy_credentials
+              WHERE NOT EXISTS (SELECT 1 FROM users u JOIN managed_desired_users m ON m.user_id=u.id
+                   WHERE u.id=proxy_credentials.user_id AND u.expires_at IS NOT NULL AND u.expires_at <= unixepoch())
               ORDER BY created_at ASC, user_id ASC",
         )
         .fetch_all(self.pool)

@@ -1,0 +1,1481 @@
+//! Atomic supplied-value user projection and confirmed protocol removal.
+
+use std::{
+    collections::HashMap,
+    net::Ipv4Addr,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock, Weak},
+};
+
+use nsp_core::{
+    crypto::DataKey,
+    managed::{hash_users, RichUser},
+};
+use nsp_db::{Pool, UsersRepo};
+use nsp_proxy_driver::ProxyDriver;
+use nsp_ss_driver::SsDriver;
+use nsp_wg_driver::WgDriver;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Runtime diagnostics never supply machine identifiers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCode {
+    InvalidUser,
+    StorageFailure,
+    SsApplyFailure,
+    ProxyApplyFailure,
+    WgApplyFailure,
+    TunnelReapFailure,
+    RuntimeUnavailable,
+}
+impl FailureCode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::InvalidUser => "invalid_user",
+            Self::StorageFailure => "storage_failure",
+            Self::SsApplyFailure => "ss_apply_failure",
+            Self::ProxyApplyFailure => "proxy_apply_failure",
+            Self::WgApplyFailure => "wg_apply_failure",
+            Self::TunnelReapFailure => "tunnel_reap_failure",
+            Self::RuntimeUnavailable => "runtime_unavailable",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Section {
+    User,
+    Ss,
+    Proxy,
+    Wg,
+    Tunnel,
+}
+impl Section {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Ss => "ss",
+            Self::Proxy => "proxy",
+            Self::Wg => "wg",
+            Self::Tunnel => "tunnel",
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResultKind {
+    Completed,
+    Rejected,
+    RuntimeFailure,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SectionOutcome {
+    pub section: Section,
+    pub result: ResultKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub code: Option<FailureCode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub content_digest: Option<String>,
+}
+impl SectionOutcome {
+    fn completed(section: Section) -> Self {
+        Self {
+            section,
+            result: ResultKind::Completed,
+            code: None,
+            content_digest: None,
+        }
+    }
+    fn failed(section: Section, code: FailureCode) -> Self {
+        Self {
+            section,
+            result: ResultKind::RuntimeFailure,
+            code: Some(code),
+            content_digest: None,
+        }
+    }
+    pub fn durable(&self) -> nsp_db::managed_control::Outcome {
+        nsp_db::managed_control::Outcome::new(
+            match self.result {
+                ResultKind::Completed => "completed",
+                ResultKind::Rejected => "rejected",
+                ResultKind::RuntimeFailure => "runtime_failure",
+            },
+            self.code.map(FailureCode::as_str),
+            self.content_digest.as_deref(),
+        )
+    }
+}
+
+#[derive(Clone)]
+pub struct ManagedUsers {
+    inner: Arc<Runtime>,
+}
+struct Runtime {
+    pool: Pool,
+    key: DataKey,
+    ss: Option<SsDriver>,
+    proxy: Option<ProxyDriver>,
+    wg: Option<WgDriver>,
+    addresses: Mutex<(String, Vec<Ipv4Addr>)>,
+}
+type Runtimes = HashMap<PathBuf, Weak<Runtime>>;
+fn runtimes() -> &'static Mutex<Runtimes> {
+    static RUNTIMES: OnceLock<Mutex<Runtimes>> = OnceLock::new();
+    RUNTIMES.get_or_init(Mutex::default)
+}
+
+impl ManagedUsers {
+    /// Register the runtime once so the local expiry loop works independently of center transport.
+    pub fn new(
+        pool: Pool,
+        key: DataKey,
+        ss: Option<SsDriver>,
+        proxy: Option<ProxyDriver>,
+        wg: Option<WgDriver>,
+        subnet: String,
+        reserved: Vec<Ipv4Addr>,
+    ) -> Self {
+        let identity = pool.connect_options().get_filename().to_owned();
+        let inner = Arc::new(Runtime {
+            pool,
+            key,
+            ss,
+            proxy,
+            wg,
+            addresses: Mutex::new((subnet, reserved)),
+        });
+        let mut registry = runtimes().lock().expect("managed runtimes");
+        registry.retain(|_, runtime| runtime.strong_count() > 0);
+        registry.insert(identity, Arc::downgrade(&inner));
+        Self { inner }
+    }
+
+    /// Policy application updates the same effective slice and reservations used for user validation.
+    pub async fn set_addresses(&self, subnet: String, reserved: Vec<Ipv4Addr>) {
+        let _node = UsersRepo::new(&self.inner.pool)
+            .mutation_mutex(None)
+            .lock_owned()
+            .await;
+        *self.inner.addresses.lock().expect("managed addresses") = (subnet, reserved);
+    }
+
+    pub async fn reconcile(
+        &self,
+        user_id: &str,
+        desired: Option<&RichUser>,
+        cursor: &str,
+    ) -> Vec<SectionOutcome> {
+        self.reconcile_at(
+            user_id,
+            desired,
+            chrono::Utc::now().timestamp(),
+            false,
+            cursor,
+        )
+        .await
+    }
+
+    /// Discover durable failures and removals, including already deleted users.
+    pub async fn retry_pending(
+        &self,
+        cursor: &str,
+    ) -> nsp_db::Result<Vec<(String, Vec<SectionOutcome>)>> {
+        let keys:Vec<(String,)> = sqlx::query_as("SELECT key FROM server_config WHERE key LIKE 'managed.reaps.%' OR key LIKE 'managed.proxy_revoke.%' OR key LIKE 'managed.ss_revoke.%' OR key LIKE 'managed.wg_apply.%'")
+            .fetch_all(&self.inner.pool).await?;
+        let mut ids: std::collections::BTreeSet<String> = keys
+            .into_iter()
+            .filter_map(|(key,)| {
+                [
+                    "managed.reaps.",
+                    "managed.proxy_revoke.",
+                    "managed.ss_revoke.",
+                    "managed.wg_apply.",
+                ]
+                .iter()
+                .find_map(|prefix| key.strip_prefix(prefix).map(str::to_owned))
+            })
+            .collect();
+        let failed:Vec<(String,)> = sqlx::query_as("SELECT DISTINCT user_id FROM managed_outcomes WHERE resolved=0 AND result='runtime_failure' AND user_id!=''")
+            .fetch_all(&self.inner.pool).await?;
+        ids.extend(failed.into_iter().map(|(id,)| id));
+        let mut results = Vec::new();
+        for id in ids {
+            let outcomes = self
+                .reconcile_at(&id, None, chrono::Utc::now().timestamp(), true, cursor)
+                .await;
+            results.push((id, outcomes));
+        }
+        Ok(results)
+    }
+
+    pub async fn reconcile_at(
+        &self,
+        user_id: &str,
+        desired: Option<&RichUser>,
+        now: i64,
+        preserve_intent: bool,
+        cursor: &str,
+    ) -> Vec<SectionOutcome> {
+        let repo = UsersRepo::new(&self.inner.pool);
+        // Fixed acquisition order: database node, database user, WG peer state.
+        // SS/proxy mutations share the database user mutex. WG mutations/resolution share peer state.
+        let _node = repo.mutation_mutex(None).lock_owned().await;
+        let _user = repo.mutation_mutex(Some(user_id)).lock_owned().await;
+        let _wg = match &self.inner.wg {
+            Some(wg) => Some(wg.lock_managed_mutation().await),
+            None => None,
+        };
+        let authoritative = if preserve_intent {
+            let control =
+                nsp_db::managed_control::ManagedControlRepo::new(&self.inner.pool, &self.inner.key);
+            match control.desired_user(user_id).await {
+                Ok(Some((content, _))) => match serde_json::from_value::<RichUser>(content) {
+                    Ok(user) => Some(user),
+                    Err(_) => {
+                        return self
+                            .record(
+                                user_id,
+                                vec![SectionOutcome::failed(
+                                    Section::User,
+                                    FailureCode::StorageFailure,
+                                )],
+                                cursor,
+                                now,
+                            )
+                            .await
+                    }
+                },
+                Ok(None) => None,
+                Err(_) => {
+                    return self
+                        .record(
+                            user_id,
+                            vec![SectionOutcome::failed(
+                                Section::User,
+                                FailureCode::StorageFailure,
+                            )],
+                            cursor,
+                            now,
+                        )
+                        .await
+                }
+            }
+        } else {
+            None
+        };
+        let desired = if preserve_intent {
+            authoritative.as_ref()
+        } else {
+            desired
+        };
+        let mut addresses = self
+            .inner
+            .addresses
+            .lock()
+            .expect("managed addresses")
+            .clone();
+        if let Some(wg) = &self.inner.wg {
+            addresses.0 = wg
+                .subnet()
+                .await
+                .map(|subnet| subnet.to_string())
+                .unwrap_or_default();
+        }
+        let applied = repo
+            .project_managed_user(
+                &self.inner.key,
+                user_id,
+                desired,
+                (&addresses.0, &addresses.1),
+                now,
+                preserve_intent,
+            )
+            .await;
+        if let Err(error) = applied {
+            let outcomes = match error {
+                nsp_db::DbError::Invalid(_) => {
+                    let content_digest = desired
+                        .and_then(|user| serde_json::to_value(user).ok())
+                        .and_then(|content| hash_users(&Value::Array(vec![content])).ok());
+                    // Valid rich users always have a canonical digest. Deletion ownership conflicts are runtime failures.
+                    if content_digest.is_some() {
+                        vec![SectionOutcome {
+                            section: Section::User,
+                            result: ResultKind::Rejected,
+                            code: Some(FailureCode::InvalidUser),
+                            content_digest,
+                        }]
+                    } else {
+                        vec![SectionOutcome::failed(
+                            Section::User,
+                            FailureCode::StorageFailure,
+                        )]
+                    }
+                }
+                _ => vec![SectionOutcome::failed(
+                    Section::User,
+                    FailureCode::StorageFailure,
+                )],
+            };
+            return self.record(user_id, outcomes, cursor, now).await;
+        }
+        let (ss_revoke, proxy_revoke, reaps) = match repo.pending_managed_removals(user_id).await {
+            Ok(pending) => pending,
+            Err(_) => {
+                return self
+                    .record(
+                        user_id,
+                        vec![SectionOutcome::failed(
+                            Section::User,
+                            FailureCode::StorageFailure,
+                        )],
+                        cursor,
+                        now,
+                    )
+                    .await
+            }
+        };
+        let installed = match repo.get(user_id).await {
+            Ok(user) => user,
+            Err(_) => {
+                return self
+                    .record(
+                        user_id,
+                        vec![SectionOutcome::failed(
+                            Section::User,
+                            FailureCode::StorageFailure,
+                        )],
+                        cursor,
+                        now,
+                    )
+                    .await
+            }
+        };
+        let mut outcomes = vec![SectionOutcome::completed(Section::User)];
+        let ss_result = match &self.inner.ss {
+            Some(ss) => {
+                if ss_revoke {
+                    ss.revoke_managed_sessions(user_id).await;
+                }
+                ss.sync_from_db()
+                    .await
+                    .map_err(|_| FailureCode::SsApplyFailure)
+            }
+            None if ss_revoke || installed.as_ref().is_some_and(|user| user.ss_enabled) => {
+                Err(FailureCode::RuntimeUnavailable)
+            }
+            None => Ok(()),
+        };
+        outcomes.push(outcome(Section::Ss, ss_result));
+        let proxy_result = match &self.inner.proxy {
+            Some(proxy) => {
+                if proxy_revoke {
+                    proxy.revoke_managed_sessions(user_id).await;
+                }
+                if proxy.is_running().await {
+                    proxy
+                        .apply_all_blocking()
+                        .await
+                        .map_err(|_| FailureCode::ProxyApplyFailure)
+                } else {
+                    proxy
+                        .sync_from_db()
+                        .await
+                        .map_err(|_| FailureCode::ProxyApplyFailure)
+                }
+            }
+            None if proxy_revoke || installed.as_ref().is_some_and(|user| user.proxy_enabled) => {
+                Err(FailureCode::RuntimeUnavailable)
+            }
+            None => Ok(()),
+        };
+        outcomes.push(outcome(Section::Proxy, proxy_result));
+        let wg_result = match &self.inner.wg {
+            Some(wg) => wg
+                .sync_managed_from_db_locked()
+                .await
+                .map_err(|_| FailureCode::WgApplyFailure),
+            None if installed.as_ref().is_some_and(|user| user.wg_enabled) => {
+                Err(FailureCode::RuntimeUnavailable)
+            }
+            None => Ok(()),
+        };
+        outcomes.push(outcome(Section::Wg, wg_result));
+        let mut tunnel_result = Ok(());
+        if let Some(wg) = &self.inner.wg {
+            for hash in reaps {
+                if wg.confirm_managed_tunnel_reap(hash).await.is_err() {
+                    tunnel_result = Err(FailureCode::TunnelReapFailure);
+                }
+            }
+        } else if !reaps.is_empty() {
+            tunnel_result = Err(FailureCode::RuntimeUnavailable);
+        }
+        outcomes.push(outcome(Section::Tunnel, tunnel_result));
+        if outcomes
+            .iter()
+            .all(|outcome| outcome.result == ResultKind::Completed)
+            && repo.finish_managed_removals(user_id).await.is_err()
+        {
+            outcomes[0] = SectionOutcome::failed(Section::User, FailureCode::StorageFailure);
+        }
+        self.record(user_id, outcomes, cursor, now).await
+    }
+
+    async fn record(
+        &self,
+        user_id: &str,
+        mut outcomes: Vec<SectionOutcome>,
+        cursor: &str,
+        now: i64,
+    ) -> Vec<SectionOutcome> {
+        if self
+            .persist_outcomes(user_id, &outcomes, cursor, now)
+            .await
+            .is_err()
+        {
+            outcomes.retain(|outcome| outcome.section != Section::User);
+            outcomes.insert(
+                0,
+                SectionOutcome::failed(Section::User, FailureCode::StorageFailure),
+            );
+        }
+        outcomes
+    }
+
+    async fn persist_outcomes(
+        &self,
+        user_id: &str,
+        outcomes: &[SectionOutcome],
+        cursor: &str,
+        now: i64,
+    ) -> nsp_db::Result<()> {
+        let mut tx = self.inner.pool.begin().await?;
+        let (sequence,):(i64,) = sqlx::query_as("UPDATE managed_control_state SET outcome_sequence=outcome_sequence+1 WHERE singleton=1 RETURNING outcome_sequence")
+            .fetch_one(&mut *tx).await?;
+        let mut report = Vec::new();
+        for outcome in outcomes {
+            let durable = outcome.durable();
+            let result = match outcome.result {
+                ResultKind::Completed => "completed",
+                ResultKind::Rejected => "rejected",
+                ResultKind::RuntimeFailure => "runtime_failure",
+            };
+            sqlx::query("INSERT INTO managed_outcomes(section,user_id,rule_id,result,code,content_digest,cursor,sequence,resolved) VALUES(?,?,'',?,?,?,?,?,?) ON CONFLICT(section,user_id,rule_id) DO UPDATE SET result=excluded.result,code=excluded.code,content_digest=excluded.content_digest,cursor=excluded.cursor,sequence=excluded.sequence,resolved=excluded.resolved WHERE excluded.sequence>managed_outcomes.sequence")
+                .bind(outcome.section.as_str()).bind(user_id).bind(result).bind(durable.code).bind(&outcome.content_digest).bind(cursor).bind(sequence).bind(outcome.result==ResultKind::Completed)
+                .execute(&mut *tx).await?;
+            let mut value = serde_json::to_value(outcome).map_err(|_| {
+                nsp_db::DbError::Invalid(FailureCode::StorageFailure.as_str().into())
+            })?;
+            value["user_id"] = Value::String(user_id.to_owned());
+            report.push(value);
+        }
+        let payload = serde_json::json!({"cursor":cursor,"outcomes":report});
+        let _: nsp_core::managed::ReportRequest = serde_json::from_value(payload.clone())
+            .map_err(|_| nsp_db::DbError::Invalid(FailureCode::StorageFailure.as_str().into()))?;
+        let bytes = serde_json::to_vec(&payload)
+            .map_err(|_| nsp_db::DbError::Invalid(FailureCode::StorageFailure.as_str().into()))?;
+        sqlx::query("INSERT INTO managed_report_outbox(payload,next_attempt_at) VALUES(?,?)")
+            .bind(bytes)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+}
+fn outcome(section: Section, result: Result<(), FailureCode>) -> SectionOutcome {
+    match result {
+        Ok(()) => SectionOutcome::completed(section),
+        Err(code) => SectionOutcome::failed(section, code),
+    }
+}
+/// Expire authoritative managed users without changing their desired content.
+pub async fn expire_due(pool: &Pool, now: i64) -> nsp_db::Result<usize> {
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT u.id FROM users u JOIN managed_desired_users m ON m.user_id=u.id WHERE u.expires_at IS NOT NULL AND u.expires_at<=? AND (u.ss_enabled=1 OR u.proxy_enabled=1 OR u.wg_enabled=1 OR EXISTS(SELECT 1 FROM ss_credentials s WHERE s.user_id=u.id) OR EXISTS(SELECT 1 FROM proxy_credentials p WHERE p.user_id=u.id) OR EXISTS(SELECT 1 FROM wg_peers w WHERE w.user_id=u.id) OR EXISTS(SELECT 1 FROM server_config c WHERE c.key = 'managed.reaps.' || u.id OR c.key = 'managed.proxy_revoke.' || u.id OR c.key = 'managed.ss_revoke.' || u.id OR c.key = 'managed.wg_apply.' || u.id) OR EXISTS(SELECT 1 FROM managed_outcomes o WHERE o.user_id=u.id AND o.resolved=0 AND o.result='runtime_failure'))")
+        .bind(now).fetch_all(pool).await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let identity = pool.connect_options().get_filename().to_owned();
+    let runtime = runtimes()
+        .lock()
+        .expect("managed runtimes")
+        .get(&identity)
+        .and_then(Weak::upgrade)
+        .ok_or_else(|| nsp_db::DbError::Invalid(FailureCode::RuntimeUnavailable.as_str().into()))?;
+    let projector = ManagedUsers { inner: runtime };
+    let mut expired = 0;
+    for (id,) in rows {
+        let control = nsp_db::managed_control::ManagedControlRepo::new(pool, &projector.inner.key);
+        let cursor = control
+            .processed_cursor()
+            .await?
+            .unwrap_or_else(|| "unprocessed".into());
+        let outcomes = projector.reconcile_at(&id, None, now, true, &cursor).await;
+        let failed = outcomes
+            .iter()
+            .any(|outcome| outcome.result != ResultKind::Completed);
+        if failed {
+            return Err(nsp_db::DbError::Invalid(
+                FailureCode::RuntimeUnavailable.as_str().into(),
+            ));
+        }
+        expired += 1;
+    }
+    Ok(expired)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+    use nsp_core::{config::PortRange, crypto::MasterKey};
+    use nsp_db::{managed_control::ManagedControlRepo, ProxyRepo, SsRepo, WgRepo};
+    use nsp_proxy_driver::ProxyDriverConfig;
+    use nsp_ss_driver::SsDriverConfig;
+    use nsp_wg_driver::{
+        BackendBringUp, BackendKind, BackendPeer, BackendPeerStats, ResolvedBackend, WgBackend,
+        WgConfig,
+    };
+    use std::{
+        net::{IpAddr, SocketAddr},
+        sync::atomic::{AtomicBool, Ordering},
+        time::Duration,
+    };
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+        sync::{mpsc, RwLock},
+    };
+
+    #[derive(Debug, Default)]
+    struct Backend {
+        peers: RwLock<Vec<BackendPeer>>,
+        failed: AtomicBool,
+        diagnostic: Mutex<String>,
+    }
+    #[async_trait]
+    impl WgBackend for Backend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Userspace
+        }
+        async fn up(&self, params: BackendBringUp) -> nsp_wg_driver::Result<()> {
+            *self.peers.write().await = params.initial_peers;
+            Ok(())
+        }
+        async fn down(&self) -> nsp_wg_driver::Result<()> {
+            self.peers.write().await.clear();
+            Ok(())
+        }
+        async fn is_running(&self) -> bool {
+            true
+        }
+        async fn add_or_update_peer(&self, peer: BackendPeer) -> nsp_wg_driver::Result<()> {
+            let mut peers = self.peers.write().await;
+            peers.retain(|old| old.public_key != peer.public_key);
+            peers.push(peer);
+            Ok(())
+        }
+        async fn remove_peer(&self, public_key: &[u8; 32]) -> nsp_wg_driver::Result<()> {
+            if self.failed.load(Ordering::SeqCst) {
+                return Err(nsp_wg_driver::WgError::Invalid(
+                    self.diagnostic.lock().unwrap().clone(),
+                ));
+            }
+            self.peers
+                .write()
+                .await
+                .retain(|peer| &peer.public_key != public_key);
+            Ok(())
+        }
+        async fn list_peer_stats(&self) -> nsp_wg_driver::Result<Vec<BackendPeerStats>> {
+            Ok(self
+                .peers
+                .read()
+                .await
+                .iter()
+                .map(|peer| BackendPeerStats {
+                    public_key: peer.public_key,
+                    allowed_ip: Some(peer.allowed_ip),
+                    preshared_key: peer.preshared_key,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                    last_handshake: None,
+                })
+                .collect())
+        }
+        fn availability(&self) -> nsp_wg_driver::backend::BackendAvailability {
+            nsp_wg_driver::backend::BackendAvailability::ok()
+        }
+    }
+    fn wg_config() -> WgConfig {
+        WgConfig {
+            interface: "wg-managed-test".into(),
+            listen_port: 51820,
+            subnet: Some("10.66.66.0/24".parse().unwrap()),
+            endpoint_host: Some("example.test".into()),
+            wan_interface: None,
+            backend: BackendKind::Userspace,
+        }
+    }
+    fn reserve_port() -> u16 {
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+    struct Fixture {
+        dir: tempfile::TempDir,
+        pool: Pool,
+        master: Arc<MasterKey>,
+        ss: SsDriver,
+        proxy: ProxyDriver,
+        wg: WgDriver,
+        backend: Arc<Backend>,
+        projector: ManagedUsers,
+        port: u16,
+    }
+    impl Fixture {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = nsp_db::open(&dir.path().join("t.db")).await.unwrap();
+            let master = Arc::new(MasterKey::generate());
+            let port = reserve_port();
+            let ss = SsDriver::new(
+                SsDriverConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port, "127.0.0.1".into(), 1)
+                    .with_port_range(PortRange {
+                        low: port,
+                        high: port,
+                    }),
+                pool.clone(),
+                master.clone(),
+            );
+            let mut cfg = ProxyDriverConfig::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                0,
+                0,
+                "127.0.0.1".into(),
+                1,
+            );
+            cfg.allow_loopback_destinations = true;
+            let proxy = ProxyDriver::new(cfg, pool.clone(), master.clone());
+            let backend = Arc::new(Backend::default());
+            let wg = WgDriver::with_backend(
+                wg_config(),
+                pool.clone(),
+                master.clone(),
+                backend.clone(),
+                ResolvedBackend {
+                    requested: BackendKind::Userspace,
+                    effective: BackendKind::Userspace,
+                },
+            );
+            wg.spawn_real().await.unwrap();
+            ss.start().await.unwrap();
+            proxy.start().await.unwrap();
+            let projector = ManagedUsers::new(
+                pool.clone(),
+                master.data_key(),
+                Some(ss.clone()),
+                Some(proxy.clone()),
+                Some(wg.clone()),
+                "10.66.66.0/24".into(),
+                vec!["10.66.66.1".parse().unwrap(), "10.66.66.2".parse().unwrap()],
+            );
+            Self {
+                dir,
+                pool,
+                master,
+                ss,
+                proxy,
+                wg,
+                backend,
+                projector,
+                port,
+            }
+        }
+        async fn stop(&self) {
+            self.ss.stop().await.unwrap();
+            self.proxy.stop().await.unwrap();
+            self.wg.stop().await.unwrap();
+        }
+        async fn apply(&self, user: &RichUser) -> Vec<SectionOutcome> {
+            self.projector
+                .reconcile(user.id(), Some(user), "config-cursor")
+                .await
+        }
+    }
+    fn user_value(id: &str, port: u16) -> Value {
+        serde_json::json!({"id":id,"name":id,"note":null,"expires_at":null,
+            "ss":{"psk":B64.encode([17;16]),"port":port,"rate_kbps":1000},
+            "proxy":{"username":id,"password":"abcdefghijkl"},
+            "wg_peers":[{"id":format!("{id}-peer"),"label":"client","public_key":B64.encode([19;32]),"psk":B64.encode([23;32]),"allowed_ip":"10.66.66.3","rate_kbps":4321,"tunnel":{"psk":B64.encode([29;32])}}]})
+    }
+    fn parsed(value: Value) -> RichUser {
+        serde_json::from_value(value).unwrap()
+    }
+    fn completed(outcomes: &[SectionOutcome]) {
+        assert!(
+            outcomes
+                .iter()
+                .all(|outcome| outcome.result == ResultKind::Completed),
+            "{outcomes:?}"
+        );
+    }
+    async fn snapshot(pool: &Pool) -> Value {
+        // Compare grant rows, including sealed bytes and timestamps, independently of reports.
+        let users: Vec<(String, String, Option<i64>, i64, i64, i64)> = sqlx::query_as(
+            "SELECT id,name,expires_at,ss_enabled,proxy_enabled,wg_enabled FROM users ORDER BY id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        type SsSnapshot = (String, Vec<u8>, Option<i64>, i64, i64);
+        let ss: Vec<SsSnapshot> = sqlx::query_as(
+            "SELECT user_id,psk_enc,port,rate_kbps,updated_at FROM ss_credentials ORDER BY user_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        let proxy:Vec<(String,String,Vec<u8>,i64)>=sqlx::query_as("SELECT user_id,username,password_enc,updated_at FROM proxy_credentials ORDER BY user_id").fetch_all(pool).await.unwrap();
+        type WgSnapshot = (
+            String,
+            Vec<u8>,
+            Option<Vec<u8>>,
+            String,
+            i64,
+            Option<Vec<u8>>,
+            i64,
+        );
+        let wg:Vec<WgSnapshot>=sqlx::query_as("SELECT id,public_key,preshared_key_enc,allowed_ip,rate_kbps,tunnel_psk_enc,updated_at FROM wg_peers ORDER BY id").fetch_all(pool).await.unwrap();
+        serde_json::json!([users, ss, proxy, wg])
+    }
+    #[tokio::test]
+    async fn managed_user_reconcile_supplied_grants_replay_replacement_and_deletion() {
+        let f = Fixture::new().await;
+        let desired = parsed(user_value("alice", f.port));
+        let generators = UsersRepo::new(&f.pool).standalone_issuance_count(false);
+        completed(&f.apply(&desired).await);
+        let ss = SsRepo::new(&f.pool)
+            .get_user("alice")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(f.master.data_key().open(&ss.psk_enc).unwrap(), [17; 16]);
+        assert_eq!(ss.port, Some(f.port));
+        assert_eq!(ss.rate_kbps, 1000);
+        let proxy = ProxyRepo::new(&f.pool)
+            .get_by_user("alice")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(proxy.username, "alice");
+        assert_eq!(
+            f.master.data_key().open(&proxy.password_enc).unwrap(),
+            b"abcdefghijkl"
+        );
+        let peers = WgRepo::new(&f.pool).list_by_user("alice").await.unwrap();
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].public_key, [19; 32]);
+        assert_eq!(peers[0].allowed_ip, "10.66.66.3");
+        assert_eq!(peers[0].rate_kbps, 4321);
+        assert_eq!(
+            f.master
+                .data_key()
+                .open(peers[0].preshared_key_enc.as_ref().unwrap())
+                .unwrap(),
+            [23; 32]
+        );
+        let (sealed,): (Vec<u8>,) =
+            sqlx::query_as("SELECT tunnel_psk_enc FROM wg_peers WHERE id='alice-peer'")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(f.master.data_key().open(&sealed).unwrap(), [29; 32]);
+        assert_eq!(f.backend.peers.read().await.len(), 1);
+        let before = snapshot(&f.pool).await;
+        completed(&f.apply(&desired).await);
+        assert_eq!(snapshot(&f.pool).await, before);
+        assert_eq!(
+            UsersRepo::new(&f.pool).standalone_issuance_count(false),
+            generators,
+            "managed paths must never issue secrets or addresses"
+        );
+        let mut value = user_value("alice", f.port);
+        value.as_object_mut().unwrap().remove("ss");
+        completed(&f.apply(&parsed(value)).await);
+        assert!(SsRepo::new(&f.pool)
+            .get_user("alice")
+            .await
+            .unwrap()
+            .is_none());
+        completed(&f.projector.reconcile("alice", None, "deleted").await);
+        assert!(UsersRepo::new(&f.pool)
+            .get("alice")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(ProxyRepo::new(&f.pool)
+            .get_by_user("alice")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(WgRepo::new(&f.pool).list().await.unwrap().is_empty());
+        assert!(f.backend.peers.read().await.is_empty());
+        f.stop().await;
+    }
+    #[tokio::test]
+    async fn managed_user_reconcile_rejects_all_invalid_addresses_atomically() {
+        let f = Fixture::new().await;
+        let desired = parsed(user_value("alice", f.port));
+        completed(&f.apply(&desired).await);
+        let before = snapshot(&f.pool).await;
+        for ip in ["10.66.67.3", "10.66.66.1", "10.66.66.2", "::1"] {
+            let mut value = user_value("alice", f.port);
+            value["wg_peers"][0]["allowed_ip"] = ip.into();
+            let invalid = parsed(value.clone());
+            let outcomes = f.apply(&invalid).await;
+            assert_eq!(outcomes.len(), 1);
+            assert_eq!(outcomes[0].section, Section::User);
+            assert_eq!(outcomes[0].result, ResultKind::Rejected);
+            assert_eq!(
+                outcomes[0].content_digest.as_ref().unwrap(),
+                &hash_users(&serde_json::json!([value])).unwrap()
+            );
+            assert_eq!(snapshot(&f.pool).await, before);
+        }
+        let mut value = user_value("alice", f.port);
+        let mut peer = value["wg_peers"][0].clone();
+        peer["id"] = "second-peer".into();
+        peer["public_key"] = B64.encode([31; 32]).into();
+        value["wg_peers"].as_array_mut().unwrap().push(peer);
+        assert_eq!(
+            f.apply(&parsed(value)).await[0].result,
+            ResultKind::Rejected
+        );
+        assert_eq!(snapshot(&f.pool).await, before);
+        let mut other = user_value("bob", f.port);
+        other.as_object_mut().unwrap().remove("ss");
+        other["wg_peers"][0]["public_key"] = B64.encode([37; 32]).into();
+        assert_eq!(
+            f.apply(&parsed(other)).await[0].result,
+            ResultKind::Rejected
+        );
+        assert_eq!(snapshot(&f.pool).await, before);
+        let control = ManagedControlRepo::new(&f.pool, &f.projector.inner.key);
+        assert!(control
+            .unresolved_failures()
+            .await
+            .unwrap()
+            .iter()
+            .all(|failure| failure.code.as_deref() == Some("invalid_user")));
+        f.stop().await;
+    }
+    async fn echo() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut bytes = [0; 128];
+                    loop {
+                        let n = stream.read(&mut bytes).await.unwrap_or(0);
+                        if n == 0 || stream.write_all(&bytes[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, task)
+    }
+    async fn socks(
+        port: u16,
+        user: &str,
+        password: &str,
+        target: SocketAddr,
+    ) -> std::io::Result<TcpStream> {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+        stream.write_all(&[5, 1, 2]).await?;
+        let mut head = [0; 2];
+        stream.read_exact(&mut head).await?;
+        let mut auth = vec![1, user.len() as u8];
+        auth.extend_from_slice(user.as_bytes());
+        auth.push(password.len() as u8);
+        auth.extend_from_slice(password.as_bytes());
+        stream.write_all(&auth).await?;
+        stream.read_exact(&mut head).await?;
+        if head != [1, 0] {
+            return Err(std::io::Error::other("auth rejected"));
+        }
+        let IpAddr::V4(ip) = target.ip() else {
+            panic!("IPv4 echo")
+        };
+        let mut req = vec![5, 1, 0, 1];
+        req.extend_from_slice(&ip.octets());
+        req.extend_from_slice(&target.port().to_be_bytes());
+        stream.write_all(&req).await?;
+        let mut response = [0; 10];
+        stream.read_exact(&mut response).await?;
+        if response[1] != 0 {
+            return Err(std::io::Error::other("connect rejected"));
+        }
+        Ok(stream)
+    }
+    async fn http(
+        port: u16,
+        user: &str,
+        password: &str,
+        target: SocketAddr,
+    ) -> std::io::Result<TcpStream> {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+        let credentials = B64.encode(format!("{user}:{password}"));
+        stream
+            .write_all(
+                format!(
+                    "CONNECT {target} HTTP/1.1\r\nProxy-Authorization: Basic {credentials}\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await?;
+        let mut response = Vec::new();
+        while !response.ends_with(b"\r\n\r\n") {
+            response.push(stream.read_u8().await?);
+        }
+        if !response.starts_with(b"HTTP/1.1 200") {
+            return Err(std::io::Error::other("auth rejected"));
+        }
+        Ok(stream)
+    }
+    #[tokio::test]
+    async fn managed_revocation_closes_live_ss_proxy_and_wg() {
+        let f = Fixture::new().await;
+        let desired = parsed(user_value("alice", f.port));
+        completed(&f.apply(&desired).await);
+        let mut other = user_value("bob", f.port);
+        other.as_object_mut().unwrap().remove("ss");
+        other["wg_peers"] = serde_json::json!([]);
+        other["proxy"]["password"] = "p".repeat(40).into();
+        completed(&f.apply(&parsed(other)).await);
+        let (target, echo_task) = echo().await;
+        let mut ss =
+            f.ss.connect_acceptance_client("alice", target)
+                .await
+                .unwrap();
+        ss.write_all(b"live").await.unwrap();
+        let mut bytes = [0; 4];
+        ss.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"live");
+        let mut alice_socks = socks(f.proxy.socks5_port().await, "alice", "abcdefghijkl", target)
+            .await
+            .unwrap();
+        let mut alice_http = http(f.proxy.http_port().await, "alice", "abcdefghijkl", target)
+            .await
+            .unwrap();
+        let mut bob = socks(f.proxy.socks5_port().await, "bob", &"p".repeat(40), target)
+            .await
+            .unwrap();
+        let mut bob_http = http(f.proxy.http_port().await, "bob", &"p".repeat(40), target)
+            .await
+            .unwrap();
+        assert!(socks(f.proxy.socks5_port().await, "alice", "wrong", target)
+            .await
+            .is_err());
+        assert!(http(f.proxy.http_port().await, "bob", "wrong", target)
+            .await
+            .is_err());
+        completed(&f.projector.reconcile("alice", None, "revoke").await);
+        let mut byte = [0];
+        let result = tokio::time::timeout(Duration::from_secs(2), ss.read(&mut byte))
+            .await
+            .unwrap();
+        assert!(matches!(result, Ok(0)) || result.is_err());
+        for stream in [&mut alice_socks, &mut alice_http] {
+            let result = tokio::time::timeout(Duration::from_secs(2), stream.read(&mut byte))
+                .await
+                .unwrap();
+            assert!(matches!(result, Ok(0)) || result.is_err());
+        }
+        for stream in [&mut bob, &mut bob_http] {
+            stream.write_all(b"live").await.unwrap();
+            stream.read_exact(&mut bytes).await.unwrap();
+            assert_eq!(&bytes, b"live");
+        }
+        assert!(f.backend.peers.read().await.is_empty());
+        f.stop().await;
+        echo_task.abort();
+    }
+    #[tokio::test]
+    async fn managed_expiry_partition_replay_restart_and_extension() {
+        let f = Fixture::new().await;
+        let now = chrono::Utc::now().timestamp();
+        let mut value = user_value("alice", f.port);
+        value["expires_at"] = (now + 60).into();
+        let desired = parsed(value.clone());
+        completed(&f.apply(&desired).await);
+        assert_eq!(expire_due(&f.pool, now + 120).await.unwrap(), 1);
+        assert!(SsRepo::new(&f.pool)
+            .get_user("alice")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(ProxyRepo::new(&f.pool)
+            .get_by_user("alice")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(WgRepo::new(&f.pool).list().await.unwrap().is_empty());
+        assert!(f.backend.peers.read().await.is_empty());
+        let original = ManagedControlRepo::new(&f.pool, &f.projector.inner.key)
+            .desired_user("alice")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(original.0, value);
+        completed(&f.apply(&desired).await);
+        assert!(
+            !UsersRepo::new(&f.pool)
+                .get("alice")
+                .await
+                .unwrap()
+                .unwrap()
+                .ss_enabled,
+            "replay before a moved clock still cannot clear the latch"
+        );
+        f.stop().await;
+        f.pool.close().await;
+        let reopened = nsp_db::open(&f.dir.path().join("t.db")).await.unwrap();
+        let projector = ManagedUsers::new(
+            reopened.clone(),
+            f.master.data_key(),
+            None,
+            None,
+            None,
+            "10.66.66.0/24".into(),
+            vec![],
+        );
+        let outcomes = projector
+            .reconcile("alice", Some(&desired), "restart")
+            .await;
+        assert!(!outcomes
+            .iter()
+            .any(|outcome| outcome.result == ResultKind::Rejected));
+        assert!(
+            !UsersRepo::new(&reopened)
+                .get("alice")
+                .await
+                .unwrap()
+                .unwrap()
+                .ss_enabled
+        );
+        // Reopen with actual drivers, then an explicit extension restores the supplied grants.
+        let ss = SsDriver::new(
+            SsDriverConfig::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                f.port,
+                "127.0.0.1".into(),
+                1,
+            ),
+            reopened.clone(),
+            f.master.clone(),
+        );
+        let proxy = ProxyDriver::new(
+            ProxyDriverConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, 0, "127.0.0.1".into(), 1),
+            reopened.clone(),
+            f.master.clone(),
+        );
+        let wg = WgDriver::with_backend(
+            wg_config(),
+            reopened.clone(),
+            f.master.clone(),
+            f.backend.clone(),
+            ResolvedBackend {
+                requested: BackendKind::Userspace,
+                effective: BackendKind::Userspace,
+            },
+        );
+        ss.start().await.unwrap();
+        proxy.start().await.unwrap();
+        wg.spawn_real().await.unwrap();
+        let projector = ManagedUsers::new(
+            reopened.clone(),
+            f.master.data_key(),
+            Some(ss.clone()),
+            Some(proxy.clone()),
+            Some(wg.clone()),
+            "10.66.66.0/24".into(),
+            vec![],
+        );
+        value["expires_at"] = (now + 3600).into();
+        completed(
+            &projector
+                .reconcile("alice", Some(&parsed(value)), "extended")
+                .await,
+        );
+        assert!(
+            UsersRepo::new(&reopened)
+                .get("alice")
+                .await
+                .unwrap()
+                .unwrap()
+                .ss_enabled
+        );
+        ss.stop().await.unwrap();
+        proxy.stop().await.unwrap();
+        wg.stop().await.unwrap();
+        reopened.close().await;
+    }
+    #[tokio::test]
+    async fn managed_revocation_tunnel_failure_is_durable_and_retried_after_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("t.db");
+        let pool = nsp_db::open(&path).await.unwrap();
+        let master = Arc::new(MasterKey::generate());
+        let (tx, rx) = mpsc::channel(1);
+        drop(rx);
+        let wg = WgDriver::new(wg_config(), pool.clone(), master.clone(), Some(tx));
+        let projector = ManagedUsers::new(
+            pool.clone(),
+            master.data_key(),
+            None,
+            None,
+            Some(wg),
+            "10.66.66.0/24".into(),
+            vec![],
+        );
+        let mut value = user_value("alice", 1);
+        value.as_object_mut().unwrap().remove("ss");
+        value.as_object_mut().unwrap().remove("proxy");
+        let desired = parsed(value);
+        completed(
+            &projector
+                .reconcile("alice", Some(&desired), "install")
+                .await,
+        );
+        let outcomes = projector.reconcile("alice", None, "revoke").await;
+        let failure = outcomes
+            .iter()
+            .find(|outcome| outcome.section == Section::Tunnel)
+            .unwrap();
+        assert_eq!(failure.result, ResultKind::RuntimeFailure);
+        assert_eq!(failure.code, Some(FailureCode::TunnelReapFailure));
+        assert_eq!(
+            UsersRepo::new(&pool)
+                .pending_managed_removals("alice")
+                .await
+                .unwrap()
+                .2
+                .len(),
+            1
+        );
+        drop(projector);
+        pool.close().await;
+        let pool = nsp_db::open(&path).await.unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let wg = WgDriver::new(wg_config(), pool.clone(), master.clone(), Some(tx));
+        let projector = ManagedUsers::new(
+            pool.clone(),
+            master.data_key(),
+            None,
+            None,
+            Some(wg),
+            "10.66.66.0/24".into(),
+            vec![],
+        );
+        let consumer = tokio::spawn(async move {
+            rx.recv()
+                .await
+                .unwrap()
+                .acknowledged
+                .unwrap()
+                .send(())
+                .unwrap();
+        });
+        let retried = projector.retry_pending("retry").await.unwrap();
+        assert_eq!(retried.len(), 1);
+        completed(&retried[0].1);
+        consumer.await.unwrap();
+        assert!(UsersRepo::new(&pool)
+            .pending_managed_removals("alice")
+            .await
+            .unwrap()
+            .2
+            .is_empty());
+        assert!(ManagedControlRepo::new(&pool, &projector.inner.key)
+            .unresolved_failures()
+            .await
+            .unwrap()
+            .is_empty());
+        pool.close().await;
+    }
+    #[tokio::test]
+    async fn managed_expiry_partition_concurrent_extension_preserves_current_intent() {
+        let f = Fixture::new().await;
+        let now = chrono::Utc::now().timestamp();
+        let mut value = user_value("alice", f.port);
+        value["expires_at"] = (now + 60).into();
+        completed(&f.apply(&parsed(value.clone())).await);
+        value["expires_at"] = (now + 3600).into();
+        let extended = parsed(value.clone());
+        // Both operations use the real shared guards and current durable intent.
+        let (applied, expired) = tokio::join!(f.apply(&extended), expire_due(&f.pool, now + 120));
+        completed(&applied);
+        expired.unwrap();
+        let control = ManagedControlRepo::new(&f.pool, &f.projector.inner.key);
+        assert_eq!(
+            control.desired_user("alice").await.unwrap().unwrap().0,
+            value
+        );
+        let user = UsersRepo::new(&f.pool).get("alice").await.unwrap().unwrap();
+        assert!(user.ss_enabled && user.proxy_enabled && user.wg_enabled);
+        assert_eq!(f.backend.peers.read().await.len(), 1);
+        let (deleted, expired) = tokio::join!(
+            f.projector.reconcile("alice", None, "deleted"),
+            expire_due(&f.pool, now + 7200)
+        );
+        completed(&deleted);
+        expired.unwrap();
+        assert!(control.desired_user("alice").await.unwrap().is_none());
+        assert!(UsersRepo::new(&f.pool)
+            .get("alice")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(f.backend.peers.read().await.is_empty());
+        f.stop().await;
+    }
+
+    #[tokio::test]
+    async fn managed_revocation_dropped_and_timed_out_acknowledgements_remain_pending() {
+        for timeout in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = nsp_db::open(&dir.path().join("t.db")).await.unwrap();
+            let master = Arc::new(MasterKey::generate());
+            let (tx, mut rx) = mpsc::channel(1);
+            let wg = WgDriver::new(wg_config(), pool.clone(), master.clone(), Some(tx));
+            let projector = ManagedUsers::new(
+                pool.clone(),
+                master.data_key(),
+                None,
+                None,
+                Some(wg),
+                "10.66.66.0/24".into(),
+                vec![],
+            );
+            let mut value = user_value("alice", 1);
+            value.as_object_mut().unwrap().remove("ss");
+            value.as_object_mut().unwrap().remove("proxy");
+            completed(
+                &projector
+                    .reconcile("alice", Some(&parsed(value)), "install")
+                    .await,
+            );
+            let consumer = tokio::spawn(async move {
+                let reap = rx.recv().await.unwrap();
+                if timeout {
+                    let _unanswered = reap;
+                    std::future::pending::<()>().await;
+                }
+            });
+            let outcomes = projector.reconcile("alice", None, "revoke").await;
+            let tunnel = outcomes
+                .iter()
+                .find(|outcome| outcome.section == Section::Tunnel)
+                .unwrap();
+            assert_eq!(tunnel.result, ResultKind::RuntimeFailure);
+            assert_eq!(tunnel.code, Some(FailureCode::TunnelReapFailure));
+            assert_eq!(
+                UsersRepo::new(&pool)
+                    .pending_managed_removals("alice")
+                    .await
+                    .unwrap()
+                    .2
+                    .len(),
+                1
+            );
+            consumer.abort();
+            let _ = consumer.await;
+            pool.close().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_expiry_partition_expired_while_stopped_cannot_authenticate_on_restart() {
+        let f = Fixture::new().await;
+        let mut value = user_value("alice", f.port);
+        let deadline = chrono::Utc::now().timestamp() + 2;
+        value["expires_at"] = deadline.into();
+        completed(&f.apply(&parsed(value)).await);
+        let (hash,): (Vec<u8>,) =
+            sqlx::query_as("SELECT tunnel_psk_lookup_hash FROM wg_peers WHERE id='alice-peer'")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        f.stop().await;
+        // Advance real wall time while every protocol is stopped; no expiry sweep or center runs.
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        assert!(chrono::Utc::now().timestamp() >= deadline);
+        assert!(SsRepo::new(&f.pool)
+            .get_user("alice")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(ProxyRepo::new(&f.pool).list().await.unwrap().is_empty());
+        assert!(WgRepo::new(&f.pool).list().await.unwrap().is_empty());
+        assert!(WgRepo::new(&f.pool)
+            .find_by_public_key(&[19; 32])
+            .await
+            .unwrap()
+            .is_none());
+        assert!(WgRepo::new(&f.pool)
+            .lookup_peer_by_tunnel_psk_hash(&hash.try_into().unwrap())
+            .await
+            .unwrap()
+            .is_none());
+        f.ss.start().await.unwrap();
+        f.proxy.start().await.unwrap();
+        f.wg.spawn_real().await.unwrap();
+        assert!(f.backend.peers.read().await.is_empty());
+        assert!(f.ss.user_client_material("alice").await.is_err());
+        f.stop().await;
+    }
+
+    #[tokio::test]
+    async fn managed_revocation_machine_codes_survive_durable_report_retry_and_restart() {
+        for diagnostic in [
+            "credential-like-data",
+            "runtime_failure",
+            "grammar_shaped_code_123",
+            "unexpected \"user\": \"secret\"",
+        ] {
+            let f = Fixture::new().await;
+            let mut value = user_value("alice", f.port);
+            value["proxy"]["password"] = diagnostic.into();
+            value["note"] = diagnostic.into();
+            completed(&f.apply(&parsed(value)).await);
+            *f.backend.diagnostic.lock().unwrap() = diagnostic.into();
+            f.backend.failed.store(true, Ordering::SeqCst);
+            let outcomes = f.projector.reconcile("alice", None, "failed").await;
+            let failure = outcomes
+                .iter()
+                .find(|outcome| outcome.section == Section::Wg)
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(failure).unwrap()["code"],
+                "wg_apply_failure"
+            );
+            let control = ManagedControlRepo::new(&f.pool, &f.projector.inner.key);
+            let reports = control
+                .claim_due_reports(chrono::Utc::now().timestamp() + 10, 100)
+                .await
+                .unwrap();
+            let report = reports
+                .iter()
+                .find(|report| {
+                    serde_json::from_slice::<Value>(&report.payload).unwrap()["cursor"] == "failed"
+                })
+                .unwrap();
+            assert_eq!(
+                serde_json::from_slice::<Value>(&report.payload).unwrap(),
+                serde_json::json!({"cursor": "failed", "outcomes": [
+                    {"section":"user", "user_id":"alice", "result":"completed"},
+                    {"section":"ss", "user_id":"alice", "result":"completed"},
+                    {"section":"proxy", "user_id":"alice", "result":"completed"},
+                    {"section":"wg", "user_id":"alice", "result":"runtime_failure", "code":"wg_apply_failure"},
+                    {"section":"tunnel", "user_id":"alice", "result":"completed"}
+                ]})
+            );
+            let next = control.reschedule_report(report, 100).await.unwrap();
+            let path = f.dir.path().join("t.db");
+            f.backend.failed.store(false, Ordering::SeqCst);
+            f.stop().await;
+            f.pool.close().await;
+            let pool = nsp_db::open(&path).await.unwrap();
+            let control = ManagedControlRepo::new(&pool, &f.projector.inner.key);
+            let replay = control.claim_due_reports(next, 100).await.unwrap();
+            let replay = replay.iter().find(|replay| replay.id == report.id).unwrap();
+            let payload: Value = serde_json::from_slice(&replay.payload).unwrap();
+            let wg = payload["outcomes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|outcome| outcome["section"] == "wg")
+                .unwrap();
+            assert_eq!(wg["code"], "wg_apply_failure");
+            assert_eq!(replay.payload, report.payload);
+            pool.close().await;
+        }
+    }
+    #[tokio::test]
+    async fn managed_revocation_retry_keeps_replacement_grants_usable() {
+        let f = Fixture::new().await;
+        let mut value = user_value("alice", f.port);
+        completed(&f.apply(&parsed(value.clone())).await);
+        value["ss"]["psk"] = B64.encode([41; 16]).into();
+        value["proxy"]["password"] = "changed_password".into();
+        value["wg_peers"] = serde_json::json!([]);
+        f.backend.failed.store(true, Ordering::SeqCst);
+        let failed = f.apply(&parsed(value.clone())).await;
+        assert!(failed
+            .iter()
+            .any(|outcome| outcome.result == ResultKind::RuntimeFailure));
+        f.backend.failed.store(false, Ordering::SeqCst);
+        let retried = f
+            .projector
+            .retry_pending("retry-replacement")
+            .await
+            .unwrap();
+        assert_eq!(retried.len(), 1);
+        completed(&retried[0].1);
+        let (target, echo_task) = echo().await;
+        let mut ss =
+            f.ss.connect_acceptance_client("alice", target)
+                .await
+                .unwrap();
+        let mut proxy = socks(
+            f.proxy.socks5_port().await,
+            "alice",
+            "changed_password",
+            target,
+        )
+        .await
+        .unwrap();
+        ss.write_all(b"live").await.unwrap();
+        proxy.write_all(b"live").await.unwrap();
+        let mut bytes = [0; 4];
+        ss.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"live");
+        proxy.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"live");
+        f.stop().await;
+        echo_task.abort();
+    }
+
+    #[tokio::test]
+    async fn managed_user_reconcile_serializes_concurrent_address_claims() {
+        let f = Fixture::new().await;
+        let mut first = user_value("alice", f.port);
+        first.as_object_mut().unwrap().remove("ss");
+        let mut second = user_value("bob", f.port);
+        second.as_object_mut().unwrap().remove("ss");
+        second["wg_peers"][0]["public_key"] = B64.encode([43; 32]).into();
+        let first = parsed(first);
+        let second = parsed(second);
+        let (a, b) = tokio::join!(f.apply(&first), f.apply(&second));
+        assert_eq!(
+            usize::from(a[0].result == ResultKind::Completed)
+                + usize::from(b[0].result == ResultKind::Completed),
+            1
+        );
+        assert_eq!(WgRepo::new(&f.pool).list().await.unwrap().len(), 1);
+        f.stop().await;
+    }
+}

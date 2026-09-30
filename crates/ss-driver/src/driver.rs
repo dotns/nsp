@@ -306,7 +306,6 @@ struct Inner {
     // `start` / `stop` rebuild this channel pair, so the slot holds the
     // current sender alongside the receiver that `spawn_apply_loop` takes.
     apply_ch: RwLock<ApplyChannel>,
-    user_mutation_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     metrics: Metrics,
     availability_cache: RwLock<Option<(Instant, Availability)>>,
     reconcile_notify: RwLock<Option<Arc<Notify>>>,
@@ -406,6 +405,7 @@ impl SlotDesired {
 }
 
 struct ServerSlot {
+    managed_sessions: Arc<ManagedSsSessions>,
     port: u16,
     task: JoinHandle<std::io::Result<()>>,
     cancel: CancellationToken,
@@ -569,7 +569,6 @@ impl SsDriver {
             debounce: config.debounce,
             state: RwLock::new(RunState::default()),
             apply_ch: RwLock::new(ApplyChannel::fresh()),
-            user_mutation_locks: Mutex::new(HashMap::new()),
             metrics: Metrics::default(),
             availability_cache: RwLock::new(None),
             reconcile_notify: RwLock::new(None),
@@ -756,6 +755,49 @@ impl SsDriver {
         self.apply_all_blocking().await
     }
 
+    /// Cancel accepted connections on affected slots before rebuilding their auth set.
+    /// Standalone slot swaps keep their current connection lifetime.
+    pub async fn revoke_managed_sessions(&self, user_id: &str) {
+        let sessions: Vec<_> = self
+            .inner
+            .state
+            .read()
+            .await
+            .slots
+            .values()
+            .filter(|slot| slot.users.iter().any(|user| user.user_id == user_id))
+            .map(|slot| slot.managed_sessions.clone())
+            .collect();
+        for sessions in sessions {
+            sessions.cancel.cancel();
+            sessions.tasks.close();
+            sessions.tasks.wait().await;
+        }
+    }
+
+    /// Real encrypted client used by cross-protocol acceptance tests in debug builds.
+    #[cfg(debug_assertions)]
+    pub async fn connect_acceptance_client(
+        &self,
+        user_id: &str,
+        target: SocketAddr,
+    ) -> io::Result<
+        shadowsocks_service::shadowsocks::relay::tcprelay::ProxyClientStream<
+            shadowsocks_service::shadowsocks::net::TcpStream,
+        >,
+    > {
+        use shadowsocks_service::shadowsocks::{
+            config::ServerType, context::Context, relay::tcprelay::ProxyClientStream,
+        };
+        let material = self
+            .user_client_material(user_id)
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let config = ServerConfig::from_url(&material.url)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        ProxyClientStream::connect(Context::new_shared(ServerType::Local), &config, target).await
+    }
+
     /// Acquire the same per-user mutation lock used by enable, disable,
     /// remove, and rotate operations.
     pub async fn lock_user_mutation(&self, user_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
@@ -770,6 +812,8 @@ impl SsDriver {
     ///
     /// Idempotent against repeated enables: the credential row is upserted.
     pub async fn enable_user(&self, user_id: &str) -> Result<SsClientMaterial, SsError> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         let mutation_lock = self.user_mutation_lock(user_id).await;
         let _mutation_guard = mutation_lock.lock().await;
 
@@ -886,6 +930,8 @@ impl SsDriver {
         name: &str,
         note: Option<&str>,
     ) -> Result<SsClientMaterial, SsError> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         validate_name(name)?;
         let mut psk = [0u8; PSK_LEN];
         OsRng.fill_bytes(&mut psk);
@@ -934,6 +980,8 @@ impl SsDriver {
     }
 
     pub async fn rotate_user(&self, id: &str) -> Result<SsClientMaterial, SsError> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         let mutation_lock = self.user_mutation_lock(id).await;
         let _mutation_guard = mutation_lock.lock().await;
 
@@ -1331,11 +1379,7 @@ impl SsDriver {
     }
 
     async fn user_mutation_lock(&self, user_id: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.inner.user_mutation_locks.lock().await;
-        locks
-            .entry(user_id.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        nsp_db::UsersRepo::new(&self.inner.db).mutation_mutex(Some(user_id))
     }
 }
 
@@ -1449,10 +1493,12 @@ async fn do_swap_with_previous_listen(
         let desired_slot = desired.get(&port).expect("desired port exists");
         let desired_applied = desired_slot.applied();
         if let Some(slot) = state.slots.get_mut(&port) {
-            if slot.applied == desired_applied {
+            if slot.applied == desired_applied && !slot.managed_sessions.cancel.is_cancelled() {
                 continue;
             }
-            if slot.applied.same_runtime_except_rate(&desired_applied) {
+            if slot.applied.same_runtime_except_rate(&desired_applied)
+                && !slot.managed_sessions.cancel.is_cancelled()
+            {
                 slot.applied.rate_kbps = desired_applied.rate_kbps;
                 continue;
             }
@@ -1462,6 +1508,7 @@ async fn do_swap_with_previous_listen(
             continue;
         };
         let ServerSlot {
+            managed_sessions: _,
             port,
             task,
             cancel,
@@ -1986,6 +2033,7 @@ async fn spawn_slot(
     )?;
     let spawned = Box::pin(spawn_server_from_config(config, marker, limiter)).await?;
     Ok(ServerSlot {
+        managed_sessions: spawned.managed_sessions,
         port: desired.port,
         task: spawned.task,
         cancel: spawned.cancel,
@@ -2007,6 +2055,7 @@ fn slot_in_process_limiter(shaper: &ShaperBackend, desired: &SlotDesired) -> Opt
 
 async fn shutdown_slot(slot: ServerSlot, reason: &'static str) {
     let ServerSlot {
+        managed_sessions: _,
         port,
         task,
         cancel,
@@ -2045,6 +2094,7 @@ async fn await_slot_task(port: u16, task: JoinHandle<std::io::Result<()>>, reaso
 }
 
 struct SpawnedServer {
+    managed_sessions: Arc<ManagedSsSessions>,
     flow_stat: SlotFlowStat,
     task: JoinHandle<std::io::Result<()>>,
     cancel: CancellationToken,
@@ -2057,6 +2107,7 @@ async fn spawn_server_from_config(
     limiter: Option<PortLimiter>,
 ) -> Result<SpawnedServer, SsError> {
     let (flow_stat, server) = build_single_server_with_retry(config, marker, limiter).await?;
+    let managed_sessions = server.managed_sessions.clone();
     let cancel = CancellationToken::new();
     let child = cancel.clone();
     let task = tokio::spawn(async move {
@@ -2066,6 +2117,7 @@ async fn spawn_server_from_config(
         }
     });
     Ok(SpawnedServer {
+        managed_sessions,
         flow_stat,
         task,
         cancel,
@@ -2105,8 +2157,15 @@ async fn run_rated_server_futures(
     }
 }
 
+#[derive(Default)]
+struct ManagedSsSessions {
+    cancel: CancellationToken,
+    tasks: tokio_util::task::TaskTracker,
+}
+
 #[cfg_attr(test, allow(dead_code))]
 struct MarkedServer {
+    managed_sessions: Arc<ManagedSsSessions>,
     tcp: Option<Box<MarkedTcpServer>>,
     udp: Option<Box<MarkedUdpServer>>,
 }
@@ -2132,6 +2191,7 @@ impl MarkedServer {
 
 #[cfg_attr(test, allow(dead_code))]
 struct MarkedTcpServer {
+    managed_sessions: Arc<ManagedSsSessions>,
     context: Arc<ServiceContext>,
     svr_cfg: ServerConfig,
     listener: ProxyListener,
@@ -2147,10 +2207,12 @@ impl MarkedTcpServer {
         accept_opts: AcceptOpts,
         marker: Arc<dyn SplitMarker>,
         limiter: Option<PortLimiter>,
+        managed_sessions: Arc<ManagedSsSessions>,
     ) -> io::Result<Self> {
         let listener =
             ProxyListener::bind_with_opts(context.context(), &svr_cfg, accept_opts).await?;
         Ok(Self {
+            managed_sessions,
             context,
             svr_cfg,
             listener,
@@ -2203,8 +2265,14 @@ impl MarkedTcpServer {
                 marker: self.marker.clone(),
             };
 
-            tokio::spawn(async move {
-                if let Err(err) = client.serve().await {
+            let sessions = self.managed_sessions.clone();
+            self.managed_sessions.tasks.spawn(async move {
+                let result = tokio::select! {
+                    biased;
+                    _ = sessions.cancel.cancelled() => Ok(()),
+                    result = client.serve() => result,
+                };
+                if let Err(err) = result {
                     tracing::debug!(target: "nsp::ss", %err, "ss tcp stream aborted");
                 }
             });
@@ -2656,6 +2724,7 @@ async fn build_single_server_with_marker(
     let flow_stat = context.flow_stat();
     let mode = svr_cfg.mode();
     let disable_udp_for_marker = marker.may_mark_outbound();
+    let managed_sessions = Arc::new(ManagedSsSessions::default());
 
     let tcp = if mode.enable_tcp() {
         Some(Box::new(
@@ -2665,6 +2734,7 @@ async fn build_single_server_with_marker(
                 accept_opts.clone(),
                 marker.clone(),
                 limiter.clone(),
+                managed_sessions.clone(),
             )
             .await?,
         ))
@@ -2699,7 +2769,14 @@ async fn build_single_server_with_marker(
         None
     };
 
-    Ok((SlotFlowStat { parts }, MarkedServer { tcp, udp }))
+    Ok((
+        SlotFlowStat { parts },
+        MarkedServer {
+            managed_sessions,
+            tcp,
+            udp,
+        },
+    ))
 }
 
 /// Bind retry shell over the marked single-server builder. Only retries
@@ -3233,6 +3310,7 @@ mod tests {
             Ok(())
         });
         Ok(SpawnedServer {
+            managed_sessions: Arc::new(ManagedSsSessions::default()),
             flow_stat: SlotFlowStat::single(Arc::new(FlowStat::new())),
             task,
             cancel,

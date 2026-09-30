@@ -1,6 +1,6 @@
 # Managed user projection
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **createdAt**: 2026-09-30 00:32
 
@@ -22,7 +22,7 @@ Verify supplied secrets, rates, ports and addresses; replacement, deletion, repl
 
 ## Validation
 
-The first regression exercises real SOCKS5 and HTTP CONNECT authentication with supplied 12- and 40-character passwords and verifies wrong-password rejection. The initial run failed because the stored 12-character password was rejected as the wrong length. After variable-length auth and per-user cancellation were added, the proxy suite passed: 39 tests, no failures or skips. New real-connection coverage verifies both supplied lengths, wrong credentials, closure of a removed user's SOCKS5 and HTTP sessions, and retained-user traffic. QUIC, WireGuard, repository and expiry checks are running. Full Rust and UI self-checks remain pending.
+The first regression exercises real SOCKS5 and HTTP CONNECT authentication with supplied 12- and 40-character passwords and verifies wrong-password rejection. The initial run failed because the stored 12-character password was rejected as the wrong length. After variable-length auth and per-user cancellation were added, the proxy suite passed: 39 tests, no failures or skips. New real-connection coverage verifies both supplied lengths, wrong credentials, closure of a removed user's SOCKS5 and HTTP sessions, and retained-user traffic. The QUIC suite passed 4 tests, WireGuard passed 92 tests with one pre-existing ignored case, the repository passed 60 tests, and standalone expiry passed 4 tests. Focused acceptance passed 3 supplied-user projection tests, 5 live-revocation and durable-retry tests, 3 expiry-partition tests, and 4 real QUIC reap tests, with no failures or ignored cases. The prior complete self-check passed 786 Rust tests and 84 UI tests; final confirmation includes the guarded expiry-deletion race.
 
 ## Risks
 
@@ -34,4 +34,18 @@ Proxy auth now matches opaque supplied bytes in constant time. Authenticated ses
 
 Tunnel reap messages optionally carry an acknowledgment. The consumer answers after slot removal and cancellation, including missing slots. The managed driver operation uses the existing gateway channel, waits for capacity and confirmation under one bounded deadline, and fails on closure, dropped answers or timeout. Standalone notification behavior remains fire-and-forget.
 
-Temporary database helpers retain a temporary-directory owner in the repository, expiry and WireGuard tests. The complete-user transaction, projector, expiry integration, shared user serialization and durable failure-code acceptance remain unfinished.
+Temporary database helpers retain a temporary-directory owner in the repository, expiry and WireGuard tests. The complete-user transaction validates address claims before changing grants, retains pending removals atomically, and stores sealed supplied values. Projection, expiry and credential mutations share fixed-order guards. Expiry latches prevent repeated intent from restoring access, while runtime repository reads exclude managed grants that expired during downtime. Live SS connections and authenticated proxy sessions are cancelled before successful revocation; proxy rebuilds are serialized with cancellation. Closed, dropped and timed-out tunnel acknowledgments retain retryable removals, including deleted users. Outcomes and durable report replay use fixed enum identifiers.
+
+## Acceptance results
+
+Supplied sealed SS, proxy, peer and tunnel values open to the expected plaintext; dedicated ports, rates and addresses remain exact. Issuance call counters do not increase. Replaying an unchanged user preserves credential rows and timestamps. Omitted grants and deleted users disappear from the repositories and live backend. Invalid IPv4 slice, reserved, duplicate and IPv6 addresses reject the whole user with its canonical digest while preserving existing grants.
+
+Real encrypted SS, SOCKS5 and HTTP CONNECT connections close on managed removal. Other proxy users continue transferring data. Supplied 12- and 40-character passwords authenticate over both proxy protocols; incorrect passwords are refused. Confirmed reap uses the production driver constructor's channel. Closed channels, dropped acknowledgments and bounded timeouts produce a fixed failure and retain pending removal. Restart discovers a deleted user's pending removal, confirms it and resolves the durable failure. Retrying a partial replacement keeps the retained SS and proxy grants usable.
+
+Expiry without center access removes usable grants without changing sealed desired intent. Replays and database reopening retain the expired latch; a later expiry extension restores grants. Protocol startup excludes grants that expired during downtime. Concurrent expiry and extension or deletion preserve the current authoritative intent. Diagnostic and synthetic credential variations yield the same fixed code through serialized outcomes, durable report rescheduling and database reopening.
+
+## Completion
+
+The complete formatter, workspace Clippy with warnings denied, locked all-feature workspace tests, UI typecheck, lint and tests passed. Rust reported 786 passed, no failures and 6 existing ignored cases; the UI suite reported 84 passed across 16 files. Focused protocol acceptance reported 15 passed with zero failures or ignored cases, and the complete self-check repeated those acceptance paths successfully. No dependency or migration changes were needed.
+
+Concurrency and live-removal behavior require additional load-profile validation before integration. Functional implementation and its acceptance checks are complete.

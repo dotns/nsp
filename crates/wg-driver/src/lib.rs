@@ -439,6 +439,8 @@ impl WgDriver {
 
     #[tracing::instrument(skip(self))]
     pub async fn enable_peer_tunnel(&self, peer_id: &str) -> Result<TunnelSecrets> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         let _guard = self.inner.peer_state.lock().await;
         let repo = WgRepo::with_data_key(&self.inner.db, self.data_key());
         let mut psk = [0u8; 32];
@@ -464,6 +466,8 @@ impl WgDriver {
 
     #[tracing::instrument(skip(self))]
     pub async fn rotate_peer_tunnel(&self, peer_id: &str) -> Result<TunnelSecrets> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         let _guard = self.inner.peer_state.lock().await;
         let repo = WgRepo::with_data_key(&self.inner.db, self.data_key());
         let mut psk = [0u8; 32];
@@ -1140,6 +1144,8 @@ impl WgDriver {
     ///   caller must provide an explicit IP).
     #[tracing::instrument(skip(self, req), fields(name = ?req.name))]
     pub async fn add_peer(&self, req: PeerCreate) -> Result<(PeerView, PeerSecrets)> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         let _guard = self.inner.peer_state.lock().await;
         let (ip, reserved_in_ipam) = self.acquire_peer_ip(req.ip).await?;
 
@@ -1303,6 +1309,8 @@ impl WgDriver {
         user_id: &str,
         req: UserPeerCreate,
     ) -> Result<(PeerView, PeerSecrets)> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         let _guard = self.inner.peer_state.lock().await;
         let user_name = self.validate_user_peer_add_locked(user_id).await?;
         let UserPeerCreate { public_key, label } = req;
@@ -1333,6 +1341,8 @@ impl WgDriver {
         user_id: &str,
         client_public_key: Option<[u8; 32]>,
     ) -> Result<(PeerView, Option<PeerSecrets>)> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         let _guard = self.inner.peer_state.lock().await;
         let repo = WgRepo::new(&self.inner.db);
         let user = nsp_db::UsersRepo::new(&self.inner.db)
@@ -1688,9 +1698,17 @@ impl WgDriver {
     /// matching DB row, and releases IPAM slots that have neither a DB
     /// row nor a live backend peer.
     #[tracing::instrument(skip(self))]
+    pub async fn lock_managed_mutation(&self) -> tokio::sync::OwnedMutexGuard<()> {
+        self.inner.peer_state.clone().lock_owned().await
+    }
+
     pub async fn sync_from_db(&self) -> Result<()> {
         let _guard = self.inner.peer_state.lock().await;
+        self.sync_managed_from_db_locked().await
+    }
 
+    /// The caller holds the peer-state guard through persistence and live apply.
+    pub async fn sync_managed_from_db_locked(&self) -> Result<()> {
         let rows = WgRepo::new(&self.inner.db).list().await?;
         let desired: std::collections::HashMap<[u8; 32], WgPeerRow> =
             rows.into_iter().map(|r| (r.public_key, r)).collect();
@@ -1846,6 +1864,8 @@ impl WgDriver {
         peer_id: &str,
         client_public_key: Option<[u8; 32]>,
     ) -> Result<(PeerView, PeerSecrets)> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         let _guard = self.inner.peer_state.lock().await;
         let repo = WgRepo::new(&self.inner.db);
         let old = repo

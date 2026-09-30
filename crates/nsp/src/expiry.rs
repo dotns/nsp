@@ -1,12 +1,8 @@
 //! Periodic user-expiry reconciler.
 //!
-//! Each tick scans `users.expires_at` for rows whose deadline has
-//! elapsed, clears every protocol enable flag, deletes WG/proxy
-//! credential rows in the same per-chunk transaction, and appends one
-//! `user.expired` audit row per changed user. The expiry path never
-//! talks to protocol drivers directly. WireGuard live-peer removal and
-//! IPAM release are owned by the WG driver's reconciler after the
-//! sweep sends a single notification.
+//! Managed expiry uses the same guarded projection as desired-user changes and
+//! confirms live revocation without changing desired intent. Standalone expiry
+//! clears grants in chunks and notifies the existing protocol reconcilers.
 
 use std::time::Duration;
 
@@ -50,6 +46,7 @@ pub fn spawn(
 /// re-picks up any remaining due users.
 pub async fn run_once(pool: &Pool, reconciler: Option<&ReconcilerHandle>) -> nsp_db::Result<usize> {
     let now = chrono::Utc::now().timestamp();
+    let managed = crate::managed_users::expire_due(pool, now).await;
     let users = UsersRepo::new(pool);
     let mut chunk_index: usize = 0;
     let mut committed_with_work: usize = 0;
@@ -89,7 +86,7 @@ pub async fn run_once(pool: &Pool, reconciler: Option<&ReconcilerHandle>) -> nsp
             r.notify();
         }
     }
-    let total = result?;
+    let total = result? + managed?;
     if total > 0 {
         tracing::info!(count = total, "expiry: soft-disabled users");
     }

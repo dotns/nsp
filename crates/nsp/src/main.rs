@@ -12,6 +12,7 @@ mod control;
 mod descriptor;
 mod enroll;
 mod expiry;
+pub mod managed_users;
 mod observability;
 mod server;
 mod tls;

@@ -333,11 +333,12 @@ struct Inner {
     debounce: Duration,
     state: RwLock<RunState>,
     apply_ch: RwLock<ApplyChannel>,
-    user_mutation_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     metrics: Metrics,
     availability_cache: RwLock<Option<(Instant, Availability)>>,
     reconcile_notify: RwLock<Option<Arc<Notify>>>,
     auth: AuthMap,
+    // Order complete auth rebuilds with managed removal so stale reads cannot reinstall access.
+    auth_mutation: Mutex<()>,
     user_sessions: StdMutex<HashMap<String, Weak<UserSessions>>>,
     /// Global concurrent-connection ceiling. Slowloris-style flooders
     /// hold many half-open sockets; without a cap the OS file table
@@ -474,7 +475,7 @@ impl ProxyDriver {
             debounce: config.debounce,
             state: RwLock::new(RunState::default()),
             apply_ch: RwLock::new(ApplyChannel::fresh()),
-            user_mutation_locks: Mutex::new(HashMap::new()),
+            auth_mutation: Mutex::new(()),
             user_sessions: StdMutex::new(HashMap::new()),
             metrics: Metrics::default(),
             availability_cache: RwLock::new(None),
@@ -616,6 +617,7 @@ impl ProxyDriver {
     /// driver is running — the listeners always read from the same
     /// shared map.
     pub async fn sync_from_db(&self) -> Result<(), ProxyError> {
+        let _auth_mutation = self.inner.auth_mutation.lock().await;
         let started = Instant::now();
         let repo = ProxyRepo::new(&self.inner.db);
         let users = UsersRepo::new(&self.inner.db);
@@ -718,6 +720,8 @@ impl ProxyDriver {
     /// user. If the driver is running an apply is scheduled; the
     /// reconciler is woken in both cases.
     pub async fn enable_user(&self, user_id: &str) -> Result<ProxyClientMaterial, ProxyError> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         let mutation_lock = self.user_mutation_lock(user_id).await;
         let _mutation_guard = mutation_lock.lock().await;
 
@@ -776,6 +780,8 @@ impl ProxyDriver {
     /// username is preserved so client config templates that already
     /// quote it keep working; only the secret changes.
     pub async fn rotate_user(&self, user_id: &str) -> Result<ProxyClientMaterial, ProxyError> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         let mutation_lock = self.user_mutation_lock(user_id).await;
         let _mutation_guard = mutation_lock.lock().await;
 
@@ -1033,6 +1039,7 @@ impl ProxyDriver {
     /// Remove live authentication before cancelling this user's sessions.
     /// Standalone credential mutations do not invoke this operation.
     pub async fn revoke_managed_sessions(&self, user_id: &str) {
+        let _auth_mutation = self.inner.auth_mutation.lock().await;
         let sessions = {
             let mut auth = self.inner.auth.write().await;
             auth.retain(|_, entry| entry.user_id != user_id);
@@ -1041,6 +1048,9 @@ impl ProxyDriver {
                 .remove(user_id)
                 .and_then(|sessions| sessions.upgrade())
         };
+        // Authentication was edited directly; the next apply must rebuild it even
+        // when persisted credentials match the previous runtime fingerprint.
+        self.inner.state.write().await.applied = None;
         if let Some(sessions) = sessions {
             sessions.revoke().await;
         }
@@ -1247,11 +1257,7 @@ impl ProxyDriver {
     }
 
     async fn user_mutation_lock(&self, user_id: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.inner.user_mutation_locks.lock().await;
-        locks
-            .entry(user_id.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        nsp_db::UsersRepo::new(&self.inner.db).mutation_mutex(Some(user_id))
     }
 }
 
