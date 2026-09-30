@@ -1,18 +1,19 @@
 services:
   nsp:
     # Built locally by `bun run e2e` from the repo root Dockerfile.
-    image: nsp:e2e
-    container_name: nsp-e2e
+    image: ${E2E_NSP_IMAGE:?}
+    container_name: ${E2E_NSP_CONTAINER:?}
     hostname: nsp
-    # Tag every e2e-suite container with a stable label so teardown
+    # Tag every e2e-suite container with a run-specific label so teardown
     # can sweep up by label rather than by name. Also covers any
     # auxiliary containers compose might spawn in the future without
     # explicit container_name entries.
     labels:
-      nsp.e2e: "true"
+      nsp.e2e: "${E2E_RUN_ID:?}"
     networks:
       e2e:
         aliases: [nsp]
+        ipv4_address: ${E2E_NSP_IP:?}
     cap_add:
       - NET_ADMIN
     sysctls:
@@ -85,17 +86,44 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.tester
-    image: nsp-e2e-tester:latest
-    container_name: nsp-e2e-tester
+    image: ${E2E_TESTER_IMAGE:?}
+    container_name: ${E2E_TESTER_CONTAINER:?}
     labels:
-      nsp.e2e: "true"
+      nsp.e2e: "${E2E_RUN_ID:?}"
     networks:
       e2e:
+        ipv4_address: ${E2E_TESTER_IP:?}
     # NET_ADMIN: the data-plane phase brings up its own kernel WG
     # interface inside this container and pings the server through it.
     cap_add:
       - NET_ADMIN
     environment:
+      E2E_NSP_CONTAINER: ${E2E_NSP_CONTAINER:?}
+      E2E_TESTER_CONTAINER: ${E2E_TESTER_CONTAINER:?}
+      E2E_MOCK_CONTAINER: ${E2E_MOCK_CONTAINER:?}
+      E2E_PEBBLE_CONTAINER: ${E2E_PEBBLE_CONTAINER:?}
+      E2E_PEBBLE_CONFIG_CONTAINER: ${E2E_PEBBLE_CONFIG_CONTAINER:?}
+      E2E_TLS_CONTAINER: ${E2E_TLS_CONTAINER:?}
+      E2E_QUIC_TLS_CONTAINER: ${E2E_QUIC_TLS_CONTAINER:?}
+      E2E_NSP_IMAGE: ${E2E_NSP_IMAGE:?}
+      E2E_TESTER_IMAGE: ${E2E_TESTER_IMAGE:?}
+      E2E_QUIC_TESTER_IMAGE: ${E2E_QUIC_TESTER_IMAGE:?}
+      E2E_MOCK_IMAGE: ${E2E_MOCK_IMAGE:?}
+      E2E_TLS_VOLUME: ${E2E_TLS_VOLUME:?}
+      E2E_QUIC_TLS_VOLUME: ${E2E_QUIC_TLS_VOLUME:?}
+      E2E_PEBBLE_CONFIG_VOLUME: ${E2E_PEBBLE_CONFIG_VOLUME:?}
+      E2E_RUN_ID: ${E2E_RUN_ID:?}
+      E2E_PROJECT: ${E2E_PROJECT:?}
+      E2E_LABEL: ${E2E_LABEL:?}
+      E2E_NETWORK: ${E2E_NETWORK:?}
+      E2E_CN_NETWORK: ${E2E_CN_NETWORK:?}
+      E2E_CN_TARGET_CONTAINER: ${E2E_CN_TARGET_CONTAINER:?}
+      E2E_DEFAULT_TARGET_CONTAINER: ${E2E_DEFAULT_TARGET_CONTAINER:?}
+      E2E_SUBNET: ${E2E_SUBNET:?}
+      E2E_GATEWAY: ${E2E_GATEWAY:?}
+      E2E_NSP_IP: ${E2E_NSP_IP:?}
+      E2E_TESTER_IP: ${E2E_TESTER_IP:?}
+      E2E_DEFAULT_TARGET_IP: ${E2E_DEFAULT_TARGET_IP:?}
       NSP_BASE: http://nsp:8443
       NSP_ADMIN_PASSWORD: ${NSP_ADMIN_PASSWORD:-changeme}
       NSP_METRICS_TOKEN: ${NSP_METRICS_TOKEN:-e2e-metrics-secret}
@@ -121,8 +149,5 @@ services:
 
 networks:
   e2e:
-    name: nsp-e2e-net
-    driver: bridge
-    ipam:
-      config:
-        - subnet: 10.231.99.0/24
+    name: ${E2E_NETWORK:?}
+    external: true

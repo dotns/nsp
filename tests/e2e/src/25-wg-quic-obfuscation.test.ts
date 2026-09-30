@@ -6,6 +6,7 @@
 // tester, and pins a static TLS cert so the profile exposes a cert
 // SHA-256 pin consumed by `nsp-quic-tun --pin`.
 
+import { runValue } from "./lib/run-scope.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { unlink } from "node:fs/promises";
 
@@ -24,8 +25,8 @@ const QUIC_MODE = process.env["E2E_MODE"] === "quic";
 const WG_IF = "wgquic25";
 const SERVER_WG_IP = "10.99.99.1";
 const COMPANION_BIN = "/usr/local/bin/nsp-quic-tun";
-const COMPANION_REMOTE = "nsp-e2e:443";
-const COMPANION_SNI = "nsp-e2e";
+const COMPANION_REMOTE = `${runValue("E2E_NSP_CONTAINER")}:443`;
+const COMPANION_SNI = runValue("E2E_NSP_CONTAINER");
 const COMPANION_LOCAL = "127.0.0.1:51820";
 
 interface WgPeerCreateResponse extends WgEnableResponse {

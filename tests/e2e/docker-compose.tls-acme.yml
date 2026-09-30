@@ -45,10 +45,10 @@ services:
     # scratch build (~10MB, entrypoint `/app`, no shell) that picks
     # up its config from the baked-in `test/config/pebble-config.json`.
     image: ghcr.io/letsencrypt/pebble:latest
-    container_name: nsp-e2e-pebble
+    container_name: ${E2E_PEBBLE_CONTAINER:?}
     hostname: pebble
     labels:
-      nsp.e2e: "true"
+      nsp.e2e: "${E2E_RUN_ID:?}"
     networks:
       e2e:
         aliases: [pebble]
