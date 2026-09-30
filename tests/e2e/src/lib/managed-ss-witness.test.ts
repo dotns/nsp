@@ -40,3 +40,20 @@ test("SS observations require driver context, timestamp and handshake failure fo
   expect(() => requireCalibratedSsDenial({ ...result, code: 0 }, calibrated, result, calibrated)).toThrow();
   expect(() => requireCalibratedSsDenial(result, Array(32).fill(calibrated[0]), result, calibrated)).toThrow();
 });
+
+test("SS calibrated TLS EOF requires exactly one server rejection in each independent window", () => {
+  const tlsEof = { code: 35, stdout: "", stderr: "curl: (35) TLS connect error: error:0A000126:SSL routines::unexpected eof while reading" };
+  const calibration = [{ at: "2026-09-30T17:21:58.511811545Z", peer: "", event: "identity_rejected" }];
+  const target = [{ at: "2026-09-30T17:21:58.728213832Z", peer: "", event: "identity_rejected" }];
+  expect(() => requireCalibratedSsDenial(tlsEof, target, tlsEof, calibration)).not.toThrow();
+  for (const observations of [[], [...target, ...target], [{ ...target[0], event: "handshake_eof" }], [{ ...target[0], event: "handshake_timeout" }], [...target, { ...target[0], event: "tunnel_established" }]]) {
+    expect(() => requireCalibratedSsDenial(tlsEof, observations, tlsEof, calibration)).toThrow();
+    expect(() => requireCalibratedSsDenial(tlsEof, target, tlsEof, observations)).toThrow();
+  }
+  expect(() => requireCalibratedSsDenial(tlsEof, target, tlsEof, [{ ...calibration[0], event: "header_authentication_failed" }])).toThrow();
+});
+
+test("SS reader captures the driver's peer in assignment and pretty log field formats", () => {
+  const pretty = identity.replace("peer=", "peer: ");
+  expect(ssHandshakeObservations(pretty)).toEqual(ssHandshakeObservations(identity));
+});
