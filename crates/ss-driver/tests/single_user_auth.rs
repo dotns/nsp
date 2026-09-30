@@ -356,11 +356,9 @@ async fn udp_roundtrip(
     };
     tokio::time::timeout(Duration::from_secs(1), async {
         let client = ProxySocket::connect(Context::new_shared(ServerType::Local), config).await?;
-        let control = UdpSocketControlData {
-            client_session_id: 0x102030,
-            packet_id: 1,
-            ..Default::default()
-        };
+        let mut control = UdpSocketControlData::default();
+        control.client_session_id = 0x102030;
+        control.packet_id = 1;
         client
             .send_with_ctrl(&target.into(), &control, b"hello")
             .await?;
