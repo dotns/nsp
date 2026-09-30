@@ -33,3 +33,13 @@ Two focused acceptance runs each passed 83 driver tests, 13 managed revocation t
 ## Concurrent validation
 
 Concurrent validation exposed a positive UDP echo timeout before revocation. Completion is withdrawn pending transport diagnosis, a correction supported by evidence, and new validation of the corrected source. Existing positive controls and denial assertions remain required.
+
+## UDP client session correction
+
+Transport diagnostics reproduced the dedicated-listener positive UDP failure and showed authenticated payload decryption rejection after the listener bound and TCP traffic passed. The upstream UDP cipher cache uses credential allocation addresses and session IDs. Reusing a default or fixed client-session ID across released credentials can select a cached cipher for the old allocation contents.
+
+A deterministic real-crypto test first calibrates successful decryption, then changes a credential in the same allocation and requires an independently decrypted replacement-client packet to round-trip. With default session control it failed with `Aead2022Error(DecryptPayloadError)`, reproducing the transport mechanism without timing or allocator heuristics.
+
+Every new UDP acceptance client now receives a cryptographically random session ID and starts at packet ID one, as required for a new protocol session. Retained associations keep their original session and advance packet IDs. All audited managed lifecycle, shared reset, standalone lifecycle, and driver authenticated-user controls use this constructor. Temporary global debug tracing is removed. The two-second positive bounds, successful TCP/UDP calibration, authenticated user attribution, stable repeated association readings, required shared reset and revoked-user refusal assertions are unchanged. This corrects protocol-client setup; it does not change the upstream pointer-keyed cache or server authorization behavior.
+
+Validation of the corrected committed source is pending.

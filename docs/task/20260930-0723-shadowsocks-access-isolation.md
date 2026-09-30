@@ -55,3 +55,13 @@ An initial test construction error was corrected by default-constructing the ups
 ## Concurrent validation
 
 Repeated concurrent revocation validation failed in the positive encrypted UDP echo before revocation. The earlier focused and workspace passes remain historical validation, but completion is withdrawn until this failure is diagnosed and corrected. TCP positive control passed before the UDP timeout. The lifecycle test now records transport diagnostics and identifies shared versus dedicated listener failures while preserving its original protocol assertions and timeout. No source correction is claimed from a timeout alone.
+
+## UDP client session correction
+
+Transport diagnostics reproduced the dedicated-listener positive UDP failure and showed authenticated payload decryption rejection after the listener bound and TCP traffic passed. The upstream UDP cipher cache uses credential allocation addresses and session IDs. Reusing a default or fixed client-session ID across released credentials can select a cached cipher for the old allocation contents.
+
+A deterministic real-crypto test first calibrates successful decryption, then changes a credential in the same allocation and requires an independently decrypted replacement-client packet to round-trip. With default session control it failed with `Aead2022Error(DecryptPayloadError)`, reproducing the transport mechanism without timing or allocator heuristics.
+
+Every new UDP acceptance client now receives a cryptographically random session ID and starts at packet ID one, as required for a new protocol session. Retained associations keep their original session and advance packet IDs. All audited managed lifecycle, shared reset, standalone lifecycle, and driver authenticated-user controls use this constructor. Temporary global debug tracing is removed. The two-second positive bounds, successful TCP/UDP calibration, authenticated user attribution, stable repeated association readings, required shared reset and revoked-user refusal assertions are unchanged. This corrects protocol-client setup; it does not change the upstream pointer-keyed cache or server authorization behavior.
+
+Validation of the corrected committed source is pending.

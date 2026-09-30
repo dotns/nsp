@@ -865,11 +865,15 @@ impl SsDriver {
         ProxyClientStream::connect(Context::new_shared(ServerType::Local), &config, target).await
     }
 
-    /// Create control data for a new encrypted UDP acceptance client.
+    /// Create fresh protocol session data for a new encrypted UDP acceptance client.
     #[cfg(debug_assertions)]
     pub fn acceptance_udp_control(
     ) -> shadowsocks_service::shadowsocks::relay::udprelay::options::UdpSocketControlData {
-        Default::default()
+        let mut control =
+            shadowsocks_service::shadowsocks::relay::udprelay::options::UdpSocketControlData::default();
+        control.client_session_id = OsRng.next_u64();
+        control.packet_id = 1;
+        control
     }
 
     /// Connect a real UDP client with captured credentials for revocation acceptance tests.
@@ -5301,10 +5305,7 @@ mod tests {
         use shadowsocks_service::shadowsocks::{
             config::ServerType,
             context::Context,
-            relay::{
-                tcprelay::ProxyClientStream,
-                udprelay::{options::UdpSocketControlData, ProxySocket},
-            },
+            relay::{tcprelay::ProxyClientStream, udprelay::ProxySocket},
         };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let method = "2022-blake3-aes-128-gcm".parse().unwrap();
@@ -5408,9 +5409,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut control = UdpSocketControlData::default();
-        control.client_session_id = 1234;
-        control.packet_id = 1;
+        let mut control = SsDriver::acceptance_udp_control();
         udp.send_with_ctrl(&udp_target, &control, b"before")
             .await
             .unwrap();
@@ -5426,9 +5425,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut bob_control = UdpSocketControlData::default();
-        bob_control.client_session_id = 4321;
-        bob_control.packet_id = 1;
+        let mut bob_control = SsDriver::acceptance_udp_control();
         bob_udp
             .send_with_ctrl(&udp_target, &bob_control, b"before")
             .await
