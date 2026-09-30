@@ -1,7 +1,8 @@
 # Managed control processing
 
-- **status**: in_progress
+- **status**: done
 - **createdAt**: 2026-09-30 09:43
+- **completedAt**: 2026-09-30 21:52
 - **approvedAt**: 2026-09-30 09:43
 
 ## Context
@@ -26,7 +27,7 @@ Establish a failing legacy-response rejection test before implementation. Exerci
 
 ## Results
 
-Scalar field-type validation before filtering and all retained reader regressions pass. The current managed measurement on corrected source passed eight tests with 72 assertions and zero failures, errors or executed skips. Complete foreground Rust/UI checks pass. Acceptance remains in progress pending fresh default-mode evidence on identical executable source; older default inventories remain historical. Repository full-check acceptance remains after composition.
+Implementation acceptance is complete. Scalar type validation, whole-document JSON/UTF-8 validation and retained regressions pass. Current managed and default measurements pass on identical production, test and fixture source, with default skipped behavior excluded from accepted coverage. The complete foreground Rust/UI self-check passes. These inventories are review evidence; repository full-check acceptance remains pending after composition.
 
 ## Processing regressions
 
@@ -319,3 +320,15 @@ The complete durable log and JUnit were read and independently hash-verified, an
 The complete foreground Rust/UI self-check on committed clean measured source exited zero with streaming output and actual exit retained. Formatting, Clippy, locked all-feature workspace tests, UI typecheck, lint and tests passed. Rust totals are 807 passed, zero failed and six existing ignored cases; split-driver reported 108 passed with one existing ignored case, node reported 105 passed, and UI reported 84 passed across 16 files. Executed artifact hashes were retained. Prior focused results remain 57 managed unit and five contract tests passed; failing-first exits of 101, the original verbatim shell-manager regression and the complete scalar-reader audit remain preserved. No new reproduction or production patch was needed.
 
 Only these two records change after the managed measured source. Production, tests, fixtures, dependencies, traffic/authentication/packet assertions and quarantine remain identical. Keep both records in progress without completion metadata until a fresh isolated standalone default measurement passes on this source. Earlier default inventories are historical coverage only. Do not repeat the unchanged managed measurement. Repository full-check acceptance and shared index/changelog updates remain after composition.
+
+## Final scalar-validation acceptance
+
+Both current isolated measurements pass on identical application and fixture source. Managed measured source `92d51063f271f10ba9908d0e38c5d8b97eb5751c` exited zero with eight passed, 72 assertions and zero failures, errors or executed skips across two files. It covers credential rotation/live revocation, direct and QUIC-tunneled userspace WG packets, outage expiry and durable processing/recovery. Eleven listed quarantine declarations were outside managed execution. Managed durable log, JUnit, source, dependency, image and companion identities remain verified as recorded above.
+
+Default measured source `3abc40710444e562dbd29907056eaed83f9a7a12` exited zero with 121 passed, 48 executed skips, zero failed and 328 assertions: 169 cases across 31 files. The never-enrolled local-business-write control passed. The complete durable log and JUnit were independently verified; the JUnit root and actual testcase elements confirm 169 cases, 48 skipped and zero failures or errors. Eleven skipped names carry existing quarantine reasons: kernel WG five, userspace-client WG packet two, expiry/WG timing one, dependent metrics one, WG rate cap one and SS rate cap one. Mode conditions can also apply to these cases. The other 37 configured mode-specific/deferred names comprise static TLS five, self-signed TLS five, ACME six including one explicitly deferred certificate/rotation case, ACME override three, read-only API seven, disabled API four, master-key rotation three, missing-key startup two, userspace availability one and QUIC one. Skipped behavior is not accepted. No skip or quarantine declaration changed.
+
+Default durable log SHA-256 is `60b76410cb9851e95ea30798066dc19e324df03ab11c7942990e6b15c8537d28`; JUnit SHA-256 is `79f9575d5ab988256453b936021b1dff45dffc8472519397ccac1b6a28dfdddc`. Node manifest-list SHA-256 is `4272715ad724d6781b7f5bf62584cd7e5380d2afe49cfb5e09c77551a61ac6e4` and tester manifest-list SHA-256 is `d30480a2cc496c12b860080ca0c17263eebdbda7bbb13da00a0056bc26ba685d`. Verified dependencies are `nsp@e9763f32f6f5` and `nsp-center@10d8960007a3`. Complete logs, JUnit documents and source/artifact/hash identities for both measurements were preserved outside disposable checkouts.
+
+The complete foreground self-check on committed clean default measured source exited zero with streaming log and actual exit retained. Formatting, Clippy, locked all-feature Rust workspace tests, UI typecheck, lint and tests pass. Rust totals are 807 passed, zero failed and six existing ignored cases; split-driver is 108 passed with one existing ignored case, node is 105 passed, and UI is 84 passed across 16 files. Executing artifacts were hashed. Focused managed results remain 57 unit and five contract tests passed. Retain the scalar-type failing-first regression's four partial-read observations and exit 101, the additional type/filter control's failure alongside its passing missing/null control, and both-reader audit. The original independent test body remains verbatim inside the existing test module, preserving valid and command-failure controls; all earlier acceptance controls remain unchanged.
+
+Both records are done with completion metadata. The final candidate differs from the default measured head only in these two records. Application, production, tests, fixtures, dependencies, authentication/traffic/packet assertions and quarantine remain identical to the managed measured source. No further repair, diagnostic import, new test file, include registration or unchanged-source Docker measurement was performed. These passing inventories are review evidence, not repository full-check acceptance. The repository full check and shared index/changelog updates remain after composition.
