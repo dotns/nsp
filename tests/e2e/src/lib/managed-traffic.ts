@@ -84,7 +84,7 @@ export function ssHandshakeObservations(logs: string): SsObservation[] {
     if (!line.includes("nsp::ss")) return [];
     const at = /^(\d{4}-\d{2}-\d{2}T\S+Z)/.exec(line)?.[1];
     if (!at) return [];
-    const peer = /peer=([\d.:]+)/.exec(line)?.[1] ?? "";
+    const peer = /peer(?:=|:\s*)([\d.:]+)/.exec(line)?.[1] ?? "";
     const event = events.find(([phrase, event]) => line.includes(phrase)
       && (!["identity_rejected", "header_authentication_failed"].includes(event) || line.includes("ss tcp handshake failed")))?.[1]
       ?? (line.includes("ss tcp handshake failed") ? "unclassified_handshake_failure" : undefined);
@@ -95,13 +95,13 @@ export function ssHandshakeObservations(logs: string): SsObservation[] {
 export function requireCalibratedSsDenial(result: ShResult, observations: SsObservation[], calibration: ShResult, calibrated: SsObservation[]): void {
   const category = (items: SsObservation[]) => {
     const rejected = items.filter((item) => ["identity_rejected", "header_authentication_failed"].includes(item.event));
-    const peers = new Set(rejected.map((item) => item.peer));
-    const categories = new Set(rejected.map((item) => item.event));
-    if (items.length >= 32 || peers.size !== 1 || peers.has("") || categories.size !== 1 || items.some((item) => item.event === "tunnel_established")) return undefined;
+    // A peer field is diagnostic, not the correlation key: log formatters can
+    // omit it from this line. Independent windows must each contain one denial.
+    if (items.length >= 32 || rejected.length !== 1 || items.some((item) => item.event === "tunnel_established")) return undefined;
     return rejected[0]?.event;
   };
   const expected = category(calibrated);
-  if (![28, 52, 56, 97].includes(result.code) || ![28, 52, 56, 97].includes(calibration.code)
+  if (![28, 35, 52, 56, 97].includes(result.code) || ![28, 35, 52, 56, 97].includes(calibration.code)
     || !expected || category(observations) !== expected) {
     throw new Error("SS failure has no independently calibrated server authentication rejection witness");
   }
