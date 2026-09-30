@@ -19,6 +19,12 @@ export async function proxyTraffic(service: Record<string, any>, username: strin
 
 }
 
+class SsLocalStartupError extends Error {
+  constructor(readonly exitCode: number | null, readonly diagnostic: string) {
+    super("sslocal exited before its listener became available");
+  }
+}
+
 async function ssLocal(service: Record<string, any>, psk: string) {
   const dir = await mkdtemp(join(tmpdir(), "managed-ss-"));
   const port = await unusedTcpPort();
@@ -30,17 +36,19 @@ async function ssLocal(service: Record<string, any>, psk: string) {
   const close = async () => { proc.kill(); await proc.exited; await diagnostic; await rm(dir, { recursive: true, force: true }); };
   try {
     await waitUntil(5_000, async () => {
-      if (proc.exitCode !== null) throw new Error(`sslocal exited: ${await diagnostic}`);
+      if (proc.exitCode !== null) throw new SsLocalStartupError(proc.exitCode, await diagnostic);
       try { const socket = await Bun.connect({ hostname: "127.0.0.1", port, socket: { data() {}, open(socket) { socket.end(); }, error() {} } }); socket.end(); return true; } catch { return false; }
     }, { label: "sslocal listener" });
-    return { port, close };
+    return { port, close, diagnostic };
   } catch (error) { await close(); throw error; }
 }
 
-export async function ssTraffic(service: Record<string, any>, psk: string): Promise<ShResult> {
+export async function ssTraffic(service: Record<string, any>, psk: string): Promise<ShResult & { localStderr: string }> {
   const local = await ssLocal(service, psk);
-  try { return await sh(["curl", "-sk", "--max-time", "5", "--socks5-hostname", `127.0.0.1:${local.port}`, runValue("NSP_BASE") + "/api/healthz"], { failOk: true }); }
+  let result: ShResult;
+  try { result = await sh(["curl", "-sSk", "--max-time", "5", "--socks5-hostname", `127.0.0.1:${local.port}`, runValue("NSP_BASE") + "/api/healthz"], { failOk: true }); }
   finally { await local.close(); }
+  return { ...result, localStderr: await local.diagnostic };
 }
 
 export function requireTraffic(result: ShResult): void {
@@ -57,17 +65,84 @@ export async function proxyDenied(service: Record<string, any>, username: string
   return true;
 }
 
+type SsObservation = { at: string; peer: string; event: string };
+
+export function ssHandshakeObservations(logs: string): SsObservation[] {
+  // Keep fixed driver observations only: identity bytes and arbitrary error text
+  // never enter the diagnostic frame. Docker supplies the observation timestamp.
+  const events: [string, string][] = [
+    ["invalid client user identity", "identity_rejected"],
+    ["decrypt header chunk failed", "header_authentication_failed"],
+    ["authenticated user access removed", "access_removed"],
+    ["ss tcp handshake ended before target address", "handshake_eof"],
+    ["ss tcp handshake timed out before target address", "handshake_timeout"],
+    ["ss tcp tunnel established", "tunnel_established"],
+    ["ss outbound connect failed", "outbound_connect_failed"],
+  ];
+  return logs.split("\n").flatMap((raw) => {
+    const line = raw.replace(/\x1b\[[0-9;]*m/g, "");
+    if (!line.includes("nsp::ss")) return [];
+    const at = /^(\d{4}-\d{2}-\d{2}T\S+Z)/.exec(line)?.[1];
+    if (!at) return [];
+    const peer = /peer=([\d.:]+)/.exec(line)?.[1] ?? "";
+    const event = events.find(([phrase, event]) => line.includes(phrase)
+      && (!["identity_rejected", "header_authentication_failed"].includes(event) || line.includes("ss tcp handshake failed")))?.[1]
+      ?? (line.includes("ss tcp handshake failed") ? "unclassified_handshake_failure" : undefined);
+    return event ? [{ at, peer, event }] : [];
+  }).slice(-32);
+}
+
+export function requireCalibratedSsDenial(result: ShResult, observations: SsObservation[], calibration: ShResult, calibrated: SsObservation[]): void {
+  const category = (items: SsObservation[]) => {
+    const rejected = items.filter((item) => ["identity_rejected", "header_authentication_failed"].includes(item.event));
+    const peers = new Set(rejected.map((item) => item.peer));
+    const categories = new Set(rejected.map((item) => item.event));
+    if (items.length >= 32 || peers.size !== 1 || peers.has("") || categories.size !== 1 || items.some((item) => item.event === "tunnel_established")) return undefined;
+    return rejected[0]?.event;
+  };
+  const expected = category(calibrated);
+  if (![28, 52, 56, 97].includes(result.code) || ![28, 52, 56, 97].includes(calibration.code)
+    || !expected || category(observations) !== expected) {
+    throw new Error("SS failure has no independently calibrated server authentication rejection witness");
+  }
+}
+
 export async function ssDenied(service: Record<string, any>, psk: string, controlPsk: string): Promise<void> {
-  requireTraffic(await ssTraffic(service, controlPsk));
-  const since = new Date().toISOString();
-  const result = await ssTraffic(service, psk);
-  const logs = await sh(["docker", "logs", "--since", since, runValue("E2E_NSP_CONTAINER")]);
-  requireTraffic(await ssTraffic(service, controlPsk));
-  // AEAD2022 does not send an authentication response. Observe its server-side
-  // identity rejection, rather than inferring denial from a disconnected client.
-  if (![28, 52, 56, 97].includes(result.code)
-    || !(logs.stdout + logs.stderr).split("\n").some((line) => line.includes("ss tcp handshake failed") && line.includes("invalid client user identity"))) {
-    throw new Error("SS failure has no server authentication rejection witness");
+  // This key is generated locally and is never published as an accepted grant.
+  const invalidPsk = Buffer.from(crypto.getRandomValues(new Uint8Array(16))).toString("base64");
+  const secrets = [psk, controlPsk, invalidPsk, service.ss_identity_key].filter(Boolean);
+  const safe = (text: string) => {
+    for (const secret of secrets) text = text.split(secret).join("[redacted]");
+    return text.replace(/\x1b\[[0-9;]*m/g, "").replace(/[A-Za-z0-9+/]{22,}={0,2}/g, "[redacted]").slice(-2048);
+  };
+  const frames: Record<string, unknown> = {};
+  const probe = async (label: string, key: string) => {
+    const since = new Date().toISOString();
+    let result: Awaited<ReturnType<typeof ssTraffic>>;
+    try { result = await ssTraffic(service, key); }
+    catch (error) {
+      frames[label] = { since, until: new Date().toISOString(), clientCode: null,
+        localCode: error instanceof SsLocalStartupError ? error.exitCode : null,
+        localStderr: error instanceof SsLocalStartupError ? safe(error.diagnostic) : "probe did not complete" };
+      throw error;
+    }
+    const until = new Date().toISOString();
+    const logs = await sh(["docker", "logs", "--timestamps", "--since", since, "--until", until, runValue("E2E_NSP_CONTAINER")], { failOk: true });
+    const observations = ssHandshakeObservations(logs.stdout + "\n" + logs.stderr);
+    frames[label] = { since, until, clientCode: result.code, clientStderr: safe(result.stderr), localStderr: safe(result.localStderr), logCode: logs.code, observations };
+    if (logs.code !== 0) throw new Error("SS server observations unavailable");
+    return { result, observations };
+  };
+  try {
+    requireTraffic((await probe("positiveBefore", controlPsk)).result);
+    const calibration = await probe("invalidKeyCalibration", invalidPsk);
+    const rotated = await probe("rotatedCredential", psk);
+    requireTraffic((await probe("positiveAfter", controlPsk)).result);
+    // EOF and timeout are diagnostic observations, never authentication evidence.
+    requireCalibratedSsDenial(rotated.result, rotated.observations, calibration.result, calibration.observations);
+  } catch (error) {
+    console.error("managed SS authentication diagnostics " + JSON.stringify(frames));
+    throw error;
   }
 }
 
