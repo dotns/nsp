@@ -1,6 +1,6 @@
 # nsp - Task List
 
-> Updated: 2026-09-29
+> Updated: 2026-09-30
 
 ## Usage
 
@@ -67,3 +67,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20260929-2034-reject-empty-machine-codes Reject empty machine codes**](20260929-2034-reject-empty-machine-codes.md) `P1`
 - [x] [**20260929-2151-path-safe-node-identifiers Define path-safe node identifiers**](20260929-2151-path-safe-node-identifiers.md) `P1`
 - [x] [**20260929-1609-managed-node-enrollment Enroll nodes with a per-node bootstrap token**](20260929-1609-managed-node-enrollment.md) `P1`
+- [x] [**20260930-0003-inline-enrollment-tests Inline enrollment regression tests**](20260930-0003-inline-enrollment-tests.md) `P1`
