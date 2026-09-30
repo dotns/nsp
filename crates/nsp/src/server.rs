@@ -50,6 +50,12 @@ pub struct ObfuscationGatewayPolicyHandle {
 
 #[allow(dead_code)]
 impl ObfuscationGatewayPolicyHandle {
+    pub fn effective_config(&self) -> ObfuscationConfig {
+        self.current
+            .read()
+            .expect("obfuscation policy lock poisoned")
+            .clone()
+    }
     pub async fn apply(&self, config: ObfuscationConfig) -> anyhow::Result<()> {
         let _guard = self.apply_lock.lock().await;
         {
@@ -129,6 +135,9 @@ pub async fn serve(
 ) -> anyhow::Result<()> {
     let handle = Handle::new();
     let obfuscation = spawn_obfuscation_gateway(obfuscation).await?;
+    let _managed_quic = obfuscation
+        .as_ref()
+        .map(|gateway| crate::managed_policy::register_quic(&pool, gateway.policy.clone()));
 
     // Schedule shutdown on signal.
     let shutdown_handle = handle.clone();
@@ -163,6 +172,9 @@ pub async fn wait_for_shutdown_signal(
     obfuscation: Option<ObfuscationGateway>,
 ) -> anyhow::Result<()> {
     let obfuscation = spawn_obfuscation_gateway(obfuscation).await?;
+    let _managed_quic = obfuscation
+        .as_ref()
+        .map(|gateway| crate::managed_policy::register_quic(&pool, gateway.policy.clone()));
     if let Err(err) = wait_for_signal().await {
         tracing::error!(?err, "signal listener failed");
     } else {
@@ -321,7 +333,7 @@ mod tests {
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
 
     #[tokio::test]
-    async fn obfuscation_gateway_policy_handle() -> anyhow::Result<()> {
+    async fn managed_settings_apply_quic_policy_handle() -> anyhow::Result<()> {
         nsp_quic_tun::install_ring_provider_once();
         let cert = {
             let key = rcgen::KeyPair::generate()?;
@@ -336,19 +348,8 @@ mod tests {
             Arc::new(tls)
         };
         let listen = std::net::UdpSocket::bind("127.0.0.1:0")?.local_addr()?;
-        let db_path = std::env::temp_dir().join(format!(
-            "nsp-quic-policy-{}-{}.db",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        let suffix = db_path
-            .file_stem()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .strip_prefix(&format!("nsp-quic-policy-{}-", std::process::id()))
-            .unwrap();
-        assert_eq!(uuid::Uuid::parse_str(suffix)?.get_version_num(), 7);
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("gateway.db");
         let pool = nsp_db::open(&db_path).await?;
         let current = ObfuscationConfig {
             listen,
@@ -360,7 +361,7 @@ mod tests {
             config: current.clone(),
             policy: shared.clone(),
             wireguard_port: 51820,
-            tls_quic: cert,
+            tls_quic: cert.clone(),
             psk_resolver: Arc::new(SqlitePskResolver::new(
                 pool.clone(),
                 Arc::new(MasterKey::generate()),
@@ -377,13 +378,65 @@ mod tests {
             max_conns: 2,
             ..current
         };
-        running.policy.apply(enabled.clone()).await?;
+        let config = nsp_core::config::ProxyConfig {
+            obfuscation: enabled.clone(),
+            ..Default::default()
+        };
+        let runtime = crate::managed_policy::ManagedPolicy::new(
+            pool.clone(),
+            config,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some(running.policy.clone()),
+            None,
+            Vec::new(),
+        );
+        let mut desired = crate::managed_policy::tests::settings();
+        desired["quic"]["enabled"] = true.into();
+        desired["quic"]["mode"] = "stream".into();
+        desired["quic"]["max_conns"] = 2.into();
+        let result = runtime.apply_settings(&desired).await;
+        assert_eq!(result.result, crate::managed_policy::ResultKind::Completed);
+        assert_eq!(
+            *nsp_db::SettingsRepo::new(&pool)
+                .effective_managed_policy()
+                .await?
+                .unwrap()
+                .quic()
+                .max_conns(),
+            2
+        );
         assert!(shared.read().expect("policy lock").enabled);
         assert_eq!(
             shared.read().expect("policy lock").mode,
             ObfuscationMode::Stream
         );
         assert_eq!(running.policy.inner.current().limits.max_conns, 2);
+        sqlx::query("CREATE TRIGGER reject_quic_policy BEFORE UPDATE ON managed_effective_policy BEGIN SELECT RAISE(ABORT, 'synthetic write failure'); END")
+            .execute(&pool).await?;
+        desired["quic"]["max_conns"] = 3.into();
+        let failed = runtime.apply_settings(&desired).await;
+        assert_eq!(
+            failed.code,
+            Some(crate::managed_policy::FailureCode::StorageFailure)
+        );
+        assert_eq!(running.policy.inner.current().limits.max_conns, 2);
+        assert_eq!(shared.read().expect("policy lock").max_conns, 2);
+        assert_eq!(
+            *nsp_db::SettingsRepo::new(&pool)
+                .effective_managed_policy()
+                .await?
+                .unwrap()
+                .quic()
+                .max_conns(),
+            2
+        );
+        sqlx::query("DROP TRIGGER reject_quic_policy")
+            .execute(&pool)
+            .await?;
         let invalid_policies = [
             ObfuscationConfig {
                 max_conns: 0,
@@ -429,25 +482,42 @@ mod tests {
         running.cancel.cancel();
         running.handle.await?;
         pool.close().await;
-        std::fs::remove_file(db_path)?;
+
+        let reopened = nsp_db::open(&db_path).await?;
+        let mut restarted = nsp_core::config::ProxyConfig::default();
+        restarted.obfuscation.listen = listen;
+        restarted.http.domain = Some("host.example".into());
+        restarted.wireguard.subnet = "10.66.66.0/24".into();
+        crate::managed_policy::hydrate(&reopened, &mut restarted).await?;
+        assert!(restarted.http.domain.is_none());
+        assert!(restarted.wireguard.subnet.is_empty());
+        let shared = Arc::new(RwLock::new(restarted.obfuscation.clone()));
+        let (_sender, bridge_reap) = mpsc::channel(8);
+        let restarted_gateway = spawn_obfuscation_gateway(Some(ObfuscationGateway {
+            config: restarted.obfuscation,
+            policy: shared.clone(),
+            wireguard_port: 51820,
+            tls_quic: cert,
+            psk_resolver: Arc::new(SqlitePskResolver::new(
+                reopened.clone(),
+                Arc::new(MasterKey::generate()),
+            )),
+            bridge_reap,
+        }))
+        .await?
+        .expect("restarted gateway");
+        assert!(shared.read().expect("policy lock").enabled);
+        assert_eq!(restarted_gateway.policy.inner.current().limits.max_conns, 2);
+        restarted_gateway.cancel.cancel();
+        restarted_gateway.handle.await?;
+        reopened.close().await;
         Ok(())
     }
 
     #[tokio::test]
     async fn enabling_after_startup_keeps_certificate_pin_in_tunnel_status() -> anyhow::Result<()> {
-        let db_path = std::env::temp_dir().join(format!(
-            "nsp-enabled-pin-{}-{}.db",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        let suffix = db_path
-            .file_stem()
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .strip_prefix(&format!("nsp-enabled-pin-{}-", std::process::id()))
-            .unwrap();
-        assert_eq!(uuid::Uuid::parse_str(suffix)?.get_version_num(), 7);
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("gateway.db");
         let pool = nsp_db::open(&db_path).await?;
         let master_key = Arc::new(MasterKey::generate());
         let wg_config = WireguardConfig::default();
