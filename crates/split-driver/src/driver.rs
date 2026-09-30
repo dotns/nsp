@@ -1575,6 +1575,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockPolicyManager {
+        route_reader: Option<policy::ShellPolicyManager>,
         calls: StdMutex<Vec<PolicyCall>>,
         rules: StdMutex<Vec<DesiredRule>>,
         routes: StdMutex<Vec<DesiredRoute>>,
@@ -1650,6 +1651,9 @@ mod tests {
         async fn list_nsp_routes(
             &self,
         ) -> std::result::Result<Vec<DesiredRoute>, policy::PolicyError> {
+            if let Some(reader) = &self.route_reader {
+                return policy::PolicyManager::list_nsp_routes(reader).await;
+            }
             Ok(self.routes.lock().unwrap().clone())
         }
     }
@@ -1967,6 +1971,81 @@ mod tests {
         .await;
         parts.driver.start("wg0").await.unwrap();
         parts
+    }
+
+    #[cfg(unix)]
+    fn install_cold_route_reader(parts: &mut DriverParts) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = parts._dir.path().join("ip");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+case "$*" in
+  "-j route show table all") printf '[]' ;;
+  "-j route show table nsp_cn"|"-j route show table nsp_default")
+    printf '[]\n'
+    printf 'Error: ipv4: FIB table does not exist.\nDump terminated\n' >&2
+    exit 2 ;;
+  *) printf 'unexpected command\n' >&2; exit 9 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        parts.policy = Arc::new(MockPolicyManager {
+            route_reader: Some(policy::ShellPolicyManager::with_test_binary(
+                bin.to_string_lossy().into_owned(),
+            )),
+            ..MockPolicyManager::default()
+        });
+        Arc::get_mut(&mut parts.driver).unwrap().policy_mgr = parts.policy.clone();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_route_tables_allow_disabled_managed_policy_apply() {
+        let mut parts = test_driver(SplitTunnelConfig::default(), vec![]).await;
+        install_cold_route_reader(&mut parts);
+        parts.driver.start("wg0").await.unwrap();
+        let mut next = parts.driver.cfg_snapshot();
+        next.mark_cn = 0x200;
+        next.mark_default = 0x201;
+        parts
+            .driver
+            .apply_managed_settings(next.clone())
+            .await
+            .unwrap();
+        let applied = parts.driver.cfg_snapshot();
+        assert!(!applied.enabled);
+        assert_eq!(
+            (applied.mark_cn, applied.mark_default),
+            (next.mark_cn, next.mark_default)
+        );
+        assert!(parts.policy.rules.lock().unwrap().is_empty());
+        assert!(parts.policy.routes.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_route_tables_allow_disabled_policy_compensation() {
+        let mut parts = test_driver(SplitTunnelConfig::default(), vec![]).await;
+        let prior = parts.driver.capture_applied_snapshot().await.unwrap();
+        let expected_marker = prior.marker.clone();
+        install_cold_route_reader(&mut parts);
+        IpSetBackedMarker::configure(&parts.driver.marker_state, 0x200, 0x201, false, false);
+        let mut transaction = ReloadTransaction {
+            driver: parts.driver.clone(),
+            rollback: vec![ReloadRollback::Runtime(prior)],
+            armed: 1,
+            committed: false,
+            pending_cfg: None,
+        };
+        transaction.rollback_now().await.unwrap();
+        assert_eq!(
+            IpSetBackedMarker::snapshot(&parts.driver.marker_state),
+            expected_marker
+        );
+        assert_eq!(rollback_trace(&parts), ["runtime"]);
     }
 
     #[tokio::test]
