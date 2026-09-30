@@ -1,6 +1,6 @@
 # Managed control processing
 
-- **status**: in_progress
+- **status**: completed
 - **createdAt**: 2026-09-30 09:43
 - **approvedAt**: 2026-09-30 09:43
 
@@ -109,3 +109,11 @@ The isolated managed execution reported seven passed and one failed, with zero s
 ## Canonical peer assertion verification
 
 The corrected traffic source transpiles successfully. Fixture/helper checks reported 20 passed, zero failed and 140 assertions across six files. Split-driver tests reported 96 passed, zero failed and one existing ignored case. Managed checks reported 56 unit tests and five contract tests passed; focused control checks reported 13 passed. All focused commands exited zero against committed clean source. The complete Rust formatting, Clippy, locked workspace all-feature tests, UI typecheck, UI lint and UI tests exited zero. UI tests reported 84 passed across 16 files. The isolated measurement remains failed evidence: seven passed, one failed and zero skipped, with the canonical peer assertion stopping before packets. Keep both records in progress until direct and tunneled WG packets, rotation, revocation, outage expiry and standalone acceptance pass.
+
+## Isolated application acceptance
+
+The isolated managed Docker command exited zero against committed clean source. Its JUnit reports eight tests, eight passed, zero failures, zero executed skips and 55 assertions across two files. The traffic cases passed real direct userspace WireGuard packets and WireGuard packets tunneled over QUIC, credential rotation, live revocation and expiry through a center outage and restart until extension. The control cases passed enrollment and descriptor checks, full and delta processing with failure resolution, correlated report redelivery, completed-work durability during restart recovery and unconditional pulls after reset. The desired effective subnet, exact peer public key and canonical host CIDR, peer count and descriptor service address assertions remain intact.
+
+The separate default Docker command exited zero against the same committed clean source. Its JUnit reports 168 tests: 120 passed, zero failures and 48 configured mode skips, with 327 assertions across 31 files. The runner lists 11 existing quarantined cases; the skip baseline did not grow. This establishes the executed standalone behavior without claiming coverage for skipped or quarantined scenarios. Both log and JUnit recordings are retained with the acceptance evidence. Earlier pending acceptance statements describe prior failed executions and are superseded by these results.
+
+The preceding complete Rust and UI self-check passed against the same production and test source. Focused control tests reported 13 passed, managed checks reported 56 unit tests and five contract tests passed, split-driver tests reported 96 passed with one existing ignored case, fixture/helper tests reported 20 passed, and UI tests reported 84 passed across 16 files. All requested implementation acceptance conditions are met. Only these task and plan records change after the isolated measurements; production code and test assertions remain byte-identical. The repository full check after composition remains a separate integration requirement. The existing enabled-split image dependency remains outside this implementation.
