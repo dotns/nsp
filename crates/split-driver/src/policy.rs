@@ -743,7 +743,8 @@ mod tests {
     async fn reconcile_deletes_live_no_dev_routes_from_nsp_tables() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = temp_dir_path("nsp-policy-ip");
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path();
         let ip = dir.join("ip");
         let log = dir.join("ip.log");
         let cn_routes = dir.join("cn-routes.json");
@@ -781,7 +782,6 @@ mod tests {
         assert_eq!(report.removed_routes, 1);
         let log = std::fs::read_to_string(&log).unwrap();
         assert!(log.contains("route del blackhole 203.0.113.0/24 table nsp_cn"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(unix)]
@@ -789,7 +789,8 @@ mod tests {
     async fn reconcile_replaces_default_route_when_dev_or_gateway_changes() {
         use std::os::unix::fs::PermissionsExt;
 
-        let dir = temp_dir_path("nsp-policy-replace");
+        let dir_guard = tempfile::tempdir().unwrap();
+        let dir = dir_guard.path();
         let ip = dir.join("ip");
         let log = dir.join("ip.log");
         let cn_routes = dir.join("cn-routes.json");
@@ -843,7 +844,6 @@ mod tests {
         assert!(log.contains("route del 198.51.100.0/24 dev eth9 table nsp_cn"));
         assert!(!log.contains("route add default"));
         assert!(!log.contains("route del default via 192.0.2.1 dev eth0 table nsp_default"));
-        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]
@@ -960,14 +960,12 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_rt_tables_file_creates_missing_parent_dir() {
-        let path = temp_rt_tables_path().join("rt_tables.d/nsp.conf");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing/rt_tables.d/nsp.conf");
 
         let modified = ensure_rt_tables_file_at(&path).await.unwrap();
         let content = fs::read_to_string(&path).await.unwrap();
 
-        fs::remove_dir_all(path.parent().unwrap().parent().unwrap())
-            .await
-            .unwrap();
         assert!(modified);
         assert_eq!(content, RT_TABLES_CONTENT);
     }
@@ -978,15 +976,5 @@ mod tests {
             .expect("time is available")
             .as_nanos();
         std::env::temp_dir().join(format!("nsp-rt-tables-{nonce}.conf"))
-    }
-
-    fn temp_dir_path(prefix: &str) -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time is available")
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("{prefix}-{nonce}"));
-        std::fs::create_dir_all(&path).unwrap();
-        path
     }
 }

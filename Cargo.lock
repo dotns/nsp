@@ -1136,6 +1136,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "serde",
+ "tempfile",
  "thiserror 1.0.69",
  "tokio",
  "tokio-rustls",

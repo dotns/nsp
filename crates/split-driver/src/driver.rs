@@ -428,6 +428,39 @@ impl SplitDriver {
     }
 
     pub async fn apply_settings(self: &Arc<Self>, cfg: SplitTunnelConfig) -> Result<()> {
+        self.apply_settings_with_persistence(cfg, SettingsApply::SaveInitialized)
+            .await
+    }
+
+    /// Apply a managed policy while its effective settings are committed by the caller.
+    pub async fn apply_managed_settings(self: &Arc<Self>, cfg: SplitTunnelConfig) -> Result<()> {
+        cfg.validate().map_err(SplitError::InvalidConfig)?;
+        {
+            let _guard = self.apply_lock.lock().await;
+            if self.wg_interface_snapshot().is_none()
+                && !self.cfg_snapshot().enabled
+                && !cfg.enabled
+            {
+                IpSetBackedMarker::configure(
+                    &self.marker_state,
+                    cfg.mark_cn,
+                    cfg.mark_default,
+                    false,
+                    cfg.mark_outbound_proxies,
+                );
+                self.replace_cfg(cfg);
+                return Ok(());
+            }
+        }
+        self.apply_settings_with_persistence(cfg, SettingsApply::None)
+            .await
+    }
+
+    async fn apply_settings_with_persistence(
+        self: &Arc<Self>,
+        cfg: SplitTunnelConfig,
+        persistence: SettingsApply,
+    ) -> Result<()> {
         cfg.validate().map_err(SplitError::InvalidConfig)?;
 
         let apply_result = {
@@ -437,11 +470,7 @@ impl SplitDriver {
             let was_enabled = prior.enabled;
             let wg_interface = self.wg_interface_snapshot();
             let apply_result = self
-                .apply_config_locked(
-                    &cfg,
-                    wg_interface.as_deref(),
-                    SettingsApply::SaveInitialized,
-                )
+                .apply_config_locked(&cfg, wg_interface.as_deref(), persistence)
                 .await;
             if apply_result.is_ok() {
                 self.reconcile_refresh_task_after_apply(&cfg, interval_changed, was_enabled)
@@ -1465,8 +1494,6 @@ mod tests {
     use ipnetwork::Ipv4Network;
     use nsp_netctl::{ListFilter, NetctlError, Result as NetctlResult, RuleSpec, StoredRule};
 
-    static DB_SEQ: AtomicU64 = AtomicU64::new(0);
-
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum IpSetCall {
         Create(String),
@@ -1786,6 +1813,7 @@ mod tests {
         iptables: Arc<MockIptablesManager>,
         source: Arc<MockSourceFetcher>,
         rollback_trace: Arc<StdMutex<Vec<&'static str>>>,
+        _dir: tempfile::TempDir,
     }
 
     async fn test_driver(mut cfg: SplitTunnelConfig, cidrs: Vec<Ipv4Network>) -> DriverParts {
@@ -1808,6 +1836,7 @@ mod tests {
             delay_ms: AtomicU64::new(0),
         });
         let rollback_trace = Arc::new(StdMutex::new(Vec::new()));
+        let (dir, db) = test_db().await;
         let driver = Arc::new(SplitDriver {
             cfg: RwLock::new(cfg),
             ipset_mgr: ipset.clone(),
@@ -1816,7 +1845,7 @@ mod tests {
             source: source.clone(),
             marker,
             marker_state,
-            db: test_db().await,
+            db,
             apply_lock: Arc::new(Mutex::new(())),
             refresh_task: Mutex::new(None),
             refresh_task_period: RwLock::new(None),
@@ -1832,6 +1861,7 @@ mod tests {
             rollback_trace: Some(rollback_trace.clone()),
         });
         DriverParts {
+            _dir: dir,
             driver,
             ipset,
             policy,
@@ -1841,19 +1871,10 @@ mod tests {
         }
     }
 
-    async fn test_db() -> nsp_db::Pool {
-        let seq = DB_SEQ.fetch_add(1, Ordering::SeqCst);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-split-driver-test-{}-{seq}-{nanos}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        nsp_db::open(&dir.join("test.db")).await.unwrap()
+    async fn test_db() -> (tempfile::TempDir, nsp_db::Pool) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = nsp_db::open(&dir.path().join("test.db")).await.unwrap();
+        (dir, db)
     }
 
     fn snapshot(cidrs: Vec<Ipv4Network>) -> SourceSnapshot {
@@ -1946,6 +1967,45 @@ mod tests {
         .await;
         parts.driver.start("wg0").await.unwrap();
         parts
+    }
+
+    #[tokio::test]
+    async fn managed_settings_apply_enabled_split_routing_keeps_settings_staged() {
+        let parts = started_parts().await;
+        let prior = load_settings_from_db(&parts.driver.db).await.unwrap();
+        let mut next = parts.driver.status_snapshot().config;
+        next.mark_cn = 0x200;
+        next.mark_default = 0x201;
+        sqlx::query("CREATE TRIGGER reject_split_mirror BEFORE UPDATE ON split_tunnel_settings BEGIN SELECT RAISE(ABORT, 'settings must remain staged'); END")
+            .execute(&parts.driver.db).await.unwrap();
+        parts.driver.apply_managed_settings(next).await.unwrap();
+        assert_eq!(parts.driver.status_snapshot().config.mark_cn, 0x200);
+        let marker = parts.driver.marker_handle();
+        assert_eq!(marker.mark_for("1.2.3.4".parse().unwrap()), Some(0x200));
+        assert_eq!(marker.mark_for("8.8.8.8".parse().unwrap()), Some(0x201));
+        assert!(parts.policy.calls().contains(&PolicyCall::AddRule(0x200)));
+        assert_eq!(
+            load_settings_from_db(&parts.driver.db)
+                .await
+                .unwrap()
+                .mark_cn,
+            prior.mark_cn
+        );
+        sqlx::query("DROP TRIGGER reject_split_mirror")
+            .execute(&parts.driver.db)
+            .await
+            .unwrap();
+        parts
+            .driver
+            .apply_managed_settings(prior.clone())
+            .await
+            .unwrap();
+        assert_eq!(parts.driver.status_snapshot().config.mark_cn, prior.mark_cn);
+        assert_eq!(
+            marker.mark_for("1.2.3.4".parse().unwrap()),
+            Some(prior.mark_cn)
+        );
+        parts.driver.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -2612,7 +2672,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_uses_db_persisted_enabled_when_present_overriding_toml_disabled() {
-        let db = test_db().await;
+        let (_dir, db) = test_db().await;
         let toml = SplitTunnelConfig {
             enabled: false,
             interface_cn: "toml-cn".to_owned(),
@@ -2644,7 +2704,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_falls_back_to_toml_when_no_db_row() {
-        let db = test_db().await;
+        let (_dir, db) = test_db().await;
         let toml = SplitTunnelConfig {
             enabled: true,
             interface_cn: "toml-cn".to_owned(),
@@ -2668,7 +2728,7 @@ mod tests {
 
     #[tokio::test]
     async fn save_settings_to_db_marks_row_initialized() {
-        let db = test_db().await;
+        let (_dir, db) = test_db().await;
         save_settings_to_db(&db, &SplitTunnelConfig::default())
             .await
             .unwrap();

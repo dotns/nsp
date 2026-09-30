@@ -12,6 +12,7 @@ mod control;
 mod descriptor;
 mod enroll;
 mod expiry;
+mod managed_policy;
 pub mod managed_users;
 mod observability;
 mod server;
@@ -152,7 +153,10 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     // Overlay the settings singleton onto the loaded config. Once a user
     // has edited /api/settings the DB row takes precedence over toml; the
     // toml still provides defaults for fields the user hasn't set.
-    hydrate_config_from_settings(&pool, &mut config).await?;
+    let mut host_http = config.http.clone();
+    if !managed_policy::hydrate(&pool, &mut config).await? {
+        host_http = config.http.clone();
+    }
     server::validate_obfuscation_config(&config.obfuscation, &config.wireguard)
         .context("validate obfuscation config")?;
 
@@ -483,7 +487,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
 
     let mut tls_bundle = if bind_listener || config.obfuscation.enabled || config.tls.enabled {
         Some(
-            tls::build(&config.http, &config.tls)
+            tls::build(&host_http, &config.tls)
                 .await
                 .context("listener setup")?,
         )
