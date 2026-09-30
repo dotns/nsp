@@ -737,6 +737,84 @@ mod tests {
             .unwrap()
             .port()
     }
+    async fn start_fixture_ss(
+        pool: &Pool,
+        master: &Arc<MasterKey>,
+        mut port: u16,
+    ) -> Result<(SsDriver, u16), nsp_ss_driver::SsError> {
+        let mut attempted = vec![port];
+        loop {
+            let ss = SsDriver::new(
+                SsDriverConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port, "127.0.0.1".into(), 1)
+                    .with_port_range(PortRange {
+                        low: port,
+                        high: port,
+                    }),
+                pool.clone(),
+                master.clone(),
+            );
+            match ss.start().await {
+                Ok(()) => return Ok((ss, port)),
+                Err(error) => {
+                    ss.stop().await?;
+                    let collision = match &error {
+                        nsp_ss_driver::SsError::Io(error) => {
+                            error.kind() == std::io::ErrorKind::AddrInUse
+                        }
+                        // The driver wraps an exhausted bind retry in Config/Apply.
+                        nsp_ss_driver::SsError::Config(message)
+                        | nsp_ss_driver::SsError::Apply(message) => {
+                            message.contains("EADDRINUSE retries at ")
+                        }
+                        _ => false,
+                    };
+                    if !collision || attempted.len() >= 8 {
+                        return Err(error);
+                    }
+                    // Every fixture retry uses a newly selected port, never a prior attempt.
+                    port = (0..16)
+                        .map(|_| reserve_port())
+                        .find(|candidate| !attempted.contains(candidate))
+                        .ok_or(error)?;
+                    attempted.push(port);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_ss_fixture_uses_a_fresh_port_after_a_reservation_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("reserved-port.db"))
+            .await
+            .unwrap();
+        let master = Arc::new(MasterKey::generate());
+        let selected = reserve_port();
+        let blocker = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, selected)).unwrap();
+        assert_eq!(
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, selected))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        let (ss, actual) = start_fixture_ss(&pool, &master, selected).await.unwrap();
+        assert_ne!(actual, selected);
+        assert_eq!(ss.listen_port().await, actual);
+        let connection = TcpStream::connect((Ipv4Addr::LOCALHOST, actual))
+            .await
+            .unwrap();
+        drop(connection);
+        // The competing listener remains bound until after SS has started elsewhere.
+        assert_eq!(blocker.local_addr().unwrap().port(), selected);
+        assert_eq!(
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, selected))
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::AddrInUse
+        );
+        ss.stop().await.unwrap();
+    }
+
     struct Fixture {
         dir: tempfile::TempDir,
         pool: Pool,
@@ -754,15 +832,6 @@ mod tests {
             let pool = nsp_db::open(&dir.path().join("t.db")).await.unwrap();
             let master = Arc::new(MasterKey::generate());
             let port = reserve_port();
-            let ss = SsDriver::new(
-                SsDriverConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port, "127.0.0.1".into(), 1)
-                    .with_port_range(PortRange {
-                        low: port,
-                        high: port,
-                    }),
-                pool.clone(),
-                master.clone(),
-            );
             let mut cfg = ProxyDriverConfig::new(
                 IpAddr::V4(Ipv4Addr::LOCALHOST),
                 0,
@@ -784,7 +853,7 @@ mod tests {
                 },
             );
             wg.spawn_real().await.unwrap();
-            ss.start().await.unwrap();
+            let (ss, port) = start_fixture_ss(&pool, &master, port).await.unwrap();
             proxy.start().await.unwrap();
             let projector = ManagedUsers::new(
                 pool.clone(),
