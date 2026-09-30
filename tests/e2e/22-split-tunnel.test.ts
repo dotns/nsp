@@ -1,12 +1,13 @@
 // Phase 22 - split-tunnel destination policy routing.
 //
 // The existing e2e compose has one bridge only. This test is intentionally
-// root-level so `bun test 22-split-tunnel.test.ts` can self-orchestrate a
+// root-level so the wrapper can supply run-scoped resources while it creates a
 // temporary compose overlay without changing the default suite. The overlay
 // pins nsp's default egress bridge to eth0, adds a CN-only bridge as eth1,
 // and adds exactly two target services: one reachable only through each
 // bridge.
 
+import { runValue } from "./src/lib/run-scope.ts";
 import { afterAll, beforeAll, describe, expect, it, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
@@ -15,22 +16,20 @@ import { tmpdir } from "node:os";
 const E2E_DIR = resolve(import.meta.dir);
 const REPO_ROOT = resolve(E2E_DIR, "../..");
 const BASE_COMPOSE = join(E2E_DIR, "docker-compose.yml");
-const PROJECT = "nsp-e2e";
+const PROJECT = runValue("E2E_PROJECT");
 const IMAGE_RECIPE = "split-e2e-v4";
-const NSP_CONTAINER = "nsp-e2e";
-const TESTER_CONTAINER = "nsp-e2e-tester";
-const CN_TARGET_CONTAINER = "nsp-e2e-split-cn-target";
-const DEFAULT_TARGET_CONTAINER = "nsp-e2e-split-default-target";
-const E2E_LABEL = "nsp.e2e=true";
+const NSP_CONTAINER = runValue("E2E_NSP_CONTAINER");
+const TESTER_CONTAINER = runValue("E2E_TESTER_CONTAINER");
+const CN_TARGET_CONTAINER = runValue("E2E_CN_TARGET_CONTAINER");
+const DEFAULT_TARGET_CONTAINER = runValue("E2E_DEFAULT_TARGET_CONTAINER");
+const E2E_LABEL = runValue("E2E_LABEL");
 
-const E2E_SUBNET = "10.231.99.0/24";
-const CN_SUBNET = "10.232.99.0/24";
 const WG_SUBNET = "10.99.99.0/24";
-const NSP_E2E_IP = "10.231.99.10";
-const TESTER_IP = "10.231.99.30";
-const DEFAULT_TARGET_IP = "10.231.99.20";
-const NSP_CN_IP = "10.232.99.10";
-const CN_TARGET_IP = "10.232.99.20";
+const NSP_E2E_IP = runValue("E2E_NSP_IP");
+const TESTER_IP = runValue("E2E_TESTER_IP");
+const DEFAULT_TARGET_IP = runValue("E2E_DEFAULT_TARGET_IP");
+const NSP_CN_IP = runValue("E2E_NSP_CN_IP");
+const CN_TARGET_IP = runValue("E2E_CN_TARGET_IP");
 const CN_LIST_PATH = "/work/data/cn-test.list";
 const WG_IF = "wg0";
 
@@ -254,7 +253,7 @@ async function writeComposeOverlay(): Promise<void> {
     entrypoint: ["/bin/sh", "-c"]
     command:
       - |
-        ip route replace default via 10.231.99.1 dev eth0
+        ip route replace default via ${runValue("E2E_GATEWAY")} dev eth0
         exec /sbin/tini -- /usr/local/bin/nsp serve
     networks:
       e2e:
@@ -278,7 +277,7 @@ async function writeComposeOverlay(): Promise<void> {
     image: nginx:1.27-alpine
     container_name: ${CN_TARGET_CONTAINER}
     labels:
-      nsp.e2e: "true"
+      nsp.e2e: "${runValue("E2E_RUN_ID")}"
     cap_add:
       - NET_ADMIN
     command:
@@ -304,7 +303,7 @@ async function writeComposeOverlay(): Promise<void> {
     image: nginx:1.27-alpine
     container_name: ${DEFAULT_TARGET_CONTAINER}
     labels:
-      nsp.e2e: "true"
+      nsp.e2e: "${runValue("E2E_RUN_ID")}"
     cap_add:
       - NET_ADMIN
     command:
@@ -328,19 +327,11 @@ async function writeComposeOverlay(): Promise<void> {
 
 networks:
   e2e:
-    name: nsp-e2e-net
-    driver: bridge
-    ipam:
-      config:
-        - subnet: ${E2E_SUBNET}
+    name: ${runValue("E2E_NETWORK")}
+    external: true
   split_cn:
-    name: nsp-e2e-cn-net
-    driver: bridge
-    labels:
-      nsp.e2e: "true"
-    ipam:
-      config:
-        - subnet: ${CN_SUBNET}
+    name: ${runValue("E2E_CN_NETWORK")}
+    external: true
 `,
   );
 }
@@ -365,9 +356,7 @@ async function teardown(): Promise<void> {
     await run(["docker", "rm", "-fv", ...containers], { failOk: true });
   }
 
-  await run(["docker", "network", "rm", "nsp-e2e-net", "nsp-e2e-cn-net"], {
-    failOk: true,
-  });
+  // External bridges belong to the wrapper and survive the pre-start sweep.
 }
 
 async function buildNspImage(): Promise<void> {
@@ -377,7 +366,7 @@ async function buildNspImage(): Promise<void> {
     "docker",
     "image",
     "inspect",
-    "nsp:e2e",
+    runValue("E2E_NSP_IMAGE"),
     "--format",
     "{{ index .Config.Labels \"nsp.e2e.source\" }} {{ index .Config.Labels \"nsp.e2e.recipe\" }}",
   ], {
@@ -438,7 +427,7 @@ CMD ["serve"]
       "-f",
       dockerfile,
       "-t",
-      "nsp:e2e",
+      runValue("E2E_NSP_IMAGE"),
       REPO_ROOT,
     ],
     {
@@ -488,7 +477,7 @@ async function startStack(): Promise<void> {
     "replace",
     "default",
     "via",
-    "10.231.99.1",
+    runValue("E2E_GATEWAY"),
     "dev",
     "eth0",
   ]);

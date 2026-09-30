@@ -11,9 +11,9 @@
 services:
   quic-tls-init:
     image: alpine:3.20
-    container_name: nsp-e2e-quic-tls-init
+    container_name: ${E2E_QUIC_TLS_CONTAINER:?}
     labels:
-      nsp.e2e: "true"
+      nsp.e2e: "${E2E_RUN_ID:?}"
     networks:
       e2e:
     volumes:
@@ -41,12 +41,12 @@ services:
         req_extensions     = req_ext
         prompt             = no
         [req_distinguished_name]
-        CN = nsp-e2e
+        CN = ${E2E_NSP_CONTAINER:?}
         [req_ext]
         subjectAltName = @alt_names
         [alt_names]
         DNS.1 = nsp
-        DNS.2 = nsp-e2e
+        DNS.2 = ${E2E_NSP_CONTAINER:?}
         DNS.3 = nsp.e2e.local
         DNS.4 = localhost
         IP.1  = 127.0.0.1
@@ -76,7 +76,7 @@ services:
       - "443/udp"
     networks:
       e2e:
-        aliases: [nsp, nsp-e2e]
+        aliases: [nsp, "${E2E_NSP_CONTAINER:?}"]
     volumes:
       - quic-tls-certs:/tls:ro
     depends_on:
@@ -109,8 +109,9 @@ services:
         RUN bun install --no-progress
         COPY tsconfig.json bunfig.toml ./
         COPY src ./src
-    image: nsp-e2e-tester-quic:latest
+    image: ${E2E_QUIC_TESTER_IMAGE:?}
     environment:
+      E2E_TESTER_IMAGE: ${E2E_QUIC_TESTER_IMAGE:?}
       E2E_MODE: quic
       NSP_BASE: https://nsp:8443
       NSP_TLS_SKIP_VERIFY: "1"
@@ -123,5 +124,6 @@ services:
 
 volumes:
   quic-tls-certs:
+    name: ${E2E_QUIC_TLS_VOLUME:?}
     labels:
-      nsp.e2e: "true"
+      nsp.e2e: "${E2E_RUN_ID:?}"

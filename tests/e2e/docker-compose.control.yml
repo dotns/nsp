@@ -27,11 +27,11 @@ services:
     build:
       context: ./mock-control
       dockerfile: Dockerfile
-    image: nsp-e2e-mock-control:latest
-    container_name: nsp-e2e-mock-control
+    image: ${E2E_MOCK_IMAGE:?}
+    container_name: ${E2E_MOCK_CONTAINER:?}
     hostname: mock-control
     labels:
-      nsp.e2e: "true"
+      nsp.e2e: "${E2E_RUN_ID:?}"
     networks:
       e2e:
         aliases: [mock-control]

@@ -7,6 +7,7 @@
 // kernel WG client, then pushes traffic for more than five seconds
 // through the tunnel and asserts observed throughput is within +/-15%.
 
+import { runValue, scopedHelperArgs } from "./lib/run-scope.ts";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { unlink } from "node:fs/promises";
 
@@ -38,7 +39,7 @@ const LOWER_KBPS = 850;
 const UPPER_KBPS = 1_150;
 const BYTES_TO_DOWNLOAD = 1_000_000;
 const IPERF_PORT = 52024;
-const SIDECAR_IMAGE = "nsp-e2e-tester:latest";
+const SIDECAR_IMAGE = runValue("E2E_TESTER_IMAGE");
 
 interface WgStatusWithTc extends WgStatus {
   wg_tc_available: boolean;
@@ -156,7 +157,7 @@ async function dockerRunInNspNet(
       "--rm",
       "--network",
       `container:${NSP_CONTAINER}`,
-      SIDECAR_IMAGE,
+      ...scopedHelperArgs(SIDECAR_IMAGE),
       ...argv,
     ],
     { failOk: options.failOk },

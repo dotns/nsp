@@ -1,17 +1,17 @@
 # nsp end-to-end tests
 
 Black-box test suite that brings up `nsp` plus a tester container on a
-private docker bridge network (`nsp-e2e-net`), drives every
+private run-scoped Docker bridge network, drives every
 authenticated REST route, and proves the kernel WireGuard data plane
 actually carries traffic.
 
 ## Architecture
 
 ```
-                           e2e bridge (10.231.99.0/24)
+                           e2e bridge (allocated /24)
    ┌─────────────────────────────────────────────────────────┐
    │  ┌──────────────┐                ┌──────────────────┐   │
-   │  │   nsp-e2e    │  HTTP :8443    │ nsp-e2e-tester   │   │
+   │  │     nsp      │  HTTP :8443    │     tester       │   │
    │  │ (kernel WG)  │◄───────────────│  bun test +      │   │
    │  │  wg0 10.99/24│                │  wg-tools        │   │
    │  │              │  WG :51820/udp │  (wgtest0)       │   │
@@ -21,8 +21,8 @@ actually carries traffic.
    │         │ POST /config /status           │ /__test__/*  │
    │         │ /report                        ▼              │
    │         │                       ┌──────────────────┐    │
-   │         └──────────────────────►│ nsp-e2e-mock-    │    │
-   │                                 │ control (Bun)    │    │
+   │         └──────────────────────►│   mock-control   │    │
+   │                                 │      (Bun)       │    │
    │                                 │ :9090            │    │
    │                                 └──────────────────┘    │
    └─────────────────────────────────────────────────────────┘
@@ -30,6 +30,40 @@ actually carries traffic.
 
 All three containers carry `NET_ADMIN` (nsp + tester) and live on
 the same private bridge; nothing is exposed to the host.
+
+## Run isolation
+
+The runner assigns one id to each invocation. Set `E2E_RUN_ID` to 1–16
+lowercase letters, digits or hyphens to override it; invalid values are refused.
+Otherwise the id is a short SHA-256 hash of the absolute repository root.
+Repeated runs in one checkout reuse their id, allowing the pre-run sweep to
+remove resources left by an interrupted run. Two different checkouts can run
+at the same time without additional setup. Use different explicit ids if you
+override the defaults; invocations using the same id must remain serial.
+
+The compose project, containers, locally built image tags, named volumes,
+network names and cleanup label values all include this id. The wrapper passes
+these values to compose and the tester. Cleanup queries only `nsp.e2e=<id>`
+and removes this run's containers, volumes and networks. Built images remain
+available for `NO_BUILD=1`.
+
+The wrapper creates the bridge before compose starts. It tries /24 pools in
+`10.231.0.0/16` in a fixed cyclic order, starting from an offset derived from
+the run id. Docker checks for overlapping pools; only overlap refusals advance
+to the next candidate. Exhausting all 256 candidates is an error. Compose uses
+the resulting external network. The node keeps host offset `.10` and the tester
+`.30`; other static addresses retain their offsets as well. The selected subnet
+and addresses are passed through the environment.
+
+The host-side split-tunnel harness uses the same wrapper and a second allocated
+external bridge:
+
+```bash
+E2E_MODE=split-tunnel bun run src/runner.ts
+```
+
+This runs the existing split-tunnel assertions with scoped resources. The
+wrapper owns both external bridges and removes them after the harness exits.
 
 ## Phases
 
@@ -67,7 +101,7 @@ also run serially.
 
 ```
 tests/e2e/
-  docker-compose.yml     nsp + tester on nsp-e2e-net (10.231.99.0/24)
+  docker-compose.yml     nsp + tester on an external run-scoped bridge
   Dockerfile.tester      oven/bun:1.3.12-alpine + wireguard-tools / iproute2
   docker-compose.quic.yml
                          QUIC obfuscation overlay; mounts nsp-quic-tun
@@ -136,7 +170,7 @@ bun run e2e:quic
 # Default + managed mode:
 bun run e2e:all
 
-NO_BUILD=1 bun run e2e           # skip rebuild, reuse existing nsp:e2e
+NO_BUILD=1 bun run e2e           # skip rebuild, reuse this checkout's node image
 ```
 
 The root Dockerfile uses BuildKit cache mounts for Cargo downloads and target
@@ -194,21 +228,14 @@ phase boundaries.
 
 ## Iterating on tests
 
+Use the wrapper to prepare names and allocate the external network. Direct
+compose commands require the environment supplied by the wrapper; fixed project
+names and manually chosen subnets are no longer supported. For a focused
+protocol run, choose its documented runner mode. For the resource allocation
+unit checks, Docker is not required:
+
 ```bash
-# Build only the tester image.
-docker compose -f tests/e2e/docker-compose.yml -p nsp-e2e build tester
-
-# Run a single phase by file (alphabetical-prefix lookup).
-docker compose -f tests/e2e/docker-compose.yml -p nsp-e2e \
-    run --rm tester bun test src/08-data-plane.test.ts
-
-# Or by name pattern across files.
-docker compose -f tests/e2e/docker-compose.yml -p nsp-e2e \
-    run --rm tester bun test --test-name-pattern "phase 8"
-
-# Bail at the first failing assertion (useful for cascade triage).
-docker compose -f tests/e2e/docker-compose.yml -p nsp-e2e \
-    run --rm tester bun test --bail=1
+bun test src/lib/run-scope.test.ts
 ```
 
 ## Polling

@@ -34,10 +34,10 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.tester
-    image: nsp-e2e-tester:latest
-    container_name: nsp-e2e-tls-init
+    image: ${E2E_TESTER_IMAGE:?}
+    container_name: ${E2E_TLS_CONTAINER:?}
     labels:
-      nsp.e2e: "true"
+      nsp.e2e: "${E2E_RUN_ID:?}"
     networks:
       e2e:
     volumes:
@@ -130,5 +130,6 @@ services:
 
 volumes:
   tls-certs:
+    name: ${E2E_TLS_VOLUME:?}
     labels:
-      nsp.e2e: "true"
+      nsp.e2e: "${E2E_RUN_ID:?}"
