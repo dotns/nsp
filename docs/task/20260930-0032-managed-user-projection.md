@@ -1,6 +1,6 @@
 # Managed user projection
 
-- **status**: completed
+- **status**: in_progress
 - **priority**: P1
 - **createdAt**: 2026-09-30 00:32
 
@@ -49,3 +49,19 @@ Expiry without center access removes usable grants without changing sealed desir
 The complete formatter, workspace Clippy with warnings denied, locked all-feature workspace tests, UI typecheck, lint and tests passed. Rust reported 786 passed, no failures and 6 existing ignored cases; the UI suite reported 84 passed across 16 files. Focused protocol acceptance reported 15 passed with zero failures or ignored cases, and the complete self-check repeated those acceptance paths successfully. No dependency or migration changes were needed.
 
 Concurrency and live-removal behavior require additional load-profile validation before integration. Functional implementation and its acceptance checks are complete.
+
+## Revocation and expiry corrections
+
+Three regression cases cover unavailable WireGuard runtime after final-peer removal, shared-listener Shadowsocks session isolation, and expiry progress despite a persistent tunnel-removal failure. Behavioral assertions are kept with the projector acceptance tests. Recovery markers must survive until live removal is confirmed; authenticated SS connections need user lifetimes independent of listener lifetime; expiry must aggregate failures after processing every due user.
+
+## Correction results
+
+WireGuard absence now checks the durable application marker in addition to installed flags. Final-peer omission and complete-user deletion retain the marker and return a fixed runtime-unavailable outcome until the available live driver removes the observed peer. The regression verifies both removal forms and subsequent confirmed retry.
+
+Expiry accumulates per-user failures and processes every due user before returning a fixed failure. A closed tunnel channel remains retryable across repeated sweeps while later users lose their grants in the first sweep.
+
+Shared-port SS isolation remains incomplete. The established-connection regression verifies Alice closes and Bob continues on the same listener. The locked protocol stream does not expose its authenticated identity: compiling a call to `ProxyServerStream::user_key()` fails with a missing-method error. The existing dependency's newer release provides that getter, but dependency declarations and the lockfile require additional scope before updating them. No protocol replacement, unsafe field access, or dependency modification was made. The earlier slot-wide cancellation remains and the retained-user regression stays failing.
+
+## Current verification
+
+The missing-runtime WG regression and failure-aggregating expiry regression each pass, and both pass again in workspace testing. Formatter and workspace Clippy with warnings denied pass. Locked all-feature workspace testing reports 121 passed and 1 failed in the node package, with the shared-port SS regression still failing because Bob's established connection closes. The preceding API package reports 44 passed. The self-check stops at that failure, so subsequent Rust packages and UI checks do not run. The task remains in progress until authenticated SS identity access and user-specific cancellation are implemented and the complete self-check passes.

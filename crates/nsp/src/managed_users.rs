@@ -394,12 +394,31 @@ impl ManagedUsers {
             None => Ok(()),
         };
         outcomes.push(outcome(Section::Proxy, proxy_result));
+        let wg_pending = match nsp_db::ServerConfigRepo::new(&self.inner.pool)
+            .get(&format!("managed.wg_apply.{user_id}"))
+            .await
+        {
+            Ok(value) => value.is_some(),
+            Err(_) => {
+                return self
+                    .record(
+                        user_id,
+                        vec![SectionOutcome::failed(
+                            Section::User,
+                            FailureCode::StorageFailure,
+                        )],
+                        cursor,
+                        now,
+                    )
+                    .await
+            }
+        };
         let wg_result = match &self.inner.wg {
             Some(wg) => wg
                 .sync_managed_from_db_locked()
                 .await
                 .map_err(|_| FailureCode::WgApplyFailure),
-            None if installed.as_ref().is_some_and(|user| user.wg_enabled) => {
+            None if wg_pending || installed.as_ref().is_some_and(|user| user.wg_enabled) => {
                 Err(FailureCode::RuntimeUnavailable)
             }
             None => Ok(()),
@@ -510,24 +529,30 @@ pub async fn expire_due(pool: &Pool, now: i64) -> nsp_db::Result<usize> {
         .ok_or_else(|| nsp_db::DbError::Invalid(FailureCode::RuntimeUnavailable.as_str().into()))?;
     let projector = ManagedUsers { inner: runtime };
     let mut expired = 0;
+    let mut any_failed = false;
+    let control = nsp_db::managed_control::ManagedControlRepo::new(pool, &projector.inner.key);
+    let cursor = control
+        .processed_cursor()
+        .await?
+        .unwrap_or_else(|| "unprocessed".into());
     for (id,) in rows {
-        let control = nsp_db::managed_control::ManagedControlRepo::new(pool, &projector.inner.key);
-        let cursor = control
-            .processed_cursor()
-            .await?
-            .unwrap_or_else(|| "unprocessed".into());
         let outcomes = projector.reconcile_at(&id, None, now, true, &cursor).await;
         let failed = outcomes
             .iter()
             .any(|outcome| outcome.result != ResultKind::Completed);
         if failed {
-            return Err(nsp_db::DbError::Invalid(
-                FailureCode::RuntimeUnavailable.as_str().into(),
-            ));
+            any_failed = true;
+        } else {
+            expired += 1;
         }
-        expired += 1;
     }
-    Ok(expired)
+    if any_failed {
+        Err(nsp_db::DbError::Invalid(
+            FailureCode::RuntimeUnavailable.as_str().into(),
+        ))
+    } else {
+        Ok(expired)
+    }
 }
 
 #[cfg(test)]
@@ -798,38 +823,58 @@ mod tests {
                 "psk": null, "allowed_ip": "10.66.66.3", "rate_kbps": 0}]
         }))
         .unwrap();
-        let installed = projector.reconcile("alice", Some(&user), "installed").await;
-        assert!(
-            installed
-                .iter()
-                .all(|item| item.result == ResultKind::Completed),
-            "{installed:?}"
-        );
-        assert_eq!(backend.peers.read().await.len(), 1);
-        let unavailable = ManagedUsers::new(
-            pool.clone(),
-            key.data_key(),
-            None,
-            None,
-            None,
-            "10.66.66.0/24".into(),
-            vec![],
-        );
-        let removed = unavailable.reconcile("alice", None, "removed").await;
-        let remaining = backend.peers.read().await.len();
-        let pending: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM server_config WHERE key='managed.wg_apply.alice'",
-        )
-        .fetch_one(&pool)
-        .await
-        .unwrap();
+        for deleted in [true, false] {
+            completed(&projector.reconcile("alice", Some(&user), "installed").await);
+            assert_eq!(backend.peers.read().await.len(), 1);
+            let unavailable = ManagedUsers::new(
+                pool.clone(),
+                key.data_key(),
+                None,
+                None,
+                None,
+                "10.66.66.0/24".into(),
+                vec![],
+            );
+            let omitted = parsed(
+                serde_json::json!({"id":"alice", "name":"Alice", "note":null,
+                "expires_at":null, "wg_peers":[]}),
+            );
+            let desired = if deleted { None } else { Some(&omitted) };
+            let removed = unavailable.reconcile("alice", desired, "removed").await;
+            let remaining = backend.peers.read().await.len();
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM server_config WHERE key='managed.wg_apply.alice'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(
+                remaining, 1,
+                "control: the untouched backend still has the live peer"
+            );
+            assert!(removed.iter().any(|item| item.section == Section::Wg && item.result == ResultKind::RuntimeFailure)
+                && pending == 1, "a missing runtime must preserve pending removal and report WG failure: {removed:?}, pending={pending}");
+            assert_eq!(
+                removed
+                    .iter()
+                    .find(|item| item.section == Section::Wg)
+                    .unwrap()
+                    .code,
+                Some(FailureCode::RuntimeUnavailable)
+            );
+            let retried = projector.retry_pending("confirmed").await.unwrap();
+            assert_eq!(retried.len(), 1);
+            completed(&retried[0].1);
+            assert!(backend.peers.read().await.is_empty());
+            let pending: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM server_config WHERE key='managed.wg_apply.alice'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(pending, 0);
+        }
         wg.stop().await.unwrap();
-        assert_eq!(
-            remaining, 1,
-            "control: the untouched backend still has the live peer"
-        );
-        assert!(removed.iter().any(|item| item.section == Section::Wg && item.result == ResultKind::RuntimeFailure)
-            && pending == 1, "a missing runtime must preserve pending removal and report WG failure: {removed:?}, pending={pending}");
     }
     #[tokio::test]
     async fn managed_revocation_preserves_shared_shadowsocks_sessions() {
@@ -885,6 +930,14 @@ mod tests {
                 });
             }
         });
+        let mut alice = ss.connect_acceptance_client("alice", target).await.unwrap();
+        alice.write_all(b"before").await.unwrap();
+        let mut alice_control = [0; 6];
+        tokio::time::timeout(Duration::from_secs(2), alice.read_exact(&mut alice_control))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&alice_control, b"before");
         let mut bob = ss.connect_acceptance_client("bob", target).await.unwrap();
         bob.write_all(b"before").await.unwrap();
         let mut control = [0; 6];
@@ -899,6 +952,13 @@ mod tests {
                 .iter()
                 .all(|item| item.result == ResultKind::Completed),
             "{outcomes:?}"
+        );
+        let closed = tokio::time::timeout(Duration::from_secs(2), alice.read(&mut alice_control))
+            .await
+            .unwrap();
+        assert!(
+            matches!(closed, Ok(0)) || closed.is_err(),
+            "Alice's established connection must close"
         );
         let continued = tokio::time::timeout(Duration::from_secs(2), async {
             bob.write_all(b"after!").await?;
@@ -986,6 +1046,15 @@ mod tests {
         assert!(
             first.is_err(),
             "control: closed tunnel channel must fail Alice's expiry"
+        );
+        assert!(
+            !nsp_db::UsersRepo::new(&pool)
+                .get("bob")
+                .await
+                .unwrap()
+                .unwrap()
+                .proxy_enabled,
+            "Bob must lose access in the same sweep that reports Alice's failure"
         );
         let second = expire_due(&pool, now + 120).await;
         assert!(

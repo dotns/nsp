@@ -1,6 +1,6 @@
 # Managed user projection
 
-- **status**: completed
+- **status**: implementing
 - **createdAt**: 2026-09-30 00:32
 - **approvedAt**: 2026-09-30 00:32
 - **relatedTask**: 20260930-0032-managed-user-projection
@@ -40,3 +40,11 @@ The supplied-password regression failed before implementation because a 12-chara
 The complete formatter, workspace Clippy with warnings denied, locked all-feature workspace tests, UI typecheck, lint and tests passed. Rust reported 786 passed, no failures and 6 existing ignored cases; the UI suite reported 84 passed across 16 files. Focused protocol acceptance reported 15 passed with zero failures or ignored cases, and the complete self-check repeated those acceptance paths successfully. No dependency or migration changes were needed.
 
 Concurrency and live-removal behavior require additional load-profile validation before integration. Functional implementation and its acceptance checks are complete.
+
+## Remaining identity requirement
+
+Use the authenticated stream identity to register SS sessions under a user lifetime, then revoke that lifetime without cancelling the listener or another user. The locked stream API does not expose that identity, and the newer public getter requires a dependency update before the scoped driver can use it. WireGuard recovery-marker handling and failure-aggregating expiry are implemented; shared-port SS isolation remains pending.
+
+## Current verification
+
+The missing-runtime WG regression and failure-aggregating expiry regression each pass, and both pass again in workspace testing. Formatter and workspace Clippy with warnings denied pass. Locked all-feature workspace testing reports 121 passed and 1 failed in the node package, with the shared-port SS regression still failing because Bob's established connection closes. The preceding API package reports 44 passed. The self-check stops at that failure, so subsequent Rust packages and UI checks do not run. The task remains in progress until authenticated SS identity access and user-specific cancellation are implemented and the complete self-check passes.
