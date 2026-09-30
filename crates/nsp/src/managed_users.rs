@@ -433,12 +433,18 @@ impl ManagedUsers {
         let mut outcomes = vec![SectionOutcome::completed(Section::User)];
         let ss_result = match &self.inner.ss {
             Some(ss) => {
-                if ss_revoke {
-                    ss.revoke_managed_sessions(user_id).await;
+                let removal = if ss_revoke {
+                    ss.revoke_managed_sessions(user_id).await
+                } else {
+                    Ok(())
+                };
+                match removal {
+                    Ok(()) => ss
+                        .sync_from_db()
+                        .await
+                        .map_err(|_| FailureCode::SsApplyFailure),
+                    Err(_) => Err(FailureCode::SsApplyFailure),
                 }
-                ss.sync_from_db()
-                    .await
-                    .map_err(|_| FailureCode::SsApplyFailure)
             }
             None if ss_revoke || installed.as_ref().is_some_and(|user| user.ss_enabled) => {
                 Err(FailureCode::RuntimeUnavailable)
@@ -1263,8 +1269,7 @@ mod tests {
         wg.stop().await.unwrap();
     }
     #[tokio::test]
-    async fn managed_revocation_shared_shadowsocks_swap_preserves_reconnect_and_dedicated_sessions()
-    {
+    async fn managed_revocation_shared_shadowsocks_preserves_other_established_sessions() {
         let dir = tempfile::tempdir().unwrap();
         let pool = nsp_db::open(&dir.path().join("access.sqlite"))
             .await
@@ -1354,6 +1359,20 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&control, b"before");
+        // A standalone-style listener rebuild must not hide previously accepted sessions.
+        let additional = parsed(serde_json::json!({
+            "id":"dave", "name":"dave", "note":null, "expires_at":null,
+            "ss":{"psk":B64.encode([31;16])}, "wg_peers":[]
+        }));
+        completed(
+            &projector
+                .reconcile("dave", Some(&additional), "installed")
+                .await,
+        );
+        // Establish transport before removal but send the authenticated handshake afterwards.
+        let mut pending_alice = SsDriver::connect_acceptance_client_url(&alice_url, target)
+            .await
+            .unwrap();
         let outcomes = projector.reconcile("alice", None, "removed").await;
         assert!(
             outcomes
@@ -1381,12 +1400,19 @@ mod tests {
             matches!(refused, Ok(0)) || refused.is_err(),
             "Alice's old credential must not reconnect"
         );
+        let pending_refused = tokio::time::timeout(Duration::from_secs(2), async {
+            pending_alice.write_all(b"racing").await?;
+            pending_alice.read(&mut alice_control).await
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(pending_refused, Ok(0)) || pending_refused.is_err(),
+            "A connection accepted before removal must not relay a late Alice handshake"
+        );
         assert_eq!(ss.user_client_material("bob").await.unwrap().url, bob_url);
-        let mut reconnected = SsDriver::connect_acceptance_client_url(&bob_url, target)
-            .await
-            .unwrap();
-        reconnected.write_all(b"after!").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), reconnected.read_exact(&mut control))
+        bob.write_all(b"after!").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), bob.read_exact(&mut control))
             .await
             .unwrap()
             .unwrap();
@@ -1403,6 +1429,41 @@ mod tests {
             &dedicated_control, b"after!",
             "the separate dedicated listener must retain its established session"
         );
+        completed(&projector.reconcile("bob", None, "removed").await);
+        completed(&projector.reconcile("dave", None, "removed").await);
+        let root_password = B64
+            .encode(ss.ensure_server_psk().await.unwrap())
+            .replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D");
+        let root_url = format!(
+            "ss://{}:{root_password}@127.0.0.1:{port}",
+            ss.status().await.method
+        );
+        match SsDriver::connect_acceptance_client_url(&root_url, target).await {
+            Ok(mut root) => {
+                let root_refused = tokio::time::timeout(Duration::from_secs(2), async {
+                    root.write_all(b"root!!").await?;
+                    root.read(&mut control).await
+                })
+                .await
+                .unwrap();
+                assert!(
+                    matches!(root_refused, Ok(0)) || root_refused.is_err(),
+                    "Revoking the last managed user must not enable root-key authentication"
+                );
+            }
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused),
+        }
+        carol.write_all(b"final!").await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            carol.read_exact(&mut dedicated_control),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&dedicated_control, b"final!");
         ss.stop().await.unwrap();
         echo_task.abort();
     }
