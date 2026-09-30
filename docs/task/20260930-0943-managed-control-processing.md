@@ -1,6 +1,6 @@
 # Managed control processing
 
-- **status**: completed
+- **status**: in_progress
 - **priority**: P1
 - **createdAt**: 2026-09-30 09:43
 
@@ -43,3 +43,9 @@ The disabled split-tunnel transaction still reads both named routing tables thro
 ## Completed verification
 
 Focused acceptance and the complete Rust and UI self-check ran against a committed clean source tree and exited zero. The focused command reported 13 passed with no failures or ignored tests; the complete node binary suite reported 88 passed and the UI suite reported 84 passed across 16 files. Mock-center, receipt recovery and run-scope tests reported 11 passed with no failures. All changed managed TypeScript sources transpiled successfully. The previously failing Docker measurement is not an acceptance result for these repairs; managed and standalone Docker execution must be repeated to establish packet behavior and skip counts.
+
+## Companion mount prerequisite
+
+The managed packet scenario reached companion execution but the mounted path was a directory. Short bind syntax created a host directory because the fresh checkout had no release companion. Native node image building produces only the node server and does not populate the host companion path. Build and identify the managed companion before composing its fixture, require a regular executable artifact, and prevent bind source directory creation. Retain the existing QUIC build target and supplied-companion workflow. Validate the executable in the actual tester ABI and leave packet acceptance pending until the Docker suites execute.
+
+The companion prerequisite regressions first failed when a directory and missing file were accepted. Executing the actual companion also exposed that `--version` is unsupported, so the executable probe now uses its supported `--help` command. The three focused checks now pass. The managed runner builds the native release package with locked dependencies, selects the executable path from Cargo artifact metadata, verifies execution and records its digest before Compose. A supplied companion is validated without changing its permissions. The shared bind is read-only and rejects a missing source instead of creating a directory. The original QUIC Docker build instructions and its supplied release companion workflow remain unchanged.

@@ -46,7 +46,7 @@ if (managed) describe("center-supplied managed traffic", () => {
     const client = await bootstrapClient();
     const status = await client.ok<{ backend: string; interface: string }>("GET", "/api/protocol/wg/status");
     expect(status.backend).toBe("userspace");
-    await sh(["/usr/local/bin/nsp-quic-tun", "--version"]);
+    await sh(["/usr/local/bin/nsp-quic-tun", "--help"]);
     const keys = await generateWgKeypair();
     const user = richUser("managed-wg");
     const psk = secret(32); const tunnelPsk = secret(32); const rotatedTunnel = secret(32);

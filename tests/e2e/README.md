@@ -157,7 +157,8 @@ bun install                      # one-time, picks up @types/bun + tsc
 bun run e2e
 
 # Managed processing and supplied-credential traffic. The runner requests a
-# per-node bootstrap token and selects the userspace WG server backend.
+# per-node bootstrap token, selects the userspace WG server backend and
+# builds its native release companion (or uses NSP_QUIC_TUN_BIN).
 bun run e2e:control
 
 # QUIC obfuscation smoke. Requires a host release companion at
