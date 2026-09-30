@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-09-30 02:23 [completed]
+
+Docker end-to-end runs now use distinct Compose projects, containers, images,
+volumes, bridges, addresses, and cleanup labels derived from their checkout.
+Two default suites ran concurrently from separate checkouts without resource
+collisions. See
+[20260930-0223-isolate-docker-e2e-resources](task/20260930-0223-isolate-docker-e2e-resources.md).
+
 ## 2026-09-30 00:03 [completed]
 
 The enrollment control-path and DNS reservation regression tests now live in
