@@ -615,6 +615,42 @@ impl<'a> UsersRepo<'a> {
             }
             if let Some(ss) = user.ss() {
                 let plain = managed_key(ss.psk().expose(), 16)?;
+                let credentials: Vec<(Vec<u8>,)> =
+                    sqlx::query_as("SELECT psk_enc FROM ss_credentials WHERE user_id != ?")
+                        .bind(user_id)
+                        .fetch_all(&mut *tx)
+                        .await?;
+                for (sealed,) in credentials {
+                    if key.open(&sealed).map_err(|_| invalid())? == plain {
+                        return Err(invalid());
+                    }
+                }
+                let identity: Option<(Vec<u8>,)> =
+                    sqlx::query_as("SELECT value FROM server_config WHERE key = 'ss_server_psk'")
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if let Some((sealed,)) = identity {
+                    if key.open(&sealed).map_err(|_| invalid())? == plain {
+                        return Err(invalid());
+                    }
+                }
+                // Desired grants retain credential ownership while expiry removes live rows.
+                let intents: Vec<(Vec<u8>,)> = sqlx::query_as(
+                    "SELECT sealed_content FROM managed_desired_users WHERE user_id != ?",
+                )
+                .bind(user_id)
+                .fetch_all(&mut *tx)
+                .await?;
+                for (sealed,) in intents {
+                    let plaintext = key.open(&sealed).map_err(|_| invalid())?;
+                    let intent: nsp_core::managed::RichUser =
+                        serde_json::from_slice(&plaintext).map_err(|_| invalid())?;
+                    if let Some(grant) = intent.ss() {
+                        if managed_key(grant.psk().expose(), 16)? == plain {
+                            return Err(invalid());
+                        }
+                    }
+                }
                 if plain.len() != 16
                     || ss.rate_kbps().unwrap_or(0) > 1_000_000
                     || (ss.rate_kbps().unwrap_or(0) > 0 && ss.port().is_none())

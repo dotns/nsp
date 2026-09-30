@@ -2,7 +2,7 @@
 
 # --- Rust build (musl static) ---
 FROM rust:1.96.0-alpine AS build
-RUN apk add --no-cache musl-dev pkgconfig perl make bash sqlite-static
+RUN apk add --no-cache musl-dev pkgconfig perl make cmake bash sqlite-static
 WORKDIR /src
 
 # Use full source tree and keep Cargo dependencies in BuildKit caches.
