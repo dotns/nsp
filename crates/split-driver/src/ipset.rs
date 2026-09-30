@@ -113,6 +113,8 @@ pub async fn rebuild_atomic<M: IpSetManager + ?Sized>(
 #[derive(Debug, Clone)]
 pub struct ShellIpSetManager {
     bin: String,
+    #[cfg(test)]
+    search_path: Option<std::path::PathBuf>,
 }
 
 impl ShellIpSetManager {
@@ -124,7 +126,19 @@ impl ShellIpSetManager {
         } else {
             "ipset".to_owned()
         };
-        Self { bin }
+        Self {
+            bin,
+            #[cfg(test)]
+            search_path: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_path(path: std::path::PathBuf) -> Self {
+        Self {
+            bin: "ipset".to_owned(),
+            search_path: Some(path),
+        }
     }
 
     async fn output(&self, args: &[String]) -> Result<Output, IpSetError> {
@@ -135,7 +149,12 @@ impl ShellIpSetManager {
             "running ipset command"
         );
 
-        Command::new(&self.bin)
+        let mut command = Command::new(&self.bin);
+        #[cfg(test)]
+        if let Some(path) = &self.search_path {
+            command.env("PATH", path);
+        }
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -218,7 +237,12 @@ impl IpSetManager for ShellIpSetManager {
             "running ipset restore batch"
         );
 
-        let mut child = Command::new(&self.bin)
+        let mut command = Command::new(&self.bin);
+        #[cfg(test)]
+        if let Some(path) = &self.search_path {
+            command.env("PATH", path);
+        }
+        let mut child = command
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
