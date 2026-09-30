@@ -290,19 +290,20 @@ impl ControlClient {
 
     async fn apply_work(&self, work: PendingWork) -> Result<()> {
         let received: ReceivedConfig = serde_json::from_slice(&work.payload)?;
-        // Apply policy first, then release omitted owners before assigning credentials.
+        // Release removed allocations before policy validation and new assignments.
         let mut items = work.items;
         let removals: BTreeSet<&str> = received.removals.iter().map(String::as_str).collect();
         items.sort_by_key(|item| {
-            if item.section == "settings" {
-                0
-            } else if item.section == "firewall" {
-                1
-            } else if item
-                .user_id
-                .as_deref()
-                .is_some_and(|id| removals.contains(id))
+            if item.section == "user"
+                && item
+                    .user_id
+                    .as_deref()
+                    .is_some_and(|id| removals.contains(id))
             {
+                0
+            } else if item.section == "settings" {
+                1
+            } else if item.section == "firewall" {
                 2
             } else {
                 3
@@ -1872,6 +1873,165 @@ mod tests {
             Ok(self.rules.lock().unwrap().clone())
         }
     }
+    #[tokio::test]
+    async fn control_full_removes_allocations_before_narrowing_subnet() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("subnet.sqlite"))
+            .await
+            .unwrap();
+        let master = Arc::new(MasterKey::generate());
+        let backend = Arc::new(Backend::default());
+        let wg = WgDriver::with_backend(
+            wg_config(),
+            pool.clone(),
+            master.clone(),
+            backend.clone(),
+            ResolvedBackend {
+                requested: BackendKind::Userspace,
+                effective: BackendKind::Userspace,
+            },
+        );
+        wg.spawn_real().await.unwrap();
+        let mut config = ProxyConfig::default();
+        config.http.listen = "127.0.0.1:8443".parse().unwrap();
+        config.wireguard.enabled = true;
+        config.wireguard.subnet = "10.66.66.0/24".into();
+        config.control.enabled = true;
+        config.control.allow_insecure_http = true;
+        let service = crate::descriptor::build(&config, None, Some(&wg), None)
+            .await
+            .unwrap();
+        let users = crate::managed_users::start(
+            pool.clone(),
+            master.clone(),
+            None,
+            None,
+            Some(wg.clone()),
+            &service,
+        )
+        .await
+        .unwrap();
+        let policy = crate::managed_policy::start(
+            true,
+            pool.clone(),
+            config.clone(),
+            None,
+            None,
+            Some(wg.clone()),
+            None,
+            None,
+            None,
+            &service,
+        )
+        .unwrap()
+        .unwrap();
+        let mut old = user("old-allocation");
+        old["wg_peers"] = json!([{"id":"old-peer","label":"outside narrowed subnet","public_key":B64.encode([19;32]),"psk":B64.encode([23;32]),"allowed_ip":"10.66.66.200","rate_kbps":0}]);
+        let mut next = user("new-allocation");
+        next["wg_peers"] = json!([{"id":"new-peer","label":"inside narrowed subnet","public_key":B64.encode([29;32]),"psk":B64.encode([31;32]),"allowed_ip":"10.66.66.3","rate_kbps":0}]);
+        let mut initial = full("wide", vec![old]);
+        initial["settings"]["wg_subnet"] = "10.66.66.0/24".into();
+        let mut narrowed = full("narrowed", vec![next]);
+        narrowed["settings"]["wg_subnet"] = "10.66.66.0/29".into();
+        let mut rejected = full("removed-with-rejected-settings", vec![]);
+        rejected["settings"]["wg_subnet"] = "invalid-subnet".into();
+        let center = Center::new(vec![initial, narrowed, rejected]).await;
+        config.control.url = Some(center.url.clone());
+        let client = ControlClient::new(
+            pool.clone(),
+            ServiceSource {
+                config,
+                quic_pin: None,
+            },
+            crate::enroll::Identity {
+                node_id: "node-test".into(),
+                center_url: center.url.clone(),
+                bearer: "synthetic-bearer".into(),
+            },
+            Projectors {
+                key: master.data_key(),
+                users: users.projector.clone(),
+                policy: policy.projector.clone(),
+                proxy: None,
+            },
+            None,
+            None,
+            Some(wg.clone()),
+        )
+        .unwrap();
+        client.pull().await.unwrap();
+        assert!(client
+            .repo()
+            .desired_user("old-allocation")
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(backend.peers.read().await.len(), 1);
+        assert_eq!(wg.subnet().await.unwrap().to_string(), "10.66.66.0/24");
+        client.pull().await.unwrap();
+        assert_eq!(
+            wg.subnet().await.unwrap().to_string(),
+            "10.66.66.0/29",
+            "full replacement must release omitted allocations before settings validation"
+        );
+        assert!(client
+            .repo()
+            .desired_user("old-allocation")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(client
+            .repo()
+            .desired_user("new-allocation")
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(backend.peers.read().await[0].public_key, [29; 32]);
+        let outcomes: Vec<(String, String, String)> = sqlx::query_as("SELECT section,user_id,result FROM managed_outcomes WHERE cursor='narrowed' AND (section IN ('settings','firewall') OR section='user') ORDER BY sequence")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(
+            outcomes
+                .iter()
+                .map(|row| (row.0.as_str(), row.1.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("user", "old-allocation"),
+                ("settings", ""),
+                ("firewall", ""),
+                ("user", "new-allocation")
+            ]
+        );
+        assert!(outcomes.iter().all(|row| row.2 == "completed"));
+        assert_eq!(
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some("narrowed")
+        );
+        client.pull().await.unwrap();
+        assert!(client
+            .repo()
+            .desired_user("new-allocation")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(backend.peers.read().await.is_empty());
+        assert_eq!(wg.subnet().await.unwrap().to_string(), "10.66.66.0/29");
+        let outcomes: Vec<(String,String,String)> = sqlx::query_as("SELECT section,user_id,result FROM managed_outcomes WHERE cursor='removed-with-rejected-settings' AND section IN ('user','settings','firewall') ORDER BY sequence")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(
+            outcomes,
+            vec![
+                ("user".into(), "new-allocation".into(), "completed".into()),
+                ("settings".into(), "".into(), "rejected".into()),
+                ("firewall".into(), "".into(), "completed".into())
+            ]
+        );
+        assert_eq!(
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some("removed-with-rejected-settings")
+        );
+        wg.stop().await.unwrap();
+    }
+
     #[tokio::test]
     async fn control_production_construction_projects_real_drivers_and_fixed_diagnostics() {
         let dir = tempfile::tempdir().unwrap();
