@@ -400,12 +400,16 @@ fn stderr_text(output: &Output) -> String {
 }
 
 fn parse_rules_json(output: &str) -> Result<Vec<DesiredRule>, PolicyError> {
-    let rows = split_json_objects(output, "ip -j rule show")?;
+    let rows = parse_snapshot_objects(output, "ip -j rule show")?;
     let mut rules = Vec::new();
     for row in rows {
-        let Some(priority) = json_field(&row, "priority")
-            .or_else(|| json_field(&row, "pref"))
-            .and_then(|value| parse_u32_text(&value))
+        let priority_key = if row.get("priority").is_some() {
+            "priority"
+        } else {
+            "pref"
+        };
+        let Some(priority) =
+            json_scalar_field(&row, priority_key).and_then(|value| parse_u32_text(&value))
         else {
             continue;
         };
@@ -413,11 +417,12 @@ fn parse_rules_json(output: &str) -> Result<Vec<DesiredRule>, PolicyError> {
             continue;
         }
         let Some((fwmark, fwmark_mask)) =
-            json_field(&row, "fwmark").and_then(|value| parse_fwmark_text(&value))
+            json_scalar_field(&row, "fwmark").and_then(|value| parse_fwmark_text(&value))
         else {
             continue;
         };
-        let Some(table) = json_field(&row, "table").and_then(|value| table_from_text(&value))
+        let Some(table) =
+            json_scalar_field(&row, "table").and_then(|value| table_from_text(&value))
         else {
             continue;
         };
@@ -432,28 +437,20 @@ fn parse_rules_json(output: &str) -> Result<Vec<DesiredRule>, PolicyError> {
 }
 
 fn parse_routes_json(output: &str) -> Result<Vec<DesiredRoute>, PolicyError> {
-    let rows = split_json_objects(output, "ip -j route show table all")?;
-    let compact = |text: &str| {
-        text.chars()
-            .filter(|ch| !ch.is_ascii_whitespace())
-            .collect::<String>()
-    };
-    if compact(output) != compact(&format!("[{}]", rows.join(","))) {
-        return Err(PolicyError::Command(
-            "route snapshot JSON was not an array of objects".to_owned(),
-        ));
-    }
+    let rows = parse_snapshot_objects(output, "ip -j route show table all")?;
     let mut routes = Vec::new();
     for row in rows {
         // The main table has no table field. Reserved tables may be named or numeric.
-        let Some(table) = json_field(&row, "table").and_then(|value| table_from_text(&value))
+        let Some(table) =
+            json_scalar_field(&row, "table").and_then(|value| table_from_text(&value))
         else {
             continue;
         };
-        let kind = json_field(&row, "type").filter(|value| value != "unicast");
-        let dst = json_field(&row, "dst").unwrap_or_else(|| "default".to_owned());
-        let dev = json_field(&row, "dev").unwrap_or_default();
-        let gateway = match json_field(&row, "gateway").or_else(|| json_field(&row, "via")) {
+        let kind = json_string_field(&row, "type")?.filter(|value| value != "unicast");
+        let dst = json_string_field(&row, "dst")?.unwrap_or_else(|| "default".to_owned());
+        let dev = json_string_field(&row, "dev")?.unwrap_or_default();
+        let gateway = match json_string_field(&row, "gateway")?.or(json_string_field(&row, "via")?)
+        {
             Some(value) => Some(parse_ip_addr_text(&value)?),
             None => None,
         };
@@ -468,89 +465,39 @@ fn parse_routes_json(output: &str) -> Result<Vec<DesiredRoute>, PolicyError> {
     Ok(routes)
 }
 
-fn split_json_objects(output: &str, command: &str) -> Result<Vec<String>, PolicyError> {
-    let trimmed = output.trim();
-    if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
-        return Err(PolicyError::Command(format!(
-            "`{command}` JSON was not an array"
-        )));
+fn parse_snapshot_objects(
+    output: &str,
+    command: &str,
+) -> Result<Vec<serde_json::Value>, PolicyError> {
+    // Validate the entire document before table or priority filtering. A broken
+    // unrelated row must not conceal a damaged snapshot or publish partial state.
+    let document: serde_json::Value = serde_json::from_str(output)
+        .map_err(|err| PolicyError::Command(format!("failed to parse `{command}` JSON: {err}")))?;
+    match document {
+        serde_json::Value::Array(rows) if rows.iter().all(serde_json::Value::is_object) => Ok(rows),
+        _ => Err(PolicyError::Command(format!(
+            "`{command}` JSON was not an array of objects"
+        ))),
     }
-
-    let mut rows = Vec::new();
-    let mut depth = 0u32;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut start = None;
-    for (idx, ch) in trimmed.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_string {
-            match ch {
-                '\\' => escaped = true,
-                '"' => in_string = false,
-                _ => {}
-            }
-            continue;
-        }
-        match ch {
-            '"' => in_string = true,
-            '{' => {
-                if depth == 0 {
-                    start = Some(idx);
-                }
-                depth += 1;
-            }
-            '}' => {
-                depth = depth.checked_sub(1).ok_or_else(|| {
-                    PolicyError::Command(format!("failed to parse `{command}` JSON objects"))
-                })?;
-                if depth == 0 {
-                    if let Some(start) = start.take() {
-                        rows.push(trimmed[start..=idx].to_owned());
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-    if depth != 0 || in_string {
-        return Err(PolicyError::Command(format!(
-            "failed to parse `{command}` JSON objects"
-        )));
-    }
-    Ok(rows)
 }
 
-fn json_field(object: &str, key: &str) -> Option<String> {
-    let target = format!("\"{key}\"");
-    let after_key = object.get(object.find(&target)? + target.len()..)?;
-    let after_colon = after_key.get(after_key.find(':')? + 1..)?.trim_start();
-    if let Some(value) = after_colon.strip_prefix('"') {
-        return read_json_string(value);
+fn json_scalar_field(object: &serde_json::Value, key: &str) -> Option<String> {
+    match object.get(key)? {
+        serde_json::Value::String(value) => Some(value.clone()),
+        serde_json::Value::Number(value) => Some(value.to_string()),
+        _ => None,
     }
-
-    let end = after_colon.find([',', '}']).unwrap_or(after_colon.len());
-    Some(after_colon[..end].trim().to_owned())
 }
 
-fn read_json_string(value: &str) -> Option<String> {
-    let mut out = String::new();
-    let mut escaped = false;
-    for ch in value.chars() {
-        if escaped {
-            out.push(ch);
-            escaped = false;
-            continue;
-        }
-        match ch {
-            '\\' => escaped = true,
-            '"' => return Some(out),
-            _ => out.push(ch),
-        }
-    }
-    None
+fn json_string_field(object: &serde_json::Value, key: &str) -> Result<Option<String>, PolicyError> {
+    object
+        .get(key)
+        .map(|value| {
+            value.as_str().map(str::to_owned).ok_or_else(|| {
+                PolicyError::Command(format!("route snapshot field `{key}` was not a string"))
+            })
+        })
+        .transpose()
 }
 
 // `mark` and `mask` are the genuine fwmark domain terms (a one-character
@@ -858,6 +805,118 @@ mod tests {
     }
 
     #[test]
+    fn rule_snapshot_preserves_filters_and_reads_only_top_level_fields() {
+        let rules = parse_rules_json(
+            r#"[
+                {"priority":29999,"fwmark":"0x100","table":200},
+                {"priority":30100,"fwmark":"0x100","table":200},
+                {"priority":30000,"fwmark":256,"table":200},
+                {"pref":"0x7531","fwmark":"0x101/0xff","table":"nsp_default"},
+                {"priority":null,"pref":30002,"fwmark":"0x100","table":200},
+                {"priority":30003,"fwmark":"invalid","table":200},
+                {"priority":30004,"fwmark":"0x100","table":202},
+                {"metadata":{"priority":30005,"fwmark":"0x100","table":200}}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].priority, 30000);
+        assert_eq!(rules[0].fwmark, 256);
+        assert_eq!(rules[0].fwmark_mask, u32::MAX);
+        assert_eq!(rules[0].table, TABLE_NSP_CN);
+        assert_eq!(rules[1].priority, 30001);
+        assert_eq!(rules[1].fwmark, 257);
+        assert_eq!(rules[1].fwmark_mask, 255);
+        assert_eq!(rules[1].table, TABLE_NSP_DEFAULT);
+        assert!(parse_rules_json("[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn route_snapshot_decodes_strings_and_ignores_nested_ownership_fields() {
+        let routes = parse_routes_json(
+            r#"[
+                {"metadata":{"table":200,"dst":"unowned"},"dst":"default","dev":"operator0"},
+                {"table":200,"metadata":{"dst":"unowned","dev":"operator0"},"dst":"198.51.100.0/24","dev":"eth\u0039","type":"unicast","via":"192.0.2.1"}
+            ]"#,
+        )
+        .unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].dst, "198.51.100.0/24");
+        assert_eq!(routes[0].dev, "eth9");
+        assert_eq!(routes[0].gateway, Some("192.0.2.1".parse().unwrap()));
+        assert_eq!(routes[0].kind, None);
+        for output in [
+            r#"[{"table":200,"dst":false}]"#,
+            r#"[{"table":200,"dev":{}}]"#,
+            r#"[{"table":200,"dst":"bad\q"}]"#,
+            r#"[{"table":202,"metadata":{"values":[1,]}}]"#,
+        ] {
+            assert!(matches!(
+                parse_routes_json(output),
+                Err(PolicyError::Command(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn rule_snapshot_rejects_malformed_document_without_partial_acceptance() {
+        for output in [
+            "garbage",
+            "{}",
+            "[null]",
+            "[broken]",
+            "[{},]",
+            "[{}{}]",
+            r#"[{"priority":30000,"fwmark":"0x100","table":200},{"priority":100,"metadata":{"values":[1,]}}]"#,
+        ] {
+            assert!(matches!(
+                parse_rules_json(output),
+                Err(PolicyError::Command(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn rule_snapshot_rejects_invalid_objects_before_priority_and_table_filtering() {
+        let mut accepted = Vec::new();
+        for (priority, table) in [(30000, 200), (100, 200), (30000, 202)] {
+            for row in [
+                format!(r#"[{{"priority":{priority},"table":{table},"fwmark":"0x100",}}]"#),
+                format!(r#"[{{"priority":{priority},"table":{table},"fwmark":"0x100" garbage}}]"#),
+                format!(
+                    r#"[{{"priority":{priority},"table":{table},"metadata":{{"nested":true,}}}}]"#
+                ),
+            ] {
+                if !matches!(parse_rules_json(&row), Err(PolicyError::Command(_))) {
+                    accepted.push(row);
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "accepted invalid rows: {accepted:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn rule_snapshot_shell_rejects_invalid_objects_before_filtering() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("ip");
+        let output = dir.path().join("rules.json");
+        std::fs::write(&bin, format!("#!/bin/sh\ncat '{}'\n", output.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = ShellPolicyManager::with_test_binary(bin.to_string_lossy().into_owned());
+        let mut accepted = Vec::new();
+        for (priority, table) in [(30000, 200), (100, 200), (30000, 202)] {
+            let row = format!(r#"[{{"priority":{priority},"table":{table},"fwmark":"0x100",}}]"#);
+            std::fs::write(&output, &row).unwrap();
+            if !matches!(manager.list_nsp_rules().await, Err(PolicyError::Command(_))) {
+                accepted.push(row);
+            }
+        }
+        assert!(accepted.is_empty(), "accepted invalid rows: {accepted:?}");
+    }
+
+    #[test]
     fn route_snapshot_filters_named_and_numeric_tables_without_operator_routes() {
         let routes = parse_routes_json(
             r#"[
@@ -890,6 +949,7 @@ mod tests {
             "[{},]",
             "[{}{}]",
             r#"[{"table":200,"gateway":"not-an-address"}]"#,
+            r#"[{"table":200,"dst":"default"},{"table":202,"dst":"default",}]"#,
         ] {
             assert!(
                 matches!(parse_routes_json(output), Err(PolicyError::Command(_))),
