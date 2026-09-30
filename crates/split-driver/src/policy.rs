@@ -550,6 +550,55 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    #[cfg(unix)]
+    #[rustfmt::skip]
+    #[tokio::test]
+    async fn snapshot_rejects_mixed_valid_and_malformed_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("ip");
+        let snapshot = dir.path().join("snapshot.json");
+        std::fs::write(&bin, format!("#!/bin/sh\ncat '{}'\n", snapshot.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = ShellPolicyManager::with_test_binary(bin.to_string_lossy().into_owned());
+
+        std::fs::write(&snapshot, "[]").unwrap();
+        assert!(manager.list_nsp_routes().await.unwrap().is_empty());
+        assert!(manager.list_nsp_rules().await.unwrap().is_empty());
+
+        let valid = r#"{"priority":30000,"fwmark":"0x100","table":200,"dst":"default","dev":"eth0"}"#;
+        std::fs::write(&snapshot, format!("[{valid}]")).unwrap();
+        assert_eq!(manager.list_nsp_routes().await.unwrap().len(), 1);
+        assert_eq!(manager.list_nsp_rules().await.unwrap().len(), 1);
+
+        let mut accepted = Vec::new();
+        for table in [200, 202] {
+            let malformed =
+                format!(r#"{{"priority":100,"table":{table},"metadata":{{"flag":true,}}}}"#);
+            for document in [
+                format!("[{valid},{malformed}]"),
+                format!("[{malformed},{valid}]"),
+            ] {
+                std::fs::write(&snapshot, &document).unwrap();
+                if !matches!(
+                    manager.list_nsp_routes().await,
+                    Err(PolicyError::Command(_))
+                ) {
+                    accepted.push(("routes", document.clone()));
+                }
+                if !matches!(manager.list_nsp_rules().await, Err(PolicyError::Command(_))) {
+                    accepted.push(("rules", document));
+                }
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "accepted damaged snapshots: {accepted:?}"
+        );
+    }
+
     #[derive(Debug, Clone, Eq, PartialEq)]
     enum MockOp {
         EnsureRtTablesFile,
