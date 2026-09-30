@@ -47,3 +47,4 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20260929-1609-managed-node-enrollment Managed node enrollment**](20260929-1609-managed-node-enrollment.md) `2026-09-29`
 - [x] [**20260930-0223-isolate-docker-e2e-resources Isolate Docker end-to-end resources**](20260930-0223-isolate-docker-e2e-resources.md) `2026-09-30`
 - [x] [**20260930-0032-managed-user-projection Managed user projection**](20260930-0032-managed-user-projection.md) `2026-09-30`
+- [x] [**20260930-0424-managed-policy-projection Managed policy projection**](20260930-0424-managed-policy-projection.md) `2026-09-30`

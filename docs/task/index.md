@@ -70,3 +70,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20260930-0003-inline-enrollment-tests Inline enrollment regression tests**](20260930-0003-inline-enrollment-tests.md) `P1`
 - [x] [**20260930-0223-isolate-docker-e2e-resources Isolate Docker end-to-end resources**](20260930-0223-isolate-docker-e2e-resources.md) `P1`
 - [x] [**20260930-0032-managed-user-projection Apply managed users through the existing drivers**](20260930-0032-managed-user-projection.md) `P1`
+- [x] [**20260930-0424-managed-policy-projection Apply managed settings and firewall policy**](20260930-0424-managed-policy-projection.md) `P1`

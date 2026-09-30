@@ -532,6 +532,15 @@ impl WgDriver {
     pub async fn set_subnet(&self, subnet: Option<Ipv4Network>) -> Result<()> {
         let _guard = self.inner.peer_state.lock().await;
         let prior_dns_secondary = self.restorable_dns_secondary();
+        let prior_subnet = *self.inner.subnet.read().await;
+        if *self.inner.started.read().await && prior_subnet != subnet {
+            if let (Some(address), Some(old_subnet)) = (prior_dns_secondary, prior_subnet) {
+                self.inner
+                    .backend
+                    .remove_secondary_address(address, old_subnet.prefix())
+                    .await?;
+            }
+        }
         *self.inner.subnet.write().await = subnet;
         // Rebuild IPAM from DB peers so pre-existing in-subnet leases
         // stay marked. Peers whose allowed_ip is outside the new range
@@ -564,6 +573,14 @@ impl WgDriver {
                     dns_secondary = %addr,
                     "dropping DNS secondary reservation because wg_subnet is unset"
                 );
+            }
+        }
+        if *self.inner.started.read().await && prior_subnet != subnet {
+            if let (Some(address), Some(subnet)) = (retained_dns_secondary, subnet) {
+                self.inner
+                    .backend
+                    .add_secondary_address(address, subnet.prefix())
+                    .await?;
             }
         }
         self.set_restorable_dns_secondary(retained_dns_secondary);
@@ -695,6 +712,62 @@ impl WgDriver {
             .add_secondary_address(addr, prefix)
             .await?;
         self.set_restorable_dns_secondary(Some(addr));
+        Ok(())
+    }
+
+    /// Restore DNS address ownership and the live secondary interface address.
+    pub async fn restore_dns_secondary(&self, prior: Option<Ipv4Addr>) -> Result<()> {
+        let _guard = self.inner.peer_state.lock().await;
+        let current = self
+            .inner
+            .ipam
+            .lock()
+            .await
+            .as_ref()
+            .and_then(Ipam::dns_secondary);
+        if current == prior && self.restorable_dns_secondary() == prior {
+            return Ok(());
+        }
+        let subnet = *self.inner.subnet.read().await;
+        let mut restored = match subnet {
+            Some(subnet) => Some(Ipam::new(subnet)?),
+            None => None,
+        };
+        if let Some(ipam) = &mut restored {
+            for row in WgRepo::new(&self.inner.db).list().await? {
+                if let Ok(address) = row.allowed_ip.parse() {
+                    ipam.mark_used(address)?;
+                }
+            }
+            if let Some(address) = prior {
+                ipam.reserve_dns_secondary(address)?;
+            }
+        } else if prior.is_some() {
+            return Err(WgError::Invalid(
+                "cannot restore DNS reservation without subnet".into(),
+            ));
+        }
+        if *self.inner.started.read().await {
+            let prefix = subnet
+                .ok_or_else(|| {
+                    WgError::Invalid("cannot restore DNS address without subnet".into())
+                })?
+                .prefix();
+            if let Some(address) = current {
+                self.inner
+                    .backend
+                    .remove_secondary_address(address, prefix)
+                    .await?;
+            }
+            if let Some(address) = prior {
+                self.inner
+                    .backend
+                    .add_secondary_address(address, prefix)
+                    .await?;
+            }
+        }
+        *self.inner.ipam.lock().await = restored;
+        self.set_restorable_dns_secondary(prior);
         Ok(())
     }
 
@@ -3786,6 +3859,7 @@ mod tests {
         live_peers: tokio::sync::Mutex<Vec<BackendPeer>>,
         secondary_addresses: tokio::sync::Mutex<Vec<(Ipv4Addr, u8)>>,
         fail_secondary_add: std::sync::atomic::AtomicBool,
+        fail_secondary_remove: std::sync::atomic::AtomicBool,
         supports_secondary_add: std::sync::atomic::AtomicBool,
         up_calls: std::sync::atomic::AtomicUsize,
     }
@@ -3802,6 +3876,7 @@ mod tests {
                 live_peers: tokio::sync::Mutex::new(Vec::new()),
                 secondary_addresses: tokio::sync::Mutex::new(Vec::new()),
                 fail_secondary_add: std::sync::atomic::AtomicBool::new(false),
+                fail_secondary_remove: std::sync::atomic::AtomicBool::new(false),
                 supports_secondary_add: std::sync::atomic::AtomicBool::new(true),
                 up_calls: std::sync::atomic::AtomicUsize::new(0),
             }
@@ -3883,12 +3958,65 @@ mod tests {
             self.secondary_addresses.lock().await.push((addr, prefix));
             Ok(())
         }
+        async fn remove_secondary_address(&self, addr: Ipv4Addr, prefix: u8) -> Result<()> {
+            if self
+                .fail_secondary_remove
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(WgError::Invalid("secondary address removal failed".into()));
+            }
+            self.secondary_addresses
+                .lock()
+                .await
+                .retain(|value| *value != (addr, prefix));
+            Ok(())
+        }
         async fn list_peer_stats(&self) -> Result<Vec<BackendPeerStats>> {
             Ok(self.stats.read().await.clone())
         }
         fn availability(&self) -> backend::BackendAvailability {
             backend::BackendAvailability::ok()
         }
+    }
+
+    #[tokio::test]
+    async fn managed_settings_apply_restores_live_dns_secondary_address_and_ipam() {
+        let (_dir, pool) = pool().await;
+        let backend = Arc::new(CannedBackend::new());
+        let driver = WgDriver::with_backend(
+            cfg(),
+            pool,
+            master_key(),
+            backend.clone(),
+            ResolvedBackend {
+                requested: BackendKind::Userspace,
+                effective: BackendKind::Userspace,
+            },
+        );
+        driver.spawn_real().await.unwrap();
+        let address = "10.66.66.2".parse().unwrap();
+        driver.reserve_dns_secondary(address).await.unwrap();
+        assert_eq!(backend.secondary_addresses().await, vec![(address, 24)]);
+        backend
+            .fail_secondary_remove
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(driver.restore_dns_secondary(None).await.is_err());
+        assert_eq!(driver.current_dns_secondary().await, Some(address));
+        assert_eq!(backend.secondary_addresses().await, vec![(address, 24)]);
+        backend
+            .fail_secondary_remove
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+        driver.restore_dns_secondary(None).await.unwrap();
+        assert_eq!(driver.current_dns_secondary().await, None);
+        assert!(backend.secondary_addresses().await.is_empty());
+        driver.restore_dns_secondary(Some(address)).await.unwrap();
+        assert_eq!(driver.current_dns_secondary().await, Some(address));
+        assert_eq!(backend.secondary_addresses().await, vec![(address, 24)]);
+        assert_eq!(
+            backend.up_calls(),
+            1,
+            "compensation must not restart the interface"
+        );
     }
 
     #[tokio::test]
