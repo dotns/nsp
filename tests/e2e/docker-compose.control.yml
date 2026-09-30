@@ -11,6 +11,11 @@
 # its own scenario.
 
 services:
+  quic-tls-init:
+    # The managed tester already contains OpenSSL; setup needs no package index.
+    image: ${E2E_QUIC_TESTER_IMAGE:?}
+    pull_policy: never
+
   nsp:
     environment:
       NSP_CONTROL: "true"
