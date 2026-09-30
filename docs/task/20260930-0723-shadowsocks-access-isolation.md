@@ -1,6 +1,6 @@
 # Shadowsocks access isolation
 
-- **status**: completed
+- **status**: in_progress
 - **priority**: P1
 - **createdAt**: 2026-09-30 07:23
 
@@ -51,3 +51,7 @@ Both focused acceptance runs and the complete Rust/UI self-check passed. Tests c
 The complete validation script exited zero. Source and lockfile SHA-256 hashes and the encrypted protocol test binary hash matched the validation artifacts. The final acceptance metadata changes documentation only; executable source is unchanged from the validated revision.
 
 An initial test construction error was corrected by default-constructing the upstream non-exhaustive UDP control type. Independent Alice and Bob client-session IDs prevent the positive controls from colliding in the upstream session map and replay window. Both retained server-session readings remain stable before and after the required reset; Alice's old association and a new association using her removed credential are refused.
+
+## Concurrent validation
+
+Repeated concurrent revocation validation failed in the positive encrypted UDP echo before revocation. The earlier focused and workspace passes remain historical validation, but completion is withdrawn until this failure is diagnosed and corrected. TCP positive control passed before the UDP timeout. The lifecycle test now records transport diagnostics and identifies shared versus dedicated listener failures while preserving its original protocol assertions and timeout. No source correction is claimed from a timeout alone.

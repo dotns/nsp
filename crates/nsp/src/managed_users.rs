@@ -2771,6 +2771,11 @@ mod tests {
 
     #[tokio::test]
     async fn managed_revocation_empty_users_refuse_identity_across_lifecycle() {
+        tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_test_writer()
+            .try_init()
+            .expect("install lifecycle transport diagnostics");
         for dedicated in [false, true] {
             let f = Fixture::new().await;
             let (tcp_target, tcp_echo) = echo().await;
@@ -2824,7 +2829,11 @@ mod tests {
             let (n, _, _, _) =
                 tokio::time::timeout(Duration::from_secs(2), udp.recv_with_ctrl(&mut bytes))
                     .await
-                    .unwrap()
+                    .unwrap_or_else(|error| {
+                        panic!(
+                            "positive UDP echo before revocation, dedicated={dedicated}: {error}"
+                        )
+                    })
                     .unwrap();
             assert_eq!(&bytes[..n], b"before");
             completed(&f.projector.reconcile("alice", None, "removed").await);
