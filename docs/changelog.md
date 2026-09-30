@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-09-30 16:13 [completed]
+
+The runtime image now includes ipset for enabled split tunnels. The bootstrap
+suite checks the executable in the running node image; the rebuilt image passed
+the check without changing the default-mode skip count. See
+[20260930-1613-runtime-ipset](task/20260930-1613-runtime-ipset.md).
+
 ## 2026-09-30 07:23 [completed]
 
 Shadowsocks listeners require an authenticated user key even when no users
