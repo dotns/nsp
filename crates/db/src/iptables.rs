@@ -65,7 +65,7 @@ pub struct IptablesRepo<'a> {
 }
 
 impl<'a> IptablesRepo<'a> {
-    /// Bind a contract identity to a manager-owned control row.
+    /// Bind a contract identity to a control-owned control row.
     pub async fn set_managed_rule_id(&self, id: &str, managed_id: &str) -> Result<()> {
         let result = sqlx::query(
             "UPDATE iptables_rules SET managed_rule_id = ? WHERE id = ? AND source = 'control'",

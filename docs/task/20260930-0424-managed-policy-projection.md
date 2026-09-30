@@ -10,7 +10,7 @@ Apply complete managed settings and firewall policy to running drivers and persi
 
 ## Implementation
 
-Managed-field merging validates all supplied fields and existing peer allocations before runtime mutation. Nullable initialization markers distinguish explicit null from an unset value. Effective-policy persistence publishes settings, DNS and split mirrors in one transaction. Startup hydrates before constructing drivers and preserves the host HTTP identity for TLS. Runtime application observes driver state for compensation and attempts every restoration after a failure. Firewall reconciliation maps stable contract identifiers to manager-owned control rows, preserves baselines and skips unchanged rules. Machine failure identifiers come from a closed enum.
+Managed-field merging validates all supplied fields and existing peer allocations before runtime mutation. Nullable initialization markers distinguish explicit null from an unset value. Effective-policy persistence publishes settings, DNS and split mirrors in one transaction. Startup hydrates before constructing drivers and preserves the host HTTP identity for TLS. Runtime application observes driver state for compensation and attempts every restoration after a failure. Firewall reconciliation maps stable contract identifiers to control-owned control rows, preserves baselines and skips unchanged rules. Machine failure identifiers come from a closed enum.
 
 Allocation validation rejects network, gateway, broadcast, descriptor and prospective DNS secondary reservations before seeding native IPAM with existing leases. It performs no address allocation. Standalone IPAM behavior is unchanged.
 
