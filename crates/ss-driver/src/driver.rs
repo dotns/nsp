@@ -755,24 +755,41 @@ impl SsDriver {
         self.apply_all_blocking().await
     }
 
-    /// Cancel accepted connections on affected shared or dedicated slots before their awaited swap.
-    /// Standalone slot swaps keep their current connection lifetime.
-    pub async fn revoke_managed_sessions(&self, user_id: &str) {
-        let sessions: Vec<_> = self
-            .inner
-            .state
-            .read()
-            .await
-            .slots
-            .values()
-            .filter(|slot| slot.users.iter().any(|user| user.user_id == user_id))
-            .map(|slot| slot.managed_sessions.clone())
-            .collect();
-        for sessions in sessions {
-            sessions.cancel.cancel();
-            sessions.tasks.close();
-            sessions.tasks.wait().await;
+    /// Remove managed access and await the authenticated user's TCP sessions.
+    pub async fn revoke_managed_sessions(&self, user_id: &str) -> Result<(), SsError> {
+        let mut state = self.inner.state.write().await;
+        for slot in state.slots.values_mut() {
+            let Some(user) = slot.users.iter().find(|user| user.user_id == user_id) else {
+                continue;
+            };
+            let name = user.user_name.clone();
+            let keys: Vec<_> = slot
+                .applied
+                .users
+                .iter()
+                .filter(|(user_name, _)| user_name == name.as_ref())
+                .map(|(_, key)| key.to_vec())
+                .collect();
+            for key in keys {
+                let sessions = slot
+                    .managed_sessions
+                    .users
+                    .lock()
+                    .await
+                    .remove(&key)
+                    .ok_or_else(|| {
+                        SsError::Apply("authenticated user missing from live access set".into())
+                    })?;
+                sessions.cancel.cancel();
+                sessions.tasks.close();
+                sessions.tasks.wait().await;
+            }
+            slot.users.retain(|user| user.user_id != user_id);
+            slot.applied
+                .users
+                .retain(|(user_name, _)| user_name != name.as_ref());
         }
+        Ok(())
     }
 
     /// Real encrypted client used by cross-protocol acceptance tests in debug builds.
@@ -2174,6 +2191,49 @@ async fn run_rated_server_futures(
 struct ManagedSsSessions {
     cancel: CancellationToken,
     tasks: tokio_util::task::TaskTracker,
+    users: Mutex<HashMap<Vec<u8>, Arc<ManagedSsUserSessions>>>,
+}
+
+struct ManagedSsUserSessions {
+    user: ServerUser,
+    cancel: CancellationToken,
+    tasks: tokio_util::task::TaskTracker,
+}
+
+impl ManagedSsSessions {
+    fn from_config(config: &ServerConfig) -> Self {
+        let users = config
+            .user_manager()
+            .map(|manager| {
+                manager
+                    .users_iter()
+                    .map(|user| {
+                        (
+                            user.key().to_vec(),
+                            Arc::new(ManagedSsUserSessions {
+                                user: user.clone(),
+                                cancel: CancellationToken::new(),
+                                tasks: tokio_util::task::TaskTracker::new(),
+                            }),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            users: Mutex::new(users),
+            ..Self::default()
+        }
+    }
+
+    async fn user_manager(&self) -> Arc<ServerUserManager> {
+        let users = self.users.lock().await;
+        let mut manager = ServerUserManager::new();
+        for sessions in users.values() {
+            manager.add_user(sessions.user.clone());
+        }
+        Arc::new(manager)
+    }
 }
 
 #[cfg_attr(test, allow(dead_code))]
@@ -2245,13 +2305,7 @@ impl MarkedTcpServer {
         loop {
             let flow_stat = self.context.flow_stat();
             let limiter = self.limiter.clone();
-            let (local_stream, peer_addr) = match self
-                .listener
-                .accept_map(move |s| {
-                    MonProxyStream::from_stream(RatedStream::new(s, limiter.clone()), flow_stat)
-                })
-                .await
-            {
+            let (local_stream, peer_addr) = match self.listener.get_ref().accept().await {
                 Ok(s) => s,
                 Err(err) => {
                     tracing::warn!(target: "nsp::ss", %err, "ss tcp accept failed");
@@ -2259,6 +2313,15 @@ impl MarkedTcpServer {
                     continue;
                 }
             };
+            let local_stream =
+                MonProxyStream::from_stream(RatedStream::new(local_stream, limiter), flow_stat);
+            let local_stream = ProxyServerStream::from_stream_with_user_manager(
+                self.context.context(),
+                local_stream,
+                self.svr_cfg.method(),
+                self.svr_cfg.key(),
+                Some(self.managed_sessions.user_manager().await),
+            );
 
             if self.context.check_client_blocked(&peer_addr) {
                 tracing::warn!(
@@ -2276,6 +2339,7 @@ impl MarkedTcpServer {
                 stream: local_stream,
                 timeout: self.svr_cfg.timeout(),
                 marker: self.marker.clone(),
+                managed_sessions: self.managed_sessions.clone(),
             };
 
             let sessions = self.managed_sessions.clone();
@@ -2521,6 +2585,7 @@ struct MarkedTcpServerClient {
     method: CipherKind,
     peer_addr: SocketAddr,
     stream: ProxyServerStream<MonProxyStream<RatedStream<TokioTcpStream>>>,
+    managed_sessions: Arc<ManagedSsSessions>,
     timeout: Option<Duration>,
     marker: Arc<dyn SplitMarker>,
 }
@@ -2571,6 +2636,29 @@ impl MarkedTcpServerClient {
             }
         };
 
+        let key = self
+            .stream
+            .user_key()
+            .ok_or_else(|| io::Error::other("missing authenticated user key"))?;
+        let (sessions, registration) = {
+            let users = self.managed_sessions.users.lock().await;
+            let sessions = users
+                .get(key)
+                .cloned()
+                .ok_or_else(|| io::Error::other("authenticated user access removed"))?;
+            let registration = sessions.tasks.token();
+            (sessions, registration)
+        };
+        let result = tokio::select! {
+            biased;
+            _ = sessions.cancel.cancelled() => Ok(()),
+            result = self.relay(target_addr) => result,
+        };
+        drop(registration);
+        result
+    }
+
+    async fn relay(mut self, target_addr: Address) -> io::Result<()> {
         if self.context.check_outbound_blocked(&target_addr).await {
             tracing::warn!(
                 target: "nsp::ss",
@@ -2737,7 +2825,7 @@ async fn build_single_server_with_marker(
     let flow_stat = context.flow_stat();
     let mode = svr_cfg.mode();
     let disable_udp_for_marker = marker.may_mark_outbound();
-    let managed_sessions = Arc::new(ManagedSsSessions::default());
+    let managed_sessions = Arc::new(ManagedSsSessions::from_config(&svr_cfg));
 
     let tcp = if mode.enable_tcp() {
         Some(Box::new(
@@ -3323,7 +3411,7 @@ mod tests {
             Ok(())
         });
         Ok(SpawnedServer {
-            managed_sessions: Arc::new(ManagedSsSessions::default()),
+            managed_sessions: Arc::new(ManagedSsSessions::from_config(&inst.config)),
             flow_stat: SlotFlowStat::single(Arc::new(FlowStat::new())),
             task,
             cancel,

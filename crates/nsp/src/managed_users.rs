@@ -433,12 +433,18 @@ impl ManagedUsers {
         let mut outcomes = vec![SectionOutcome::completed(Section::User)];
         let ss_result = match &self.inner.ss {
             Some(ss) => {
-                if ss_revoke {
-                    ss.revoke_managed_sessions(user_id).await;
+                let removal = if ss_revoke {
+                    ss.revoke_managed_sessions(user_id).await
+                } else {
+                    Ok(())
+                };
+                match removal {
+                    Ok(()) => ss
+                        .sync_from_db()
+                        .await
+                        .map_err(|_| FailureCode::SsApplyFailure),
+                    Err(_) => Err(FailureCode::SsApplyFailure),
                 }
-                ss.sync_from_db()
-                    .await
-                    .map_err(|_| FailureCode::SsApplyFailure)
             }
             None if ss_revoke || installed.as_ref().is_some_and(|user| user.ss_enabled) => {
                 Err(FailureCode::RuntimeUnavailable)
@@ -1263,8 +1269,7 @@ mod tests {
         wg.stop().await.unwrap();
     }
     #[tokio::test]
-    async fn managed_revocation_shared_shadowsocks_preserves_other_established_sessions()
-    {
+    async fn managed_revocation_shared_shadowsocks_preserves_other_established_sessions() {
         let dir = tempfile::tempdir().unwrap();
         let pool = nsp_db::open(&dir.path().join("access.sqlite"))
             .await
@@ -1354,6 +1359,10 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&control, b"before");
+        // Establish transport before removal but send the authenticated handshake afterwards.
+        let mut pending_alice = SsDriver::connect_acceptance_client_url(&alice_url, target)
+            .await
+            .unwrap();
         let outcomes = projector.reconcile("alice", None, "removed").await;
         assert!(
             outcomes
@@ -1380,6 +1389,16 @@ mod tests {
         assert!(
             matches!(refused, Ok(0)) || refused.is_err(),
             "Alice's old credential must not reconnect"
+        );
+        let pending_refused = tokio::time::timeout(Duration::from_secs(2), async {
+            pending_alice.write_all(b"racing").await?;
+            pending_alice.read(&mut alice_control).await
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(pending_refused, Ok(0)) || pending_refused.is_err(),
+            "A connection accepted before removal must not relay a late Alice handshake"
         );
         assert_eq!(ss.user_client_material("bob").await.unwrap().url, bob_url);
         bob.write_all(b"after!").await.unwrap();
