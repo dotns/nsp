@@ -1,6 +1,7 @@
 // PHASE: 14-control-center; OWNER: control-center-suite; QUARANTINED: false; SINCE: pre-2026-05-22
 // Enrollment and durable ownership against the private mock center.
 
+import { runValue } from "./lib/run-scope.ts";
 import { beforeAll, describe, expect, test } from "bun:test";
 import { bootstrapClient, uniqueSuffix } from "./lib/setup.ts";
 import { dockerRestart } from "./lib/docker.ts";
@@ -66,7 +67,7 @@ if (managed) describe("managed enrollment", () => {
   });
 
   test("ownership survives loss of center connectivity", async () => {
-    await sh(["docker", "stop", "nsp-e2e-mock-control"]);
+    await sh(["docker", "stop", runValue("E2E_MOCK_CONTAINER")]);
     const response = await client.status<{ code: string }>("POST", "/api/users", {
       name: `offline-refused-${uniqueSuffix()}`,
     });

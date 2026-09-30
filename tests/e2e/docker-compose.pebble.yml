@@ -1,8 +1,9 @@
 services:
   pebble-config:
     image: alpine:3.20
-    container_name: nsp-e2e-pebble-config
-    labels: { nsp.e2e: "true" }
+    container_name: ${E2E_PEBBLE_CONFIG_CONTAINER:?}
+    networks: { e2e: null }
+    labels: { nsp.e2e: "${E2E_RUN_ID:?}" }
     volumes: ["pebble-config:/config"]
     command:
       - sh
@@ -14,9 +15,9 @@ services:
         printf '%s\n' '[tls.acme]' 'directory_url = "https://pebble:14000/dir"' >/config/nsp.toml
   pebble:
     image: ghcr.io/letsencrypt/pebble:latest
-    container_name: nsp-e2e-pebble
+    container_name: ${E2E_PEBBLE_CONTAINER:?}
     hostname: pebble
-    labels: { nsp.e2e: "true" }
+    labels: { nsp.e2e: "${E2E_RUN_ID:?}" }
     environment: { PEBBLE_VA_NOSLEEP: "1" }
     networks: { e2e: null }
     volumes: ["pebble-config:/config:ro"]
@@ -55,4 +56,5 @@ services:
     command: ["sh", "-c", "bun test --timeout 90000 --reporter=junit --reporter-outfile=/results/junit.xml src/19b-acme-pebble.test.ts"]
 volumes:
   pebble-config:
-    labels: { nsp.e2e: "true" }
+    name: ${E2E_PEBBLE_CONFIG_VOLUME:?}
+    labels: { nsp.e2e: "${E2E_RUN_ID:?}" }

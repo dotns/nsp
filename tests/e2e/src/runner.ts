@@ -3,7 +3,7 @@
 // so the entire test pipeline lives under Bun.
 //
 // What it does:
-//   1. Builds the nsp:e2e image from the repo Dockerfile (skip with NO_BUILD=1).
+//   1. Builds the run-scoped node image from the repo Dockerfile (skip with NO_BUILD=1).
 //   2. Generates an ephemeral 32-byte master key.
 //   3. Brings up the e2e compose project (nsp + tester) on a private bridge.
 //   4. Streams the tester's stdout to the parent and propagates its exit code.
@@ -12,6 +12,7 @@
 // Run from anywhere: `bun run e2e` inside `tests/e2e/`, or
 // `bun run tests/e2e/src/runner.ts` from the repo root.
 
+import { createRunScope, createRunNetwork } from "./lib/run-scope.ts";
 import { chmod, mkdir, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,7 +37,9 @@ const COMPOSE_MK_ROTATE_OVERLAY = join(E2E_DIR, "docker-compose.mk-rotate.yml");
 const COMPOSE_PEBBLE_OVERLAY = join(E2E_DIR, "docker-compose.pebble.yml");
 const RESULTS_DIR = join(E2E_DIR, "results");
 const QUARANTINE_FILE = join(E2E_DIR, "quarantine.json");
-const PROJECT = "nsp-e2e";
+const SCOPE = createRunScope(REPO_ROOT, process.env["E2E_RUN_ID"]);
+const PROJECT = SCOPE.env.E2E_PROJECT;
+let activeEnv: Record<string, string> | undefined;
 
 interface QuarantineCase {
   phase: string;
@@ -249,7 +252,7 @@ function junitPathFor(tag: string): string {
 // don't fall through. Anonymous volumes attached to those containers
 // (e.g. the production nsp Dockerfile's `VOLUME ["/work"]`) come
 // along for the ride via `docker rm -fv`.
-const E2E_LABEL = "nsp.e2e=true";
+const E2E_LABEL = SCOPE.env.E2E_LABEL;
 
 interface RunResult {
   code: number;
@@ -316,19 +319,21 @@ async function checkWireguardModule(): Promise<void> {
 
 async function buildImage(): Promise<void> {
   if (process.env["NO_BUILD"] === "1") {
-    header("NO_BUILD=1 — skipping nsp:e2e rebuild");
+    header("NO_BUILD=1 — skipping run-scoped image rebuild");
     return;
   }
-  header(`building nsp:e2e from ${REPO_ROOT}/Dockerfile`);
+  header(`building ${SCOPE.env.E2E_NSP_IMAGE} from ${REPO_ROOT}/Dockerfile`);
   const r = await run(
     [
       "docker",
       "build",
       "--progress=plain",
+      "--label",
+      E2E_LABEL,
       "-f",
       "Dockerfile",
       "-t",
-      "nsp:e2e",
+      SCOPE.env.E2E_NSP_IMAGE,
       REPO_ROOT,
     ],
     {
@@ -358,7 +363,7 @@ async function listByLabel(kind: "ps" | "volume" | "network"): Promise<string[]>
       ? ["docker", "ps", "-aq", "--filter", `label=${E2E_LABEL}`]
       : ["docker", kind, "ls", "-q", "--filter", `label=${E2E_LABEL}`];
   const r = await run(argv);
-  if (r.code !== 0) return [];
+  if (r.code !== 0) throw new Error(`docker ${kind} label query failed: ${r.stderr.trim()}`);
   return r.stdout
     .split("\n")
     .map((s) => s.trim())
@@ -368,19 +373,21 @@ async function listByLabel(kind: "ps" | "volume" | "network"): Promise<string[]>
 async function teardown(composeFiles: string[] = [COMPOSE_FILE]): Promise<void> {
   header("tearing down compose project");
   const composeArgs = composeFiles.flatMap((f) => ["-f", f]);
-  await run(
-    [
-      "docker",
-      "compose",
-      ...composeArgs,
-      "-p",
-      PROJECT,
-      "down",
-      "--remove-orphans",
-      "--volumes",
-    ],
-    { failOk: true },
-  );
+  if (activeEnv) {
+    await run(
+      [
+        "docker",
+        "compose",
+        ...composeArgs,
+        "-p",
+        PROJECT,
+        "down",
+        "--remove-orphans",
+        "--volumes",
+      ],
+      { failOk: true, env: activeEnv },
+    );
+  }
 
   // Belt-and-braces sweep by label. Catches:
   // - Containers compose missed (renamed, partial-create, etc.).
@@ -397,6 +404,11 @@ async function teardown(composeFiles: string[] = [COMPOSE_FILE]): Promise<void> 
   if (volumes.length > 0) {
     await run(["docker", "volume", "rm", ...volumes], { failOk: true });
   }
+  const networks = await listByLabel("network");
+  if (networks.length > 0) {
+    await run(["docker", "network", "rm", ...networks], { failOk: true });
+  }
+  activeEnv = undefined;
 }
 
 // Active compose-file set used by the signal-handler teardown so it
@@ -441,7 +453,10 @@ async function runMode(
   const env: Record<string, string> = {
     ...baseEnv,
     ...mode.env,
+    ...SCOPE.env,
+    ...await createRunNetwork(SCOPE, run),
   };
+  activeEnv = env;
   const composeArgs = mode.composeFiles.flatMap((f) => ["-f", f]);
 
   if (mode.tag === "managed" || mode.tag === "api-disabled") {
@@ -454,7 +469,7 @@ async function runMode(
     );
     if (mock.code !== 0) throw new Error(`mock-control startup failed: ${mock.stderr}`);
     const issued = await run([
-      "docker", "exec", "nsp-e2e-mock-control", "bun", "-e",
+      "docker", "exec", SCOPE.env.E2E_MOCK_CONTAINER, "bun", "-e",
       'const r = await fetch("http://127.0.0.1:9090/__test__/bootstrap", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ node_id: "node-e2e" }) }); if (!r.ok) process.exit(1); console.log(JSON.stringify(await r.json()));',
     ]);
     if (issued.code !== 0) throw new Error("bootstrap token issuance failed");
@@ -503,7 +518,7 @@ async function runMode(
   // succeeds; `failOk` covers a tester that crashed before writing.
   const baseJunit = join(RESULTS_DIR, "junit.xml");
   await run(
-    ["docker", "cp", "nsp-e2e-tester:/results/junit.xml", baseJunit],
+    ["docker", "cp", `${SCOPE.env.E2E_TESTER_CONTAINER}:/results/junit.xml`, baseJunit],
     { failOk: true },
   );
 
@@ -525,7 +540,7 @@ async function runMode(
 async function main(): Promise<number> {
   installSignalHandlers();
   await checkWireguardModule();
-  await buildImage();
+  if (process.env["E2E_MODE"] !== "split-tunnel") await buildImage();
   await prepareResultsDir();
 
   const quarantine = await loadQuarantine();
@@ -540,11 +555,26 @@ async function main(): Promise<number> {
 
   const baseEnv: Record<string, string> = {
     ...(process.env as Record<string, string>),
+    ...SCOPE.env,
     NSP_MASTER_KEY: process.env["NSP_MASTER_KEY"] ?? generateMasterKey(),
     NSP_ADMIN_PASSWORD: process.env["NSP_ADMIN_PASSWORD"] ?? "changeme-e2e",
   };
 
   const requested = process.env["E2E_MODE"] ?? "default";
+  if (requested === "split-tunnel") {
+    // The host-side harness consumes the same external networks and names.
+    await teardown();
+    activeEnv = {
+      ...baseEnv,
+      ...await createRunNetwork(SCOPE, run),
+      ...await createRunNetwork(SCOPE, run, "cn"),
+    };
+    const result = await run(["bun", "test", "22-split-tunnel.test.ts"], {
+      cwd: E2E_DIR, env: activeEnv, inherit: true,
+    });
+    await teardown();
+    return result.code;
+  }
   const modes = resolveModes(requested);
   header(`requested modes: ${modes.map((m) => m.tag).join(", ")}`);
 
