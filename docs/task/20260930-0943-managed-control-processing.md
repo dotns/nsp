@@ -1,8 +1,9 @@
 # Managed control processing
 
-- **status**: in_progress
+- **status**: done
 - **priority**: P1
 - **createdAt**: 2026-09-30 09:43
+- **completedAt**: 2026-09-30 18:42
 
 ## Description
 
@@ -14,7 +15,7 @@ The control client still accepts legacy snapshots and applies database rows dire
 
 ## Proposal
 
-Replace legacy control DTOs and mutation paths with strict envelope intake and per-item contract validation. Persist incoming work and its expanded user deletions before projection. Apply settings before users so user address validation sees the effective slice. Resume only unattempted items before fetching. Preserve durable report delivery and fixed enum codes. Pass the production projectors into one control construction seam and test that seam against a scripted local center. Add run-scoped Docker scenarios for processing and center-issued traffic credentials.
+Replace legacy control DTOs and mutation paths with strict envelope intake and per-item contract validation. Persist incoming work and its expanded user deletions before projection. Apply user removals first, then settings, firewall and user upserts so released allocations and peer validation follow the accepted policy. Resume only unattempted items before fetching. Preserve durable report delivery and fixed enum codes. Pass the production projectors into one control construction seam and test that seam against a scripted local center. Add run-scoped Docker scenarios for processing and center-issued traffic credentials.
 
 ## Acceptance
 
@@ -30,7 +31,7 @@ The wire specification remains unchanged. Docker verification is performed separ
 
 ## Acceptance status
 
-Prior isolated execution passed its then-current assertions, but further behavioral controls exposed durable-processing defects and a traffic denial assertion that accepted service outages. The corrected implementation and stronger traffic assertions require new local verification and isolated Docker acceptance. Earlier execution counts remain historical evidence, and the repository full check after composition remains pending.
+The corrected implementation, strengthened traffic assertions and local Rust/UI verification passed. Both requested isolated managed and standalone default measurements are complete; final counts and their limits appear under Final acceptance results. Earlier recordings remain historical evidence. The repository full check after composition is still pending.
 
 ## Processing regressions
 
@@ -221,3 +222,15 @@ All three traffic scenarios passed: center-issued SS, SOCKS5 and HTTP CONNECT ro
 The measured companion SHA-256 was `544f126a103dfe84fed37894823b5bbeff3632aae46112844fc530db67109f33`. The node image manifest-list SHA-256 was `5f59757cb0da73bba7b35dc5a16581afae166e1f57e963024c22aad8f568f120`; the managed tester manifest-list SHA-256 was `055b286cecb08245421f52a42bbd15d9d887cba47b0b9bce95d2cdecb36aca1b`. The complete log, JUnit and identity summary are retained with their hashes as review evidence.
 
 Only these two acceptance records change after the measured source. Production, fixtures, traffic assertions, resource values and quarantine remain unchanged, so the managed measurement still applies to the resulting source. This measurement is not repository full-check acceptance. Standalone default behavior remains unmeasured for this corrected source; both records remain in progress while requesting the existing isolated default-mode invocation. Shared indexes and changelog are left for composition. Once the requested standalone evidence is available, record its actual results and complete the acceptance records if all conditions are met; the repository full check follows composition.
+
+## Final acceptance results
+
+Both requested isolated application measurements passed on executable source that is unchanged between them. The managed invocation at `c2fc3bd94bd346b4f58c5d73cd8ffd6cbc5b746e` exited zero with eight passed, zero failed, 72 assertions across two files and zero executed skips. It covers center-issued SS/proxy rotation and live revocation, actual direct and QUIC-tunneled WG packets through the userspace server, outage expiry through restart, full/delta processing, failure correction, correlated report retry, completed-work recovery and reset. Its 11 listed quarantine declarations were outside that managed execution.
+
+The standalone default invocation at `d98133121e97b940c3355f366504ca6abd1d342d` exited zero with 121 passed, 48 skipped, zero failed and 328 assertions: 169 cases across 31 files. The durable JUnit root and actual elements independently confirm 169 cases, 48 skipped, zero failures and zero errors. The never-enrolled node's local-business-write assertion passed. Of the executed skips, 11 carry existing quarantine reasons: five kernel WG cases, two userspace-client packet cases, one expiry/WG timing case, one dependent metrics case and the WG and SS rate-cap cases. The other 37 are configured mode-specific or deferred cases: static TLS five, self-signed TLS five, ACME six including one explicitly deferred certificate/rotation case, ACME override three, read-only API seven, disabled API four, master-key rotation three, missing-key startup two, userspace availability one and QUIC one. Skipped behavior is not accepted by this default inventory. No skip declaration or quarantine changed.
+
+The default node image manifest-list SHA-256 was `1262d8f15d38f01cf1e4f0d93f072b1a945c91c75bc81bbb4126d5d86ffe0b8a`; its tester manifest-list SHA-256 was `67cb54af7415765e750e6ff1bcc98112486299951467b8040c85a23570feb3f9`. Its complete log, durable JUnit and checked-commit/hash summary were preserved independently of the disposable checkout. Their verified SHA-256 values are `67d2054c5568c9fd3bfe838fd81d9de85870f7ef21217bff098eff0ba8551123` for the log and `de00f618c0410319482eff8b672b3fd4de2258d87897e751cf6de2d024de945d` for JUnit.
+
+Focused acceptance and the complete Rust/UI self-check remain passing on the same executable source: control 23 passed, managed 57 unit and five contract passed, split-driver 96 passed with one existing ignored case, fixture/helper 32 passed with 221 assertions across ten files, node binary 105 passed and UI 84 passed across 16 files. Formatting, Clippy, locked all-feature workspace tests, UI typecheck and lint all exited zero. Managed, default and standalone QUIC Compose configuration checks passed. Failing-first recordings and subsequent checks remain retained for the implementation and corrected fixtures.
+
+Acceptance records are complete. The only changes after the measured sources are these two documentation records; production, fixtures, assertions and quarantine remain identical. The isolated inventories are review evidence, not repository full-check acceptance. The full check still follows composition, and shared indexes and changelog are left for that operation. No repeated application measurement or production repair was performed for this documentation completion.
