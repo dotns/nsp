@@ -1,8 +1,7 @@
 # Managed control processing
 
-- **status**: done
+- **status**: in_progress
 - **createdAt**: 2026-09-30 09:43
-- **completedAt**: 2026-09-30 21:52
 - **approvedAt**: 2026-09-30 09:43
 
 ## Context
@@ -27,7 +26,7 @@ Establish a failing legacy-response rejection test before implementation. Exerci
 
 ## Results
 
-Implementation acceptance is complete. Scalar type validation, whole-document JSON/UTF-8 validation and retained regressions pass. Current managed and default measurements pass on identical production, test and fixture source, with default skipped behavior excluded from accepted coverage. The complete foreground Rust/UI self-check passes. These inventories are review evidence; repository full-check acceptance remains pending after composition.
+Acceptance is reopened for complete consumed-field schema validation. Numeric domains must be unsigned 32-bit integers, mark strings must parse as hexadecimal/decimal u32, and every consumed route field and alias must validate before filtering or preference. Earlier current-source inventories become historical coverage for this executable correction. Retain the numeric failing-first and both-reader audit; fresh local checks and managed/default measurements are required before completion.
 
 ## Processing regressions
 
@@ -332,3 +331,13 @@ Default durable log SHA-256 is `60b76410cb9851e95ea30798066dc19e324df03ab11c7942
 The complete foreground self-check on committed clean default measured source exited zero with streaming log and actual exit retained. Formatting, Clippy, locked all-feature Rust workspace tests, UI typecheck, lint and tests pass. Rust totals are 807 passed, zero failed and six existing ignored cases; split-driver is 108 passed with one existing ignored case, node is 105 passed, and UI is 84 passed across 16 files. Executing artifacts were hashed. Focused managed results remain 57 unit and five contract tests passed. Retain the scalar-type failing-first regression's four partial-read observations and exit 101, the additional type/filter control's failure alongside its passing missing/null control, and both-reader audit. The original independent test body remains verbatim inside the existing test module, preserving valid and command-failure controls; all earlier acceptance controls remain unchanged.
 
 Both records are done with completion metadata. The final candidate differs from the default measured head only in these two records. Application, production, tests, fixtures, dependencies, authentication/traffic/packet assertions and quarantine remain identical to the managed measured source. No further repair, diagnostic import, new test file, include registration or unchanged-source Docker measurement was performed. These passing inventories are review evidence, not repository full-check acceptance. The repository full check and shared index/changelog updates remain after composition.
+
+## Complete snapshot schema boundary
+
+Reopen acceptance for numeric domains and complete consumed-field validation. JSON number typing alone permits negative, fractional and overflowing priority/pref, mark and table values to disappear during filtering, producing successful partial snapshots and zero-change convergence. Validate every consumed field in every row before filtering or alias preference, require exact unsigned 32-bit numeric values and valid hexadecimal/decimal mark strings, and retain only missing/null, absent-only pref and valid non-owned filtering. Validate route string fields and both gateway aliases before ownership filtering. Import the original numeric shell-manager/convergence regression verbatim inside the existing module and retain its valid/operator and nonzero-command controls. Previous application inventories are historical coverage pending fresh measurements of the corrected source.
+
+The original numeric shell-manager and convergence regression first failed with successful partial snapshots and zero-change convergence for every invalid field/value/order combination, exit 101. Additional general schema controls reported one passed and two failed: the unsigned lower/upper-bound and valid operator controls passed, while numeric-domain and filtered route-field rejection failed. The retained original test is verbatim after module indentation, with both orders, every observation and independent nonzero-command controls.
+
+The correction validates a complete field schema over all rows before any filtering. Rule priority/pref and numeric marks/tables use checked JSON unsigned-integer decoding bounded by u32; no floating-point cast or rounding is used. Mark strings must parse as hex/decimal u32. String tables remain names and unknown names filter. Route type, destination and device must be strings; both gateway and via must independently be valid address strings even when preference or ownership would hide one. Missing/null fields keep their defaults/skip behavior, including present null priority suppressing pref fallback. Every schema violation returns a whole-snapshot command error.
+
+The stricter mark-string boundary supersedes earlier invalid-mark filtering and slash-mask acceptance. Those inputs are now explicit rejection controls, including filtered operator rows. Preserve non-full-mask reconciliation separately using a live DesiredRule with mask 0xff and the same real reconcile operation/assertions; the rule reader no longer accepts that masked string. The valid pref/mark/table fixture uses a plain u32 mark and full mask. The older forbidden-type matrix now uses a valid mark in its base row so each targeted field, rather than an unrelated malformed mark, determines rejection. Null/missing, numeric/named operator filtering, mask-repair convergence and all original independent assertions remain covered. No new dependency, fixture or other production site is needed. Focused split-driver currently reports 112 passed, zero failed and one existing ignored case; committed-source reader, managed and complete foreground verification follow.

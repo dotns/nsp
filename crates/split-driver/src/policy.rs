@@ -407,7 +407,15 @@ fn snapshot_json_text(output: &Output) -> Result<&str, PolicyError> {
 
 fn parse_rules_json(output: &str) -> Result<Vec<DesiredRule>, PolicyError> {
     let rows = parse_snapshot_objects(output, "ip -j rule show")?;
-    validate_snapshot_scalar_fields(&rows, &["priority", "pref"], &["fwmark", "table"])?;
+    validate_snapshot_fields(
+        &rows,
+        &[
+            ("priority", SnapshotField::Unsigned),
+            ("pref", SnapshotField::Unsigned),
+            ("fwmark", SnapshotField::Mark),
+            ("table", SnapshotField::Table),
+        ],
+    )?;
     let mut rules = Vec::new();
     for row in rows {
         let priority_key = if row.get("priority").is_some() {
@@ -423,8 +431,8 @@ fn parse_rules_json(output: &str) -> Result<Vec<DesiredRule>, PolicyError> {
         if !(RULE_PRIORITY_BAND_MIN..=RULE_PRIORITY_BAND_MAX).contains(&priority) {
             continue;
         }
-        let Some((fwmark, fwmark_mask)) =
-            json_scalar_field(&row, "fwmark").and_then(|value| parse_fwmark_text(&value))
+        let Some(fwmark) =
+            json_scalar_field(&row, "fwmark").and_then(|value| parse_u32_text(&value))
         else {
             continue;
         };
@@ -436,7 +444,7 @@ fn parse_rules_json(output: &str) -> Result<Vec<DesiredRule>, PolicyError> {
         rules.push(DesiredRule {
             priority,
             fwmark,
-            fwmark_mask,
+            fwmark_mask: u32::MAX,
             table,
         });
     }
@@ -445,7 +453,17 @@ fn parse_rules_json(output: &str) -> Result<Vec<DesiredRule>, PolicyError> {
 
 fn parse_routes_json(output: &str) -> Result<Vec<DesiredRoute>, PolicyError> {
     let rows = parse_snapshot_objects(output, "ip -j route show table all")?;
-    validate_snapshot_scalar_fields(&rows, &[], &["table"])?;
+    validate_snapshot_fields(
+        &rows,
+        &[
+            ("table", SnapshotField::Table),
+            ("type", SnapshotField::Text),
+            ("dst", SnapshotField::Text),
+            ("dev", SnapshotField::Text),
+            ("gateway", SnapshotField::Address),
+            ("via", SnapshotField::Address),
+        ],
+    )?;
     let mut routes = Vec::new();
     for row in rows {
         // The main table has no table field. Reserved tables may be named or numeric.
@@ -489,21 +507,43 @@ fn parse_snapshot_objects(
     }
 }
 
-fn validate_snapshot_scalar_fields(
+#[derive(Clone, Copy)]
+enum SnapshotField {
+    Unsigned,
+    Mark,
+    Table,
+    Text,
+    Address,
+}
+
+fn json_unsigned(value: &serde_json::Value) -> Option<u32> {
+    value.as_u64().and_then(|number| u32::try_from(number).ok())
+}
+
+fn validate_snapshot_fields(
     rows: &[serde_json::Value],
-    number_fields: &[&str],
-    string_or_number_fields: &[&str],
+    fields: &[(&str, SnapshotField)],
 ) -> Result<(), PolicyError> {
     for row in rows {
-        for &field in number_fields.iter().chain(string_or_number_fields) {
+        for &(field, kind) in fields {
             let Some(value) = row.get(field).filter(|value| !value.is_null()) else {
                 continue;
             };
-            let allowed = value.is_number()
-                || (string_or_number_fields.contains(&field) && value.is_string());
+            let allowed = match kind {
+                SnapshotField::Unsigned => json_unsigned(value).is_some(),
+                SnapshotField::Mark => {
+                    json_unsigned(value).is_some()
+                        || value.as_str().and_then(parse_u32_text).is_some()
+                }
+                SnapshotField::Table => json_unsigned(value).is_some() || value.is_string(),
+                SnapshotField::Text => value.is_string(),
+                SnapshotField::Address => value
+                    .as_str()
+                    .is_some_and(|text| text.parse::<IpAddr>().is_ok()),
+            };
             if !allowed {
                 return Err(PolicyError::Command(format!(
-                    "policy snapshot field `{field}` had an invalid JSON type"
+                    "policy snapshot field `{field}` violated its schema"
                 )));
             }
         }
@@ -522,20 +562,13 @@ fn json_scalar_field(object: &serde_json::Value, key: &str) -> Option<String> {
 fn json_string_field(object: &serde_json::Value, key: &str) -> Result<Option<String>, PolicyError> {
     object
         .get(key)
+        .filter(|value| !value.is_null())
         .map(|value| {
             value.as_str().map(str::to_owned).ok_or_else(|| {
                 PolicyError::Command(format!("route snapshot field `{key}` was not a string"))
             })
         })
         .transpose()
-}
-
-// `mark` and `mask` are the genuine fwmark domain terms (a one-character
-// difference clippy reads as too similar); keep the readable names.
-#[allow(clippy::similar_names)]
-fn parse_fwmark_text(value: &str) -> Option<(u32, u32)> {
-    let (mark, mask) = value.split_once('/').unwrap_or((value, "0xffffffff"));
-    Some((parse_u32_text(mark)?, parse_u32_text(mask)?))
 }
 
 fn table_from_text(value: &str) -> Option<&'static str> {
@@ -681,6 +714,108 @@ mod tests {
         assert!(accepted.is_empty(), "unreadable required fields were silently published as a successful partial snapshot: {accepted:?}");
     }
 
+    #[rustfmt::skip]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn numeric_policy_reading_preserves_every_live_row_or_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("snapshot.json");
+        let executable = dir.path().join("ip");
+        std::fs::write(
+            &executable,
+            format!("#!/usr/bin/env bash\ncat '{}'\n", snapshot.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = ShellPolicyManager::with_test_binary(executable.to_string_lossy().into_owned());
+        let valid = serde_json::json!({
+            "priority":30000,"fwmark":256,"table":200,"dst":"default","dev":"eth0"
+        });
+        let desired_rules = [DesiredRule {
+            priority: 30000,
+            fwmark: 256,
+            fwmark_mask: u32::MAX,
+            table: TABLE_NSP_CN,
+        }];
+        let desired_routes = [DesiredRoute {
+            table: TABLE_NSP_CN,
+            kind: None,
+            dst: "default".to_owned(),
+            gateway: None,
+            dev: "eth0".to_owned(),
+        }];
+        // Known readable data and legitimate operator integers remain successful.
+        let operator = serde_json::json!({"priority":100,"fwmark":257,"table":202});
+        std::fs::write(
+            &snapshot,
+            serde_json::to_vec(&[valid.clone(), operator]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manager.list_nsp_rules().await.unwrap(), desired_rules);
+        assert_eq!(manager.list_nsp_routes().await.unwrap(), desired_routes);
+        assert_eq!(
+            reconcile(&manager, &desired_rules, &desired_routes)
+                .await
+                .unwrap(),
+            ReconcileReport::default()
+        );
+
+        let mut accepted = Vec::new();
+        for field in ["priority", "pref", "fwmark", "table"] {
+            for number in [
+                serde_json::json!(-1),
+                serde_json::json!(30000.5),
+                serde_json::json!(4294967296_u64),
+            ] {
+                let mut invalid = serde_json::json!({
+                    "priority":30001,"fwmark":257,"table":200,"dst":"default","dev":"eth0"
+                });
+                if field == "pref" {
+                    invalid.as_object_mut().unwrap().remove("priority");
+                }
+                invalid[field] = number.clone();
+                for rows in [
+                    vec![valid.clone(), invalid.clone()],
+                    vec![invalid.clone(), valid.clone()],
+                ] {
+                    std::fs::write(&snapshot, serde_json::to_vec(&rows).unwrap()).unwrap();
+                    let rules = manager.list_nsp_rules().await;
+                    if !matches!(rules, Err(PolicyError::Command(_))) {
+                        accepted.push(format!("{field}={number}, rules: {rules:?}"));
+                    }
+                    if field == "table" {
+                        let routes = manager.list_nsp_routes().await;
+                        if !matches!(routes, Err(PolicyError::Command(_))) {
+                            accepted.push(format!("{field}={number}, routes: {routes:?}"));
+                        }
+                    }
+                    let result = reconcile(&manager, &desired_rules, &desired_routes).await;
+                    if !matches!(result, Err(PolicyError::Command(_))) {
+                        accepted.push(format!("{field}={number}, convergence: {result:?}"));
+                    }
+                }
+            }
+        }
+        // An unrelated command failure must also fail the same reading/convergence.
+        std::fs::write(&executable, "#!/usr/bin/env bash\nexit 13\n").unwrap();
+        assert!(matches!(
+            manager.list_nsp_rules().await,
+            Err(PolicyError::Command(_))
+        ));
+        assert!(matches!(
+            manager.list_nsp_routes().await,
+            Err(PolicyError::Command(_))
+        ));
+        assert!(matches!(
+            reconcile(&manager, &desired_rules, &desired_routes).await,
+            Err(PolicyError::Command(_))
+        ));
+        assert!(
+            accepted.is_empty(),
+            "invalid unsigned numbers were accepted as complete live state: {accepted:#?}"
+        );
+    }
+
     #[derive(Debug, Clone, Eq, PartialEq)]
     enum MockOp {
         EnsureRtTablesFile,
@@ -800,9 +935,14 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_repairs_live_rule_with_non_full_fwmark_mask() {
-        let live =
-            parse_rules_json(r#"[{"priority":30000,"fwmark":"0x100/0xff","table":"nsp_cn"}]"#)
-                .unwrap();
+        assert!(matches!(
+            parse_rules_json(r#"[{"priority":30000,"fwmark":"0x100/0xff","table":"nsp_cn"}]"#),
+            Err(PolicyError::Command(_))
+        ));
+        let live = vec![DesiredRule {
+            fwmark_mask: 0xff,
+            ..rule(30_000)
+        }];
         assert_eq!(live[0].fwmark_mask, 0xff);
         let desired = rule(30_000);
         let mgr = MockPolicyManager::with_live(live.clone(), vec![]);
@@ -942,6 +1082,151 @@ mod tests {
     }
 
     #[test]
+    fn complete_snapshot_schema_accepts_unsigned_bounds_and_operator_values() {
+        for number in [0_u32, u32::MAX] {
+            for field in ["priority", "pref", "fwmark", "table"] {
+                let mut row = serde_json::json!({"priority":30000,"fwmark":256,"table":200});
+                if field == "pref" {
+                    row.as_object_mut().unwrap().remove("priority");
+                }
+                row[field] = serde_json::json!(number);
+                let document = serde_json::to_string(&vec![row]).unwrap();
+                let rules = parse_rules_json(&document).unwrap();
+                if field == "fwmark" {
+                    assert_eq!(rules.len(), 1);
+                    assert_eq!(rules[0].fwmark, number);
+                } else {
+                    assert!(rules.is_empty());
+                }
+                if field == "table" {
+                    assert!(parse_routes_json(&document).unwrap().is_empty());
+                }
+            }
+        }
+        for mark in ["0", "4294967295", "0x0", "0xffffffff"] {
+            let document =
+                serde_json::json!([{"priority":30000,"fwmark":mark,"table":"nsp_cn"}]).to_string();
+            let rules = parse_rules_json(&document).unwrap();
+            assert_eq!(rules.len(), 1);
+            assert_eq!(rules[0].fwmark, parse_u32_text(mark).unwrap());
+        }
+        assert!(
+            parse_rules_json(r#"[{"priority":100,"fwmark":256,"table":200}]"#)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            parse_rules_json(r#"[{"priority":30000,"fwmark":256,"table":202}]"#)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(parse_routes_json(r#"[{"table":202},{"table":"operator"}]"#)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn complete_snapshot_schema_rejects_domains_before_filters_and_aliases() {
+        let valid = serde_json::json!({"priority":30000,"fwmark":256,"table":200});
+        for field in ["priority", "pref", "fwmark", "table"] {
+            for number in [
+                "-1",
+                "-0.5",
+                "0.5",
+                "1e-1",
+                "4294967296",
+                "18446744073709551615",
+                "1e100",
+            ] {
+                let mut row = serde_json::json!({"priority":100,"fwmark":256,"table":202});
+                row[field] = serde_json::from_str(number).unwrap();
+                for rows in [
+                    vec![valid.clone(), row.clone()],
+                    vec![row.clone(), valid.clone()],
+                ] {
+                    let document = serde_json::to_string(&rows).unwrap();
+                    assert!(
+                        matches!(parse_rules_json(&document), Err(PolicyError::Command(_))),
+                        "field {field}, number {number}"
+                    );
+                    if field == "table" {
+                        assert!(matches!(
+                            parse_routes_json(&document),
+                            Err(PolicyError::Command(_))
+                        ));
+                    }
+                }
+            }
+        }
+        for mark in [
+            "invalid",
+            "-1",
+            "0.5",
+            "1e3",
+            "4294967296",
+            "0x100000000",
+            "0x100/0xff",
+            "0x100/invalid",
+        ] {
+            let document =
+                serde_json::json!([{"priority":100,"fwmark":mark,"table":"operator"}]).to_string();
+            assert!(
+                matches!(parse_rules_json(&document), Err(PolicyError::Command(_))),
+                "mark {mark}"
+            );
+        }
+    }
+
+    #[test]
+    fn complete_snapshot_schema_validates_all_route_fields_before_preference() {
+        let valid = serde_json::json!({"table":200,"dst":"default","dev":"eth0"});
+        for field in ["type", "dst", "dev", "gateway", "via"] {
+            for value in [
+                serde_json::json!(true),
+                serde_json::json!(0),
+                serde_json::json!({}),
+                serde_json::json!([]),
+            ] {
+                let mut row = serde_json::json!({"table":"operator","gateway":"192.0.2.1"});
+                row[field] = value;
+                for rows in [
+                    vec![valid.clone(), row.clone()],
+                    vec![row.clone(), valid.clone()],
+                ] {
+                    assert!(
+                        matches!(
+                            parse_routes_json(&serde_json::to_string(&rows).unwrap()),
+                            Err(PolicyError::Command(_))
+                        ),
+                        "field {field}"
+                    );
+                }
+            }
+        }
+        for row in [
+            serde_json::json!({"table":200,"gateway":"192.0.2.1","via":"invalid"}),
+            serde_json::json!({"table":"operator","gateway":"invalid"}),
+            serde_json::json!({"table":202,"via":"invalid"}),
+        ] {
+            assert!(matches!(
+                parse_routes_json(&serde_json::json!([row]).to_string()),
+                Err(PolicyError::Command(_))
+            ));
+        }
+        let routes = parse_routes_json(
+            r#"[{"table":200,"type":null,"dst":null,"dev":null,"gateway":null,"via":null}]"#,
+        )
+        .unwrap();
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].dst, "default");
+        assert_eq!(routes[0].dev, "");
+        assert_eq!(routes[0].gateway, None);
+        let routes =
+            parse_routes_json(r#"[{"table":200,"gateway":null,"via":"192.0.2.1"}]"#).unwrap();
+        assert_eq!(routes[0].gateway, Some("192.0.2.1".parse().unwrap()));
+    }
+
+    #[test]
     fn snapshot_scalar_types_reject_filtered_rows_without_partial_results() {
         let valid = serde_json::json!({"priority":30000,"fwmark":"0x100","table":200});
         for field in ["priority", "pref", "fwmark", "table"] {
@@ -956,7 +1241,8 @@ mod tests {
             for value in forbidden {
                 for priority in [100, 30000] {
                     for table in [200, 202] {
-                        let mut row = serde_json::json!({"priority":priority,"fwmark":"invalid","table":table});
+                        let mut row =
+                            serde_json::json!({"priority":priority,"fwmark":"0x100","table":table});
                         row[field] = value.clone();
                         for rows in [
                             vec![valid.clone(), row.clone()],
@@ -1001,7 +1287,6 @@ mod tests {
             {"pref":null,"fwmark":"0x100","table":200},
             {"fwmark":"0x100","table":200},
             {"priority":100,"fwmark":"0x100","table":200},
-            {"priority":30002,"fwmark":"invalid","table":200},
             {"priority":30002,"fwmark":null,"table":200},
             {"priority":30002,"table":200},
             {"priority":30002,"fwmark":"0x100","table":null},
@@ -1029,9 +1314,8 @@ mod tests {
                 {"priority":29999,"fwmark":"0x100","table":200},
                 {"priority":30100,"fwmark":"0x100","table":200},
                 {"priority":30000,"fwmark":256,"table":200},
-                {"pref":30001,"fwmark":"0x101/0xff","table":"nsp_default"},
+                {"pref":30001,"fwmark":"0x101","table":"nsp_default"},
                 {"priority":null,"pref":30002,"fwmark":"0x100","table":200},
-                {"priority":30003,"fwmark":"invalid","table":200},
                 {"priority":30004,"fwmark":"0x100","table":202},
                 {"metadata":{"priority":30005,"fwmark":"0x100","table":200}}
             ]"#,
@@ -1044,7 +1328,7 @@ mod tests {
         assert_eq!(rules[0].table, TABLE_NSP_CN);
         assert_eq!(rules[1].priority, 30001);
         assert_eq!(rules[1].fwmark, 257);
-        assert_eq!(rules[1].fwmark_mask, 255);
+        assert_eq!(rules[1].fwmark_mask, u32::MAX);
         assert_eq!(rules[1].table, TABLE_NSP_DEFAULT);
         assert!(parse_rules_json("[]").unwrap().is_empty());
     }
