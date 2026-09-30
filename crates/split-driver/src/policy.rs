@@ -600,10 +600,7 @@ fn parse_u32_text(value: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use std::{
-        sync::{Mutex, MutexGuard},
-        time::{SystemTime, UNIX_EPOCH},
-    };
+    use std::sync::{Mutex, MutexGuard};
 
     use super::*;
 
@@ -1654,9 +1651,34 @@ mod tests {
         assert!(mgr.ops().is_empty());
     }
 
+    #[test]
+    fn rt_tables_test_paths_are_independently_allocated() {
+        let paths = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    scope.spawn(|| {
+                        (0..10000)
+                            .map(|_| temp_rt_tables_path())
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .flat_map(|worker| worker.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        let unique: std::collections::HashSet<_> = paths.iter().map(|(_, path)| path).collect();
+        assert_eq!(
+            unique.len(),
+            paths.len(),
+            "concurrent temporary file paths collided"
+        );
+    }
+
     #[tokio::test]
     async fn ensure_rt_tables_file_idempotent() {
-        let path = temp_rt_tables_path();
+        let (_dir, path) = temp_rt_tables_path();
         fs::write(&path, RT_TABLES_CONTENT).await.unwrap();
         let modified = ensure_rt_tables_file_at(&path).await.unwrap();
         fs::remove_file(&path).await.unwrap();
@@ -1665,7 +1687,7 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_rt_tables_file_writes_when_content_differs() {
-        let path = temp_rt_tables_path();
+        let (_dir, path) = temp_rt_tables_path();
         fs::write(&path, "1 local\n").await.unwrap();
 
         let modified = ensure_rt_tables_file_at(&path).await.unwrap();
@@ -1688,11 +1710,9 @@ mod tests {
         assert_eq!(content, RT_TABLES_CONTENT);
     }
 
-    fn temp_rt_tables_path() -> PathBuf {
-        let nonce = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("time is available")
-            .as_nanos();
-        std::env::temp_dir().join(format!("nsp-rt-tables-{nonce}.conf"))
+    fn temp_rt_tables_path() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nsp.conf");
+        (dir, path)
     }
 }
