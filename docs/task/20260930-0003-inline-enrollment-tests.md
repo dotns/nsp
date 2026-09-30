@@ -1,6 +1,6 @@
 # Inline enrollment regression tests
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **createdAt**: 2026-09-30 00:03 UTC
 
@@ -31,9 +31,15 @@ The structural acceptance check passes after moving the tests. Both test bodies
 match their original source exactly except for module indentation. The scoped
 `rustfmt --check --edition 2021` check and staged whitespace check pass.
 
-Both focused tests were started with `cargo test -p nsp --bin nsp`, using the
-existing test names as filters. Compilation is still in progress; passing test
-results have not yet been established.
+Both focused acceptance commands passed:
+
+- `cargo test -p nsp --bin nsp descriptor_advertises_live_dns_secondary_reservation`:
+  1 passed, 0 failed, 0 ignored.
+- `cargo test -p nsp --bin nsp control_paths_use_validated_node_identifier`:
+  1 passed, 0 failed, 0 ignored.
+
+The combined command completed successfully. Both runs executed the same test
+binary and retained the original test names.
 
 An initial formatting check explicitly selected edition 2024 and reported
 formatting differences in unchanged code. Selecting edition 2021 passes without
