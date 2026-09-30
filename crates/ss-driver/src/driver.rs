@@ -302,6 +302,7 @@ struct Inner {
     tc_manager: Option<TcManagerHandle>,
     method: CipherKind,
     debounce: Duration,
+    lifecycle: Mutex<()>,
     state: RwLock<RunState>,
     // `start` / `stop` rebuild this channel pair, so the slot holds the
     // current sender alongside the receiver that `spawn_apply_loop` takes.
@@ -585,6 +586,7 @@ impl SsDriver {
             tc_manager: config.tc_manager,
             method: config.method,
             debounce: config.debounce,
+            lifecycle: Mutex::new(()),
             state: RwLock::new(RunState::default()),
             apply_ch: RwLock::new(ApplyChannel::fresh()),
             metrics: Metrics::default(),
@@ -967,6 +969,7 @@ impl SsDriver {
     /// Safe to re-call after a prior `stop()` — the apply channel is
     /// rebuilt as part of `stop`.
     pub async fn start(&self) -> Result<(), SsError> {
+        let _lifecycle = self.inner.lifecycle.lock().await;
         if self.is_running().await {
             return Ok(());
         }
@@ -1245,9 +1248,14 @@ impl SsDriver {
     /// Cancel the running server task and drop the apply loop. Idempotent:
     /// repeated calls on an already-stopped driver are a no-op.
     pub async fn stop(&self) -> Result<(), SsError> {
-        let (slots, apply_task, traffic_task, marker_watch_task) = {
+        let _lifecycle = self.inner.lifecycle.lock().await;
+        let (slots, sessions, apply_task, traffic_task, marker_watch_task) = {
             let mut s = self.inner.state.write().await;
             s.running = false;
+            // Prevent a queued apply from installing another listener during teardown.
+            if let Some(task) = s.apply_task.as_ref() {
+                task.abort();
+            }
             s.active_users = 0;
             s.last_rx = 0;
             s.last_tx = 0;
@@ -1257,12 +1265,22 @@ impl SsDriver {
                 .map(|slot| Arc::downgrade(&slot.managed_sessions))
                 .collect();
             s.retired_sessions.extend(retired);
+            let sessions = s
+                .retired_sessions
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect::<Vec<_>>();
+            // Listener replacement preserves streams; stopping cancels every generation.
+            for generation in &sessions {
+                generation.cancel.cancel();
+            }
             // Drop the applied fingerprint so a subsequent `start()`
             // does a real swap (the server task is gone — no
             // short-circuit possible) regardless of whether the
             // desired state happens to match.
             (
                 s.slots.drain().map(|(_, slot)| slot).collect::<Vec<_>>(),
+                sessions,
                 s.apply_task.take(),
                 s.traffic_task.take(),
                 s.marker_watch_task.take(),
@@ -1274,6 +1292,11 @@ impl SsDriver {
         }
         for slot in slots {
             let _ = slot.task.await;
+        }
+        // Joining listeners first prevents new task registrations after the barrier.
+        for generation in sessions {
+            generation.tasks.close();
+            generation.tasks.wait().await;
         }
         if let Some(t) = apply_task {
             t.abort();
@@ -2546,6 +2569,7 @@ struct MarkedUdpProxy {
     upstream_addr: SocketAddr,
     limiter: Option<PortLimiter>,
     associations: HashMap<SocketAddr, MarkedUdpProxyAssociationEntry>,
+    tasks: tokio_util::task::TaskTracker,
 }
 
 impl MarkedUdpProxy {
@@ -2554,6 +2578,7 @@ impl MarkedUdpProxy {
         upstream_addr: SocketAddr,
         accept_opts: AcceptOpts,
         limiter: Option<PortLimiter>,
+        tasks: tokio_util::task::TaskTracker,
     ) -> io::Result<Self> {
         let listener = Arc::new(SsUdpSocket::listen_with_opts(&listen_addr, accept_opts).await?);
         tracing::info!(
@@ -2567,6 +2592,7 @@ impl MarkedUdpProxy {
             upstream_addr,
             limiter,
             associations: HashMap::new(),
+            tasks,
         })
     }
 
@@ -2609,6 +2635,7 @@ impl MarkedUdpProxy {
                 self.upstream_addr,
                 self.listener.clone(),
                 self.limiter.clone(),
+                &self.tasks,
             )
             .await
             {
@@ -2697,11 +2724,12 @@ impl MarkedUdpProxyAssociation {
         upstream_addr: SocketAddr,
         listener: Arc<SsUdpSocket>,
         limiter: Option<PortLimiter>,
+        tasks: &tokio_util::task::TaskTracker,
     ) -> io::Result<Self> {
         let socket = tokio::net::UdpSocket::bind(loopback_any(upstream_addr)).await?;
         socket.connect(upstream_addr).await?;
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(UDP_PROXY_SEND_CHANNEL_SIZE);
-        let handle = tokio::spawn(async move {
+        let handle = tasks.spawn(async move {
             let mut buffer = vec![0u8; MAXIMUM_UDP_PAYLOAD_SIZE];
             loop {
                 tokio::select! {
@@ -3044,8 +3072,14 @@ async fn build_single_server_with_marker(
             .udp_server()
             .ok_or_else(|| io::Error::other("ss udp upstream missing"))?
             .local_addr()?;
-        let proxy =
-            MarkedUdpProxy::bind(public_addr, upstream_addr, accept_opts.clone(), limiter).await?;
+        let proxy = MarkedUdpProxy::bind(
+            public_addr,
+            upstream_addr,
+            accept_opts.clone(),
+            limiter,
+            managed_sessions.tasks.clone(),
+        )
+        .await?;
         let flow = Arc::new(std::sync::Mutex::new(UdpFlowStat {
             current: udp_flow_stat,
             retired_rx: 0,
@@ -3703,6 +3737,7 @@ mod tests {
             upstream_addr,
             limiter: None,
             associations: HashMap::new(),
+            tasks: tokio_util::task::TaskTracker::new(),
         };
         proxy.associations.insert(
             closed_peer_addr,

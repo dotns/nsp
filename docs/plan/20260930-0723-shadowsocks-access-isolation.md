@@ -1,6 +1,6 @@
 # Shadowsocks access isolation
 
-- **status**: completed
+- **status**: in-progress
 - **createdAt**: 2026-09-30 07:23
 - **approvedAt**: 2026-09-30 07:23
 
@@ -49,3 +49,13 @@ Validation of the corrected committed source is complete; results follow.
 The deterministic encrypted session regression passes with fresh per-client random session IDs. Two focused concurrent runs each passed 84 driver tests, 13 managed revocation tests and four managed reconciliation tests. One existing driver unit test remains ignored; every new protocol test ran without skips. The original two-second positive UDP bound and all positive, reset, retained TCP and refusal assertions remain intact.
 
 Format and Clippy passed. Workspace Rust tests passed 808 tests with no failures and six existing ignored tests; UI typecheck and lint passed, and 84 tests across 16 UI files passed. The complete script exited zero. Source hashes matched, and actual executed focused/workspace binaries were recorded independently of historical artifacts. These results supersede the earlier historical acceptance totals.
+
+## Data-plane shutdown correction
+
+Encrypted TCP reproductions showed that stop refused new connections but current and retired authenticated streams still echoed payloads. Both tests failed after their successful encrypted positive controls, including the retained-stream control after ordinary listener replacement.
+
+Stopping now cancels the generation-wide session tokens for both current and retired listeners. It joins current listener tasks before closing and awaiting every generation task tracker, covering handshakes as well as authenticated relays. Startup and shutdown share a lifecycle mutex so a concurrent stop cannot acknowledge another incomplete stop, and a restart cannot overlap teardown. Ordinary listener replacement retains its separate listener token and does not cancel generation-wide sessions. Per-user removal continues to remove keys before canceling and awaiting that user's tracked tasks.
+
+The driver trait shutdown and local protocol stop endpoint both await the corrected stop method. Tracker ownership, retired weak references, accept-task registration, authenticated user registration, listener removal, replacement and per-user cancellation have been inspected. Corrected-source acceptance remains pending; previous results are historical evidence.
+
+UDP proxy forwarding tasks also register in their listener generation's tracker, so the shutdown barrier waits for their existing abort-on-drop cleanup. The apply task is canceled while the state lock is held to prevent a queued configuration swap from installing another listener during teardown.
