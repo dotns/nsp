@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-09-30 04:24 [completed]
+
+The managed policy projector applies settings to running DNS, split tunnel,
+WireGuard and QUIC drivers and persists one effective policy for restart.
+Invalid addresses and host-owned fields are rejected before runtime changes.
+Firewall rules reconcile by stable identity and priority while preserving unchanged rules
+and driver-owned baselines. Failed persistence restores prior runtime state,
+including WireGuard secondary address ownership. See
+[20260930-0424-managed-policy-projection](task/20260930-0424-managed-policy-projection.md).
+
 ## 2026-09-30 02:23 [completed]
 
 Docker end-to-end runs now use distinct Compose projects, containers, images,

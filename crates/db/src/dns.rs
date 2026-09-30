@@ -207,34 +207,26 @@ mod tests {
         SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
     };
 
-    async fn test_pool() -> Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-dns-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        open(&dir.join("t.db")).await.expect("open db")
+    async fn test_pool() -> (tempfile::TempDir, Pool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = open(&dir.path().join("t.db")).await.unwrap();
+        (dir, pool)
     }
 
-    async fn raw_pool() -> Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-dns-raw-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+    async fn raw_pool() -> (tempfile::TempDir, Pool) {
+        let dir = tempfile::tempdir().unwrap();
         let opts = SqliteConnectOptions::new()
-            .filename(dir.join("t.db"))
+            .filename(dir.path().join("t.db"))
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true);
-        SqlitePoolOptions::new()
+        let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(opts)
             .await
-            .expect("open raw db")
+            .expect("open raw db");
+        (dir, pool)
     }
 
     async fn run_dns_migration(pool: &Pool, sql: &str) {
@@ -272,7 +264,7 @@ mod tests {
 
     #[tokio::test]
     async fn round_trip_default() {
-        let pool = test_pool().await;
+        let (_dir, pool) = test_pool().await;
         let cfg = load_dns_settings(&pool).await.expect("load");
         assert_config_eq(&cfg, &DnsConfig::default());
         assert!(!cfg.enabled);
@@ -292,7 +284,7 @@ mod tests {
 
     #[tokio::test]
     async fn round_trip_save_then_load() {
-        let pool = test_pool().await;
+        let (_dir, pool) = test_pool().await;
 
         let saved = DnsConfig {
             enabled: true,
@@ -326,7 +318,7 @@ mod tests {
 
     #[tokio::test]
     async fn round_trip_save_with_initialized_state() {
-        let pool = test_pool().await;
+        let (_dir, pool) = test_pool().await;
 
         let saved = DnsConfig {
             enabled: true,
@@ -352,7 +344,7 @@ mod tests {
 
     #[tokio::test]
     async fn save_dns_settings_preserves_initialized_marker() {
-        let pool = test_pool().await;
+        let (_dir, pool) = test_pool().await;
 
         save_dns_settings_with_state(&pool, &DnsConfig::default(), true)
             .await
@@ -372,7 +364,7 @@ mod tests {
 
     #[tokio::test]
     async fn initialized_migration_backfills_existing_non_default_row() {
-        let pool = raw_pool().await;
+        let (_dir, pool) = raw_pool().await;
         run_dns_migration(
             &pool,
             include_str!("../../../migrations/0007_dns_settings.sql"),
@@ -408,7 +400,7 @@ mod tests {
 
     #[tokio::test]
     async fn initialized_migration_keeps_existing_default_row_uninitialized() {
-        let pool = raw_pool().await;
+        let (_dir, pool) = raw_pool().await;
         run_dns_migration(
             &pool,
             include_str!("../../../migrations/0007_dns_settings.sql"),
@@ -429,7 +421,7 @@ mod tests {
 
     #[tokio::test]
     async fn invalid_bind_string_falls_back_to_none() {
-        let pool = test_pool().await;
+        let (_dir, pool) = test_pool().await;
 
         sqlx::query("UPDATE dns_settings SET primary_bind = ?, secondary_bind = ? WHERE id = 1")
             .bind("not-an-ip")

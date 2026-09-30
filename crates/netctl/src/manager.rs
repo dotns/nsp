@@ -34,6 +34,16 @@ pub trait IptablesManager: Send + Sync {
         opts: RegisterOptions,
     ) -> Result<Vec<StoredRule>>;
 
+    /// Install a control rule before another control rule in the same chain.
+    /// With no successor, retain the existing append behavior.
+    async fn register_control_before(
+        &self,
+        _spec: RuleSpec,
+        _before: Option<&str>,
+    ) -> Result<StoredRule> {
+        Err(NetctlError::Backend("control insertion unsupported".into()))
+    }
+
     /// Remove every rule owned by `source`. Returns the number of rules
     /// successfully dropped (both from DB and from the kernel).
     async fn remove_by_source(&self, source: Source) -> Result<usize>;
@@ -129,6 +139,7 @@ pub struct DefaultManager {
     backend: Arc<dyn IptablesBackend>,
     pool: Pool,
     guard: SshGuard,
+    mutation: tokio::sync::Mutex<()>,
 }
 
 impl DefaultManager {
@@ -137,6 +148,7 @@ impl DefaultManager {
             backend,
             pool,
             guard: SshGuard::default(),
+            mutation: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -221,6 +233,7 @@ impl DefaultManager {
     /// is owned by another source, so handlers can never accidentally
     /// reach across source boundaries.
     async fn remove_one_by_id(&self, id: &str, expected_source: Source) -> Result<()> {
+        let _mutation = self.mutation.lock().await;
         let row = self
             .repo()
             .get(id)
@@ -264,6 +277,7 @@ impl IptablesManager for DefaultManager {
         rules: Vec<RuleSpec>,
         opts: RegisterOptions,
     ) -> Result<Vec<StoredRule>> {
+        let _mutation = self.mutation.lock().await;
         let mut out = Vec::with_capacity(rules.len());
         for spec in rules {
             let tokens = Self::validate_tokens(&spec)?;
@@ -296,8 +310,73 @@ impl IptablesManager for DefaultManager {
         Ok(out)
     }
 
+    async fn register_control_before(
+        &self,
+        spec: RuleSpec,
+        before: Option<&str>,
+    ) -> Result<StoredRule> {
+        let Some(before) = before else {
+            return self
+                .register(Source::Control, vec![spec], RegisterOptions { force: true })
+                .await?
+                .into_iter()
+                .next()
+                .ok_or_else(|| {
+                    NetctlError::Backend("control registration returned no row".into())
+                });
+        };
+        let _mutation = self.mutation.lock().await;
+        let tokens = Self::validate_tokens(&spec)?;
+        let successor = row_to_stored(
+            self.repo()
+                .get(before)
+                .await?
+                .ok_or_else(|| NetctlError::NotFound(before.into()))?,
+        )?;
+        if successor.source != Source::Control
+            || successor.table != spec.table
+            || successor.chain != spec.chain
+        {
+            return Err(NetctlError::Forbidden(
+                "successor must be a control rule in the same chain".into(),
+            ));
+        }
+        let live = self.backend.list_all().await?;
+        let tag = successor.comment_tag();
+        let position = live
+            .iter()
+            .filter(|row| row.table == spec.table && row.chain == spec.chain)
+            .position(|row| row.comment_tag.as_deref() == Some(tag.as_str()))
+            .ok_or_else(|| NetctlError::NotFound(before.into()))?
+            + 1;
+        let row = self
+            .repo()
+            .insert(IptablesRuleInsert {
+                id: Uuid::now_v7().to_string(),
+                source: Source::Control.as_tag().into(),
+                priority: spec.priority,
+                table: spec.table,
+                chain: spec.chain,
+                spec: spec.spec,
+                comment: spec.comment,
+            })
+            .await?;
+        let stored = row_to_stored(row)?;
+        let full = Self::tokens_with_comment(&tokens, &stored.comment_tag());
+        if let Err(error) = self
+            .backend
+            .insert(&stored.table, &stored.chain, position, &full)
+            .await
+        {
+            let _ = self.repo().delete(&stored.id).await;
+            return Err(error);
+        }
+        Ok(stored)
+    }
+
     #[tracing::instrument(skip(self), fields(src = source.as_tag()))]
     async fn remove_by_source(&self, source: Source) -> Result<usize> {
+        let _mutation = self.mutation.lock().await;
         let rows = self
             .repo()
             .list(Some(source.as_tag()))
@@ -357,6 +436,7 @@ impl IptablesManager for DefaultManager {
 
     #[tracing::instrument(skip(self))]
     async fn reconcile(&self) -> Result<ReconcileReport> {
+        let _mutation = self.mutation.lock().await;
         let mut report = ReconcileReport::default();
         let persisted = self
             .repo()
@@ -366,6 +446,13 @@ impl IptablesManager for DefaultManager {
             .map(row_to_stored)
             .collect::<Result<Vec<_>>>()?;
         let live = self.backend.list_all().await?;
+        let managed = self
+            .repo()
+            .managed_rule_ids()
+            .await?
+            .into_iter()
+            .map(|(stable_id, row_id)| (row_id, stable_id))
+            .collect::<std::collections::BTreeMap<_, _>>();
 
         // 1. Re-insert missing rules.
         for row in &persisted {
@@ -375,8 +462,48 @@ impl IptablesManager for DefaultManager {
                 report.kept += 1;
                 continue;
             }
+            if managed.contains_key(&row.id) {
+                continue;
+            }
             self.install_rule(row, &tokens).await?;
             report.reinserted += 1;
+        }
+        // Managed control rules retain priority order around surviving rows.
+        let mut ordered = persisted
+            .iter()
+            .filter(|row| managed.contains_key(&row.id))
+            .collect::<Vec<_>>();
+        ordered.sort_by_key(|row| (row.priority, &managed[&row.id]));
+        let mut successors: std::collections::BTreeMap<(String, String), &StoredRule> =
+            std::collections::BTreeMap::new();
+        for row in ordered.into_iter().rev() {
+            let chain = (row.table.clone(), row.chain.clone());
+            let tag = row.comment_tag();
+            if !live_contains(&live, row, &tag) {
+                let tokens = row
+                    .spec
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>();
+                if let Some(successor) = successors.get(&chain) {
+                    let current = self.backend.list_all().await?;
+                    let next_tag = successor.comment_tag();
+                    let position = current
+                        .iter()
+                        .filter(|entry| entry.table == row.table && entry.chain == row.chain)
+                        .position(|entry| entry.comment_tag.as_deref() == Some(next_tag.as_str()))
+                        .ok_or_else(|| NetctlError::NotFound(successor.id.clone()))?
+                        + 1;
+                    let full = Self::tokens_with_comment(&tokens, &tag);
+                    self.backend
+                        .insert(&row.table, &row.chain, position, &full)
+                        .await?;
+                } else {
+                    self.install_rule(row, &tokens).await?;
+                }
+                report.reinserted += 1;
+            }
+            successors.insert(chain, row);
         }
 
         // 2. Prune stale nsp:* rules with no matching DB row.

@@ -182,6 +182,17 @@ impl WgBackend for KernelBackend {
         ip_addr_add(interface, addr, prefix).await
     }
 
+    async fn remove_secondary_address(&self, addr: Ipv4Addr, prefix: u8) -> Result<()> {
+        let interface = {
+            let guard = self.state.lock().await;
+            if guard.api.is_none() {
+                return Err(WgError::NotStarted);
+            }
+            guard.interface.clone().ok_or(WgError::NotStarted)?
+        };
+        ip_addr_remove(interface, addr, prefix).await
+    }
+
     async fn list_peer_stats(&self) -> Result<Vec<BackendPeerStats>> {
         let Some(api) = self.try_api().await else {
             return Ok(Vec::new());
@@ -308,6 +319,27 @@ fn peer_to_defguard(peer: &BackendPeer) -> Result<DfPeer> {
 fn new_api(ifname: String) -> Result<WGApi<Kernel>> {
     WGApi::<Kernel>::new(ifname)
         .map_err(|e| WgError::Invalid(format!("init wireguard kernel api: {e}")))
+}
+
+async fn ip_addr_remove(interface: String, addr: Ipv4Addr, prefix: u8) -> Result<()> {
+    let cidr = format!("{addr}/{prefix}");
+    let output = blocking(move || {
+        Command::new("ip")
+            .args(["addr", "del", &cidr, "dev", &interface])
+            .output()
+    })
+    .await
+    .map_err(|error| WgError::Invalid(format!("remove secondary address: {error}")))?;
+    if output.status.success()
+        || String::from_utf8_lossy(&output.stderr).contains("Cannot assign requested address")
+    {
+        Ok(())
+    } else {
+        Err(WgError::Invalid(format!(
+            "remove secondary address: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )))
+    }
 }
 
 async fn ip_addr_add(interface: String, addr: Ipv4Addr, prefix: u8) -> Result<()> {
