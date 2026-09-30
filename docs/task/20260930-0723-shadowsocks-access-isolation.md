@@ -1,6 +1,6 @@
 # Shadowsocks access isolation
 
-- **status**: in-progress
+- **status**: completed
 - **priority**: P1
 - **createdAt**: 2026-09-30 07:23
 
@@ -80,8 +80,20 @@ Encrypted TCP reproductions showed that stop refused new connections but current
 
 Stopping now cancels the generation-wide session tokens for both current and retired listeners. It joins current listener tasks before closing and awaiting every generation task tracker, covering handshakes as well as authenticated relays. Startup and shutdown share a lifecycle mutex so a concurrent stop cannot acknowledge another incomplete stop, and a restart cannot overlap teardown. Ordinary listener replacement retains its separate listener token and does not cancel generation-wide sessions. Per-user removal continues to remove keys before canceling and awaiting that user's tracked tasks.
 
-The driver trait shutdown and local protocol stop endpoint both await the corrected stop method. Tracker ownership, retired weak references, accept-task registration, authenticated user registration, listener removal, replacement and per-user cancellation have been inspected. Corrected-source acceptance remains pending; previous results are historical evidence.
+The driver trait shutdown and local protocol stop endpoint both await the corrected stop method. Tracker ownership, retired weak references, accept-task registration, authenticated user registration, listener removal, replacement and per-user cancellation have been inspected. Corrected-source acceptance is complete below; previous results remain historical evidence.
 
 UDP proxy forwarding tasks also register in their listener generation's tracker, so the shutdown barrier waits for their existing abort-on-drop cleanup. The apply task is canceled while the state lock is held to prevent a queued configuration swap from installing another listener during teardown.
 
-The first shutdown validation stopped at compilation because the UDP association-capacity test fixture omitted the new task tracker. Both UDP proxy fixtures now provide a tracker; their capacity, availability and closed-channel assertions are unchanged. No behavioral pass is claimed from that incomplete run. Validation of the corrected committed source remains pending.
+The first shutdown validation stopped at compilation because the UDP association-capacity test fixture omitted the new task tracker. Both UDP proxy fixtures now provide a tracker; their capacity, availability and closed-channel assertions are unchanged. No behavioral pass is claimed from that incomplete run. The corrected fixture and shutdown implementation passed the complete validation below.
+
+## Shutdown acceptance results
+
+The corrected source passed both concurrent focused iterations and the complete Rust/UI self-check. Each `cargo test -p nsp-ss-driver --locked -- --test-threads=8` run passed 86 tests with zero failures and one existing ignored unit test. Each run includes both encrypted shutdown regressions: current authenticated streams and retained streams from a replaced listener both close before stop returns, with two passed, zero failed and zero ignored. Their encrypted positive controls, including uninterrupted traffic after ordinary listener replacement, remain intact. All four encrypted authentication and UDP session controls also passed without skips.
+
+Each `cargo test -p nsp managed_revocation --locked -- --test-threads=8` run passed 13 tests with zero failures or ignores. Each `cargo test -p nsp managed_user_reconcile --locked` run passed four tests with zero failures or ignores. These preserve empty-user TCP/UDP refusal, atomic duplicate-key rejection, retained TCP continuity, authenticated UDP attribution, association reset, revoked-user refusal and the original two-second positive UDP bound.
+
+`cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings` passed. `cargo test --workspace --all-features --locked` passed 830 tests, with zero failures and six existing ignored tests across 51 suite summaries. UI typecheck and lint passed, and all 84 UI tests across 16 files passed. Every validation stage and the complete script exited zero.
+
+The ignored baseline is unchanged: the driver removal-error health assertion, default-route normalization assertion, driver add/rotate/remove round-trip, kernel bringup/teardown, rapid stop/start TUN release and real peer-spawn checks remain ignored. No added encrypted test is ignored.
+
+The six source and lockfile hashes matched the validated committed source. Test binary identities were captured immediately after each test stage from its actual execution log; 67 execution hash entries resolve to 51 distinct final artifacts, all verified with zero mismatches. This completion changes only the two acceptance documents and leaves validated executable source unchanged. These results supersede earlier historical totals.
