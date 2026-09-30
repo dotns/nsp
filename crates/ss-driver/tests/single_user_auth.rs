@@ -95,10 +95,7 @@ mod udp_revocation {
     use shadowsocks_service::shadowsocks::{
         config::{ServerConfig, ServerType, ServerUser, ServerUserManager},
         context::Context,
-        relay::{
-            socks5::Address,
-            udprelay::{options::UdpSocketControlData, ProxySocket},
-        },
+        relay::{socks5::Address, udprelay::ProxySocket},
     };
 
     #[tokio::test]
@@ -142,9 +139,7 @@ mod udp_revocation {
                 .await
                 .unwrap();
         let target = Address::SocketAddress("127.0.0.1:12345".parse().unwrap());
-        let mut control = UdpSocketControlData::default();
-        control.client_session_id = 0x102030;
-        control.packet_id = 1;
+        let control = SsDriver::acceptance_udp_control();
         control_client
             .send_with_ctrl(&target, &control, b"identity")
             .await
@@ -177,8 +172,7 @@ mod udp_revocation {
         let alice_udp = ProxySocket::connect(Context::new_shared(ServerType::Local), &alice_config)
             .await
             .unwrap();
-        let mut alice_control = control.clone();
-        alice_control.client_session_id += 1;
+        let mut alice_control = SsDriver::acceptance_udp_control();
         alice_udp
             .send_with_ctrl(&target, &alice_control, b"alice-before")
             .await
@@ -192,6 +186,7 @@ mod udp_revocation {
         let bob_udp = ProxySocket::connect(Context::new_shared(ServerType::Local), &bob_config)
             .await
             .unwrap();
+        let mut control = SsDriver::acceptance_udp_control();
         let mut server_sessions = Vec::new();
         for packet_id in 1..=4 {
             if packet_id == 3 {
@@ -228,7 +223,7 @@ mod udp_revocation {
             )
             .await
             .is_err());
-            alice_control.client_session_id += 1;
+            alice_control = SsDriver::acceptance_udp_control();
         }
         driver.stop().await.unwrap();
         echo_task.abort();
@@ -354,14 +349,10 @@ async fn udp_roundtrip(
     config: &ServerConfig,
     target: std::net::SocketAddr,
 ) -> std::io::Result<Vec<u8>> {
-    use shadowsocks_service::shadowsocks::relay::udprelay::{
-        options::UdpSocketControlData, ProxySocket,
-    };
+    use shadowsocks_service::shadowsocks::relay::udprelay::ProxySocket;
     tokio::time::timeout(Duration::from_secs(1), async {
         let client = ProxySocket::connect(Context::new_shared(ServerType::Local), config).await?;
-        let mut control = UdpSocketControlData::default();
-        control.client_session_id = 0x102030;
-        control.packet_id = 1;
+        let control = SsDriver::acceptance_udp_control();
         client
             .send_with_ctrl(&target.into(), &control, b"hello")
             .await?;

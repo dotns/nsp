@@ -2659,14 +2659,10 @@ mod tests {
                 echo.send_to(&bytes[..n], peer).await.unwrap();
             }
         });
-        // The initial real exchange also supplies the inferred upstream control type.
-        let mut control = {
-            let control = Default::default();
-            bob.send_with_ctrl(&target.into(), &control, b"before")
-                .await
-                .unwrap();
-            control
-        };
+        let mut control = SsDriver::acceptance_udp_control();
+        bob.send_with_ctrl(&target.into(), &control, b"before")
+            .await
+            .unwrap();
         let mut bytes = [0; 128];
         let (n, _, _, metadata) =
             tokio::time::timeout(Duration::from_secs(2), bob.recv_with_ctrl(&mut bytes))
@@ -2675,7 +2671,7 @@ mod tests {
                 .unwrap();
         assert_eq!(&bytes[..n], b"before");
         let before = metadata.unwrap().server_session_id;
-        control.packet_id = 1;
+        control.packet_id += 1;
         bob.send_with_ctrl(&target.into(), &control, b"stable")
             .await
             .unwrap();
@@ -2686,8 +2682,7 @@ mod tests {
                 .unwrap();
         assert_eq!(&bytes[..n], b"stable");
         assert_eq!(metadata.unwrap().server_session_id, before);
-        let mut alice_control = control.clone();
-        alice_control.client_session_id += 1;
+        let mut alice_control = SsDriver::acceptance_udp_control();
         alice
             .send_with_ctrl(&target.into(), &alice_control, b"alice-before")
             .await
@@ -2700,7 +2695,7 @@ mod tests {
         assert_eq!(&bytes[..n], b"alice-before");
         completed(&f.projector.reconcile("alice", None, "removed").await);
         let mut after = Vec::new();
-        for packet_id in 2..=3 {
+        for packet_id in 3..=4 {
             control.packet_id = packet_id;
             bob.send_with_ctrl(&target.into(), &control, b"after")
                 .await
@@ -2733,7 +2728,7 @@ mod tests {
             )
             .await
             .is_err());
-            alice_control.client_session_id += 1;
+            alice_control = SsDriver::acceptance_udp_control();
         }
         f.stop().await;
         echo_task.abort();
@@ -2759,7 +2754,10 @@ mod tests {
         let udp = SsDriver::connect_acceptance_udp_client_url(url)
             .await
             .unwrap();
-        udp.send(&udp_target.into(), b"identity").await.unwrap();
+        let control = SsDriver::acceptance_udp_control();
+        udp.send_with_ctrl(&udp_target.into(), &control, b"identity")
+            .await
+            .unwrap();
         let mut bytes = [0; 128];
         assert!(
             tokio::time::timeout(Duration::from_secs(1), udp.recv_with_ctrl(&mut bytes))
@@ -2771,11 +2769,6 @@ mod tests {
 
     #[tokio::test]
     async fn managed_revocation_empty_users_refuse_identity_across_lifecycle() {
-        tracing_subscriber::fmt()
-            .with_max_level(tracing::Level::DEBUG)
-            .with_test_writer()
-            .try_init()
-            .expect("install lifecycle transport diagnostics");
         for dedicated in [false, true] {
             let f = Fixture::new().await;
             let (tcp_target, tcp_echo) = echo().await;
@@ -2824,7 +2817,10 @@ mod tests {
             let udp = SsDriver::connect_acceptance_udp_client_url(&url)
                 .await
                 .unwrap();
-            udp.send(&udp_target.into(), b"before").await.unwrap();
+            let control = SsDriver::acceptance_udp_control();
+            udp.send_with_ctrl(&udp_target.into(), &control, b"before")
+                .await
+                .unwrap();
             let mut bytes = [0; 128];
             let (n, _, _, _) =
                 tokio::time::timeout(Duration::from_secs(2), udp.recv_with_ctrl(&mut bytes))
