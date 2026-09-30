@@ -12,6 +12,7 @@ mod control;
 mod descriptor;
 mod enroll;
 mod expiry;
+pub mod managed_users;
 mod observability;
 mod server;
 mod tls;
@@ -505,6 +506,22 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     let identity = enroll::resolve(&state, &config.control, &master_key, &service)
         .await
         .context("resolve managed identity")?;
+    let _managed_runtime = if identity.is_some() {
+        Some(
+            managed_users::start(
+                pool.clone(),
+                master_key.clone(),
+                ss_driver.clone(),
+                proxy_driver.clone(),
+                wg.clone(),
+                &service,
+            )
+            .await
+            .context("start managed protocol runtime")?,
+        )
+    } else {
+        None
+    };
     config.control.bootstrap_token = None;
     let control_task = identity
         .map(|identity| {
