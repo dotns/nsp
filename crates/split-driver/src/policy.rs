@@ -136,7 +136,7 @@ pub async fn reconcile<M: PolicyManager + ?Sized>(
         validate_rule(*rule)?;
     }
     for route in desired_routes {
-        validate_table(route.table)?;
+        validate_install_route(route)?;
     }
 
     let live_rules = mgr.list_nsp_rules().await?;
@@ -258,7 +258,7 @@ impl PolicyManager for ShellPolicyManager {
     }
 
     async fn add_route(&self, route: DesiredRoute) -> Result<(), PolicyError> {
-        validate_table(route.table)?;
+        validate_install_route(&route)?;
         // Use replace so dev/gateway changes do not hit RTNETLINK "File exists".
         let args = route_args("replace", &route);
         let output = self.output(&args).await?;
@@ -337,6 +337,9 @@ fn route_args(verb: &str, route: &DesiredRoute) -> Vec<String> {
     args.push(route.dst.clone());
     if let Some(gateway) = route.gateway {
         args.push("via".to_owned());
+        if route_is_cross_family(route) {
+            args.push(if gateway.is_ipv4() { "inet" } else { "inet6" }.to_owned());
+        }
         args.push(gateway.to_string());
     }
     if !route.dev.is_empty() {
@@ -345,6 +348,30 @@ fn route_args(verb: &str, route: &DesiredRoute) -> Vec<String> {
     }
     args.extend(["table".to_owned(), route.table.to_owned()]);
     args
+}
+
+// An unspecified/default destination uses the IPv4 command family. Explicit
+// destinations carry their family; IpAddr preserves the next-hop family and host.
+fn route_is_cross_family(route: &DesiredRoute) -> bool {
+    let destination_is_ipv6 = route
+        .dst
+        .split('/')
+        .next()
+        .and_then(|host| host.parse::<IpAddr>().ok())
+        .is_some_and(|host| host.is_ipv6());
+    route
+        .gateway
+        .is_some_and(|gateway| gateway.is_ipv6() != destination_is_ipv6)
+}
+
+fn validate_install_route(route: &DesiredRoute) -> Result<(), PolicyError> {
+    validate_table(route.table)?;
+    if route_is_cross_family(route) {
+        return Err(PolicyError::Command(
+            "cross-family next hops cannot be installed".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn strings<const N: usize>(items: [&str; N]) -> Vec<String> {
@@ -413,6 +440,7 @@ fn parse_rules_json(output: &str) -> Result<Vec<DesiredRule>, PolicyError> {
             ("priority", SnapshotField::Unsigned),
             ("pref", SnapshotField::Unsigned),
             ("fwmark", SnapshotField::Mark),
+            ("fwmask", SnapshotField::Mark),
             ("table", SnapshotField::Table),
         ],
     )?;
@@ -444,7 +472,9 @@ fn parse_rules_json(output: &str) -> Result<Vec<DesiredRule>, PolicyError> {
         rules.push(DesiredRule {
             priority,
             fwmark,
-            fwmark_mask: u32::MAX,
+            fwmark_mask: json_scalar_field(&row, "fwmask")
+                .and_then(|value| parse_u32_text(&value))
+                .unwrap_or(u32::MAX),
             table,
         });
     }
@@ -461,7 +491,7 @@ fn parse_routes_json(output: &str) -> Result<Vec<DesiredRoute>, PolicyError> {
             ("dst", SnapshotField::Text),
             ("dev", SnapshotField::Text),
             ("gateway", SnapshotField::Address),
-            ("via", SnapshotField::Address),
+            ("via", SnapshotField::Via),
         ],
     )?;
     let mut routes = Vec::new();
@@ -475,11 +505,15 @@ fn parse_routes_json(output: &str) -> Result<Vec<DesiredRoute>, PolicyError> {
         let kind = json_string_field(&row, "type")?.filter(|value| value != "unicast");
         let dst = json_string_field(&row, "dst")?.unwrap_or_else(|| "default".to_owned());
         let dev = json_string_field(&row, "dev")?.unwrap_or_default();
-        let gateway = match json_string_field(&row, "gateway")?.or(json_string_field(&row, "via")?)
-        {
-            Some(value) => Some(parse_ip_addr_text(&value)?),
-            None => None,
-        };
+        // RTA_VIA carries an explicit next-hop family. Keep it when present;
+        // both possible next-hop fields have already been validated for every row.
+        let gateway = row
+            .get("via")
+            .filter(|value| !value.is_null())
+            .and_then(parse_via)
+            .or(json_string_field(&row, "gateway")?
+                .map(|value| parse_ip_addr_text(&value))
+                .transpose()?);
         routes.push(DesiredRoute {
             table,
             kind,
@@ -514,6 +548,7 @@ enum SnapshotField {
     Table,
     Text,
     Address,
+    Via,
 }
 
 fn json_unsigned(value: &serde_json::Value) -> Option<u32> {
@@ -537,6 +572,7 @@ fn validate_snapshot_fields(
                 }
                 SnapshotField::Table => json_unsigned(value).is_some() || value.is_string(),
                 SnapshotField::Text => value.is_string(),
+                SnapshotField::Via => parse_via(value).is_some(),
                 SnapshotField::Address => value
                     .as_str()
                     .is_some_and(|text| text.parse::<IpAddr>().is_ok()),
@@ -549,6 +585,19 @@ fn validate_snapshot_fields(
         }
     }
     Ok(())
+}
+
+fn parse_via(value: &serde_json::Value) -> Option<IpAddr> {
+    if let Some(text) = value.as_str() {
+        return text.parse().ok();
+    }
+    let object = value.as_object()?;
+    let family = object.get("family")?.as_str()?;
+    let host: IpAddr = object.get("host")?.as_str()?.parse().ok()?;
+    match (family, host) {
+        ("inet", IpAddr::V4(_)) | ("inet6", IpAddr::V6(_)) => Some(host),
+        _ => None,
+    }
 }
 
 fn json_scalar_field(object: &serde_json::Value, key: &str) -> Option<String> {
@@ -600,6 +649,303 @@ fn parse_u32_text(value: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[rustfmt::skip]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_live_mask_survives_reading_and_triggers_repair() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("rules.json");
+        let commands = dir.path().join("commands.log");
+        let executable = dir.path().join("ip");
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/usr/bin/env bash\nif [ \"$1 $2\" = '-j rule' ]; then\n  cat '{}'\nelif [ \"$1 $2\" = '-j route' ]; then\n  printf '[]\\n'\nelse\n  printf '%s\\n' \"$*\" >> '{}'\nfi\n",
+                snapshot.display(), commands.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = ShellPolicyManager::with_test_binary(executable.to_string_lossy().into_owned());
+        let desired = DesiredRule {
+            priority: 30000,
+            fwmark: 0x100,
+            fwmark_mask: u32::MAX,
+            table: TABLE_NSP_CN,
+        };
+        // iproute2 omits the mask field for a full mask. Explicit full masks agree.
+        for document in [
+            r#"[{"priority":30000,"src":"all","fwmark":"0x100","table":"nsp_cn"}]"#,
+            r#"[{"priority":30000,"src":"all","fwmark":"0x100","fwmask":"0xffffffff","table":"nsp_cn"}]"#,
+        ] {
+            std::fs::write(&snapshot, document).unwrap();
+            assert_eq!(manager.list_nsp_rules().await.unwrap(), vec![desired]);
+            assert_eq!(
+                reconcile(&manager, &[desired], &[]).await.unwrap(),
+                ReconcileReport::default()
+            );
+            assert!(
+                !commands.exists(),
+                "an already correct live rule was mutated"
+            );
+        }
+        // Non-full masks are separate JSON fields in iproute2's print_rule output.
+        std::fs::write(
+            &snapshot,
+            r#"[{"priority":30000,"src":"all","fwmark":"0x100","fwmask":"0xff","table":"nsp_cn"}]"#,
+        )
+        .unwrap();
+        let live = manager.list_nsp_rules().await.unwrap();
+        let report = reconcile(&manager, &[desired], &[]).await.unwrap();
+        let emitted = if commands.exists() {
+            std::fs::read_to_string(&commands).unwrap()
+        } else {
+            String::new()
+        };
+        // Command errors must not satisfy the rule-reading assertion by accident.
+        std::fs::write(&executable, "#!/usr/bin/env bash\nexit 13\n").unwrap();
+        assert!(matches!(
+            manager.list_nsp_rules().await,
+            Err(PolicyError::Command(_))
+        ));
+        assert!(matches!(
+            reconcile(&manager, &[desired], &[]).await,
+            Err(PolicyError::Command(_))
+        ));
+        assert_eq!(
+            (report.added_rules, report.removed_rules),
+            (1, 1),
+            "a live non-full mask must be replaced: decoded={live:?}, emitted={emitted:?}"
+        );
+        assert_eq!(
+            live,
+            vec![DesiredRule {
+                fwmark_mask: 0xff,
+                ..desired
+            }]
+        );
+        assert!(emitted.contains("rule add fwmark 0x100/0xffffffff table nsp_cn priority 30000"));
+        assert!(emitted.contains("rule del fwmark 0x100/0xff table nsp_cn priority 30000"));
+    }
+
+    #[rustfmt::skip]
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn operator_cross_family_next_hop_does_not_block_owned_routes() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot = dir.path().join("routes.json");
+        let mutations = dir.path().join("mutations.log");
+        let executable = dir.path().join("ip");
+        std::fs::write(
+            &executable,
+            format!(
+                "#!/usr/bin/env bash\nif [ \"$1 $2\" = '-j rule' ]; then\n  printf '[]\\n'\nelif [ \"$1 $2\" = '-j route' ]; then\n  cat '{}'\nelse\n  printf '%s\\n' \"$*\" >> '{}'\nfi\n",
+                snapshot.display(), mutations.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = ShellPolicyManager::with_test_binary(executable.to_string_lossy().into_owned());
+        let owned = serde_json::json!({"table":"nsp_cn","dst":"default","dev":"eth0"});
+        let desired = vec![DesiredRoute {
+            table: TABLE_NSP_CN,
+            kind: None,
+            dst: "default".to_owned(),
+            gateway: None,
+            dev: "eth0".to_owned(),
+        }];
+        // An ordinary operator gateway and a matching owned route require no changes.
+        let operator = serde_json::json!({
+            "table":"main","dst":"198.51.100.0/24","gateway":"192.0.2.1","dev":"eth1"
+        });
+        std::fs::write(
+            &snapshot,
+            serde_json::to_vec(&[owned.clone(), operator]).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manager.list_nsp_routes().await.unwrap(), desired);
+        assert_eq!(
+            reconcile(&manager, &[], &desired).await.unwrap(),
+            ReconcileReport::default()
+        );
+
+        let mut failures = Vec::new();
+        for table in [
+            None,
+            Some(serde_json::json!(254)),
+            Some(serde_json::json!("main")),
+        ] {
+            // iproute2 prints cross-family next hops as via:{family,host} objects.
+            let mut operator = serde_json::json!({
+                "dst":"198.51.100.0/24","dev":"eth1",
+                "via":{"family":"inet6","host":"2001:db8::1"}
+            });
+            if let Some(table) = table {
+                operator["table"] = table;
+            }
+            for rows in [
+                vec![owned.clone(), operator.clone()],
+                vec![operator.clone(), owned.clone()],
+            ] {
+                std::fs::write(&snapshot, serde_json::to_vec(&rows).unwrap()).unwrap();
+                let routes = manager.list_nsp_routes().await;
+                if !matches!(&routes, Ok(actual) if actual == &desired) {
+                    failures.push(format!("snapshot {rows:?}, reading: {routes:?}"));
+                }
+                let report = reconcile(&manager, &[], &desired).await;
+                if !matches!(report, Ok(actual) if actual == ReconcileReport::default()) {
+                    failures.push(format!("snapshot {rows:?}, convergence: {report:?}"));
+                }
+            }
+        }
+        assert!(!mutations.exists(), "operator routes must never be mutated");
+        // A failed external command remains an error rather than an empty snapshot.
+        std::fs::write(&executable, "#!/usr/bin/env bash\nexit 13\n").unwrap();
+        assert!(matches!(
+            manager.list_nsp_routes().await,
+            Err(PolicyError::Command(_))
+        ));
+        assert!(matches!(
+            reconcile(&manager, &[], &desired).await,
+            Err(PolicyError::Command(_))
+        ));
+        assert!(
+            failures.is_empty(),
+            "legitimate operator routes blocked owned policy convergence: {failures:#?}"
+        );
+    }
+
+    #[test]
+    fn producer_mask_and_via_schema_validate_every_row() {
+        use serde_json::json;
+        let owned_rule = json!({"priority":30000,"fwmark":"0x100","table":200});
+        for mask in [
+            json!(0),
+            json!(4294967295u32),
+            json!("0xff"),
+            json!("0xffffffff"),
+        ] {
+            let mut row = owned_rule.clone();
+            row["fwmask"] = mask.clone();
+            let projected = parse_rules_json(&json!([row]).to_string()).unwrap();
+            let expected = json_unsigned(&mask)
+                .or_else(|| mask.as_str().and_then(parse_u32_text))
+                .unwrap();
+            assert_eq!(projected[0].fwmark_mask, expected);
+        }
+        for mask in [
+            json!(-1),
+            json!(4294967296u64),
+            json!(1.5),
+            json!("0x100000000"),
+            json!("0xff/0xff"),
+            json!(true),
+            json!([]),
+            json!({}),
+        ] {
+            for table in [json!(200), json!(254)] {
+                let row = json!({"priority":100,"fwmark":0,"fwmask":mask,"table":table});
+                for rows in [json!([owned_rule, row]), json!([row, owned_rule])] {
+                    assert!(matches!(
+                        parse_rules_json(&rows.to_string()),
+                        Err(PolicyError::Command(_))
+                    ));
+                }
+            }
+        }
+        let owned = json!({"table":200,"dst":"default","dev":"eth0"});
+        for (via, address) in [
+            (json!("192.0.2.1"), "192.0.2.1"),
+            (json!({"family":"inet","host":"192.0.2.1"}), "192.0.2.1"),
+            (
+                json!({"family":"inet6","host":"2001:db8::1"}),
+                "2001:db8::1",
+            ),
+        ] {
+            let mut row = owned.clone();
+            row["via"] = via;
+            row["gateway"] = json!("192.0.2.254");
+            assert_eq!(
+                parse_routes_json(&json!([row]).to_string()).unwrap()[0].gateway,
+                Some(address.parse().unwrap())
+            );
+        }
+        for via in [
+            json!(false),
+            json!(1),
+            json!([]),
+            json!({}),
+            json!({"family":"inet6","host":"192.0.2.1"}),
+            json!({"family":"inet","host":"2001:db8::1"}),
+            json!({"family":"other","host":"192.0.2.1"}),
+            json!({"family":null,"host":"192.0.2.1"}),
+            json!({"family":"inet","host":null}),
+            json!({"family":"inet","host":"broken"}),
+        ] {
+            for table in [json!(200), json!(254)] {
+                let row = json!({"table":table,"gateway":"192.0.2.1","via":via});
+                for rows in [json!([owned, row]), json!([row, owned])] {
+                    assert!(matches!(
+                        parse_routes_json(&rows.to_string()),
+                        Err(PolicyError::Command(_))
+                    ));
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shell_owned_cross_family_via_is_replaced_or_deleted_without_installation() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("ip");
+        let snapshot = dir.path().join("routes.json");
+        let commands = dir.path().join("commands.log");
+        std::fs::write(&bin, format!("#!/bin/sh\nif [ \"$1 $2\" = '-j rule' ]; then printf '[]'; elif [ \"$1 $2\" = '-j route' ]; then cat '{}'; else printf '%s\\n' \"$*\" >> '{}'; fi\n",snapshot.display(),commands.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = ShellPolicyManager::with_test_binary(bin.to_string_lossy().into_owned());
+        for (dst, family, host, same_family_host) in [
+            ("198.51.100.0/24", "inet6", "2001:db8::1", "192.0.2.1"),
+            ("2001:db8:1::/64", "inet", "192.0.2.1", "2001:db8::1"),
+        ] {
+            let row = serde_json::json!({"table":200,"dst":dst,"dev":"eth0","via":{"family":family,"host":host}});
+            std::fs::write(&snapshot, serde_json::to_vec(&vec![row]).unwrap()).unwrap();
+            let live = manager.list_nsp_routes().await.unwrap().remove(0);
+            assert_eq!(live.gateway, Some(host.parse().unwrap()));
+            let desired = DesiredRoute {
+                gateway: Some(same_family_host.parse().unwrap()),
+                ..live.clone()
+            };
+            assert_ne!(live, desired);
+            let report = reconcile(&manager, &[], std::slice::from_ref(&desired))
+                .await
+                .unwrap();
+            assert_eq!((report.added_routes, report.removed_routes), (1, 0));
+            let emitted = std::fs::read_to_string(&commands).unwrap();
+            assert_eq!(
+                emitted,
+                format!("route replace {dst} via {same_family_host} dev eth0 table nsp_cn\n")
+            );
+            std::fs::remove_file(&commands).unwrap();
+            assert!(matches!(
+                manager.add_route(live.clone()).await,
+                Err(PolicyError::Command(_))
+            ));
+            assert!(matches!(
+                reconcile(&manager, &[], std::slice::from_ref(&live)).await,
+                Err(PolicyError::Command(_))
+            ));
+            assert!(!commands.exists());
+            let report = reconcile(&manager, &[], &[]).await.unwrap();
+            assert_eq!(report.removed_routes, 1);
+            assert_eq!(
+                std::fs::read_to_string(&commands).unwrap(),
+                format!("route del {dst} via {family} {host} dev eth0 table nsp_cn\n")
+            );
+            std::fs::remove_file(&commands).unwrap();
+        }
+    }
+
     use std::sync::{Mutex, MutexGuard};
 
     use super::*;
@@ -936,10 +1282,10 @@ mod tests {
             parse_rules_json(r#"[{"priority":30000,"fwmark":"0x100/0xff","table":"nsp_cn"}]"#),
             Err(PolicyError::Command(_))
         ));
-        let live = vec![DesiredRule {
-            fwmark_mask: 0xff,
-            ..rule(30_000)
-        }];
+        let live = parse_rules_json(
+            r#"[{"priority":30000,"fwmark":"0x100","fwmask":"0xff","table":"nsp_cn"}]"#,
+        )
+        .unwrap();
         assert_eq!(live[0].fwmark_mask, 0xff);
         let desired = rule(30_000);
         let mgr = MockPolicyManager::with_live(live.clone(), vec![]);
