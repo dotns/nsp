@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-09-30 00:03 [completed]
+
+The enrollment control-path and DNS reservation regression tests now live in
+their respective test modules. Their names and assertions are unchanged, and
+the separate included source files have been removed. See
+[20260930-0003-inline-enrollment-tests](task/20260930-0003-inline-enrollment-tests.md).
+
 ## 2026-09-29 21:51 [completed]
 
 Center-assigned node identifiers now use a path-safe ASCII grammar in the
