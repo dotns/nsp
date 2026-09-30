@@ -38,7 +38,7 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing = { workspace = true }
 uuid = { workspace = true }
 
-shadowsocks-service = { version = "1.24", default-features = false, features = [
+shadowsocks-service = { version = "~1.25.0", default-features = false, features = [
     "server",
     "aead-cipher-2022",
 ] }
