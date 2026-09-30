@@ -1,6 +1,6 @@
 # Managed control processing
 
-- **status**: in_progress
+- **status**: completed
 - **createdAt**: 2026-09-30 09:43
 - **approvedAt**: 2026-09-30 09:43
 
@@ -35,3 +35,5 @@ Docker execution exposed a descriptor refresh that reused startup hydration, rep
 The new status and reset regressions failed before repair. The report selector and recovery SQL regressions also failed against their previous behavior. Focused control acceptance now reports 13 passed, and mock-center, recovery and scoped-resource tests report 11 passed. Status refresh reads committed policy without applying startup hydration. Missing processed cursors defer policy retries so reset can make its unconditional pull. Report rejection selects the requested cursor and records HTTP delivery status. Recovery stages a separate sealed receipt, preserves every original completed receipt and item outcome, and requires a fresh post-restart pull before checking completion.
 
 The disabled split-tunnel transaction still reads both named routing tables through a shell manager that rejects nonzero exits. The repeated first-table reads in Docker output suggest a cold routing-table failure, but the original command stderr was not captured. This remains an unverified runtime concern outside the control-client changes; packet acceptance must expose any remaining settings failure.
+
+The repaired source was committed before focused acceptance and the complete Rust and UI self-check. Both commands exited zero against a clean tree. The focused suite reported 13 passed and the isolated fixture suite reported 11 passed. Final documentation records these results while leaving actual managed and standalone Docker acceptance pending.
