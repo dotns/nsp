@@ -1911,6 +1911,10 @@ mod tests {
         )
         .await
         .unwrap();
+        let manager: Arc<dyn IptablesManager> = Arc::new(DefaultManager::new(
+            Arc::new(CountingBackend::default()),
+            pool.clone(),
+        ));
         let policy = crate::managed_policy::start(
             true,
             pool.clone(),
@@ -1920,7 +1924,7 @@ mod tests {
             Some(wg.clone()),
             None,
             None,
-            None,
+            Some(manager.clone()),
             &service,
         )
         .unwrap()
@@ -1954,7 +1958,7 @@ mod tests {
                 policy: policy.projector.clone(),
                 proxy: None,
             },
-            None,
+            Some(manager),
             None,
             Some(wg.clone()),
         )
@@ -2001,7 +2005,10 @@ mod tests {
                 ("user", "new-allocation")
             ]
         );
-        assert!(outcomes.iter().all(|row| row.2 == "completed"));
+        assert!(
+            outcomes.iter().all(|row| row.2 == "completed"),
+            "{outcomes:?}"
+        );
         assert_eq!(
             client.repo().processed_cursor().await.unwrap().as_deref(),
             Some("narrowed")
