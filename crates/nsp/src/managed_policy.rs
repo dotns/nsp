@@ -1380,4 +1380,365 @@ pub(crate) mod tests {
         }
         pool.close().await;
     }
+
+    mod firewall_priority {
+        use super::*;
+        use nsp_netctl::{DefaultManager, IptablesBackend, LiveRule};
+
+        #[derive(Default)]
+        struct OrderedKernel {
+            rules: std::sync::Mutex<Vec<LiveRule>>,
+        }
+        #[async_trait::async_trait]
+        impl IptablesBackend for OrderedKernel {
+            async fn check(&self, _: &str, _: &str, _: &[String]) -> nsp_netctl::Result<bool> {
+                Ok(false)
+            }
+            async fn append(
+                &self,
+                table: &str,
+                chain: &str,
+                spec: &[String],
+            ) -> nsp_netctl::Result<()> {
+                self.rules.lock().unwrap().push(LiveRule {
+                    table: table.into(),
+                    chain: chain.into(),
+                    spec: spec.join(" "),
+                    comment_tag: spec.last().cloned(),
+                });
+                Ok(())
+            }
+            async fn delete(
+                &self,
+                table: &str,
+                chain: &str,
+                spec: &[String],
+            ) -> nsp_netctl::Result<()> {
+                self.rules.lock().unwrap().retain(|row| {
+                    row.table != table || row.chain != chain || row.spec != spec.join(" ")
+                });
+                Ok(())
+            }
+            async fn list_all(&self) -> nsp_netctl::Result<Vec<LiveRule>> {
+                Ok(self.rules.lock().unwrap().clone())
+            }
+        }
+
+        #[tokio::test]
+        async fn managed_firewall_priority_precedes_lexical_identity_in_the_kernel() {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = nsp_db::open(&dir.path().join("policy.db")).await.unwrap();
+            let backend = Arc::new(OrderedKernel::default());
+            let manager = Arc::new(DefaultManager::new(backend.clone(), pool.clone()));
+            let runtime = ManagedPolicy::new(
+                pool.clone(),
+                ProxyConfig::default(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(manager.clone()),
+                vec![],
+            );
+            let policy = serde_json::json!([
+                {"id":"z-allow", "priority":1, "table":"filter", "chain":"INPUT", "spec":"-p tcp --dport 8080 -j ACCEPT", "comment":null},
+                {"id":"a-deny", "priority":100, "table":"filter", "chain":"INPUT", "spec":"-p tcp --dport 8080 -j DROP", "comment":null}
+            ]);
+            assert_eq!(
+                runtime.apply_firewall(&policy).await.result,
+                ResultKind::Completed
+            );
+            let stored = manager
+                .list(ListFilter {
+                    source: Some(Source::Control),
+                })
+                .await
+                .unwrap();
+            assert!(stored[0].spec.ends_with("ACCEPT"));
+            let installed = backend.list_all().await.unwrap();
+            assert_eq!(installed.len(), 2);
+            assert!(
+                installed[0].spec.contains("-j ACCEPT"),
+                "priority 1 ACCEPT must precede priority 100 DROP, got {installed:?}"
+            );
+            pool.close().await;
+        }
+    }
+
+    mod firewall_unmapped {
+        use super::*;
+        use nsp_netctl::{DefaultManager, IptablesBackend, LiveRule};
+
+        #[derive(Default)]
+        struct ExistingKernel {
+            rules: std::sync::Mutex<Vec<LiveRule>>,
+        }
+        #[async_trait::async_trait]
+        impl IptablesBackend for ExistingKernel {
+            async fn check(&self, _: &str, _: &str, _: &[String]) -> nsp_netctl::Result<bool> {
+                Ok(false)
+            }
+            async fn append(
+                &self,
+                table: &str,
+                chain: &str,
+                spec: &[String],
+            ) -> nsp_netctl::Result<()> {
+                self.rules.lock().unwrap().push(LiveRule {
+                    table: table.into(),
+                    chain: chain.into(),
+                    spec: spec.join(" "),
+                    comment_tag: spec.last().cloned(),
+                });
+                Ok(())
+            }
+            async fn delete(
+                &self,
+                table: &str,
+                chain: &str,
+                spec: &[String],
+            ) -> nsp_netctl::Result<()> {
+                self.rules.lock().unwrap().retain(|row| {
+                    row.table != table || row.chain != chain || row.spec != spec.join(" ")
+                });
+                Ok(())
+            }
+            async fn list_all(&self) -> nsp_netctl::Result<Vec<LiveRule>> {
+                Ok(self.rules.lock().unwrap().clone())
+            }
+        }
+
+        #[tokio::test]
+        async fn managed_firewall_empty_set_removes_preexisting_control_rows_without_mapping() {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = nsp_db::open(&dir.path().join("policy.db")).await.unwrap();
+            let backend = Arc::new(ExistingKernel::default());
+            let manager = Arc::new(DefaultManager::new(backend.clone(), pool.clone()));
+            let old = manager
+                .register(
+                    Source::Control,
+                    vec![RuleSpec::new(
+                        "filter",
+                        "INPUT",
+                        "-p tcp --dport 8080 -j ACCEPT",
+                    )],
+                    RegisterOptions::default(),
+                )
+                .await
+                .unwrap();
+            let baseline = manager
+                .register(
+                    Source::WgDriver,
+                    vec![RuleSpec::new("nat", "POSTROUTING", "-j MASQUERADE")],
+                    RegisterOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(backend.list_all().await.unwrap().len(), 2);
+            assert!(IptablesRepo::new(&pool)
+                .managed_rule_ids()
+                .await
+                .unwrap()
+                .is_empty());
+            let runtime = ManagedPolicy::new(
+                pool.clone(),
+                ProxyConfig::default(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(manager.clone()),
+                vec![],
+            );
+            assert_eq!(
+                runtime.apply_firewall(&serde_json::json!([])).await.result,
+                ResultKind::Completed
+            );
+            assert!(IptablesRepo::new(&pool)
+                .get(&baseline[0].id)
+                .await
+                .unwrap()
+                .is_some());
+            assert!(
+                IptablesRepo::new(&pool)
+                    .get(&old[0].id)
+                    .await
+                    .unwrap()
+                    .is_none(),
+                "a complete empty policy must remove the old control-owned rule"
+            );
+            assert_eq!(backend.list_all().await.unwrap().len(), 1);
+            pool.close().await;
+        }
+    }
+
+    mod dns_reservation {
+        use super::*;
+        use nsp_core::{crypto::MasterKey, driver::Driver};
+        use nsp_wg_driver::WgConfig;
+
+        #[tokio::test]
+        async fn managed_settings_apply_storage_failure_restores_secondary_address_ownership() {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = nsp_db::open(&dir.path().join("policy.db")).await.unwrap();
+            let mut config = ProxyConfig::default();
+            config.wireguard.enabled = true;
+            config.wireguard.subnet = "127.80.0.0/24".into();
+            config.dns.enabled = false;
+            config.dns.secondary_bind = Some("127.80.0.2".parse().unwrap());
+            config.dns.port = Some(
+                std::net::UdpSocket::bind("127.80.0.2:0")
+                    .unwrap()
+                    .local_addr()
+                    .unwrap()
+                    .port(),
+            );
+            let wg = WgDriver::new(
+                WgConfig::from_core(&config.wireguard, None).unwrap(),
+                pool.clone(),
+                Arc::new(MasterKey::generate()),
+                None,
+            );
+            wg.spawn().await.unwrap();
+            let dns = DnsDriver::spawn(&config.dns, Some(&wg)).await.unwrap();
+            let runtime = ManagedPolicy::new(
+                pool.clone(),
+                config,
+                Some(dns.clone()),
+                None,
+                Some(wg.clone()),
+                None,
+                None,
+                None,
+                None,
+                vec![],
+            );
+            let mut prior = super::settings();
+            prior["wg_subnet"] = "127.80.0.0/24".into();
+            assert_eq!(
+                runtime.apply_settings(&prior).await.result,
+                ResultKind::Completed
+            );
+            assert_eq!(wg.current_dns_secondary().await, None);
+            sqlx::query("CREATE TRIGGER deny_policy_update BEFORE UPDATE ON managed_effective_policy BEGIN SELECT RAISE(ABORT, 'storage unavailable'); END").execute(&pool).await.unwrap();
+            let mut desired = prior.clone();
+            desired["dns"]["enabled"] = true.into();
+            desired["dns"]["secondary_upstreams"] =
+                serde_json::json!([{"url":"udp://127.0.0.1:9", "tls_insecure":false}]);
+            let outcome = runtime.apply_settings(&desired).await;
+            assert_eq!(outcome.code, Some(FailureCode::StorageFailure));
+            assert!(!dns.effective_config().await.enabled);
+            assert_eq!(
+                serde_json::to_value(
+                    SettingsRepo::new(&pool)
+                        .effective_managed_policy()
+                        .await
+                        .unwrap()
+                        .unwrap()
+                )
+                .unwrap(),
+                prior
+            );
+            let reservation = wg.current_dns_secondary().await;
+            dns.abort().await;
+            pool.close().await;
+            assert_eq!(
+                reservation, None,
+                "a reverted DNS policy must not retain its new WireGuard address reservation"
+            );
+        }
+    }
+
+    mod nullable_subnet {
+        use super::*;
+        use nsp_core::{crypto::MasterKey, driver::Driver};
+        use nsp_wg_driver::WgConfig;
+
+        #[tokio::test]
+        async fn managed_settings_apply_cleared_subnet_allows_the_first_restart_descriptor() {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = nsp_db::open(&dir.path().join("policy.db")).await.unwrap();
+            let mut config = ProxyConfig::default();
+            config.http.domain = Some("node.example.invalid".into());
+            config.wireguard.enabled = true;
+            config.control.enabled = true;
+            config.wireguard.subnet = "10.66.66.0/24".into();
+            let mut policy = super::settings();
+            policy["domain"] = "node.example.invalid".into();
+            let master = Arc::new(MasterKey::generate());
+            let initial_wg = WgDriver::new(
+                WgConfig::from_core(&config.wireguard, config.http.domain.clone()).unwrap(),
+                pool.clone(),
+                master.clone(),
+                None,
+            );
+            initial_wg.spawn().await.unwrap();
+            let runtime = ManagedPolicy::new(
+                pool.clone(),
+                config.clone(),
+                None,
+                None,
+                Some(initial_wg.clone()),
+                None,
+                None,
+                None,
+                None,
+                vec![],
+            );
+            assert_eq!(
+                runtime.apply_settings(&policy).await.result,
+                ResultKind::Completed
+            );
+            assert_eq!(initial_wg.subnet().await, None);
+            drop(runtime);
+            drop(initial_wg);
+            pool.close().await;
+            let restarted_pool = nsp_db::open(&dir.path().join("policy.db")).await.unwrap();
+            hydrate(&restarted_pool, &mut config).await.unwrap();
+            assert!(config.wireguard.subnet.is_empty());
+            let wg = WgDriver::new(
+                WgConfig::from_core(&config.wireguard, config.http.domain.clone()).unwrap(),
+                restarted_pool.clone(),
+                master,
+                None,
+            );
+            wg.spawn().await.unwrap();
+            let descriptor = crate::descriptor::build(&config, None, Some(&wg), None).await;
+            restarted_pool.close().await;
+            assert!(descriptor.is_ok(), "a completed nullable subnet policy must permit the startup descriptor before the first pull: {descriptor:?}");
+        }
+    }
+
+    #[test]
+    fn managed_policy_startup_has_a_production_caller() {
+        let main = include_str!("main.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        let policy = include_str!("managed_policy.rs")
+            .split("#[cfg(test)]")
+            .next()
+            .unwrap();
+        assert!(
+            main.contains("mod managed_policy;"),
+            "managed policy module must exist in the executable"
+        );
+        assert!(
+            main.contains("control::spawn("),
+            "the executable must start the control receiver"
+        );
+        assert!(
+            policy.contains("pub fn new("),
+            "the policy constructor must be present"
+        );
+        assert!(main.contains("managed_policy::start("), "no production module starts ManagedPolicy; live settings and firewall entry points are unreachable");
+        assert!(
+            policy.contains("ManagedPolicy::new("),
+            "the production start function must construct the projector"
+        );
+    }
 }

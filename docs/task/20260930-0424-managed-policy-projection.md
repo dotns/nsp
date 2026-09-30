@@ -1,6 +1,6 @@
 # Managed policy projection
 
-- **status**: done
+- **status**: blocked
 - **priority**: P1
 - **createdAt**: 2026-09-30 04:24
 
@@ -38,3 +38,11 @@ The final command outputs and numeric exit statuses are retained in the correspo
 ## Validation review
 
 Storage-failure checks observe actual restored DNS and split state. QUIC compensation observes gateway limits and status, then reconstructs the gateway from reopened storage before any policy pull. All focused acceptance and complete verification commands passed on the final source. Transport consumption of the projector is a separate integration responsibility.
+
+## Additional validation
+
+Complete policy reconciliation must preserve firewall priority order, remove all absent control rows including rows without stable mappings, and restore WireGuard DNS address ownership on compensation. Production startup must retain an enrolled policy runtime. A nullable managed subnet must keep the WireGuard capability available with an empty reserved-address set. Behavior checks are retained in the existing policy test module before these corrections.
+
+The five added behavior checks each ran once and failed with exit status 101. Their assertions expose priority inversion, retained unmapped control rows, retained DNS address ownership, rejected nullable-subnet descriptors and absent production startup. The original passing acceptance remains recorded above, but does not cover these failures.
+
+The current backend interfaces cannot insert firewall rules at a position or remove a live WireGuard secondary address. Fixing ordering without changing retained rules requires extending `crates/netctl/src/manager.rs` and `crates/netctl/src/backend.rs`. Restoring actual secondary addresses requires extending `crates/wg-driver/src/backend/mod.rs` and the kernel implementation, with corresponding backend test support. Those files are outside the implementation scope. Corrections remain blocked until these interfaces are authorized; no production implementation has been changed in this correction.
