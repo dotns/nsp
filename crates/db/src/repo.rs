@@ -1943,34 +1943,34 @@ mod tests {
         SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
     };
 
-    async fn pool() -> crate::Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-db-repo-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        crate::open(&dir.join("t.db")).await.expect("open")
+    async fn pool() -> (tempfile::TempDir, crate::Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-db-repo-test-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = crate::open(&dir.path().join("t.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
-    async fn raw_pool() -> crate::Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-db-repo-raw-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+    async fn raw_pool() -> (tempfile::TempDir, crate::Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-db-repo-raw-test-")
+            .tempdir()
+            .expect("temp dir");
         let opts = SqliteConnectOptions::new()
-            .filename(dir.join("t.db"))
+            .filename(dir.path().join("t.db"))
             .create_if_missing(true)
             .journal_mode(SqliteJournalMode::Wal)
             .synchronous(SqliteSynchronous::Normal)
             .foreign_keys(true);
-        SqlitePoolOptions::new()
+        let pool = SqlitePoolOptions::new()
             .max_connections(1)
             .connect_with(opts)
             .await
-            .expect("open raw db")
+            .expect("open raw db");
+        (dir, pool)
     }
 
     async fn run_raw_sql(pool: &crate::Pool, sql: &str) {
@@ -2006,7 +2006,7 @@ mod tests {
 
     #[tokio::test]
     async fn ss_credentials_db_rejects_nonzero_rate_with_null_port() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         let ss = SsRepo::new(&pool);
 
@@ -2033,7 +2033,7 @@ mod tests {
 
     #[tokio::test]
     async fn ss_credentials_migration_clamps_nonzero_rate_with_null_port_to_zero() {
-        let pool = raw_pool().await;
+        let (_dir, pool) = raw_pool().await;
         run_raw_sql(
             &pool,
             r"
@@ -2074,7 +2074,7 @@ mod tests {
 
     #[tokio::test]
     async fn ss_repo_port_overrides_round_trip() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         let ss = SsRepo::new(&pool);
 
@@ -2108,7 +2108,7 @@ mod tests {
 
     #[tokio::test]
     async fn ss_repo_rejects_duplicate_and_zero_ports() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         let ss = SsRepo::new(&pool);
 
@@ -2136,7 +2136,7 @@ mod tests {
 
     #[tokio::test]
     async fn ss_repo_port_in_use_concurrent_enable() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         let ss = SsRepo::new(&pool);
         let ids = [
@@ -2192,7 +2192,7 @@ mod tests {
 
     #[tokio::test]
     async fn ss_repo_rate_round_trip() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         let ss = SsRepo::new(&pool);
 
@@ -2215,7 +2215,7 @@ mod tests {
 
     #[tokio::test]
     async fn wg_repo_get_rate_returns_zero_when_no_row() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let wg = WgRepo::new(&pool);
 
         assert_eq!(wg.get_rate("missing-peer").await.unwrap(), 0);
@@ -2223,7 +2223,7 @@ mod tests {
 
     #[tokio::test]
     async fn wg_repo_set_rate_persists() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let wg = WgRepo::new(&pool);
         let inserted = wg
             .insert(wg_peer("wg-rate", 10, "10.0.0.10"))
@@ -2240,7 +2240,7 @@ mod tests {
 
     #[tokio::test]
     async fn ss_repo_set_rate_rejects_above_cap() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         let ss = SsRepo::new(&pool);
 
@@ -2260,7 +2260,7 @@ mod tests {
 
     #[tokio::test]
     async fn wg_repo_set_rate_rejects_over_1_000_000() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let wg = WgRepo::new(&pool);
 
         let err = wg.set_rate("wg-rate-cap", 1_000_001).await.unwrap_err();
@@ -2271,7 +2271,7 @@ mod tests {
 
     #[tokio::test]
     async fn ss_repo_get_rate_on_missing_user() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let ss = SsRepo::new(&pool);
 
         assert_eq!(ss.get_rate("nonexistent").await.unwrap(), None);
@@ -2279,7 +2279,7 @@ mod tests {
 
     #[tokio::test]
     async fn wg_repo_set_rate_zero_clears() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let wg = WgRepo::new(&pool);
         wg.insert(wg_peer("wg-clear", 11, "10.0.0.11"))
             .await
@@ -2296,7 +2296,7 @@ mod tests {
 
     #[tokio::test]
     async fn wg_repo_multi_peer_user_helpers_preserve_user_flag() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         let wg = WgRepo::new(&pool);
         users.create("u-wg", "alice-wg", None, None).await.unwrap();
@@ -2357,7 +2357,7 @@ mod tests {
 
     #[tokio::test]
     async fn wg_repo_add_peer_for_user_requires_existing_user() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let wg = WgRepo::new(&pool);
         let mut peer = wg_peer("missing-user-peer", 24, "10.0.0.24");
         peer.user_id = Some("missing-user".to_owned());
@@ -2371,7 +2371,7 @@ mod tests {
 
     #[tokio::test]
     async fn wg_rate_migration_defaults_existing_rows_and_accepts_range() {
-        let pool = raw_pool().await;
+        let (_dir, pool) = raw_pool().await;
         sqlx::query(
             "CREATE TABLE wg_peers (id TEXT PRIMARY KEY, user_id TEXT NULL, name TEXT, public_key BLOB NOT NULL UNIQUE, preshared_key_enc BLOB, allowed_ip TEXT NOT NULL UNIQUE, endpoint TEXT, keepalive INTEGER, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
         )
@@ -2427,7 +2427,7 @@ mod tests {
 
     #[tokio::test]
     async fn user_row_round_trips_expires_at() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let repo = UsersRepo::new(&pool);
 
         // Create with a deadline.
@@ -2473,7 +2473,7 @@ mod tests {
         // build their active set by reading those tables directly
         // (no join on users.{wg,proxy}_enabled). Flag-only soft-disable
         // would leave traffic flowing.
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         users
             .create("u-exp", "expiring", None, Some(0))
@@ -2549,7 +2549,7 @@ mod tests {
 
     #[tokio::test]
     async fn expire_due_deletes_all_wg_peers_for_one_user() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         users
             .create("u-many-wg", "multi peer", None, Some(0))
@@ -2597,7 +2597,7 @@ mod tests {
 
     #[tokio::test]
     async fn expire_due_returns_only_active_protocol_rows() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let repo = UsersRepo::new(&pool);
         repo.create("u-due", "due", None, Some(0)).await.unwrap();
         repo.create("u-future", "future", None, Some(i64::MAX))
@@ -2646,7 +2646,7 @@ mod tests {
         // must reach those rows on its next tick without a backfill
         // migration, otherwise the WG and proxy data planes keep
         // accepting expired users until process restart.
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         users
             .create("u-orphan", "orphan", None, Some(0))
@@ -2701,7 +2701,7 @@ mod tests {
         // a change". A row with flags=0 and no per-protocol blobs
         // must NOT appear in changed_user_ids — otherwise the
         // sweeper emits a spurious `user.expired` row on every tick.
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         users
             .create("u-clean", "clean", None, Some(0))
@@ -2728,7 +2728,7 @@ mod tests {
         // tick. The current implementation chunks at 500, well below
         // that bound; 1500 ids forces three chunks so the per-chunk
         // transaction loop is exercised end-to-end.
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         let now = chrono::Utc::now().timestamp();
         const N: usize = 1500;
@@ -2778,7 +2778,7 @@ mod tests {
         // renewed user's flags survive untouched. Forcing chunk_size=1
         // gives us a deterministic window between u1's commit and u2's
         // transaction begin to perform the renewal.
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         let now = chrono::Utc::now().timestamp();
 
@@ -2838,7 +2838,7 @@ mod tests {
         // audit trail. We simulate a chunk-2 failure by dropping the
         // `wg_peers` table between chunks so chunk 2's pre-state SELECT
         // hits a missing-table error.
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         let now = chrono::Utc::now().timestamp();
 
