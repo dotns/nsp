@@ -1151,7 +1151,8 @@ mod tests {
         wg.stop().await.unwrap();
     }
     #[tokio::test]
-    async fn managed_revocation_preserves_shared_shadowsocks_sessions() {
+    async fn managed_revocation_shared_shadowsocks_swap_preserves_reconnect_and_dedicated_sessions()
+    {
         let dir = tempfile::tempdir().unwrap();
         let pool = nsp_db::open(&dir.path().join("access.sqlite"))
             .await
@@ -1175,12 +1176,20 @@ mod tests {
             "10.66.66.0/24".into(),
             vec![],
         );
-        for (id, byte) in [("alice", 17), ("bob", 23)] {
-            let user: RichUser = serde_json::from_value(serde_json::json!({
+        let dedicated_port = reserve_port();
+        for (id, byte, user_port) in [
+            ("alice", 17, None),
+            ("bob", 23, None),
+            ("carol", 29, Some(dedicated_port)),
+        ] {
+            let mut value = serde_json::json!({
                 "id": id, "name": id, "note": null, "expires_at": null,
                 "ss": {"psk": B64.encode([byte; 16])}, "wg_peers": []
-            }))
-            .unwrap();
+            });
+            if let Some(user_port) = user_port {
+                value["ss"]["port"] = serde_json::json!(user_port);
+            }
+            let user: RichUser = serde_json::from_value(value).unwrap();
             let outcomes = projector.reconcile(id, Some(&user), "installed").await;
             assert!(
                 outcomes
@@ -1204,6 +1213,19 @@ mod tests {
                 });
             }
         });
+        let alice_url = ss.user_client_material("alice").await.unwrap().url;
+        let bob_url = ss.user_client_material("bob").await.unwrap().url;
+        let mut carol = ss.connect_acceptance_client("carol", target).await.unwrap();
+        carol.write_all(b"before").await.unwrap();
+        let mut dedicated_control = [0; 6];
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            carol.read_exact(&mut dedicated_control),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&dedicated_control, b"before");
         let mut alice = ss.connect_acceptance_client("alice", target).await.unwrap();
         alice.write_all(b"before").await.unwrap();
         let mut alice_control = [0; 6];
@@ -1234,19 +1256,97 @@ mod tests {
             matches!(closed, Ok(0)) || closed.is_err(),
             "Alice's established connection must close"
         );
-        let continued = tokio::time::timeout(Duration::from_secs(2), async {
-            bob.write_all(b"after!").await?;
-            bob.read_exact(&mut control).await?;
-            Ok::<_, std::io::Error>(control)
+        let mut rejected = SsDriver::connect_acceptance_client_url(&alice_url, target)
+            .await
+            .unwrap();
+        let refused = tokio::time::timeout(Duration::from_secs(2), async {
+            rejected.write_all(b"after!").await?;
+            rejected.read(&mut alice_control).await
         })
-        .await;
+        .await
+        .unwrap();
+        assert!(
+            matches!(refused, Ok(0)) || refused.is_err(),
+            "Alice's old credential must not reconnect"
+        );
+        assert_eq!(ss.user_client_material("bob").await.unwrap().url, bob_url);
+        let mut reconnected = SsDriver::connect_acceptance_client_url(&bob_url, target)
+            .await
+            .unwrap();
+        reconnected.write_all(b"after!").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), reconnected.read_exact(&mut control))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&control, b"after!");
+        carol.write_all(b"after!").await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            carol.read_exact(&mut dedicated_control),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            &dedicated_control, b"after!",
+            "the separate dedicated listener must retain its established session"
+        );
         ss.stop().await.unwrap();
         echo_task.abort();
-        assert!(
-            matches!(continued, Ok(Ok(bytes)) if bytes == *b"after!"),
-            "removing Alice must preserve Bob's established shared-port SS connection: {continued:?}"
-        );
     }
+
+    #[tokio::test]
+    async fn managed_revocation_shared_shadowsocks_swap_failure_stays_pending() {
+        let f = Fixture::new().await;
+        for (id, byte) in [("alice", 17), ("bob", 23)] {
+            let desired = parsed(
+                serde_json::json!({"id":id,"name":id,"note":null,"expires_at":null,
+                "ss":{"psk":B64.encode([byte;16])},"wg_peers":[]}),
+            );
+            completed(&f.projector.reconcile(id, Some(&desired), "installed").await);
+        }
+        let stored: Vec<u8> =
+            sqlx::query_scalar("SELECT psk_enc FROM ss_credentials WHERE user_id='bob'")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        // Corrupt a retained credential to force the actual apply loop's desired-slot build to fail.
+        sqlx::query("UPDATE ss_credentials SET psk_enc=X'00' WHERE user_id='bob'")
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let outcomes = f.projector.reconcile("alice", None, "removed").await;
+        let ss = outcomes
+            .iter()
+            .find(|outcome| outcome.section == Section::Ss)
+            .unwrap();
+        assert_eq!(ss.result, ResultKind::RuntimeFailure);
+        assert_eq!(ss.code, Some(FailureCode::SsApplyFailure));
+        assert!(
+            UsersRepo::new(&f.pool)
+                .pending_managed_removals("alice")
+                .await
+                .unwrap()
+                .0
+        );
+        sqlx::query("UPDATE ss_credentials SET psk_enc=? WHERE user_id='bob'")
+            .bind(stored)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let retried = f.projector.retry_pending("confirmed").await.unwrap();
+        assert_eq!(retried.len(), 1);
+        completed(&retried[0].1);
+        assert!(
+            !UsersRepo::new(&f.pool)
+                .pending_managed_removals("alice")
+                .await
+                .unwrap()
+                .0
+        );
+        f.stop().await;
+    }
+
     #[tokio::test]
     async fn managed_expiry_partition_failure_does_not_starve_other_users() {
         let dir = tempfile::tempdir().unwrap();

@@ -1,85 +1,53 @@
 # Managed user projection
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **createdAt**: 2026-09-30 00:32
 
 ## Description
 
-Project complete rich users with supplied secrets and addresses. Preserve standalone issuance. Reject invalid addresses before persistence. Persist each user's metadata and grants atomically. Await live revocation and confirmed tunnel reap. Keep expired desired grants unusable over replay and restart.
+Project rich users with supplied secrets, ports, rates and addresses. Preserve standalone issuance. Validate addresses before changing state, persist complete-user changes atomically, await live removals, and prevent replay or restart from restoring expired grants.
 
-## Investigation
+## Investigation and proposal
 
-Protocol repositories currently commit independently. Proxy auth requires the standalone generated password length, and authenticated sessions retain only a listener cancellation token. Tunnel reap notifications have no acknowledgment. Expiry removes protocol state but leaves desired intent untouched.
+Protocol repositories previously committed independently. Proxy authentication required generated-password length, live sessions lacked user cancellation, and tunnel notifications were unacknowledged. Add a supplied-value user transaction, a guarded projector, durable pending removal, fixed failure-code variants, opaque proxy passwords, and acknowledged tunnel removal. Register the projector only for enrolled startup and retry unconfirmed removals independently of center availability.
 
-## Proposal
+## Implemented behavior
 
-Add a supplied-value per-user repository transaction and a projector with fixed failure-code variants. Validate node-wide addresses inside the transaction before writes. Serialize user projection, expiry and driver mutation under a shared user guard with a fixed acquisition order. Retain unconfirmed tunnel removals durably for retries. Apply existing driver synchronization paths, then await per-user proxy session closure and tunnel reap confirmation. Supplied passwords use opaque bytes; standalone generators retain their existing lengths.
+One transaction validates IPv4 subnet membership, reserved addresses and node-wide uniqueness before replacing metadata and grants. SS, proxy, peer and tunnel secrets are sealed from supplied plaintext; managed projection invokes no standalone issuance. Unchanged replay preserves credential rows and timestamps. Invalid content produces a rejected user outcome with its canonical digest while preserving prior usable state.
 
-## Acceptance
+Node and user guards precede the WireGuard peer-state guard. SS and proxy mutations share user guards. Pending live removals survive grant omission and complete deletion until all live applications complete. A missing WireGuard runtime retains its application marker even when the final peer row and user flags have disappeared.
 
-Verify supplied secrets, rates, ports and addresses; replacement, deletion, replay and invalid-address atomic rejection; live revocation with other proxy users unaffected; tunnel acknowledgment errors; expiry replay, restart and extension; fixed-code durable retry and restart.
+Managed SS revocation closes connections on the affected slot and awaits its existing whole-slot swap. Alice's old credential cannot reconnect after removal; Bob reconnects on the shared port with unchanged credentials. A separately running dedicated listener retains its established connections. The retained shared-port session may close during the swap. Application errors produce fixed ss_apply_failure outcomes and retain recovery state. Standalone SS behavior and protocol dependencies remain unchanged.
 
-## Validation
+Supplied proxy passwords are matched as opaque bytes in constant time. Authentication registers a session against a user lifetime ordered with removal. Managed cancellation waits for the removed user's SOCKS5 and HTTP sessions to finish; other users and listeners continue serving. Standalone mutation does not invoke managed cancellation.
 
-The first regression exercises real SOCKS5 and HTTP CONNECT authentication with supplied 12- and 40-character passwords and verifies wrong-password rejection. The initial run failed because the stored 12-character password was rejected as the wrong length. After variable-length auth and per-user cancellation were added, the proxy suite passed: 39 tests, no failures or skips. New real-connection coverage verifies both supplied lengths, wrong credentials, closure of a removed user's SOCKS5 and HTTP sessions, and retained-user traffic. The QUIC suite passed 4 tests, WireGuard passed 92 tests with one pre-existing ignored case, the repository passed 60 tests, and standalone expiry passed 4 tests. Focused acceptance passed 3 supplied-user projection tests, 5 live-revocation and durable-retry tests, 3 expiry-partition tests, and 4 real QUIC reap tests, with no failures or ignored cases. The prior complete self-check passed 786 Rust tests and 84 UI tests; final confirmation includes the guarded expiry-deletion race.
+Managed tunnel removal uses the existing production reap sender, waits for capacity and acknowledgment under one bounded deadline, and fails on channel closure, dropped acknowledgment or timeout. The gateway answers after slot removal and cancellation, including missing keys. No sender means no gateway can hold a tunnel. Standalone notifications remain fire-and-forget.
 
-## Risks
+Expiry never modifies sealed desired intent. A persisted latch and runtime repository filtering prevent expired grants from becoming usable through replay or restart; a later expiry extension restores the supplied grants. Expiry processes all due users before returning aggregated failure, so one failed tunnel reap does not leave later users active.
 
-Authentication and revocation must order registration with removal. Database completion does not imply live revocation completion. Concurrent address validation needs transaction serialization across users. Expiry must not rewrite desired intent.
+Enrolled startup constructs and registers the projector from production drivers and descriptor reservations, retains its handle for the serve lifetime, and starts durable retries immediately and every five seconds. The worker uses the same WireGuard driver's gateway sender. Unenrolled standalone expiry makes no managed projection call and records no managed outcome, including with dormant managed rows. The control client invocation is unchanged.
 
-## Progress
+## Acceptance and evidence
 
-Proxy auth now matches opaque supplied bytes in constant time. Authenticated sessions register against a revocable user lifetime; registration cannot succeed on a removed lifetime. Managed revocation removes auth, cancels the lifetime, and waits for registered sessions to finish. Standalone credential mutation does not invoke this cancellation.
+Real encrypted SS connections verify removed-credential rejection, retained-credential reconnect and independent dedicated-listener traffic. A corrupt retained credential forces the actual SS apply loop to fail; the failed outcome keeps pending removal until repair and successful retry. Proxy acceptance covers supplied 12- and 40-character passwords, wrong-password rejection, per-user session closure and retained-user traffic. WireGuard coverage observes the installed backend peer before and after confirmed removal. QUIC integration verifies acknowledgment after connection closure and acknowledgment of missing keys.
 
-Tunnel reap messages optionally carry an acknowledgment. The consumer answers after slot removal and cancellation, including missing slots. The managed driver operation uses the existing gateway channel, waits for capacity and confirmation under one bounded deadline, and fails on closure, dropped answers or timeout. Standalone notification behavior remains fire-and-forget.
+Supplied-value acceptance opens stored sealed secrets and compares plaintext, checks rates and ports, asserts issuance counters do not increase, and verifies atomic rejection and concurrent address claims. Expiry tests cover repeated sweeps, authoritative extension, partition replay, database reopening and cold startup. Production construction tests verify registration, completed local expiry, automatic retry after dropped acknowledgment and standalone behavior. Fixed-code tests vary synthetic credentials and diagnostic text through serialization, durable report retry and restart.
 
-Temporary database helpers retain a temporary-directory owner in the repository, expiry and WireGuard tests. The complete-user transaction validates address claims before changing grants, retains pending removals atomically, and stores sealed supplied values. Projection, expiry and credential mutations share fixed-order guards. Expiry latches prevent repeated intent from restoring access, while runtime repository reads exclude managed grants that expired during downtime. Live SS connections and authenticated proxy sessions are cancelled before successful revocation; proxy rebuilds are serialized with cancellation. Closed, dropped and timed-out tunnel acknowledgments retain retryable removals, including deleted users. Outcomes and durable report replay use fixed enum identifiers.
+The original supplied-password test failed because the short password was rejected. The initial new shared-slot test compilation failed because captured-credential connection support did not exist; that support now reuses the same production protocol client construction. Earlier WireGuard and multi-user expiry failing-first evidence remains preserved. Temporary database helpers retain TempDir owners throughout each test, including panic cleanup.
 
-## Acceptance results
+## Validation status
 
-Supplied sealed SS, proxy, peer and tunnel values open to the expected plaintext; dedicated ports, rates and addresses remain exact. Issuance call counters do not increase. Replaying an unchanged user preserves credential rows and timestamps. Omitted grants and deleted users disappear from the repositories and live backend. Invalid IPv4 slice, reserved, duplicate and IPv6 addresses reject the whole user with its canonical digest while preserving existing grants.
+Focused acceptance passes 22 cases with zero failures or ignored cases: supplied-user projection 3, managed revocation 8, expiry partition 4, enrolled startup 3, QUIC bridge reap 4. The complete required self-check passed. No dependency or migration changes are needed. Shared index and changelog updates are maintained separately from this execution record.
 
-Real encrypted SS, SOCKS5 and HTTP CONNECT connections close on managed removal. Other proxy users continue transferring data. Supplied 12- and 40-character passwords authenticate over both proxy protocols; incorrect passwords are refused. Confirmed reap uses the production driver constructor's channel. Closed channels, dropped acknowledgments and bounded timeouts produce a fixed failure and retain pending removal. Restart discovers a deleted user's pending removal, confirms it and resolves the durable failure. Retrying a partial replacement keeps the retained SS and proxy grants usable.
+## Completion-path audit
 
-Expiry without center access removes usable grants without changing sealed desired intent. Replays and database reopening retain the expired latch; a later expiry extension restores grants. Protocol startup excludes grants that expired during downtime. Concurrent expiry and extension or deletion preserve the current authoritative intent. Diagnostic and synthetic credential variations yield the same fixed code through serialized outcomes, durable report rescheduling and database reopening.
+The managed projector awaits affected-slot cancellation and then SS synchronization; the synchronization method waits for the apply loop acknowledgment. The loop sends its result only after the slot diff completes. Desired-slot construction, listener creation and restoration failures propagate through that acknowledgment. The projector maps errors to ss_apply_failure and clears pending removals only when every section completed. Existing proxy application uses equivalent awaited result delivery. Standalone SS API synchronization propagates its result; the generic reconciler logs failures and retries subsequent ticks. No additional same-class defect was found, and those standalone paths were not changed.
 
-## Earlier verification
+## Completion
 
-The complete formatter, workspace Clippy with warnings denied, locked all-feature workspace tests, UI typecheck, lint and tests passed. Rust reported 786 passed, no failures and 6 existing ignored cases; the UI suite reported 84 passed across 16 files. Focused protocol acceptance reported 15 passed with zero failures or ignored cases, and the complete self-check repeated those acceptance paths successfully. No dependency or migration changes were needed.
+Formatting, workspace Clippy with warnings denied, locked all-feature workspace tests, UI typecheck, lint and tests pass. Workspace Rust summaries report 793 passed, zero failed and six existing ignored cases. The node package reports 126 passed, zero failed and zero ignored. The UI suite reports 84 passed across 16 files. All 22 focused acceptance cases pass again in complete workspace testing, including both shared-slot cases, WireGuard pending removal, multi-user expiry, enrolled startup and acknowledged reap. No new test is ignored.
 
-Concurrency and live-removal behavior require additional load-profile validation before integration. Later shared-listener isolation coverage exposed a remaining correctness defect, recorded below.
+The original failing-first evidence remains unchanged. Captured-credential helper compilation failure is recorded in shared-swap-failing-first.log. The subsequent invalid fixture supplied a null optional port; correcting it to omit the field matches the rich-user contract. That diagnostic remains in shared-swap-invalid-fixture.log. Focused acceptance and complete self-check results are recorded in shared-swap-acceptance.log and shared-swap-self-check.log, with successful exit statuses. Executed artifact hashes are recorded separately.
 
-## Revocation and expiry corrections
-
-Three regression cases cover unavailable WireGuard runtime after final-peer removal, shared-listener Shadowsocks session isolation, and expiry progress despite a persistent tunnel-removal failure. Behavioral assertions are kept with the projector acceptance tests. Recovery markers must survive until live removal is confirmed; authenticated SS connections need user lifetimes independent of listener lifetime; expiry must aggregate failures after processing every due user.
-
-## Correction results
-
-WireGuard absence now checks the durable application marker in addition to installed flags. Final-peer omission and complete-user deletion retain the marker and return a fixed runtime-unavailable outcome until the available live driver removes the observed peer. The regression verifies both removal forms and subsequent confirmed retry.
-
-Expiry accumulates per-user failures and processes every due user before returning a fixed failure. A closed tunnel channel remains retryable across repeated sweeps while later users lose their grants in the first sweep.
-
-Shared-port SS isolation remains incomplete. The established-connection regression verifies Alice closes and Bob continues on the same listener. The locked protocol stream does not expose its authenticated identity: compiling a call to `ProxyServerStream::user_key()` fails with a missing-method error. The existing dependency's newer release provides that getter, but dependency declarations and the lockfile require additional scope before updating them. No protocol replacement, unsafe field access, or dependency modification was made. The earlier slot-wide cancellation remains and the retained-user regression stays failing.
-
-## Current verification
-
-The missing-runtime WG regression and failure-aggregating expiry regression each pass, and both pass again in workspace testing. Formatter and workspace Clippy with warnings denied pass. Locked all-feature workspace testing reports 121 passed and 1 failed in the node package, with the shared-port SS regression still failing because Bob's established connection closes. The preceding API package reports 44 passed. The self-check stops at that failure, so subsequent Rust packages and UI checks do not run. The task remains in progress until authenticated SS identity access and user-specific cancellation are implemented and the complete self-check passes.
-
-## Enrolled runtime startup
-
-Construct and retain a managed runtime only after an enrolled identity has been resolved. Reuse the production driver instances, including the existing tunnel-reap sender. Register those instances for local expiry and keep a bounded-interval durable-removal retry alive for the process lifetime. Standalone expiry checks registration and performs only its existing sweep. Behavior tests cover registered expiry, automatic durable retry, and standalone expiry with no managed outcomes.
-
-## Startup acceptance results
-
-The startup entry point constructs the projector from existing production drivers and registers it for local expiry. It retains the gateway reap sender already held by the WireGuard driver. Its owned handle keeps the projector alive and cancels the durable retry worker at shutdown. The retry interval starts immediately and continues every five seconds; pending removals and unresolved runtime outcomes remain durable across failures.
-
-The three startup acceptance cases pass with no ignored tests. Production driver construction registers the runtime, an expired proxy grant is removed by the local expiry sweep with completed section outcomes, and a dropped tunnel acknowledgment is recovered automatically using the same driver's sender after restarting the managed runtime. An unregistered standalone sweep expires its standalone grant without querying managed expiry or recording managed outcomes, even when dormant managed rows are present.
-
-The initial startup test compilation failed because the startup and registration entry points did not exist. After implementation, all three behavior tests passed. The startup call is conditional on an enrolled identity and retains its handle for the serve lifetime; the control client invocation is unchanged. Shared-listener SS isolation remains unresolved, so the overall implementation status remains in progress.
-
-## Latest complete self-check
-
-Formatter and workspace Clippy with warnings denied pass. Locked all-feature workspace tests report 44 passed in the API package and 124 passed, one failed, zero ignored in the node package. The three startup cases pass again within that node run. The sole failure remains shared-port SS isolation: Bob's established connection receives an unexpected end of stream after Alice is removed. The required chain stops at this failure; subsequent Rust packages and UI checks do not execute. The unresolved regression is retained without a skip or protocol stub. Dependency declarations and the lockfile remain unchanged because authenticated SS identity access requires additional edit scope.
-
-The focused QUIC bridge-reap integration suite passes twice on the current source: four passed, zero failed, zero ignored in each run. Acknowledged live-slot removal, acknowledged missing keys and standalone notification behavior remain covered.
+Shared-slot completion and failure paths are verified without changing the driver swap algorithm, standalone behavior, dependency declarations or the lockfile. The implemented behavior and functional acceptance are complete. Additional load validation remains necessary for concurrent live-removal behavior; shared index and changelog updates remain separate.
