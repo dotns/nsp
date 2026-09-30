@@ -251,7 +251,7 @@ impl PolicyManager for ShellPolicyManager {
         let args = strings(["-j", "rule", "show"]);
         let output = self.output(&args).await?;
         if output.status.success() {
-            parse_rules_json(&String::from_utf8_lossy(&output.stdout))
+            parse_rules_json(snapshot_json_text(&output)?)
         } else {
             Err(PolicyError::Command(command_detail(&args, &output)))
         }
@@ -287,7 +287,7 @@ impl PolicyManager for ShellPolicyManager {
         if !output.status.success() {
             return Err(PolicyError::Command(command_detail(&args, &output)));
         }
-        parse_routes_json(&String::from_utf8_lossy(&output.stdout))
+        parse_routes_json(snapshot_json_text(&output)?)
     }
 }
 
@@ -397,6 +397,12 @@ fn command_detail(args: &[String], output: &Output) -> String {
 
 fn stderr_text(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).trim().to_owned()
+}
+
+fn snapshot_json_text(output: &Output) -> Result<&str, PolicyError> {
+    std::str::from_utf8(&output.stdout).map_err(|err| {
+        PolicyError::Command(format!("policy snapshot JSON was not valid UTF-8: {err}"))
+    })
 }
 
 fn parse_rules_json(output: &str) -> Result<Vec<DesiredRule>, PolicyError> {
@@ -893,6 +899,40 @@ mod tests {
             }
         }
         assert!(accepted.is_empty(), "accepted invalid rows: {accepted:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn snapshot_shell_rejects_invalid_utf8_before_filtering() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("ip");
+        let output = dir.path().join("snapshot.json");
+        std::fs::write(&bin, format!("#!/bin/sh\ncat '{}'\n", output.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = ShellPolicyManager::with_test_binary(bin.to_string_lossy().into_owned());
+        let mut accepted = Vec::new();
+        for table in [200, 202] {
+            let mut row =
+                format!(r#"[{{"priority":30000,"fwmark":"0x100","table":{table},"dst":"invalid"#)
+                    .into_bytes();
+            row.push(0xff);
+            row.extend_from_slice(b"\"}]");
+            std::fs::write(&output, row).unwrap();
+            if !matches!(
+                manager.list_nsp_routes().await,
+                Err(PolicyError::Command(_))
+            ) {
+                accepted.push(("routes", table));
+            }
+            if !matches!(manager.list_nsp_rules().await, Err(PolicyError::Command(_))) {
+                accepted.push(("rules", table));
+            }
+        }
+        assert!(
+            accepted.is_empty(),
+            "accepted invalid UTF-8 rows: {accepted:?}"
+        );
     }
 
     #[cfg(unix)]
