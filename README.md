@@ -343,9 +343,14 @@ unless `NSP_CONTROL_ALLOW_INSECURE_HTTP=true` is explicitly set for local tests.
 The node posts configuration state and runtime status to the center on
 separate intervals. Every status includes its current service descriptor.
 
-The control center can drive business configuration this way:
-the singleton settings row, the user list (full or delta), and the
-control-source iptables rules.
+The center supplies rich users, complete managed settings and firewall rules
+with stable identities through strict full, delta, reset and noop responses.
+The node seals received work before applying it through the managed runtime
+projectors. It advances the byte-exact processed cursor after every item has a
+durable outcome, including individual rejects and runtime failures. Startup
+resumes unfinished items before fetching new configuration. Correlated reports
+stay in a durable outbox until delivered, and status exposes unresolved managed
+failures until a later successful change resolves them.
 
 The full registration and synchronization protocol is in
 [`docs/control-center.md`](./docs/control-center.md).
