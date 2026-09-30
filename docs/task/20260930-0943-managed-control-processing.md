@@ -1,6 +1,6 @@
 # Managed control processing
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **createdAt**: 2026-09-30 09:43
 
@@ -18,9 +18,9 @@ Replace legacy control DTOs and mutation paths with strict envelope intake and p
 
 ## Acceptance
 
-The legacy-response regression first failed with `legacy response must be rejected`; the failing-first output is retained in `failing-first.log`. After replacement, `cargo test -p nsp control --locked` reported 11 passed, zero failed and zero ignored. It exercises receipt before projection, all-item cursor completion, incomplete restart recovery, fixed failure codes, status failure resolution, production runtime drivers and durable transport retry.
+The legacy-response regression first failed with `legacy response must be rejected`; the failing-first output is retained in `failing-first.log`. After replacement, `cargo test -p nsp control --locked` reported 13 passed, zero failed and zero ignored. It exercises receipt before projection, all-item cursor completion, incomplete restart recovery, fixed failure codes, status failure resolution, production runtime drivers and durable transport retry.
 
-After completing the managed fixture, the focused control tests again reported 11 passed and the complete formatting, Clippy, workspace all-feature Rust tests, UI typecheck, UI lint and UI tests passed with durable exit zero. The node binary suite reported 86 passed; the UI suite reported 84 passed across 16 files. Mock-center tests reported two passed; run-scope tests reported seven passed. Both managed test files transpile successfully. An additional standalone typecheck of the end-to-end sources could not run because the local end-to-end Bun type declarations are absent.
+After completing the managed fixture, the focused control tests again reported 13 passed and the complete formatting, Clippy, workspace all-feature Rust tests, UI typecheck, UI lint and UI tests passed with durable exit zero. The node binary suite reported 88 passed; the UI suite reported 84 passed across 16 files. Mock-center tests reported three passed, the interrupted-receipt SQL test reported one passed, and run-scope tests reported seven passed. Both managed test files transpile successfully. An additional standalone typecheck of the end-to-end sources could not run because the local end-to-end Bun type declarations are absent.
 
 The managed stack now composes the existing userspace WG and QUIC overlays before the control overlay. It mounts the companion and selects a managed tester target containing the same traffic tools as the standalone tester, with musl libraries isolated from the glibc companion. All resource names, images, volumes and peer addresses come from the run-scope module. The complete managed overlay passed `docker compose config --quiet` with exit zero without allocating a network or starting containers. Ordinary QUIC configuration matches its previous configuration, excluding the additional build targets; its original build instructions, test command and skips remain unchanged. No new skip or quarantine was added.
 
@@ -39,3 +39,7 @@ Docker execution exposed a descriptor refresh that reused startup hydration, rep
 The new status and reset regressions failed before repair. The report selector and recovery SQL regressions also failed against their previous behavior. Focused control acceptance now reports 13 passed, and mock-center, recovery and scoped-resource tests report 11 passed. Status refresh reads committed policy without applying startup hydration. Missing processed cursors defer policy retries so reset can make its unconditional pull. Report rejection selects the requested cursor and records HTTP delivery status. Recovery stages a separate sealed receipt, preserves every original completed receipt and item outcome, and requires a fresh post-restart pull before checking completion.
 
 The disabled split-tunnel transaction still reads both named routing tables through a shell manager that rejects nonzero exits. The repeated first-table reads in Docker output suggest a cold routing-table failure, but the original command stderr was not captured. This remains an unverified runtime concern outside the control-client changes; packet acceptance must expose any remaining settings failure.
+
+## Completed verification
+
+Focused acceptance and the complete Rust and UI self-check ran against a committed clean source tree and exited zero. The focused command reported 13 passed with no failures or ignored tests; the complete node binary suite reported 88 passed and the UI suite reported 84 passed across 16 files. Mock-center, receipt recovery and run-scope tests reported 11 passed with no failures. All changed managed TypeScript sources transpiled successfully. The previously failing Docker measurement is not an acceptance result for these repairs; managed and standalone Docker execution must be repeated to establish packet behavior and skip counts.
