@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { createServer } from "node:net";
 import { readFile } from "node:fs/promises";
-import { proxyTraffic } from "./managed-traffic.ts";
+import { proxyTraffic, proxyDenied } from "./managed-traffic.ts";
 import { sh } from "./sh.ts";
 
 test("credential denial assertion rejects an unrelated unavailable proxy", async () => {
@@ -55,10 +55,15 @@ test("credential denial assertion rejects an unrelated unavailable proxy", async
     const refused = await proxyTraffic(service, username, "incorrect-password", true);
     expect(refused.code).not.toBe(0);
     expect(denied).toBe(1);
+    expect(allowed.authenticationRejected).toBe(false);
+    expect(refused.authenticationRejected).toBe(true);
+    expect(await proxyDenied(service, username, "incorrect-password", { username, password }, true)).toBe(true);
     await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
     listening = false;
     const outage = await proxyTraffic(service, username, password, true);
     expect(outage.code).toBe(7);
+    expect(outage.authenticationRejected).toBe(false);
+    await expect(proxyDenied(service, username, "incorrect-password", { username, password }, true)).rejects.toThrow("positive traffic control failed");
     const AsyncFunction = Object.getPrototypeOf(async function () {}).constructor;
     const check = new AsyncFunction("expect", "proxyTraffic", "service", "user", "password", assertion!);
     // The fixture retained the working credential. Only the listening prerequisite changed.

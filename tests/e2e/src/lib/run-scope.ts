@@ -26,6 +26,7 @@ export function createRunScope(repositoryRoot: string, override?: string) {
       E2E_WG_SUBNET: `${wgPrefix}.0/24`,
       E2E_WG_SERVER_IP: `${wgPrefix}.1`,
       E2E_WG_PEER_IP: `${wgPrefix}.3`,
+      E2E_WG_CONTROL_IP: `${wgPrefix}.4`,
       E2E_PROJECT: prefix,
       E2E_LABEL: `nsp.e2e=${id}`,
       E2E_NSP_CONTAINER: prefix,

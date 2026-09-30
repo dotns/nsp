@@ -227,6 +227,13 @@ impl ControlClient {
                     .fetch_all(&self.pool)
                     .await?;
             existing.extend(desired.into_iter().map(|(id,)| id));
+            existing.extend(
+                self.repo()
+                    .unresolved_failures()
+                    .await?
+                    .into_iter()
+                    .filter_map(|failure| failure.user_id),
+            );
             removals.extend(
                 existing
                     .into_iter()
@@ -283,15 +290,22 @@ impl ControlClient {
 
     async fn apply_work(&self, work: PendingWork) -> Result<()> {
         let received: ReceivedConfig = serde_json::from_slice(&work.payload)?;
-        // Settings precede users even though storage returns items in identity order.
+        // Apply policy first, then release omitted owners before assigning credentials.
         let mut items = work.items;
+        let removals: BTreeSet<&str> = received.removals.iter().map(String::as_str).collect();
         items.sort_by_key(|item| {
             if item.section == "settings" {
                 0
             } else if item.section == "firewall" {
                 1
-            } else {
+            } else if item
+                .user_id
+                .as_deref()
+                .is_some_and(|id| removals.contains(id))
+            {
                 2
+            } else {
+                3
             }
         });
         for item in items {
@@ -474,34 +488,46 @@ impl ControlClient {
                 users.push(value);
             }
         }
-        let settings = match SettingsRepo::new(&self.pool)
-            .effective_managed_policy()
-            .await?
-        {
-            Some(policy) => serde_json::to_value(policy)?,
-            None => initial_settings(&self.source.config),
-        };
-        let mut firewall = Vec::new();
-        if let Some(manager) = &self.iptables {
-            let mappings = nsp_db::IptablesRepo::new(&self.pool)
-                .managed_rule_ids()
-                .await?;
-            for row in manager
-                .list(ListFilter {
-                    source: Some(Source::Control),
-                })
-                .await?
-            {
-                let id = mappings
-                    .iter()
-                    .find(|(_, row_id)| row_id == &row.id)
-                    .map(|(id, _)| id)
-                    .context("unmapped managed firewall rule")?;
-                firewall.push(json!({"id":id,"priority":row.priority,"table":row.table,"chain":row.chain,"spec":row.spec,"comment":row.comment}));
+        let settings_hash = match self.repo().desired_policy("settings").await? {
+            Some((_, hash)) => hash,
+            None => {
+                let settings = match SettingsRepo::new(&self.pool)
+                    .effective_managed_policy()
+                    .await?
+                {
+                    Some(policy) => serde_json::to_value(policy)?,
+                    None => initial_settings(&self.source.config),
+                };
+                managed::hash_settings(&settings)?
             }
-        }
+        };
+        let firewall_hash = match self.repo().desired_policy("firewall").await? {
+            Some((_, hash)) => hash,
+            None => {
+                let mut firewall = Vec::new();
+                if let Some(manager) = &self.iptables {
+                    let mappings = nsp_db::IptablesRepo::new(&self.pool)
+                        .managed_rule_ids()
+                        .await?;
+                    for row in manager
+                        .list(ListFilter {
+                            source: Some(Source::Control),
+                        })
+                        .await?
+                    {
+                        let id = mappings
+                            .iter()
+                            .find(|(_, row_id)| row_id == &row.id)
+                            .map(|(id, _)| id)
+                            .context("unmapped managed firewall rule")?;
+                        firewall.push(json!({"id":id,"priority":row.priority,"table":row.table,"chain":row.chain,"spec":row.spec,"comment":row.comment}));
+                    }
+                }
+                managed::hash_firewall(&json!(firewall))?
+            }
+        };
         Ok(
-            json!({"users_hash":managed::hash_users(&json!(users))?,"settings_hash":managed::hash_settings(&settings)?,"firewall_hash":managed::hash_firewall(&json!(firewall))?}),
+            json!({"users_hash":managed::hash_users(&json!(users))?,"settings_hash":settings_hash,"firewall_hash":firewall_hash}),
         )
     }
 
@@ -581,13 +607,17 @@ impl ControlClient {
             body["cursor"] = cursor.into();
         }
         let _: managed::StatusRequest = serde_json::from_value(body.clone())?;
-        self.transport
+        let response = self
+            .transport
             .http
             .post(self.transport.status_url())
             .json(&body)
             .send()
             .await?
             .error_for_status()?;
+        if response.status() != reqwest::StatusCode::NO_CONTENT {
+            return Err(anyhow!("status was not accepted"));
+        }
         Ok(())
     }
 
@@ -608,13 +638,16 @@ impl ControlClient {
                 .transport
                 .http
                 .post(self.transport.report_url())
-                .body(serde_json::to_vec(&payload)?)
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(report.payload.clone())
                 .send()
                 .await
                 .and_then(reqwest::Response::error_for_status)
             {
-                Ok(_) => self.repo().mark_report_delivered(&report).await?,
-                Err(_) => {
+                Ok(response) if response.status() == reqwest::StatusCode::NO_CONTENT => {
+                    self.repo().mark_report_delivered(&report).await?
+                }
+                _ => {
                     self.repo().reschedule_report(&report, now).await?;
                 }
             }
@@ -773,216 +806,395 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
-#[tokio::test]
-async fn control_full_can_transfer_explicit_credential_from_omitted_identity() {
-    let mut previous = user("z-previous");
-    previous["ss"] = json!({"psk":B64.encode([37; 16])});
-    let mut next = user("a-next");
-    next["ss"] = previous["ss"].clone();
-    let f = Fixture::new(vec![
-        full("initial-owner", vec![previous]),
-        full("replacement-owner", vec![next]),
-    ])
-    .await;
-    let client = f.client();
-    client.pull().await.unwrap();
-    assert!(client
-        .repo()
-        .desired_user("z-previous")
-        .await
-        .unwrap()
-        .is_some());
-    client.pull().await.unwrap();
-    assert_eq!(
-        client.repo().processed_cursor().await.unwrap().as_deref(),
-        Some("replacement-owner")
-    );
-    assert!(client
-        .repo()
-        .desired_user("z-previous")
-        .await
-        .unwrap()
-        .is_none());
-    assert!(client.repo().desired_user("a-next").await.unwrap().is_some(), "the valid final full set has one credential owner; an omitted old owner must not cause rejection of the new assignment");
-}
+    #[tokio::test]
+    async fn control_full_can_transfer_explicit_credential_from_omitted_identity() {
+        let mut previous = user("z-previous");
+        previous["ss"] = json!({"psk":B64.encode([37; 16])});
+        let mut next = user("a-next");
+        next["ss"] = previous["ss"].clone();
+        let f = Fixture::new(vec![
+            full("initial-owner", vec![previous]),
+            full("replacement-owner", vec![next]),
+        ])
+        .await;
+        let client = f.client();
+        client.pull().await.unwrap();
+        assert!(client
+            .repo()
+            .desired_user("z-previous")
+            .await
+            .unwrap()
+            .is_some());
+        client.pull().await.unwrap();
+        assert_eq!(
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some("replacement-owner")
+        );
+        assert!(client
+            .repo()
+            .desired_user("z-previous")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(client.repo().desired_user("a-next").await.unwrap().is_some(), "the valid final full set has one credential owner; an omitted old owner must not cause rejection of the new assignment");
+    }
 
-#[tokio::test]
-async fn control_empty_full_resolves_failure_for_never_installed_identity() {
-    let mut rejected = user("never-installed");
-    rejected["ss"] = json!({"psk":"invalid-key"});
-    let f = Fixture::new(vec![
-        full("rejected", vec![rejected]),
-        full("removed", vec![]),
-    ])
-    .await;
-    let client = f.client();
-    client.pull().await.unwrap();
-    assert!(UsersRepo::new(&f.pool)
-        .get("never-installed")
-        .await
-        .unwrap()
-        .is_none());
-    assert!(client
-        .repo()
-        .unresolved_failures()
-        .await
-        .unwrap()
-        .iter()
-        .any(|failure| failure.user_id.as_deref() == Some("never-installed")));
-    client.pull().await.unwrap();
-    assert_eq!(
-        client.repo().processed_cursor().await.unwrap().as_deref(),
-        Some("removed")
-    );
-    client.status().await.unwrap();
-    let status = f
-        .center
-        .state
-        .statuses
-        .lock()
-        .unwrap()
-        .last()
-        .unwrap()
-        .clone();
-    assert!(status["runtime"]["managed_failures"].as_array().unwrap().iter().all(|failure| failure["user_id"] != "never-installed"), "full replacement removed the rejected assignment, so its failure must be resolved by a completed deletion outcome");
-}
+    #[tokio::test]
+    async fn control_empty_full_resolves_failure_for_never_installed_identity() {
+        let mut rejected = user("never-installed");
+        rejected["ss"] = json!({"psk":"invalid-key"});
+        let f = Fixture::new(vec![
+            full("rejected", vec![rejected]),
+            full("removed", vec![]),
+        ])
+        .await;
+        let client = f.client();
+        client.pull().await.unwrap();
+        assert!(UsersRepo::new(&f.pool)
+            .get("never-installed")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(client
+            .repo()
+            .unresolved_failures()
+            .await
+            .unwrap()
+            .iter()
+            .any(|failure| failure.user_id.as_deref() == Some("never-installed")));
+        client.pull().await.unwrap();
+        assert_eq!(
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some("removed")
+        );
+        client.status().await.unwrap();
+        let status = f
+            .center
+            .state
+            .statuses
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert!(status["runtime"]["managed_failures"].as_array().unwrap().iter().all(|failure| failure["user_id"] != "never-installed"), "full replacement removed the rejected assignment, so its failure must be resolved by a completed deletion outcome");
+    }
 
-#[tokio::test]
-async fn control_settings_digest_uses_accepted_intent_during_runtime_failure() {
-    let mut settings = crate::managed_policy::tests::settings();
-    settings["quic"]["enabled"] = true.into();
-    let expected = managed::hash_settings(&settings).unwrap();
-    let f = Fixture::new(vec![
-        json!({"kind":"delta", "cursor":"settings-pending", "settings":settings}),
-    ])
-    .await;
-    let client = f.client();
-    client.pull().await.unwrap();
-    assert!(client
-        .repo()
-        .unresolved_failures()
-        .await
-        .unwrap()
-        .iter()
-        .any(|failure| failure.section == "settings"
-            && failure.result == OutcomeResult::RuntimeFailure));
-    assert_eq!(
-        client
+    #[tokio::test]
+    async fn control_settings_digest_uses_accepted_intent_during_runtime_failure() {
+        let mut settings = crate::managed_policy::tests::settings();
+        settings["quic"]["enabled"] = true.into();
+        let expected = managed::hash_settings(&settings).unwrap();
+        let f = Fixture::new(vec![
+            json!({"kind":"delta", "cursor":"settings-pending", "settings":settings}),
+        ])
+        .await;
+        let client = f.client();
+        client.pull().await.unwrap();
+        assert!(client
+            .repo()
+            .unresolved_failures()
+            .await
+            .unwrap()
+            .iter()
+            .any(|failure| failure.section == "settings"
+                && failure.result == OutcomeResult::RuntimeFailure));
+        assert_eq!(
+            client
+                .repo()
+                .desired_policy("settings")
+                .await
+                .unwrap()
+                .unwrap()
+                .1,
+            expected
+        );
+        client.pull().await.unwrap();
+        let request = f
+            .center
+            .state
+            .configs
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(request["state"]["settings_hash"], expected, "the config digest describes persisted desired policy even while runtime convergence is pending");
+    }
+
+    #[tokio::test]
+    async fn control_firewall_digest_uses_accepted_intent_without_available_manager() {
+        let rules = json!([{"id":"accepted-rule", "priority":1, "table":"filter", "chain":"INPUT", "spec":"-p tcp --dport 18080 -j ACCEPT", "comment":null}]);
+        let expected = managed::hash_firewall(&rules).unwrap();
+        let f = Fixture::new(vec![
+            json!({"kind":"delta", "cursor":"firewall-pending", "firewall":rules}),
+        ])
+        .await;
+        let client = f.client();
+        client.pull().await.unwrap();
+        assert!(client
+            .repo()
+            .unresolved_failures()
+            .await
+            .unwrap()
+            .iter()
+            .any(|failure| failure.section == "firewall"
+                && failure.result == OutcomeResult::RuntimeFailure));
+        assert_eq!(
+            client
+                .repo()
+                .desired_policy("firewall")
+                .await
+                .unwrap()
+                .unwrap()
+                .1,
+            expected
+        );
+        client.pull().await.unwrap();
+        let request = f
+            .center
+            .state
+            .configs
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            request["state"]["firewall_hash"], expected,
+            "firewall intent survives missing runtime support and must determine the config digest"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_delivery_redirect_keeps_correlated_outcome_pending() {
+        let f = Fixture::new(vec![]).await;
+        let mut client = f.client();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        client.transport.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let response_status = Arc::new(Mutex::new(StatusCode::SERVICE_UNAVAILABLE));
+        let response = response_status.clone();
+        let bodies = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let captured = bodies.clone();
+        let app = Router::new().route(
+            "/api/v1/nodes/node-test/report",
+            post(move |body: axum::body::Bytes| {
+                let observed = observed.clone();
+                let response = response.clone();
+                let captured = captured.clone();
+                async move {
+                    captured.lock().unwrap().push(body.to_vec());
+                    observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    *response.lock().unwrap()
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let now = chrono::Utc::now().timestamp();
+        client.repo().enqueue_report(
+        &serde_json::to_vec_pretty(&json!({"cursor":"delivery", "outcomes":[{"section":"user", "user_id":"alice", "result":"completed"}]})).unwrap(),
+        now,
+    ).await.unwrap();
+        client.drain_reports(now).await.unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let unavailable = client
+            .repo()
+            .claim_due_reports(now + 120, 32)
+            .await
+            .unwrap();
+        assert_eq!(
+            unavailable.len(),
+            1,
+            "a genuine service failure preserves the queued report"
+        );
+        *response_status.lock().unwrap() = StatusCode::FOUND;
+        client.drain_reports(now + 240).await.unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let pending = client
+            .repo()
+            .claim_due_reports(now + 360, 32)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1, "a 302 response did not accept the report; its durable payload must remain available for retry");
+        assert_eq!(pending[0].payload, unavailable[0].payload);
+        let mut restarted = f.client();
+        restarted.transport.base_url = client.transport.base_url.clone();
+        *response_status.lock().unwrap() = StatusCode::OK;
+        restarted.drain_reports(now + 480).await.unwrap();
+        assert_eq!(
+            restarted
+                .repo()
+                .claim_due_reports(now + 600, 32)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        *response_status.lock().unwrap() = StatusCode::NO_CONTENT;
+        restarted.drain_reports(now + 720).await.unwrap();
+        assert!(restarted
+            .repo()
+            .claim_due_reports(now + 840, 32)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            bodies.lock().unwrap().as_slice(),
+            &[
+                unavailable[0].payload.clone(),
+                unavailable[0].payload.clone(),
+                unavailable[0].payload.clone(),
+                unavailable[0].payload.clone()
+            ]
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn control_hashes_preserve_initial_policy_before_accepted_intent() {
+        let f = Fixture::new(vec![]).await;
+        let client = f.client();
+        assert!(client
             .repo()
             .desired_policy("settings")
             .await
             .unwrap()
-            .unwrap()
-            .1,
-        expected
-    );
-    client.pull().await.unwrap();
-    let request = f
-        .center
-        .state
-        .configs
-        .lock()
-        .unwrap()
-        .last()
-        .unwrap()
-        .clone();
-    assert_eq!(request["state"]["settings_hash"], expected, "the config digest describes persisted desired policy even while runtime convergence is pending");
-}
-
-#[tokio::test]
-async fn control_firewall_digest_uses_accepted_intent_without_available_manager() {
-    let rules = json!([{"id":"accepted-rule", "priority":1, "table":"filter", "chain":"INPUT", "spec":"-p tcp --dport 18080 -j ACCEPT", "comment":null}]);
-    let expected = managed::hash_firewall(&rules).unwrap();
-    let f = Fixture::new(vec![
-        json!({"kind":"delta", "cursor":"firewall-pending", "firewall":rules}),
-    ])
-    .await;
-    let client = f.client();
-    client.pull().await.unwrap();
-    assert!(client
-        .repo()
-        .unresolved_failures()
-        .await
-        .unwrap()
-        .iter()
-        .any(|failure| failure.section == "firewall"
-            && failure.result == OutcomeResult::RuntimeFailure));
-    assert_eq!(
-        client
+            .is_none());
+        assert!(client
             .repo()
             .desired_policy("firewall")
             .await
             .unwrap()
-            .unwrap()
-            .1,
-        expected
-    );
-    client.pull().await.unwrap();
-    let request = f
-        .center
-        .state
-        .configs
-        .lock()
-        .unwrap()
-        .last()
-        .unwrap()
-        .clone();
-    assert_eq!(
-        request["state"]["firewall_hash"], expected,
-        "firewall intent survives missing runtime support and must determine the config digest"
-    );
-}
+            .is_none());
+        let hashes = client.hashes().await.unwrap();
+        assert_eq!(
+            hashes["settings_hash"],
+            managed::hash_settings(&initial_settings(&client.source.config)).unwrap()
+        );
+        assert_eq!(
+            hashes["firewall_hash"],
+            managed::hash_firewall(&json!([])).unwrap()
+        );
+    }
 
-#[tokio::test]
-async fn control_delivery_redirect_keeps_correlated_outcome_pending() {
-    let f = Fixture::new(vec![]).await;
-    let mut client = f.client();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    client.transport.base_url = format!("http://{}", listener.local_addr().unwrap());
-    let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let observed = attempts.clone();
-    let response_status = Arc::new(Mutex::new(StatusCode::SERVICE_UNAVAILABLE));
-    let response = response_status.clone();
-    let app = Router::new().route(
-        "/api/v1/nodes/node-test/report",
-        post(move || {
-            let observed = observed.clone();
-            let response = response.clone();
-            async move {
-                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                *response.lock().unwrap()
-            }
-        }),
-    );
-    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let now = chrono::Utc::now().timestamp();
-    client.repo().enqueue_report(
-        &serde_json::to_vec(&json!({"cursor":"delivery", "outcomes":[{"section":"user", "user_id":"alice", "result":"completed"}]})).unwrap(),
-        now,
-    ).await.unwrap();
-    client.drain_reports(now).await.unwrap();
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
-    let unavailable = client
-        .repo()
-        .claim_due_reports(now + 120, 32)
-        .await
-        .unwrap();
-    assert_eq!(
-        unavailable.len(),
-        1,
-        "a genuine service failure preserves the queued report"
-    );
-    *response_status.lock().unwrap() = StatusCode::FOUND;
-    client.drain_reports(now + 240).await.unwrap();
-    assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
-    let pending = client
-        .repo()
-        .claim_due_reports(now + 360, 32)
-        .await
-        .unwrap();
-    server.abort();
-    assert_eq!(pending.len(), 1, "a 302 response did not accept the report; its durable payload must remain available for retry");
-}
+    #[tokio::test]
+    async fn control_full_resolves_only_omitted_user_failures() {
+        let mut removed = user("removed-rejection");
+        removed["ss"] = json!({"psk":"invalid"});
+        let mut retained = user("retained-rejection");
+        retained["ss"] = json!({"psk":"invalid"});
+        let mut initial = full("failed", vec![removed, retained.clone()]);
+        initial["settings"]["quic"]["enabled"] = true.into();
+        let mut replacement = full("replaced", vec![retained]);
+        replacement["settings"]["quic"]["enabled"] = true.into();
+        let f = Fixture::new(vec![initial, replacement]).await;
+        let client = f.client();
+        client.pull().await.unwrap();
+        client.pull().await.unwrap();
+        let failures = client.repo().unresolved_failures().await.unwrap();
+        assert!(failures
+            .iter()
+            .all(|failure| failure.user_id.as_deref() != Some("removed-rejection")));
+        assert!(failures
+            .iter()
+            .any(|failure| failure.user_id.as_deref() == Some("retained-rejection")));
+        assert!(failures.iter().any(|failure| failure.section == "settings"
+            && failure.result == OutcomeResult::RuntimeFailure));
+        let outcome: (String, String) = sqlx::query_as("SELECT result,cursor FROM managed_outcomes WHERE section='user' AND user_id='removed-rejection'")
+            .fetch_one(&f.pool).await.unwrap();
+        assert_eq!(outcome, ("completed".into(), "replaced".into()));
+        assert_eq!(
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some("replaced")
+        );
+    }
+
+    #[tokio::test]
+    async fn control_status_requires_the_contract_acceptance_response() {
+        let f = Fixture::new(vec![]).await;
+        let mut client = f.client();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        client.transport.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let code = Arc::new(Mutex::new(StatusCode::FOUND));
+        let response = code.clone();
+        let app = Router::new().route(
+            "/api/v1/nodes/node-test/status",
+            post(move || {
+                let response = response.clone();
+                async move { *response.lock().unwrap() }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for rejected in [
+            StatusCode::FOUND,
+            StatusCode::OK,
+            StatusCode::ACCEPTED,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            *code.lock().unwrap() = rejected;
+            assert!(client.status().await.is_err());
+        }
+        *code.lock().unwrap() = StatusCode::NO_CONTENT;
+        client.status().await.unwrap();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn control_delta_releases_all_owned_grants_before_reassignment() {
+        let f = Fixture::new(vec![]).await;
+        f.runtime
+            .projector
+            .set_addresses("10.66.66.0/24".into(), vec!["10.66.66.1".parse().unwrap()])
+            .await;
+        let client = f.client();
+        let mut previous = user("z-owner");
+        previous["ss"] = json!({"psk":B64.encode([41;16]),"port":23001,"rate_kbps":0});
+        previous["proxy"] = json!({"username":"transferred-login","password":"synthetic-password"});
+        previous["wg_peers"] = json!([{"id":"transferred-peer","label":"client","public_key":B64.encode([43;32]),"psk":B64.encode([47;32]),"allowed_ip":"10.66.66.3","rate_kbps":0,"tunnel":{"psk":B64.encode([53;32])}}]);
+        client
+            .receive(
+                ConfigEnvelope::parse(
+                    json!({"kind":"delta","cursor":"owned","upsert":[previous.clone()]}),
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        client.resume().await.unwrap();
+        assert!(client
+            .repo()
+            .desired_user("z-owner")
+            .await
+            .unwrap()
+            .is_some());
+        let mut next = previous;
+        next["id"] = "a-owner".into();
+        next["name"] = "a-owner".into();
+        client.receive(ConfigEnvelope::parse(json!({"kind":"delta","cursor":"transferred","upsert":[next],"delete":["z-owner"]})).unwrap()).await.unwrap();
+        // A fresh client resumes the committed removal and assignment work.
+        f.client().resume().await.unwrap();
+        assert!(client
+            .repo()
+            .desired_user("z-owner")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(client
+            .repo()
+            .desired_user("a-owner")
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some("transferred")
+        );
+        let order: Vec<(String,)> = sqlx::query_as("SELECT user_id FROM managed_outcomes WHERE section='user' AND cursor='transferred' ORDER BY sequence")
+            .fetch_all(&f.pool).await.unwrap();
+        assert_eq!(order, vec![("z-owner".into(),), ("a-owner".into(),)]);
+    }
 
     use super::*;
     use axum::{

@@ -1,6 +1,6 @@
 # Managed control processing
 
-- **status**: completed
+- **status**: in_progress
 - **priority**: P1
 - **createdAt**: 2026-09-30 09:43
 
@@ -30,7 +30,7 @@ The wire specification remains unchanged. Docker verification is performed separ
 
 ## Acceptance status
 
-Managed packet and standalone application acceptance passed in separate isolated Docker executions. Exact counts and limitations are recorded below under isolated application acceptance. The repository full check after composition remains pending.
+Prior isolated execution passed its then-current assertions, but further behavioral controls exposed durable-processing defects and a traffic denial assertion that accepted service outages. The corrected implementation and stronger traffic assertions require new local verification and isolated Docker acceptance. Earlier execution counts remain historical evidence, and the repository full check after composition remains pending.
 
 ## Processing regressions
 
@@ -123,3 +123,9 @@ The isolated managed Docker command exited zero against committed clean source. 
 The separate default Docker command exited zero against the same committed clean source. Its JUnit reports 168 tests: 120 passed, zero failures and 48 configured mode skips, with 327 assertions across 31 files. The runner lists 11 existing quarantined cases; the skip baseline did not grow. This establishes the executed standalone behavior without claiming coverage for skipped or quarantined scenarios. Both log and JUnit recordings are retained with the acceptance evidence. Earlier pending acceptance statements describe prior failed executions and are superseded by these results.
 
 The preceding complete Rust and UI self-check passed against the same production and test source. Focused control tests reported 13 passed, managed checks reported 56 unit tests and five contract tests passed, split-driver tests reported 96 passed with one existing ignored case, fixture/helper tests reported 20 passed, and UI tests reported 84 passed across 16 files. All requested implementation acceptance conditions are met. Only these task and plan records change after the isolated measurements; production code and test assertions remain byte-identical. The repository full check after composition remains a separate integration requirement. The existing enabled-split image dependency remains outside this implementation.
+
+## Durable processing and denial evidence corrections
+
+Behavioral controls confirm that redirects incorrectly acknowledge reports, effective policy hashes lose accepted desired intent, full replacement leaves never-installed rejected identities unresolved, and identity ordering can assign a credential before removing its former owner. Persist all removals before application, include unresolved user identities absent from the new full set, and apply removals before upserts after policy sections. Hash accepted desired policies with the existing initial-state behavior as fallback. Require the contract's exact accepted response for report and status delivery and retain report bytes through retry.
+
+Traffic denial must include a protocol rejection witness and live positive transport controls instead of arbitrary command failures or process exits. Missing prerequisites and transport outages must fail. Preserve real packet, rotation, revocation, expiry and recovery assertions. Both records are reopened pending local verification and new isolated Docker acceptance with these stronger assertions.
