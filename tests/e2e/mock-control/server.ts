@@ -17,7 +17,77 @@ const consumedTokens = new Set<string>();
 const captures: Record<"register" | "config" | "status" | "report", Capture[]> = {
   register: [], config: [], status: [], report: [],
 };
-let scriptedSnapshot: Record<string, unknown> = {};
+let scriptedSnapshot: Record<string, unknown> = { kind: "noop" };
+let rejectedReports = 0;
+let configOutage = false;
+
+function object(value: unknown, keys: string[], required = keys): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected object");
+  const row = value as Record<string, unknown>;
+  if (Object.keys(row).some((key) => !keys.includes(key)) || required.some((key) => !(key in row))) throw new Error("invalid object fields");
+  return row;
+}
+function key(value: unknown, bytes: number): void {
+  if (typeof value !== "string" || Buffer.from(value, "base64").length !== bytes || Buffer.from(value, "base64").toString("base64") !== value) throw new Error("invalid key encoding");
+}
+function rich(value: unknown): void {
+  const user = object(value, ["id", "name", "note", "expires_at", "ss", "proxy", "wg_peers"], ["id", "name", "note", "expires_at", "wg_peers"]);
+  if (typeof user["name"] !== "string" || !user["name"] || !Array.isArray(user["wg_peers"])) throw new Error("invalid rich user");
+  if ("ss" in user) { const ss = object(user["ss"], ["psk", "port", "rate_kbps"], ["psk"]); key(ss["psk"], 16); }
+  if ("proxy" in user) {
+    const proxy = object(user["proxy"], ["username", "password"]);
+    if (Object.values(proxy).some((field) => typeof field !== "string" || !field)) throw new Error("invalid proxy grant");
+  }
+  for (const value of user["wg_peers"] as unknown[]) {
+    const peer = object(value, ["id", "label", "public_key", "psk", "allowed_ip", "rate_kbps", "tunnel"], ["id", "label", "public_key", "psk", "allowed_ip", "rate_kbps"]);
+    key(peer["public_key"], 32); if (peer["psk"] !== null) key(peer["psk"], 32);
+    if ("tunnel" in peer) key(object(peer["tunnel"], ["psk"])["psk"], 32);
+  }
+}
+
+function assertConfig(value: Record<string, unknown>): void {
+  const kind = value["kind"];
+  const fields = kind === "full" ? ["kind", "cursor", "users", "settings", "firewall"]
+    : kind === "delta" ? ["kind", "cursor", "upsert", "delete", "settings", "firewall"]
+    : kind === "noop" ? ["kind", "cursor"] : kind === "reset" ? ["kind"] : [];
+  if (!fields.length || Object.keys(value).some((key) => !fields.includes(key) || value[key] === null)) throw new Error("invalid config envelope");
+  if (kind === "full" && fields.some((key) => !(key in value))) throw new Error("incomplete full config");
+  if ((kind === "full" || kind === "delta") && (typeof value["cursor"] !== "string" || !value["cursor"])) throw new Error("missing cursor");
+  if (kind === "delta" && Object.keys(value).length < 3) throw new Error("empty delta");
+  for (const key of ["users", "upsert", "delete", "firewall"]) if (key in value && !Array.isArray(value[key])) throw new Error(`invalid ${key}`);
+  for (const key of ["users", "upsert", "firewall"]) {
+    const rows = (value[key] ?? []) as Array<Record<string, unknown>>;
+    const ids = rows.map((row) => row["id"]);
+    if (ids.some((id) => typeof id !== "string" || !id) || new Set(ids).size !== ids.length) throw new Error("invalid identities");
+  }
+  for (const name of ["users", "upsert"]) for (const user of (value[name] ?? []) as unknown[]) rich(user);
+  if ("settings" in value) {
+    const settings = object(value["settings"], ["domain", "wg_subnet", "dns", "split_tunnel", "quic"]);
+    object(settings["dns"], ["enabled", "primary_upstreams", "secondary_upstreams", "query_timeout_ms"]);
+    object(settings["split_tunnel"], ["enabled", "source", "refresh_interval_secs", "mark_outbound_proxies", "mark_cn", "mark_default"]);
+    object(settings["quic"], ["enabled", "mode", "max_conns", "idle_timeout_secs", "max_streams_per_conn", "hello_rate_per_ip_per_min", "hello_rate_global_per_min"]);
+  }
+  for (const rule of (value["firewall"] ?? []) as unknown[]) object(rule, ["id", "priority", "table", "chain", "spec", "comment"]);
+
+}
+
+function assertRequest(kind: "config" | "status" | "report", body: Record<string, unknown>): void {
+  const keys = kind === "config" ? ["cursor", "state"] : kind === "status" ? ["cursor", "service", "runtime"] : ["cursor", "outcomes"];
+  if (Object.keys(body).some((key) => !keys.includes(key))) throw new Error("unknown request field");
+  if (kind === "config") {
+    const state = body["state"] as Record<string, unknown>;
+    if (!state || Object.keys(state).sort().join() !== "firewall_hash,settings_hash,users_hash" || Object.values(state).some((value) => typeof value !== "string" || !/^[a-f0-9]{64}$/.test(value))) throw new Error("invalid section digests");
+  } else if (kind === "report") {
+    if (typeof body["cursor"] !== "string" || !Array.isArray(body["outcomes"])) throw new Error("invalid correlated report");
+    for (const outcome of body["outcomes"] as Array<Record<string, unknown>>) {
+      if (Object.keys(outcome).some((key) => !["section", "user_id", "rule_id", "result", "code", "content_digest"].includes(key))) throw new Error("unsafe outcome fields");
+      if (outcome["result"] !== "completed" && (typeof outcome["code"] !== "string" || !/^[a-z][a-z0-9_]{0,63}$/.test(outcome["code"]))) throw new Error("invalid outcome code");
+    }
+  } else {
+    const runtime = body["runtime"] as Record<string, unknown>;
+    if (!body["service"] || !runtime || !Array.isArray(runtime["managed_failures"]) || !Array.isArray(runtime["issues"])) throw new Error("invalid managed status");
+  }
+}
 
 function json(body: unknown, status = 200, headers: HeadersInit = {}): Response {
   return Response.json(body, { status, headers });
@@ -61,12 +131,34 @@ async function reverseApi(req: Request, nodeId: string, kind: "config" | "status
   if (!node?.bearer || req.headers.get("authorization") !== `Bearer ${node.bearer}`) {
     return error("unauthorized", "Invalid node bearer", 401);
   }
-  const body = await req.json();
+  const body = await req.json() as Record<string, unknown>;
+  assertRequest(kind, body);
   captures[kind].push({ at: Date.now(), node_id: nodeId, body });
-  return kind === "config" ? json(scriptedSnapshot) : new Response(null, { status: 204 });
+  if (kind === "config") {
+    if (configOutage) return new Response(null, { status: 503 });
+    if (scriptedSnapshot["kind"] === "reset") {
+      scriptedSnapshot = { kind: "noop" };
+      return json({ kind: "reset" });
+    }
+    if (scriptedSnapshot["cursor"] === body["cursor"] || scriptedSnapshot["kind"] === "noop") return json({ kind: "noop" });
+    return json(scriptedSnapshot);
+  }
+  if (kind === "report" && rejectedReports > 0) {
+    rejectedReports--;
+    return new Response(null, { status: 503 });
+  }
+  return new Response(null, { status: 204 });
 }
 
 async function testHook(req: Request, path: string): Promise<Response> {
+  if (path === "/__test__/stream") {
+    let timer: ReturnType<typeof setInterval>;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) { timer = setInterval(() => controller.enqueue(new TextEncoder().encode("live\n")), 100); },
+      cancel() { clearInterval(timer); },
+    });
+    return new Response(stream, { headers: { "content-type": "text/plain" } });
+  }
   if (path === "/__test__/health") return json({ status: "ok" });
   if (path === "/__test__/bootstrap" && req.method === "POST") {
     const body = await req.json() as { node_id?: string };
@@ -84,14 +176,22 @@ async function testHook(req: Request, path: string): Promise<Response> {
   }
   if (path === "/__test__/snapshot") {
     if (req.method === "PUT") {
-      scriptedSnapshot = await req.json() as Record<string, unknown>;
+      const value = await req.json() as Record<string, unknown>;
+      assertConfig(value);
+      scriptedSnapshot = value;
       return json({ ok: true });
     }
     if (req.method === "GET") return json(scriptedSnapshot);
     if (req.method === "DELETE") {
-      scriptedSnapshot = {};
+      scriptedSnapshot = { kind: "noop" };
       return json({ ok: true });
     }
+  }
+  if (path === "/__test__/transport" && req.method === "PUT") {
+    const body = await req.json() as { reject_reports?: number; config_outage?: boolean };
+    rejectedReports = body.reject_reports ?? rejectedReports;
+    configOutage = body.config_outage ?? configOutage;
+    return json({ ok: true });
   }
   if (path === "/__test__/captures") {
     if (req.method === "GET") return json(captures);

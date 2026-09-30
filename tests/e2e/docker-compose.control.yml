@@ -55,6 +55,11 @@ services:
       MOCK_CONTROL_NODE_ID: node-e2e
       NSP_CONTROL_INTERVAL_SECS: ${NSP_CONTROL_INTERVAL_SECS:-2}
       E2E_CONTROL_MODE: ${E2E_CONTROL_MODE:-default}
+      E2E_NSP_IP: ${E2E_NSP_IP:?}
+      E2E_TESTER_IP: ${E2E_TESTER_IP:?}
+      E2E_WG_SUBNET: ${E2E_WG_SUBNET:?}
+      E2E_WG_SERVER_IP: ${E2E_WG_SERVER_IP:?}
+      E2E_WG_PEER_IP: ${E2E_WG_PEER_IP:?}
     depends_on:
       nsp:
         condition: service_healthy
@@ -63,4 +68,4 @@ services:
     command:
       - sh
       - -c
-      - bun test --timeout 60000 --reporter=junit --reporter-outfile=/results/junit.xml src/14-control-center.test.ts
+      - bun test --timeout 60000 --reporter=junit --reporter-outfile=/results/junit.xml src/14-control-center.test.ts src/27-managed-traffic.test.ts

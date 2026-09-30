@@ -18,10 +18,14 @@ export function createRunScope(repositoryRoot: string, override?: string) {
     throw new Error("E2E_RUN_ID must contain 1 to 16 lowercase letters, digits or hyphens");
   }
   const prefix = `nsp-e2e-${id}`;
+  const wgPrefix = `10.232.${Number.parseInt(hash(`${id}:wg`).slice(0, 2), 16)}`;
   return {
     id,
     env: {
       E2E_RUN_ID: id,
+      E2E_WG_SUBNET: `${wgPrefix}.0/24`,
+      E2E_WG_SERVER_IP: `${wgPrefix}.1`,
+      E2E_WG_PEER_IP: `${wgPrefix}.3`,
       E2E_PROJECT: prefix,
       E2E_LABEL: `nsp.e2e=${id}`,
       E2E_NSP_CONTAINER: prefix,
