@@ -7,6 +7,7 @@ import { dockerExec, dockerRestart } from "./lib/docker.ts";
 import { generateWgKeypair, sh } from "./lib/sh.ts";
 import { waitForApi, waitUntil } from "./lib/wait.ts";
 import { runValue } from "./lib/run-scope.ts";
+import { captureWgPacket } from "./lib/managed-wg-diagnostics.ts";
 
 const managed = process.env["E2E_CONTROL_MODE"] === "managed";
 function secret(bytes: number): string { return Buffer.from(crypto.getRandomValues(new Uint8Array(bytes))).toString("base64"); }
@@ -41,6 +42,7 @@ if (managed) describe("center-supplied managed traffic", () => {
   }, 120_000);
 
   test("WG packets and tunneled WG over QUIC use the enrolled userspace backend", async () => {
+    const diagnosticStart = new Date().toISOString();
     let service = await descriptor();
     expect(service.capabilities).toContain("wg"); expect(service.capabilities).toContain("quic");
     const client = await bootstrapClient();
@@ -56,7 +58,20 @@ if (managed) describe("center-supplied managed traffic", () => {
     // Reuse the userspace fixture's explicit host address assignment.
     await dockerExec(["ip", "address", "replace", `${service.wg_reserved_addresses[0]}/24`, "dev", status.interface]);
     const direct = await wgClient(service, keys.privateKey, psk, user.wg_peers[0].allowed_ip);
-    try { expect((await direct.ping()).code).toBe(0); } finally { await direct.close(); }
+    try {
+      const ping = await direct.ping();
+      if (ping.code !== 0) {
+        console.error("direct WG ping", JSON.stringify(ping));
+        try {
+          const diagnostic = await captureWgPacket({ client, clientInterface: direct.name, nodeInterface: status.interface,
+            userId: user.id, peerId: user.wg_peers[0].id, cursor: "wg-installed", since: diagnosticStart, ping,
+            desired: { subnet: runValue("E2E_WG_SUBNET"), peer_address: user.wg_peers[0].allowed_ip, peer_public_key: keys.publicKey } });
+          console.error("managed WG packet diagnostics", JSON.stringify(diagnostic));
+          await Bun.write("/results/managed-wg-packet.json", JSON.stringify(diagnostic, null, 2));
+        } catch (error) { console.error("WG diagnostic collection failed", String(error)); }
+      }
+      expect(ping.code).toBe(0);
+    } finally { await direct.close(); }
     let bridge = companion(service, tunnelPsk, 51821);
     const tunneled = await wgClient(service, keys.privateKey, psk, user.wg_peers[0].allowed_ip, "127.0.0.1:51821");
     try {

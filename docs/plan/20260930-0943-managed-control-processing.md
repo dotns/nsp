@@ -1,6 +1,6 @@
 # Managed control processing
 
-- **status**: completed
+- **status**: in_progress
 - **createdAt**: 2026-09-30 09:43
 - **approvedAt**: 2026-09-30 09:43
 
@@ -49,3 +49,9 @@ The companion prerequisite regressions first failed when a directory and missing
 The native release companion built successfully. Both managed and default tester images built, and both complete overlay configurations passed validation. Each real tester executed seven required traffic tools successfully and carried the current companion helper source. The managed tester additionally identified the read-only mounted companion as a regular executable file and matched its digest to the Cargo release artifact before executing its supported help command successfully. This validates the actual mount and glibc ABI. Default mode has no companion mount, and the existing QUIC Docker build instructions are byte-identical.
 
 Focused acceptance and the complete Rust and UI self-check ran against a committed clean source tree and exited zero. Control tests reported 13 passed, fixture tests reported 14 passed, the node binary suite reported 88 passed, and UI tests reported 84 passed across 16 files. The prior Docker suite reported seven passed and one failed before packet setup; that remains a failed diagnostic run. Real tester executable probes are prerequisite verification, not packet or standalone application acceptance. Managed and default Docker suites remain pending, with all packet assertions and the existing skip baseline retained.
+
+## Packet failure investigation
+
+The direct userspace WG packet assertion still fails after companion execution and host address assignment. The recorded Docker output contains only a ping exit code and omits its streams, peer handshake counters, effective subnet, managed item outcomes and split runtime error. The failed fixture has already been removed, so those values cannot be recovered from its containers. Preserve the direct and tunneled packet assertions and capture diagnostic state before client cleanup in the next isolated execution. Do not change addressing or drivers until the same fixture distinguishes a missing host interface setup from a failed managed policy or peer application.
+
+Capture client link, address, route and safe peer counters, node link, address, route and named routing-table results, the applied WG peer and traffic view, split degraded state, and cursor-correlated managed failures and reports. Exclude private keys, preshared keys and unrelated snapshot content. Changes to split or WG runtime remain outside the implementation scope until packet evidence identifies the failing behavior.
