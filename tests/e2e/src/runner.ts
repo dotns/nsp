@@ -13,6 +13,7 @@
 // `bun run tests/e2e/src/runner.ts` from the repo root.
 
 import { createRunScope, createRunNetwork } from "./lib/run-scope.ts";
+import { prepareManagedCompanion } from "./lib/companion.ts";
 import { chmod, mkdir, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -447,6 +448,15 @@ async function runMode(
   baseEnv: Record<string, string>,
 ): Promise<number> {
   header(`==[ mode: ${mode.tag} ]==`);
+  const companion = mode.tag === "managed"
+    ? await prepareManagedCompanion(REPO_ROOT, run, baseEnv)
+    : undefined;
+  if (companion) {
+    const probe = await run([companion, "--help"]);
+    if (probe.code !== 0) throw new Error(`managed companion execution failed: ${probe.stderr}`);
+    const digest = new Bun.CryptoHasher("sha256").update(await Bun.file(companion).arrayBuffer()).digest("hex");
+    header(`managed companion artifact ${companion} sha256=${digest}`);
+  }
   activeComposeFiles = mode.composeFiles;
   // Always tear down before each mode so a prior run's anonymous
   // volume (sealed sqlite DB) doesn't leak into this nsp boot.
@@ -455,6 +465,7 @@ async function runMode(
   const env: Record<string, string> = {
     ...baseEnv,
     ...mode.env,
+    ...(companion ? { NSP_QUIC_TUN_BIN: companion } : {}),
     ...SCOPE.env,
     ...await createRunNetwork(SCOPE, run),
   };

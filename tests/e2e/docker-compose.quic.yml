@@ -139,7 +139,12 @@ services:
       NSP_BASE: https://nsp:8443
       NSP_TLS_SKIP_VERIFY: "1"
     volumes:
-      - ${NSP_QUIC_TUN_BIN:-../../target/release/nsp-quic-tun}:/usr/local/bin/nsp-quic-tun:ro
+      - type: bind
+        source: ${NSP_QUIC_TUN_BIN:-../../target/release/nsp-quic-tun}
+        target: /usr/local/bin/nsp-quic-tun
+        read_only: true
+        bind:
+          create_host_path: false
     command:
       - sh
       - -c
