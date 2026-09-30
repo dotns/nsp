@@ -2686,8 +2686,10 @@ mod tests {
                 .unwrap();
         assert_eq!(&bytes[..n], b"stable");
         assert_eq!(metadata.unwrap().server_session_id, before);
+        let mut alice_control = control.clone();
+        alice_control.client_session_id += 1;
         alice
-            .send_with_ctrl(&target.into(), &control, b"alice-before")
+            .send_with_ctrl(&target.into(), &alice_control, b"alice-before")
             .await
             .unwrap();
         let (n, _, _, _) =
@@ -2720,9 +2722,9 @@ mod tests {
                 .await
                 .unwrap(),
         ] {
-            control.packet_id += 1;
+            alice_control.packet_id += 1;
             socket
-                .send_with_ctrl(&target.into(), &control, b"removed")
+                .send_with_ctrl(&target.into(), &alice_control, b"removed")
                 .await
                 .unwrap();
             assert!(tokio::time::timeout(
@@ -2731,6 +2733,7 @@ mod tests {
             )
             .await
             .is_err());
+            alice_control.client_session_id += 1;
         }
         f.stop().await;
         echo_task.abort();
