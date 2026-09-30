@@ -8,6 +8,15 @@ Two default suites ran concurrently from separate checkouts without resource
 collisions. See
 [20260930-0223-isolate-docker-e2e-resources](task/20260930-0223-isolate-docker-e2e-resources.md).
 
+## 2026-09-30 00:32 [completed]
+
+Managed users now apply supplied credentials, peers, addresses, and rates in
+one guarded transaction and confirm live removal through the protocol drivers.
+Expired grants remain unusable across replay and restart; pending removals are
+retried without reprocessing unchanged failures. Enrolled startup registers
+the runtime and preserves standalone behavior on unenrolled nodes. See
+[20260930-0032-managed-user-projection](task/20260930-0032-managed-user-projection.md).
+
 ## 2026-09-30 00:03 [completed]
 
 The enrollment control-path and DNS reservation regression tests now live in
