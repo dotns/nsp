@@ -8,7 +8,7 @@ use std::{
 };
 
 use nsp_core::{
-    crypto::DataKey,
+    crypto::{DataKey, MasterKey},
     managed::{hash_users, RichUser},
 };
 use nsp_db::{Pool, UsersRepo};
@@ -126,6 +126,84 @@ type Runtimes = HashMap<PathBuf, Weak<Runtime>>;
 fn runtimes() -> &'static Mutex<Runtimes> {
     static RUNTIMES: OnceLock<Mutex<Runtimes>> = OnceLock::new();
     RUNTIMES.get_or_init(Mutex::default)
+}
+
+/// Owns the enrolled runtime and stops its retry worker when startup shuts down.
+pub struct ManagedRuntime {
+    pub projector: ManagedUsers,
+    retry: tokio::task::JoinHandle<()>,
+}
+impl Drop for ManagedRuntime {
+    fn drop(&mut self) {
+        self.retry.abort();
+    }
+}
+
+pub fn is_registered(pool: &Pool) -> bool {
+    runtimes()
+        .lock()
+        .expect("managed runtimes")
+        .get(pool.connect_options().get_filename())
+        .and_then(Weak::upgrade)
+        .is_some()
+}
+
+/// Start only after enrollment, using the drivers and reap sender already constructed at startup.
+pub async fn start(
+    pool: Pool,
+    master: Arc<MasterKey>,
+    ss: Option<SsDriver>,
+    proxy: Option<ProxyDriver>,
+    wg: Option<WgDriver>,
+    service: &Value,
+) -> nsp_db::Result<ManagedRuntime> {
+    let reserved = match service.get("wg_reserved_addresses") {
+        Some(value) => serde_json::from_value::<Vec<Ipv4Addr>>(value.clone())
+            .map_err(|_| nsp_db::DbError::Invalid(FailureCode::InvalidUser.as_str().into()))?,
+        None => Vec::new(),
+    };
+    let subnet = match &wg {
+        Some(driver) => driver
+            .subnet()
+            .await
+            .map(|subnet| subnet.to_string())
+            .unwrap_or_default(),
+        None => String::new(),
+    };
+    let projector = ManagedUsers::new(
+        pool.clone(),
+        master.data_key(),
+        ss,
+        proxy,
+        wg,
+        subnet,
+        reserved,
+    );
+    let worker = projector.clone();
+    let retry = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let control =
+                nsp_db::managed_control::ManagedControlRepo::new(&pool, &worker.inner.key);
+            let result = async {
+                let cursor = control
+                    .processed_cursor()
+                    .await?
+                    .unwrap_or_else(|| "unprocessed".into());
+                worker.retry_pending(&cursor).await
+            }
+            .await;
+            if result.is_err() {
+                tracing::warn!(
+                    code = FailureCode::StorageFailure.as_str(),
+                    "managed removal retry failed"
+                );
+            }
+        }
+    });
+    Ok(ManagedRuntime { projector, retry })
 }
 
 impl ManagedUsers {
@@ -782,6 +860,202 @@ mod tests {
         let wg:Vec<WgSnapshot>=sqlx::query_as("SELECT id,public_key,preshared_key_enc,allowed_ip,rate_kbps,tunnel_psk_enc,updated_at FROM wg_peers ORDER BY id").fetch_all(pool).await.unwrap();
         serde_json::json!([users, ss, proxy, wg])
     }
+    #[tokio::test]
+    async fn managed_startup_registers_production_drivers_for_local_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("startup.db")).await.unwrap();
+        let master = Arc::new(MasterKey::generate());
+        let ss = SsDriver::new(
+            SsDriverConfig::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                reserve_port(),
+                "127.0.0.1".into(),
+                1,
+            ),
+            pool.clone(),
+            master.clone(),
+        );
+        let proxy = ProxyDriver::new(
+            ProxyDriverConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, 0, "127.0.0.1".into(), 1),
+            pool.clone(),
+            master.clone(),
+        );
+        proxy.start().await.unwrap();
+        let wg = WgDriver::new_with_max_peers_per_user(
+            wg_config(),
+            pool.clone(),
+            master.clone(),
+            10,
+            None,
+        );
+        assert!(!is_registered(&pool));
+        let runtime = start(
+            pool.clone(),
+            master.clone(),
+            Some(ss),
+            Some(proxy.clone()),
+            Some(wg),
+            &serde_json::json!({"wg_reserved_addresses":["10.66.66.1","10.66.66.2"]}),
+        )
+        .await
+        .unwrap();
+        assert!(is_registered(&pool));
+        let expires = chrono::Utc::now().timestamp() + 2;
+        let desired = parsed(serde_json::json!({"id":"alice","name":"Alice","note":null,
+            "expires_at":expires,"proxy":{"username":"alice","password":"supplied_password"},"wg_peers":[]}));
+        completed(
+            &runtime
+                .projector
+                .reconcile("alice", Some(&desired), "installed")
+                .await,
+        );
+        assert!(ProxyRepo::new(&pool)
+            .get_by_user("alice")
+            .await
+            .unwrap()
+            .is_some());
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert_eq!(crate::expiry::run_once(&pool, None).await.unwrap(), 1);
+        assert!(ProxyRepo::new(&pool)
+            .get_by_user("alice")
+            .await
+            .unwrap()
+            .is_none());
+        let failures = ManagedControlRepo::new(&pool, &master.data_key())
+            .unresolved_failures()
+            .await
+            .unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        let outcomes: Vec<(String,)> =
+            sqlx::query_as("SELECT result FROM managed_outcomes WHERE user_id='alice'")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+        assert_eq!(outcomes.len(), 5);
+        assert!(outcomes.iter().all(|(result,)| result == "completed"));
+        proxy.stop().await.unwrap();
+        drop(runtime);
+    }
+
+    #[tokio::test]
+    async fn managed_startup_retries_durable_removal_on_existing_reap_sender() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("startup.db")).await.unwrap();
+        let master = Arc::new(MasterKey::generate());
+        let (tx, mut rx) = mpsc::channel(1);
+        let wg = WgDriver::new_with_max_peers_per_user(
+            wg_config(),
+            pool.clone(),
+            master.clone(),
+            10,
+            Some(tx),
+        );
+        let projector = ManagedUsers::new(
+            pool.clone(),
+            master.data_key(),
+            None,
+            None,
+            Some(wg.clone()),
+            "10.66.66.0/24".into(),
+            vec![],
+        );
+        let mut value = user_value("alice", 1);
+        value.as_object_mut().unwrap().remove("ss");
+        value.as_object_mut().unwrap().remove("proxy");
+        completed(
+            &projector
+                .reconcile("alice", Some(&parsed(value)), "installed")
+                .await,
+        );
+        let consumer = tokio::spawn(async move {
+            drop(rx.recv().await.unwrap().acknowledged);
+            rx.recv()
+                .await
+                .unwrap()
+                .acknowledged
+                .unwrap()
+                .send(())
+                .unwrap();
+        });
+        let failed = projector.reconcile("alice", None, "removed").await;
+        assert!(failed
+            .iter()
+            .any(|outcome| outcome.code == Some(FailureCode::TunnelReapFailure)));
+        drop(projector);
+        assert!(!is_registered(&pool));
+        let runtime = start(
+            pool.clone(),
+            master.clone(),
+            None,
+            None,
+            Some(wg),
+            &serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if UsersRepo::new(&pool)
+                    .pending_managed_removals("alice")
+                    .await
+                    .unwrap()
+                    .2
+                    .is_empty()
+                    && ManagedControlRepo::new(&pool, &master.data_key())
+                        .unresolved_failures()
+                        .await
+                        .unwrap()
+                        .is_empty()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        consumer.await.unwrap();
+        drop(runtime);
+    }
+
+    #[tokio::test]
+    async fn managed_startup_standalone_expiry_records_no_managed_outcome() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("startup.db")).await.unwrap();
+        let master = MasterKey::generate();
+        let users = UsersRepo::new(&pool);
+        users.create("local", "Local", None, Some(0)).await.unwrap();
+        SsRepo::new(&pool)
+            .enable_user("local", &master.data_key().seal(&[7; 16]).unwrap())
+            .await
+            .unwrap();
+        // Dormant managed rows cannot make an unenrolled standalone sweep enter managed expiry.
+        let now = chrono::Utc::now().timestamp();
+        let dormant = parsed(
+            serde_json::json!({"id":"dormant","name":"Dormant","note":null,
+            "expires_at":now-60,"proxy":{"username":"dormant","password":"supplied_password"},"wg_peers":[]}),
+        );
+        users
+            .project_managed_user(
+                &master.data_key(),
+                "dormant",
+                Some(&dormant),
+                ("10.66.66.0/24", &[]),
+                now - 120,
+                false,
+            )
+            .await
+            .unwrap();
+        assert!(!is_registered(&pool));
+        assert_eq!(crate::expiry::run_once(&pool, None).await.unwrap(), 1);
+        assert!(!users.get("local").await.unwrap().unwrap().ss_enabled);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM managed_outcomes")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+    }
+
     #[tokio::test]
     async fn managed_revocation_absent_wireguard_runtime_keeps_removal_pending() {
         let dir = tempfile::tempdir().unwrap();
