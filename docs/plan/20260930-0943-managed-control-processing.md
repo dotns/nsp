@@ -1,8 +1,7 @@
 # Managed control processing
 
-- **status**: done
+- **status**: in_progress
 - **createdAt**: 2026-09-30 09:43
-- **completedAt**: 2026-09-30 20:35
 - **approvedAt**: 2026-09-30 09:43
 
 ## Context
@@ -27,7 +26,7 @@ Establish a failing legacy-response rejection test before implementation. Exerci
 
 ## Results
 
-Implementation acceptance is complete: whole-document route and rule parsing, typed top-level access, strict UTF-8 validation and retained shell regressions pass. The current managed and standalone default inventories and the complete foreground Rust/UI checks pass on identical production and fixture source. Default-mode skipped behavior is excluded from acceptance. The repository full check remains pending after composition.
+Acceptance is reopened for scalar field-type validation before snapshot filtering. The independent shell-manager regression reproduces four successful partial reads despite forbidden field types. Preserve whole-document JSON and UTF-8 checks, validate every row before filtering, and retain null/missing and readable non-owned value semantics. Current local verification and fresh managed/default measurements are required before completion; previous inventories remain historical coverage.
 
 ## Processing regressions
 
@@ -294,3 +293,11 @@ The mixed-document regression retains its exact original body, empty/valid contr
 The complete foreground self-check on committed clean `204aa939101b0e7b5107908eb636d067b933cd34` exited zero: Rust formatting, Clippy, locked all-feature workspace tests, UI typecheck, lint and tests passed. Rust totals are 804 passed, zero failed and six existing ignored cases; node tests are 105 passed; UI tests are 84 passed across 16 files. Streaming output, actual exit status and executed artifact hashes were retained. No command remains pending.
 
 Both acceptance records are done. The final change from the default measured source modifies only these two records. Production and fixture source remain identical to the managed measured source; all tests, assertions, manifest/lock entries and quarantine are preserved. No further production patch or repeated Docker measurement was performed. These passing isolated inventories are review evidence, not repository full-check acceptance. The repository full check and shared index/changelog updates remain after composition.
+
+## Snapshot scalar type boundary
+
+Reopen acceptance because rule priority/pref, mark and table and route table readers collapse forbidden JSON types into filtering. Whole-document syntax and UTF-8 checks remain correct, but a valid row beside unreadable scalar fields can publish a successful partial snapshot. Retain the original shell-manager regression inside the existing test module with its four observations and independent valid and command-failure controls. Validate every row's known field types before any filtering: non-null rule priority/pref must be numeric, and mark/table must be numeric or string; route table must be numeric or string. Missing/null fields retain skip behavior and pref applies only when priority is absent. Readable non-owned values continue to filter. No dependency, fixture or authentication/packet assertion change is needed. Current managed/default inventories become historical coverage pending fresh measurements of this repair.
+
+The original shell-manager regression failed against the retained candidate with four partial-read observations and exit 101. An additional boundary regression failed while its null/missing/readable-value control passed. The correction validates all rows before filtering: rule priority and pref accept only non-null numbers, and rule mark/table and route table accept non-null strings or numbers. Forbidden types return a whole-snapshot command error. Present null priority still prevents pref fallback; missing/null fields and readable scalar values retain existing filtering. The earlier string-pref fixture now uses numeric pref 30001, retaining its pref alias, mark mask and table assertions under the explicit numeric-only boundary.
+
+Both scalar readers are audited: rule priority/pref, mark and table, and route table now share pre-filter validation. Other route string-field errors, syntax and UTF-8 validation remain unchanged. Retain exhaustive forbidden-type controls covering both row orders, owned and unrelated tables, out-of-band priorities, unused pref and boolean/object/array/string-priority types, plus controls for null, missing, invalid marks and unknown scalar table values. No other production site, dependency, fixture, quarantine or packet/authentication assertion is changed. Focused and committed-source foreground checks remain required.
