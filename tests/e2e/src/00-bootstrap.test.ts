@@ -6,6 +6,7 @@
 import { beforeAll, describe, expect, test } from "bun:test";
 
 import type { Client } from "./lib/client.ts";
+import { dockerExec } from "./lib/docker.ts";
 import { bootstrapClient } from "./lib/setup.ts";
 import type { Healthz, Me, Status } from "./lib/types.ts";
 
@@ -16,6 +17,11 @@ beforeAll(async () => {
 });
 
 describe("phase 0 — bootstrap", () => {
+  test("node image provides ipset version", async () => {
+    const result = await dockerExec(["ipset", "--version"]);
+    expect(result.stdout).toMatch(/\bipset v\d+(?:\.\d+)+\b/);
+  });
+
   test("/api/healthz body shape", async () => {
     const body = await client.ok<Healthz>("GET", "/api/healthz");
     expect(body.ok).toBe(true);
