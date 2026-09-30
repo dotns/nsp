@@ -7,17 +7,18 @@
 // (`/var/run/docker.sock`, bind-mounted in docker-compose.yml). The
 // nsp container's name is pinned in docker-compose.yml.
 
+import { runValue, scopedHelperArgs } from "./run-scope.ts";
 import { sh, type ShResult } from "./sh.ts";
 
 /** Container name set on the nsp service in `docker-compose.yml`. */
-export const NSP_CONTAINER = "nsp-e2e";
+export const NSP_CONTAINER = runValue("E2E_NSP_CONTAINER");
 
 /**
  * Image of the tester service in `docker-compose.yml`. It carries the
  * sqlite CLI from its build, so one-shot helpers need no package install
  * (and no package mirror) at test time.
  */
-export const TESTER_IMAGE = "nsp-e2e-tester:latest";
+export const TESTER_IMAGE = runValue("E2E_TESTER_IMAGE");
 
 /** Run `docker exec <NSP_CONTAINER>` with the given argv. */
 export async function dockerExec(
@@ -75,7 +76,7 @@ export async function sqliteAgainstNspDb(
       NSP_CONTAINER,
       "--entrypoint",
       "sqlite3",
-      TESTER_IMAGE,
+      ...scopedHelperArgs(TESTER_IMAGE),
       "/work/data/proxy.db",
       sql,
     ],
