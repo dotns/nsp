@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-09-30 07:23 [completed]
+
+Shadowsocks listeners require an authenticated user key even when no users
+remain. Managed credentials must be unique across the node and cannot equal
+the server identity key. Revocation closes the removed user's TCP sessions
+while preserving other users' established TCP streams. Shared UDP associations
+reset and retained users resume with their existing credentials. Stopping the
+data plane now waits for current and retired relay tasks to close. See
+[20260930-0723-shadowsocks-access-isolation](task/20260930-0723-shadowsocks-access-isolation.md).
+
 ## 2026-09-30 04:24 [completed]
 
 The managed policy projector applies settings to running DNS, split tunnel,
@@ -9,6 +19,14 @@ Firewall rules reconcile by stable identity and priority while preserving unchan
 and driver-owned baselines. Failed persistence restores prior runtime state,
 including WireGuard secondary address ownership. See
 [20260930-0424-managed-policy-projection](task/20260930-0424-managed-policy-projection.md).
+
+## 2026-09-30 04:23 [completed]
+
+Managed Shadowsocks revocation tracks authenticated TCP sessions per user,
+including sessions on retired listeners, and rejects late handshakes after
+key removal. Listener metadata keeps stable user identities while refreshing
+display names. See
+[20260930-0423-shadowsocks-user-session-cancellation](task/20260930-0423-shadowsocks-user-session-cancellation.md).
 
 ## 2026-09-30 02:23 [completed]
 
