@@ -51,3 +51,31 @@ Formatting, workspace Clippy with warnings denied, locked all-feature workspace 
 The original failing-first evidence remains unchanged. Captured-credential helper compilation failure is recorded in shared-swap-failing-first.log. The subsequent invalid fixture supplied a null optional port; correcting it to omit the field matches the rich-user contract. That diagnostic remains in shared-swap-invalid-fixture.log. Focused acceptance and complete self-check results are recorded in shared-swap-acceptance.log and shared-swap-self-check.log, with successful exit statuses. Executed artifact hashes are recorded separately.
 
 Shared-slot completion and failure paths are verified without changing the driver swap algorithm, standalone behavior, dependency declarations or the lockfile. The implemented behavior and functional acceptance are complete. Additional load validation remains necessary for concurrent live-removal behavior; shared index and changelog updates remain separate.
+
+## Processed failure retry investigation
+
+The periodic removal worker currently selects unresolved runtime outcomes as well as convergence markers. This reprocesses unchanged failures without pending live work and creates new outcome sequences and reports on every tick. The expiry selector has the same failure-only predicate, even when an expired user has no remaining grant or convergence marker.
+
+Select automatic removal retries only from durable SS, proxy, WireGuard and tunnel convergence markers. Expiry continues to select active grants and those same markers. A processed failure remains visible for reporting, while new desired content and explicit resynchronization still invoke projection. Preserve the first real failure and its report as a positive control, then assert both selectors leave sequence and report count unchanged without pending work.
+
+## Processed failure retry results
+
+The original reproduction is retained as a strengthened behavior assertion in the managed acceptance module. Before the selector fix, startup and the next timer tick increased report count from one to three. The initial real proxy runtime failure and its single report remain the positive control. After the fix, both outcome sequence and report count stay exactly unchanged through runtime restart and the following timer tick. Explicit resynchronization and later changed content each create one new processing result.
+
+An independent expiry regression first creates a real SS application failure for an already expired user with no grant or convergence marker. The previous selector retried it and returned a runtime error. The corrected selector returns zero work on repeated sweeps and preserves all outcome sequences and report count. Both tests query durable state and keep the original failure visible; no result is rewritten to hide repeated processing.
+
+Focused acceptance passes 24 cases with zero failures or ignored cases: user projection three, managed revocation eight, expiry partition five, enrolled startup four, and QUIC reap four. Existing shared-slot traffic, pending SS/proxy/WireGuard/tunnel removal, missing-runtime recovery, multi-user expiry, dropped acknowledgment, durable retry after restart, and fixed-code report replay all remain covered.
+
+## Retry selector audit
+
+The immediate startup tick and five-second removal timer call only the convergence-marker selector. The expiry timer calls a selector for due users with active grants or the same markers. Neither selector uses unresolved outcomes as retry work. Marker creation and cleanup are transactional and survive deletion; fixed prefix filtering identifies the affected user. Explicit projector calls remain available for new desired content and resynchronization.
+
+The durable-control unresolved-failure query remains a read-only reporting view. Incomplete configuration work is selected by its completion flag, not a failed outcome. Report claiming and rescheduling retry delivery of existing payloads without invoking projection or advancing outcome sequences. Control configuration/status timers and standalone driver reconciliation remain unchanged. A processed grant failure without a convergence marker intentionally waits for new content or explicit resynchronization; outstanding live removals continue automatic retry. Separate load validation remains necessary for concurrency-sensitive behavior.
+
+## Processed failure retry completion
+
+Formatter, workspace Clippy with warnings denied, locked all-feature workspace tests, UI typecheck, lint and tests pass. Rust reports 795 passed, zero failed and six existing ignored cases; the node package reports 128 passed with zero failures or ignored cases. UI reports 84 passed across 16 files. All 24 focused acceptance cases pass again in workspace testing. No new test is ignored.
+
+The two regressions failed before implementation: the periodic worker increased reports from one to three, and expiry retried a failure-only user and returned runtime_unavailable. Initial outcomes and reports remain positive controls. The failing-first output is retained in processed-retry-failing-first.log; successful focused and complete checks are retained in processed-retry-acceptance.log and processed-retry-self-check.log. The reproduced integration assertion now lives in the in-scope managed-user acceptance module. Shared-slot reconnect and dedicated-listener isolation coverage is unchanged, as are the Shadowsocks dependency and startup/control wiring.
+
+Both failure-only selectors are corrected. Outstanding SS, proxy, WireGuard and tunnel convergence markers remain retryable, including deleted-user restart recovery. Reporting views and existing report-delivery retries remain unchanged. Functional implementation and acceptance are complete; concurrency-sensitive live-removal behavior still requires separate load validation.
