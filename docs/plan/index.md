@@ -50,3 +50,4 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20260930-0424-managed-policy-projection Managed policy projection**](20260930-0424-managed-policy-projection.md) `2026-09-30`
 - [x] [**20260930-0423-shadowsocks-user-session-cancellation Shadowsocks user session cancellation**](20260930-0423-shadowsocks-user-session-cancellation.md) `2026-09-30`
 - [x] [**20260930-0723-shadowsocks-access-isolation Shadowsocks access isolation**](20260930-0723-shadowsocks-access-isolation.md) `2026-09-30`
+- [x] [**20260930-1613-runtime-ipset Runtime ipset availability**](20260930-1613-runtime-ipset.md) `2026-09-30`
