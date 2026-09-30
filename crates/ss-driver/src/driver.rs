@@ -3802,6 +3802,7 @@ mod tests {
             upstream_addr,
             limiter: None,
             associations: HashMap::new(),
+            tasks: tokio_util::task::TaskTracker::new(),
         };
 
         for i in 0..(MAX_UDP_PROXY_ASSOCIATIONS + 8) {

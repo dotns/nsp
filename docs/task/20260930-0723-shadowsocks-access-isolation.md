@@ -83,3 +83,5 @@ Stopping now cancels the generation-wide session tokens for both current and ret
 The driver trait shutdown and local protocol stop endpoint both await the corrected stop method. Tracker ownership, retired weak references, accept-task registration, authenticated user registration, listener removal, replacement and per-user cancellation have been inspected. Corrected-source acceptance remains pending; previous results are historical evidence.
 
 UDP proxy forwarding tasks also register in their listener generation's tracker, so the shutdown barrier waits for their existing abort-on-drop cleanup. The apply task is canceled while the state lock is held to prevent a queued configuration swap from installing another listener during teardown.
+
+The first shutdown validation stopped at compilation because the UDP association-capacity test fixture omitted the new task tracker. Both UDP proxy fixtures now provide a tracker; their capacity, availability and closed-channel assertions are unchanged. No behavioral pass is claimed from that incomplete run. Validation of the corrected committed source remains pending.
