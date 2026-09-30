@@ -408,6 +408,10 @@ impl ControlClient {
     }
 
     async fn retry_policies(&self) -> Result<()> {
+        // Reset requires an unconditional pull before retries can acknowledge a cursor.
+        let Some(cursor) = self.repo().processed_cursor().await? else {
+            return Ok(());
+        };
         for failure in self.repo().unresolved_failures().await? {
             if failure.result != OutcomeResult::RuntimeFailure
                 || !matches!(failure.section.as_str(), "settings" | "firewall")
@@ -417,11 +421,6 @@ impl ControlClient {
             if let Some((value, _)) = self.repo().desired_policy(&failure.section).await? {
                 let item = WorkItem::new(&failure.section, None, None);
                 // Use durable work for retries so interruptions preserve the attempt.
-                let cursor = self
-                    .repo()
-                    .processed_cursor()
-                    .await?
-                    .context("policy retry without processed cursor")?;
                 let envelope =
                     json!({"kind":"delta", "cursor":cursor, failure.section.clone():value});
                 let received = ReceivedConfig {
@@ -1115,6 +1114,128 @@ mod tests {
         assert!(f.center.state.configs.lock().unwrap()[3]
             .get("cursor")
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn control_status_preserves_live_quic_before_first_policy() {
+        let f = Fixture::new(vec![]).await;
+        nsp_db::ManagedEnrollmentRepo::new(&f.pool)
+            .transition(
+                nsp_db::ManagedEnrollmentState::None,
+                nsp_db::ManagedEnrollmentState::Pending,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut client = f.client();
+        client.source.config.obfuscation.enabled = true;
+        client.source.quic_pin = Some("ab".repeat(32));
+        let before: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM managed_desired_policy")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        client.status().await.unwrap();
+        let body = f.center.state.statuses.lock().unwrap()[0].clone();
+        assert!(
+            body["service"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("quic")),
+            "status must retain the live gateway before the first policy"
+        );
+        assert_eq!(body["runtime"]["quic_running"], true);
+        assert_eq!(body["service"]["quic_cert_pin"], "ab".repeat(32));
+        let after: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM managed_desired_policy")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(before, after, "status must not write policy state");
+        let mut policy = crate::managed_policy::tests::settings();
+        policy["domain"] = "node.example.invalid".into();
+        let policy: managed::ManagedSettings = serde_json::from_value(policy).unwrap();
+        nsp_db::SettingsRepo::new(&f.pool)
+            .save_effective_managed_policy(
+                &policy,
+                &client.source.config.dns,
+                &client.source.config.split_tunnel,
+            )
+            .await
+            .unwrap();
+        client.status().await.unwrap();
+        let body = f.center.state.statuses.lock().unwrap()[1].clone();
+        assert!(
+            !body["service"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("quic")),
+            "a committed disable must refresh the descriptor"
+        );
+        assert_eq!(body["runtime"]["quic_running"], false);
+    }
+
+    #[tokio::test]
+    async fn control_policy_failure_does_not_block_unconditional_pull_after_reset() {
+        let mut snapshot = full("policy-failure", vec![]);
+        snapshot["settings"]["dns"]["enabled"] = true.into();
+        snapshot["settings"]["dns"]["primary_upstreams"] =
+            json!([{"url":"udp://1.1.1.1:53","tls_insecure":false}]);
+        let f = Fixture::new(vec![
+            snapshot,
+            json!({"kind":"reset"}),
+            json!({"kind":"noop"}),
+        ])
+        .await;
+        let client = f.client();
+        client.pull().await.unwrap();
+        assert!(client
+            .repo()
+            .unresolved_failures()
+            .await
+            .unwrap()
+            .iter()
+            .any(|failure| failure.section == "settings"
+                && failure.result == OutcomeResult::RuntimeFailure));
+        client.retry_policies().await.unwrap();
+        client.pull().await.unwrap();
+        assert!(client.repo().processed_cursor().await.unwrap().is_none());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM managed_config_work")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        client
+            .retry_policies()
+            .await
+            .expect("policy retry must allow the unconditional pull after reset");
+        client.pull().await.unwrap();
+        assert!(f
+            .center
+            .state
+            .configs
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .get("cursor")
+            .is_none());
+        assert!(client.repo().processed_cursor().await.unwrap().is_none());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM managed_config_work")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+            count
+        );
+        assert!(
+            !client
+                .repo()
+                .unresolved_failures()
+                .await
+                .unwrap()
+                .is_empty(),
+            "reset retains convergence failures until corrected"
+        );
     }
 
     #[tokio::test]

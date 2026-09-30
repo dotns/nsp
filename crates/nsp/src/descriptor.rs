@@ -91,7 +91,13 @@ pub async fn refresh(
     quic_pin: Option<&str>,
 ) -> Result<Value> {
     let mut effective = config.clone();
-    crate::managed_policy::hydrate(pool, &mut effective).await?;
+    if let Some(policy) = nsp_db::SettingsRepo::new(pool)
+        .effective_managed_policy()
+        .await?
+    {
+        effective = crate::managed_policy::merge(&effective, &policy)
+            .map_err(|code| anyhow!(code.as_str()))?;
+    }
     let host = nsp_db::SettingsRepo::new(pool).get().await?;
     effective.shadowsocks.port = u16::try_from(host.ss_listen_port)?;
     effective.wireguard.port = u16::try_from(host.wg_listen_port)?;
