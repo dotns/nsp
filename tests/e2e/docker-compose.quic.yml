@@ -23,7 +23,7 @@ services:
       - -c
       - |
         set -e
-        apk add --no-cache openssl >/dev/null 2>&1
+        apk add --no-cache openssl
         cd /certs
         if [ -s server.crt ] && [ -s server.key ]; then
           echo "quic-tls-init: existing cert material reused"
