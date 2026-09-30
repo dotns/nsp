@@ -61,7 +61,7 @@ if (managed) describe("center-supplied managed traffic", () => {
     const peers = await client.ok<Array<{ public_key: string; allowed_ip: string }>>("GET", `/api/users/${user.id}/wg/peers`);
     expect(peers).toHaveLength(1);
     expect(peers[0].public_key).toBe(keys.publicKey);
-    expect(peers[0].allowed_ip).toBe(runValue("E2E_WG_PEER_IP"));
+    expect(peers[0].allowed_ip).toBe(`${runValue("E2E_WG_PEER_IP")}/32`);
     expect(service.wg_reserved_addresses[0]).toBe(runValue("E2E_WG_SERVER_IP"));
     // The userspace fixture explicitly assigns and raises the host TUN link.
     await dockerExec(["ip", "address", "replace", `${service.wg_reserved_addresses[0]}/24`, "dev", status.interface]);
