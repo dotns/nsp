@@ -25,3 +25,7 @@ Real encrypted shared-port connections establish for two users. Revocation close
 ## Validation
 
 The strengthened real shared-port regression failed before implementation with an EOF on the retained connection. The first TCP implementation passed that regression. UDP uses independent upstream replacement because private session state has no exposed cancellation API. Final focused and full verification remain pending.
+
+## Authentication and public state
+
+Preserve the original server-key or managed authentication mode independently of the current user count. Empty managed sets continue to reject root-key authentication. Keep stable database identifiers in internal fingerprints, while refreshing display names and traffic attribution whenever desired public state changes, including paths that preserve the listener. Verify these properties independently from credential stability and rollback.

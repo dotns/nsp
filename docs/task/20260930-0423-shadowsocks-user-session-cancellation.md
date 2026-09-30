@@ -35,3 +35,11 @@ The upstream UDP relay records authenticated users in private session state, but
 ## Validation progress
 
 The dependency update and fetch completed successfully. The focused real TCP continuity regression passed after the first TCP change. Additional tests exercise authenticated-user registration, a real UDP session rejected after revocation, another user's same TCP stream after UDP rebuilding, a late authentication on a preaccepted connection, and cancellation failure after loss of the UDP runtime. The shared-port regression additionally retains established sessions across a listener rebuild before revocation. Focused acceptance and the complete self-check are running with durable output; final results are pending. Since source changes continued after launching those checks, final validation must cover the committed source before completion is recorded.
+
+## Authentication and display state
+
+The internal applied fingerprint uses stable database identifiers and key bytes. Public slot names and traffic attribution retain the desired display names, refreshed on both unchanged-runtime paths without rebinding. Internal rollback assertions verify identifiers and keys separately from the display view. The name-only regression previously retained the old public name even though credential rendering used the renamed value.
+
+Authentication mode is captured from the original server configuration's manager presence. Managed connections use the current authentication snapshot and locked per-user registration. Standalone server-key connections retain the original absence of a manager and may relay after successful authentication without a user key. Emptying a managed set leaves its authentication mode intact; revoking the last managed user does not enable root-key access. The standalone regression confirms the same upstream cipher and key first succeed without a user key, then exercises the driver.
+
+Both behavior regressions failed on the earlier implementation. The corrected source includes their assertions, a no-rebuild check for rename, checks for unchanged and rate-only display refresh, and a real last-managed-user root-key rejection. Final verification is pending on the committed corrected source.
