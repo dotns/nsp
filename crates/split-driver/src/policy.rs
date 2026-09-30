@@ -179,6 +179,11 @@ pub struct ShellPolicyManager {
 }
 
 impl ShellPolicyManager {
+    #[cfg(test)]
+    pub(crate) fn with_test_binary(bin: String) -> Self {
+        Self { bin }
+    }
+
     /// Build a manager using `/sbin/ip` when present, otherwise `ip` from `PATH`.
     pub fn new() -> Self {
         let bin = if Path::new(DEFAULT_IP_PATH).exists() {
@@ -276,20 +281,13 @@ impl PolicyManager for ShellPolicyManager {
     }
 
     async fn list_nsp_routes(&self) -> Result<Vec<DesiredRoute>, PolicyError> {
-        let mut routes = Vec::new();
-        for table in nsp_tables() {
-            let args = strings(["-j", "route", "show", "table", table]);
-            let output = self.output(&args).await?;
-            if output.status.success() {
-                routes.extend(parse_routes_json(
-                    table,
-                    &String::from_utf8_lossy(&output.stdout),
-                )?);
-            } else {
-                return Err(PolicyError::Command(command_detail(&args, &output)));
-            }
+        // Dumping all tables succeeds even when an nsp table has no kernel FIB.
+        let args = strings(["-j", "route", "show", "table", "all"]);
+        let output = self.output(&args).await?;
+        if !output.status.success() {
+            return Err(PolicyError::Command(command_detail(&args, &output)));
         }
-        Ok(routes)
+        parse_routes_json(&String::from_utf8_lossy(&output.stdout))
     }
 }
 
@@ -369,10 +367,6 @@ fn validate_table(table: &str) -> Result<&'static str, PolicyError> {
     }
 }
 
-fn nsp_tables() -> [&'static str; 2] {
-    [TABLE_NSP_CN, TABLE_NSP_DEFAULT]
-}
-
 fn desired_routes_replaces(route: &DesiredRoute, desired_routes: &[DesiredRoute]) -> bool {
     desired_routes
         .iter()
@@ -437,10 +431,25 @@ fn parse_rules_json(output: &str) -> Result<Vec<DesiredRule>, PolicyError> {
     Ok(rules)
 }
 
-fn parse_routes_json(table: &'static str, output: &str) -> Result<Vec<DesiredRoute>, PolicyError> {
-    let rows = split_json_objects(output, "ip -j route show")?;
+fn parse_routes_json(output: &str) -> Result<Vec<DesiredRoute>, PolicyError> {
+    let rows = split_json_objects(output, "ip -j route show table all")?;
+    let compact = |text: &str| {
+        text.chars()
+            .filter(|ch| !ch.is_ascii_whitespace())
+            .collect::<String>()
+    };
+    if compact(output) != compact(&format!("[{}]", rows.join(","))) {
+        return Err(PolicyError::Command(
+            "route snapshot JSON was not an array of objects".to_owned(),
+        ));
+    }
     let mut routes = Vec::new();
     for row in rows {
+        // The main table has no table field. Reserved tables may be named or numeric.
+        let Some(table) = json_field(&row, "table").and_then(|value| table_from_text(&value))
+        else {
+            continue;
+        };
         let kind = json_field(&row, "type").filter(|value| value != "unicast");
         let dst = json_field(&row, "dst").unwrap_or_else(|| "default".to_owned());
         let dev = json_field(&row, "dev").unwrap_or_default();
@@ -750,7 +759,7 @@ mod tests {
         let cn_routes = dir.join("cn-routes.json");
         std::fs::write(
             &cn_routes,
-            r#"[{"type":"blackhole","dst":"203.0.113.0/24"}]"#,
+            r#"[{"table":200,"type":"blackhole","dst":"203.0.113.0/24"}]"#,
         )
         .unwrap();
         std::fs::write(
@@ -760,8 +769,7 @@ mod tests {
                  printf '%s\\n' \"$*\" >> '{}'\n\
                  case \"$*\" in\n\
                  \"-j rule show\") printf '[]' ;;\n\
-                 \"-j route show table nsp_cn\") cat '{}' ;;\n\
-                 \"-j route show table nsp_default\") printf '[]' ;;\n\
+                 \"-j route show table all\") cat '{}' ;;\n\
                  \"route del blackhole 203.0.113.0/24 table nsp_cn\") exit 0 ;;\n\
                  *) echo \"unexpected: $*\" >&2; exit 2 ;;\n\
                  esac\n",
@@ -795,10 +803,14 @@ mod tests {
         let log = dir.join("ip.log");
         let cn_routes = dir.join("cn-routes.json");
         let default_routes = dir.join("default-routes.json");
-        std::fs::write(&cn_routes, r#"[{"dst":"198.51.100.0/24","dev":"eth9"}]"#).unwrap();
+        std::fs::write(
+            &cn_routes,
+            r#"[{"table":"nsp_cn","dst":"198.51.100.0/24","dev":"eth9"}]"#,
+        )
+        .unwrap();
         std::fs::write(
             &default_routes,
-            r#"[{"dst":"default","gateway":"192.0.2.1","dev":"eth0"}]"#,
+            r#"[{"table":201,"dst":"default","gateway":"192.0.2.1","dev":"eth0"}]"#,
         )
         .unwrap();
         std::fs::write(
@@ -808,8 +820,7 @@ mod tests {
                  printf '%s\\n' \"$*\" >> '{}'\n\
                  case \"$*\" in\n\
                  \"-j rule show\") printf '[]' ;;\n\
-                 \"-j route show table nsp_cn\") cat '{}' ;;\n\
-                 \"-j route show table nsp_default\") cat '{}' ;;\n\
+                 \"-j route show table all\") printf '['; sed 's/^\\[//;s/\\]$//' '{}'; printf ','; sed 's/^\\[//;s/\\]$//' '{}'; printf ']' ;;\n\
                  \"route replace default via 192.0.2.2 dev eth1 table nsp_default\") exit 0 ;;\n\
                  \"route del 198.51.100.0/24 dev eth9 table nsp_cn\") exit 0 ;;\n\
                  \"route add default\"*) echo \"RTNETLINK answers: File exists\" >&2; exit 17 ;;\n\
@@ -844,6 +855,72 @@ mod tests {
         assert!(log.contains("route del 198.51.100.0/24 dev eth9 table nsp_cn"));
         assert!(!log.contains("route add default"));
         assert!(!log.contains("route del default via 192.0.2.1 dev eth0 table nsp_default"));
+    }
+
+    #[test]
+    fn route_snapshot_filters_named_and_numeric_tables_without_operator_routes() {
+        let routes = parse_routes_json(
+            r#"[
+            {"dst":"default","dev":"eth0"},
+            {"table":"local","dst":"127.0.0.1","dev":"lo"},
+            {"table":202,"dst":"default","dev":"operator0"},
+            {"table":200,"dst":"203.0.113.0/24","dev":"eth1"},
+            {"table":"nsp_default","dst":"default","dev":"eth2"},
+            {"table":"201","type":"blackhole","dst":"198.51.100.0/24"},
+            {"table":"nsp_cn","dst":"192.0.2.0/24","dev":"eth3"}
+        ]"#,
+        )
+        .unwrap();
+        assert_eq!(routes.len(), 4);
+        assert_eq!(routes[0].table, TABLE_NSP_CN);
+        assert_eq!(routes[1].table, TABLE_NSP_DEFAULT);
+        assert_eq!(routes[2].kind.as_deref(), Some("blackhole"));
+        assert_eq!(routes[3].table, TABLE_NSP_CN);
+        assert!(parse_routes_json("[]").unwrap().is_empty());
+    }
+
+    #[test]
+    fn route_snapshot_rejects_malformed_output_and_gateway() {
+        for output in [
+            "garbage",
+            "{}",
+            "[{",
+            "[null]",
+            "[broken]",
+            "[{},]",
+            "[{}{}]",
+            r#"[{"table":200,"gateway":"not-an-address"}]"#,
+        ] {
+            assert!(
+                matches!(parse_routes_json(output), Err(PolicyError::Command(_))),
+                "accepted {output}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn route_snapshot_preserves_command_and_missing_binary_errors() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("ip");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nprintf 'permission denied\\n' >&2\nexit 2\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = ShellPolicyManager::with_test_binary(bin.to_string_lossy().into_owned());
+        assert!(
+            matches!(manager.list_nsp_routes().await, Err(PolicyError::Command(detail)) if detail.contains("permission denied"))
+        );
+        let missing = ShellPolicyManager::with_test_binary(
+            dir.path().join("missing").to_string_lossy().into_owned(),
+        );
+        assert!(matches!(
+            missing.list_nsp_routes().await,
+            Err(PolicyError::NotInstalled)
+        ));
     }
 
     #[tokio::test]

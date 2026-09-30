@@ -55,8 +55,17 @@ if (managed) describe("center-supplied managed traffic", () => {
     user.wg_peers = [{ id: "managed-peer", label: "packet client", public_key: keys.publicKey, psk, allowed_ip: runValue("E2E_WG_PEER_IP"), rate_kbps: 0, tunnel: { psk: tunnelPsk } }];
     await publish({ kind: "full", cursor: "wg-installed", users: [user], settings: managedSettings(service), firewall: [] });
     service = await descriptor();
-    // Reuse the userspace fixture's explicit host address assignment.
+    const applied = await client.ok<{ subnet: string; total_peers: number }>("GET", "/api/protocol/wg/status");
+    expect(applied.subnet).toBe(runValue("E2E_WG_SUBNET"));
+    expect(applied.total_peers).toBe(1);
+    const peers = await client.ok<Array<{ public_key: string; allowed_ip: string }>>("GET", `/api/users/${user.id}/wg/peers`);
+    expect(peers).toHaveLength(1);
+    expect(peers[0].public_key).toBe(keys.publicKey);
+    expect(peers[0].allowed_ip).toBe(runValue("E2E_WG_PEER_IP"));
+    expect(service.wg_reserved_addresses[0]).toBe(runValue("E2E_WG_SERVER_IP"));
+    // The userspace fixture explicitly assigns and raises the host TUN link.
     await dockerExec(["ip", "address", "replace", `${service.wg_reserved_addresses[0]}/24`, "dev", status.interface]);
+    await dockerExec(["ip", "link", "set", status.interface, "up"]);
     const direct = await wgClient(service, keys.privateKey, psk, user.wg_peers[0].allowed_ip);
     try {
       const ping = await direct.ping();
