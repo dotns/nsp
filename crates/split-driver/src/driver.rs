@@ -1177,7 +1177,10 @@ fn parse_proc_net_route_ipv4(value: &str) -> Option<Ipv4Addr> {
 
 async fn destroy_ipset_if_present(mgr: &dyn ipset::IpSetManager, name: &str) -> Result<()> {
     match mgr.destroy(name).await {
-        Ok(()) | Err(ipset::IpSetError::NotFound { .. }) => Ok(()),
+        // With no executable there are no split sets to remove. Creation still fails.
+        Ok(()) | Err(ipset::IpSetError::NotFound { .. } | ipset::IpSetError::NotInstalled) => {
+            Ok(())
+        }
         Err(err) => Err(err.into()),
     }
 }
@@ -1971,6 +1974,126 @@ mod tests {
         .await;
         parts.driver.start("wg0").await.unwrap();
         parts
+    }
+
+    fn install_isolated_ipset_path(parts: &mut DriverParts) {
+        Arc::get_mut(&mut parts.driver).unwrap().ipset_mgr = Arc::new(
+            ipset::ShellIpSetManager::with_test_path(parts._dir.path().to_owned()),
+        );
+    }
+
+    #[tokio::test]
+    async fn absent_ipset_enabled_managed_policy_still_fails() {
+        let mut parts = test_driver(SplitTunnelConfig::default(), vec![]).await;
+        install_isolated_ipset_path(&mut parts);
+        parts.driver.start("wg0").await.unwrap();
+        let mut next = parts.driver.cfg_snapshot();
+        next.enabled = true;
+        let error = parts.driver.apply_managed_settings(next).await.unwrap_err();
+        assert!(matches!(
+            error,
+            SplitError::IpSet(ipset::IpSetError::NotInstalled)
+        ));
+        assert!(!parts.driver.cfg_snapshot().enabled);
+    }
+
+    #[tokio::test]
+    async fn absent_ipset_disabled_managed_policy_applies() {
+        let mut parts = test_driver(SplitTunnelConfig::default(), vec![]).await;
+        install_isolated_ipset_path(&mut parts);
+        parts.driver.start("wg0").await.unwrap();
+        let mut next = parts.driver.cfg_snapshot();
+        next.mark_cn = 0x200;
+        next.mark_default = 0x201;
+        parts.driver.apply_managed_settings(next).await.unwrap();
+        let config = parts.driver.cfg_snapshot();
+        assert!(!config.enabled);
+        assert_eq!((config.mark_cn, config.mark_default), (0x200, 0x201));
+    }
+
+    #[tokio::test]
+    async fn absent_ipset_disabled_policy_compensation_completes() {
+        let mut parts = test_driver(SplitTunnelConfig::default(), vec![]).await;
+        let prior = parts.driver.capture_applied_snapshot().await.unwrap();
+        let marker = prior.marker.clone();
+        install_isolated_ipset_path(&mut parts);
+        IpSetBackedMarker::configure(&parts.driver.marker_state, 0x200, 0x201, false, false);
+        let mut transaction = ReloadTransaction {
+            driver: parts.driver.clone(),
+            rollback: vec![ReloadRollback::Runtime(prior)],
+            armed: 1,
+            committed: false,
+            pending_cfg: None,
+        };
+        transaction.rollback_now().await.unwrap();
+        assert_eq!(
+            IpSetBackedMarker::snapshot(&parts.driver.marker_state),
+            marker
+        );
+        assert_eq!(rollback_trace(&parts), ["runtime"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disabled_ipset_cleanup_preserves_command_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut parts = test_driver(SplitTunnelConfig::default(), vec![]).await;
+        let bin = parts._dir.path().join("ipset");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nprintf 'permission denied\\n' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        install_isolated_ipset_path(&mut parts);
+        parts.driver.start("wg0").await.unwrap();
+        let result = parts
+            .driver
+            .apply_managed_settings(parts.driver.cfg_snapshot())
+            .await;
+        assert!(
+            matches!(result, Err(SplitError::IpSet(ipset::IpSetError::Command(detail))) if detail.contains("permission denied"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disabled_ipset_cleanup_removes_existing_primary_and_temporary_sets() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut parts = test_driver(SplitTunnelConfig::default(), vec![]).await;
+        let directory = parts._dir.path();
+        let primary = directory.join(ipset::PRIMARY_SET_NAME);
+        let temporary = directory.join(format!(
+            "{}{}",
+            ipset::PRIMARY_SET_NAME,
+            ipset::TEMP_SET_SUFFIX
+        ));
+        std::fs::write(&primary, "existing set").unwrap();
+        std::fs::write(&temporary, "existing set").unwrap();
+        let bin = directory.join("ipset");
+        std::fs::write(
+            &bin,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+  destroy) /bin/rm -- '{}/'"$2" ;;
+  *) printf 'unexpected command\n' >&2; exit 9 ;;
+esac
+"#,
+                directory.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        install_isolated_ipset_path(&mut parts);
+        parts.driver.start("wg0").await.unwrap();
+        parts
+            .driver
+            .apply_managed_settings(parts.driver.cfg_snapshot())
+            .await
+            .unwrap();
+        assert!(!primary.exists());
+        assert!(!temporary.exists());
     }
 
     #[cfg(unix)]
