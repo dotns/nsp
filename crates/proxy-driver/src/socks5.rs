@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     counting::{ByteObserver, CountingStream, ProxyKind, TrafficCounters},
-    driver::{AuthEntry, AuthMap, DestinationPolicy, TrafficSample, TrafficSender},
+    driver::{AuthMap, AuthSession, DestinationPolicy, TrafficSample, TrafficSender, UserSessions},
 };
 
 const VER_SOCKS5: u8 = 0x05;
@@ -126,7 +126,12 @@ async fn handle_socks5(
     // Resolve + filter + connect outside the handshake timeout: target
     // latency depends on the upstream, not the client. Resolution-first
     // prevents DNS rebinding (a public name pointing at 127.0.0.1).
-    let mut upstream = match resolve_and_connect(&host, port, policy, marker.as_ref()).await {
+    let connect = resolve_and_connect(&host, port, policy, marker.as_ref());
+    let connected = tokio::select! {
+        _ = entry.cancelled() => return Err(io_other("session revoked")),
+        result = connect => result,
+    };
+    let mut upstream = match connected {
         Ok(s) => s,
         Err(err) => {
             let rep = match err.kind() {
@@ -149,6 +154,7 @@ async fn handle_socks5(
     // Forward bytes until either side closes or the driver shuts down.
     let result = tokio::select! {
         _ = cancel.cancelled() => Ok(()),
+        _ = entry.cancelled() => Ok(()),
         result = io::copy_bidirectional(&mut wrapped, &mut upstream) => {
             result.map(|_| ())
         }
@@ -165,7 +171,10 @@ async fn handle_socks5(
     result
 }
 
-async fn handshake(stream: &mut TcpStream, auth: &AuthMap) -> io::Result<(String, u16, AuthEntry)> {
+async fn handshake(
+    stream: &mut TcpStream,
+    auth: &AuthMap,
+) -> io::Result<(String, u16, AuthSession)> {
     // -- method negotiation --
     let mut head = [0u8; 2];
     stream.read_exact(&mut head).await?;
@@ -206,57 +215,64 @@ async fn handshake(stream: &mut TcpStream, auth: &AuthMap) -> io::Result<(String
     };
     stream.write_all(&[VER_USERPASS, 0x00]).await?;
 
-    // -- request --
-    let mut req_head = [0u8; 4];
-    stream.read_exact(&mut req_head).await?;
-    if req_head[0] != VER_SOCKS5 {
-        return Err(io_other("bad request version"));
-    }
-    let cmd = req_head[1];
-    let atyp = req_head[3];
+    let request = async {
+        // -- request --
+        let mut req_head = [0u8; 4];
+        stream.read_exact(&mut req_head).await?;
+        if req_head[0] != VER_SOCKS5 {
+            return Err(io_other("bad request version"));
+        }
+        let cmd = req_head[1];
+        let atyp = req_head[3];
 
-    if cmd != CMD_CONNECT {
-        reply(stream, REP_COMMAND_NOT_SUPPORTED).await?;
-        return Err(io_other("only CONNECT is supported"));
-    }
+        if cmd != CMD_CONNECT {
+            reply(stream, REP_COMMAND_NOT_SUPPORTED).await?;
+            return Err(io_other("only CONNECT is supported"));
+        }
 
-    let host = match atyp {
-        ATYP_IPV4 => {
-            let mut buf = [0u8; 4];
-            stream.read_exact(&mut buf).await?;
-            std::net::Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]).to_string()
-        }
-        ATYP_IPV6 => {
-            let mut buf = [0u8; 16];
-            stream.read_exact(&mut buf).await?;
-            // Normalize IPv4-mapped IPv6 (`::ffff:a.b.c.d`) literals to
-            // their V4 form so the destination filter classifies them as
-            // the embedded V4 address (which is what a dual-stack socket
-            // actually connects to). The post-resolution `blocks()` check
-            // also canonicalizes, but normalizing here keeps the connect
-            // target and the filtered address identical.
-            let v6 = std::net::Ipv6Addr::from(buf);
-            match v6.to_ipv4_mapped() {
-                Some(v4) => v4.to_string(),
-                None => v6.to_string(),
+        let host = match atyp {
+            ATYP_IPV4 => {
+                let mut buf = [0u8; 4];
+                stream.read_exact(&mut buf).await?;
+                std::net::Ipv4Addr::new(buf[0], buf[1], buf[2], buf[3]).to_string()
             }
-        }
-        ATYP_DOMAIN => {
-            let dlen = stream.read_u8().await? as usize;
-            if dlen == 0 {
-                reply(stream, REP_GENERAL_FAILURE).await?;
-                return Err(io_other("empty domain"));
+            ATYP_IPV6 => {
+                let mut buf = [0u8; 16];
+                stream.read_exact(&mut buf).await?;
+                // Normalize IPv4-mapped IPv6 (`::ffff:a.b.c.d`) literals to
+                // their V4 form so the destination filter classifies them as
+                // the embedded V4 address (which is what a dual-stack socket
+                // actually connects to). The post-resolution `blocks()` check
+                // also canonicalizes, but normalizing here keeps the connect
+                // target and the filtered address identical.
+                let v6 = std::net::Ipv6Addr::from(buf);
+                match v6.to_ipv4_mapped() {
+                    Some(v4) => v4.to_string(),
+                    None => v6.to_string(),
+                }
             }
-            let mut buf = vec![0u8; dlen];
-            stream.read_exact(&mut buf).await?;
-            String::from_utf8(buf).map_err(|_| io_other("non-utf8 domain"))?
-        }
-        _ => {
-            reply(stream, REP_ATYP_NOT_SUPPORTED).await?;
-            return Err(io_other("unsupported address type"));
-        }
+            ATYP_DOMAIN => {
+                let dlen = stream.read_u8().await? as usize;
+                if dlen == 0 {
+                    reply(stream, REP_GENERAL_FAILURE).await?;
+                    return Err(io_other("empty domain"));
+                }
+                let mut buf = vec![0u8; dlen];
+                stream.read_exact(&mut buf).await?;
+                String::from_utf8(buf).map_err(|_| io_other("non-utf8 domain"))?
+            }
+            _ => {
+                reply(stream, REP_ATYP_NOT_SUPPORTED).await?;
+                return Err(io_other("unsupported address type"));
+            }
+        };
+        let port = stream.read_u16().await?;
+        Ok((host, port))
     };
-    let port = stream.read_u16().await?;
+    let (host, port) = tokio::select! {
+        _ = entry.cancelled() => return Err(io_other("session revoked")),
+        result = request => result?,
+    };
     Ok((host, port, entry))
 }
 
@@ -266,7 +282,7 @@ async fn handshake(stream: &mut TcpStream, auth: &AuthMap) -> io::Result<(String
 /// The secret to protect is the password. Returns the matched
 /// [`AuthEntry`] (cloned out of the read guard) on success so the
 /// listener can carry user identity into the byte-counting wrapper.
-async fn check_creds(auth: &AuthMap, uname: &[u8], pass: &[u8]) -> Option<AuthEntry> {
+async fn check_creds(auth: &AuthMap, uname: &[u8], pass: &[u8]) -> Option<AuthSession> {
     let user = std::str::from_utf8(uname).ok()?;
     let map = auth.read().await;
     let expected = map.get(user)?;
@@ -274,7 +290,7 @@ async fn check_creds(auth: &AuthMap, uname: &[u8], pass: &[u8]) -> Option<AuthEn
         return None;
     }
     if expected.password.as_slice().ct_eq(pass).into() {
-        Some(expected.clone())
+        UserSessions::register(expected)
     } else {
         None
     }
@@ -376,7 +392,7 @@ mod tests {
     use tokio::sync::RwLock;
 
     use super::*;
-    use crate::driver::PASSWORD_LEN;
+    use crate::driver::{AuthEntry, PASSWORD_LEN};
 
     fn auth_with(user: &str, pass: &[u8]) -> AuthMap {
         let mut map = HashMap::new();
@@ -386,7 +402,8 @@ mod tests {
         map.insert(
             user.to_owned(),
             AuthEntry {
-                password: buf,
+                password: buf.to_vec(),
+                sessions: Arc::new(UserSessions::default()),
                 user_id: format!("{user}-uid"),
                 user_name: Arc::from(user),
             },

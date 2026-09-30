@@ -50,10 +50,11 @@ const INITIAL_MTU: u16 = 1500;
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct BridgeSlotKey(pub [u8; 32]);
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct BridgeReap {
     pub bridge_slot_key: BridgeSlotKey,
     pub reason: BridgeReapReason,
+    pub acknowledged: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1431,6 +1432,9 @@ fn reap_bridge_slot(state: &ServerState, reap: BridgeReap) {
             ?reap.reason,
             "bridge_reap_slot_missing"
         );
+    }
+    if let Some(acknowledged) = reap.acknowledged {
+        let _ = acknowledged.send(());
     }
 }
 

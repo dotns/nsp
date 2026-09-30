@@ -11,7 +11,7 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         atomic::{AtomicU64, Ordering},
-        Arc,
+        Arc, Mutex as StdMutex, Weak,
     },
     time::{Duration, Instant},
 };
@@ -182,9 +182,73 @@ struct Listen {
 /// re-hitting the DB on every chunk.
 #[derive(Clone, Debug)]
 pub(crate) struct AuthEntry {
-    pub(crate) password: [u8; PASSWORD_LEN],
+    pub(crate) password: Vec<u8>,
+    pub(crate) sessions: Arc<UserSessions>,
     pub(crate) user_id: String,
     pub(crate) user_name: Arc<str>,
+}
+
+/// A revoked lifetime cannot register a session, even through an old auth entry.
+#[derive(Debug, Default)]
+pub(crate) struct UserSessions {
+    state: StdMutex<(bool, usize)>,
+    cancel: CancellationToken,
+    idle: Notify,
+}
+
+impl UserSessions {
+    pub(crate) fn register(entry: &AuthEntry) -> Option<AuthSession> {
+        let mut state = entry.sessions.state.lock().expect("session state");
+        if state.0 {
+            return None;
+        }
+        state.1 += 1;
+        Some(AuthSession {
+            entry: entry.clone(),
+        })
+    }
+
+    async fn revoke(&self) {
+        {
+            let mut state = self.state.lock().expect("session state");
+            state.0 = true;
+            self.cancel.cancel();
+        }
+        loop {
+            let idle = self.idle.notified();
+            if self.state.lock().expect("session state").1 == 0 {
+                return;
+            }
+            idle.await;
+        }
+    }
+}
+
+pub(crate) struct AuthSession {
+    entry: AuthEntry,
+}
+
+impl AuthSession {
+    pub(crate) async fn cancelled(&self) {
+        self.entry.sessions.cancel.cancelled().await;
+    }
+}
+
+impl std::ops::Deref for AuthSession {
+    type Target = AuthEntry;
+    fn deref(&self) -> &Self::Target {
+        &self.entry
+    }
+}
+
+impl Drop for AuthSession {
+    fn drop(&mut self) {
+        let mut state = self.entry.sessions.state.lock().expect("session state");
+        state.1 -= 1;
+        if state.1 == 0 {
+            self.entry.sessions.idle.notify_one();
+        }
+    }
 }
 
 /// Shared in-memory auth set. Keyed by username; the value is the
@@ -269,11 +333,13 @@ struct Inner {
     debounce: Duration,
     state: RwLock<RunState>,
     apply_ch: RwLock<ApplyChannel>,
-    user_mutation_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     metrics: Metrics,
     availability_cache: RwLock<Option<(Instant, Availability)>>,
     reconcile_notify: RwLock<Option<Arc<Notify>>>,
     auth: AuthMap,
+    // Order complete auth rebuilds with managed removal so stale reads cannot reinstall access.
+    auth_mutation: Mutex<()>,
+    user_sessions: StdMutex<HashMap<String, Weak<UserSessions>>>,
     /// Global concurrent-connection ceiling. Slowloris-style flooders
     /// hold many half-open sockets; without a cap the OS file table
     /// becomes a denial-of-service vector. Each accepted connection
@@ -350,7 +416,7 @@ struct AppliedState {
 #[derive(Clone, PartialEq, Eq)]
 struct AppliedUser {
     username: String,
-    password: [u8; PASSWORD_LEN],
+    password: Vec<u8>,
     user_id: String,
     user_name: String,
 }
@@ -409,7 +475,8 @@ impl ProxyDriver {
             debounce: config.debounce,
             state: RwLock::new(RunState::default()),
             apply_ch: RwLock::new(ApplyChannel::fresh()),
-            user_mutation_locks: Mutex::new(HashMap::new()),
+            auth_mutation: Mutex::new(()),
+            user_sessions: StdMutex::new(HashMap::new()),
             metrics: Metrics::default(),
             availability_cache: RwLock::new(None),
             reconcile_notify: RwLock::new(None),
@@ -550,6 +617,7 @@ impl ProxyDriver {
     /// driver is running — the listeners always read from the same
     /// shared map.
     pub async fn sync_from_db(&self) -> Result<(), ProxyError> {
+        let _auth_mutation = self.inner.auth_mutation.lock().await;
         let started = Instant::now();
         let repo = ProxyRepo::new(&self.inner.db);
         let users = UsersRepo::new(&self.inner.db);
@@ -558,7 +626,7 @@ impl ProxyDriver {
         let mut next: HashMap<String, AuthEntry> = HashMap::with_capacity(rows.len());
         for row in rows {
             let plain = dk.open(&row.password_enc)?;
-            let password = password_array(&plain)?;
+            let password = plain;
             // Best-effort name lookup; fall back to user_id when the
             // user row was deleted under us (FK cascade should prevent
             // this, but a defensive label keeps cardinality bounded
@@ -571,6 +639,7 @@ impl ProxyDriver {
                 row.username,
                 AuthEntry {
                     password,
+                    sessions: self.sessions_for_user(&row.user_id),
                     user_id: row.user_id,
                     user_name,
                 },
@@ -591,7 +660,7 @@ impl ProxyDriver {
             .iter()
             .map(|(username, entry)| AppliedUser {
                 username: username.clone(),
-                password: entry.password,
+                password: entry.password.clone(),
                 user_id: entry.user_id.clone(),
                 user_name: entry.user_name.as_ref().to_owned(),
             })
@@ -651,6 +720,8 @@ impl ProxyDriver {
     /// user. If the driver is running an apply is scheduled; the
     /// reconciler is woken in both cases.
     pub async fn enable_user(&self, user_id: &str) -> Result<ProxyClientMaterial, ProxyError> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         let mutation_lock = self.user_mutation_lock(user_id).await;
         let _mutation_guard = mutation_lock.lock().await;
 
@@ -709,6 +780,8 @@ impl ProxyDriver {
     /// username is preserved so client config templates that already
     /// quote it keep working; only the secret changes.
     pub async fn rotate_user(&self, user_id: &str) -> Result<ProxyClientMaterial, ProxyError> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         let mutation_lock = self.user_mutation_lock(user_id).await;
         let _mutation_guard = mutation_lock.lock().await;
 
@@ -963,6 +1036,37 @@ impl ProxyDriver {
         fresh
     }
 
+    /// Remove live authentication before cancelling this user's sessions.
+    /// Standalone credential mutations do not invoke this operation.
+    pub async fn revoke_managed_sessions(&self, user_id: &str) {
+        let _auth_mutation = self.inner.auth_mutation.lock().await;
+        let sessions = {
+            let mut auth = self.inner.auth.write().await;
+            auth.retain(|_, entry| entry.user_id != user_id);
+            let mut registry = self.inner.user_sessions.lock().expect("session registry");
+            registry
+                .remove(user_id)
+                .and_then(|sessions| sessions.upgrade())
+        };
+        // Authentication was edited directly; the next apply must rebuild it even
+        // when persisted credentials match the previous runtime fingerprint.
+        self.inner.state.write().await.applied = None;
+        if let Some(sessions) = sessions {
+            sessions.revoke().await;
+        }
+    }
+
+    fn sessions_for_user(&self, user_id: &str) -> Arc<UserSessions> {
+        let mut registry = self.inner.user_sessions.lock().expect("session registry");
+        registry.retain(|_, sessions| sessions.strong_count() > 0);
+        if let Some(sessions) = registry.get(user_id).and_then(Weak::upgrade) {
+            return sessions;
+        }
+        let sessions = Arc::new(UserSessions::default());
+        registry.insert(user_id.to_owned(), Arc::downgrade(&sessions));
+        sessions
+    }
+
     // ------- internals -------
 
     async fn restart_listeners(&self) -> Result<(), ProxyError> {
@@ -1153,11 +1257,7 @@ impl ProxyDriver {
     }
 
     async fn user_mutation_lock(&self, user_id: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.inner.user_mutation_locks.lock().await;
-        locks
-            .entry(user_id.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        nsp_db::UsersRepo::new(&self.inner.db).mutation_mutex(Some(user_id))
     }
 }
 
@@ -1214,15 +1314,6 @@ fn generate_token(len: usize) -> String {
         }
     }
     out
-}
-
-fn password_array(slice: &[u8]) -> Result<[u8; PASSWORD_LEN], ProxyError> {
-    slice.try_into().map_err(|_| {
-        ProxyError::Config(format!(
-            "stored password has wrong length: {} bytes, expected {PASSWORD_LEN}",
-            slice.len()
-        ))
-    })
 }
 
 fn probe_port_bindable(bind: IpAddr, port: u16, label: &'static str) -> Availability {
@@ -1310,12 +1401,6 @@ mod tests {
         let a = generate_token(32);
         let b = generate_token(32);
         assert_ne!(a, b);
-    }
-
-    #[test]
-    fn password_array_rejects_wrong_length() {
-        assert!(password_array(&[0u8; 5]).is_err());
-        assert!(password_array(&[0u8; PASSWORD_LEN]).is_ok());
     }
 
     #[test]
