@@ -1,6 +1,6 @@
 # Managed user projection
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-09-30 00:32
 - **approvedAt**: 2026-09-30 00:32
 - **relatedTask**: 20260930-0032-managed-user-projection
@@ -24,3 +24,19 @@ User and driver locks require one acquisition order. Failed live removal must re
 ## Alternatives
 
 Independent persistence commits permit partial grants and are unsuitable. Listener restarts interrupt unrelated users and cannot provide per-user revocation. Generated replacements discard supplied secrets and are unsuitable.
+
+## Implementation
+
+A single supplied-value transaction validates address claims and ownership before replacing grants. Durable pending-removal markers survive failure and deletion. Node and user guards precede the WG peer-state guard; SS and proxy credential mutations share the user guard. Managed expiry re-reads authoritative intent inside these guards and never rewrites it. Runtime repository reads exclude expired managed grants before startup, while a persisted expiry latch prevents replay from restoring them.
+
+Live revocation waits for SS and proxy session cancellation and confirmed tunnel reap. Auth-map rebuilding is ordered with managed removal, and retry rebuilds cancelled lifetimes even when credentials are unchanged. The projector emits only fixed enum failure identifiers and persists safe outcomes and report payloads for retry.
+
+## Validation
+
+The supplied-password regression failed before implementation because a 12-character value was rejected by the standalone length rule. Focused acceptance now passes supplied projection, invalid-address atomicity, concurrent address claims, live session closure, retained-user traffic, reap failures and retry, expiry partition and restart, and fixed-code durable report replay. Complete Rust and UI confirmation includes the same real protocol acceptance paths.
+
+## Completion
+
+The complete formatter, workspace Clippy with warnings denied, locked all-feature workspace tests, UI typecheck, lint and tests passed. Rust reported 786 passed, no failures and 6 existing ignored cases; the UI suite reported 84 passed across 16 files. Focused protocol acceptance reported 15 passed with zero failures or ignored cases, and the complete self-check repeated those acceptance paths successfully. No dependency or migration changes were needed.
+
+Concurrency and live-removal behavior require additional load-profile validation before integration. Functional implementation and its acceptance checks are complete.
