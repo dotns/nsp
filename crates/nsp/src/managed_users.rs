@@ -1440,19 +1440,21 @@ mod tests {
             "ss://{}:{root_password}@127.0.0.1:{port}",
             ss.status().await.method
         );
-        let mut root = SsDriver::connect_acceptance_client_url(&root_url, target)
-            .await
-            .unwrap();
-        let root_refused = tokio::time::timeout(Duration::from_secs(2), async {
-            root.write_all(b"root!!").await?;
-            root.read(&mut control).await
-        })
-        .await
-        .unwrap();
-        assert!(
-            matches!(root_refused, Ok(0)) || root_refused.is_err(),
-            "Revoking the last managed user must not enable root-key authentication"
-        );
+        match SsDriver::connect_acceptance_client_url(&root_url, target).await {
+            Ok(mut root) => {
+                let root_refused = tokio::time::timeout(Duration::from_secs(2), async {
+                    root.write_all(b"root!!").await?;
+                    root.read(&mut control).await
+                })
+                .await
+                .unwrap();
+                assert!(
+                    matches!(root_refused, Ok(0)) || root_refused.is_err(),
+                    "Revoking the last managed user must not enable root-key authentication"
+                );
+            }
+            Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused),
+        }
         carol.write_all(b"final!").await.unwrap();
         tokio::time::timeout(
             Duration::from_secs(2),
