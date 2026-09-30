@@ -860,6 +860,82 @@ mod tests {
         let wg:Vec<WgSnapshot>=sqlx::query_as("SELECT id,public_key,preshared_key_enc,allowed_ip,rate_kbps,tunnel_psk_enc,updated_at FROM wg_peers ORDER BY id").fetch_all(pool).await.unwrap();
         serde_json::json!([users, ss, proxy, wg])
     }
+#[tokio::test]
+async fn managed_startup_processed_failure_without_marker_is_not_replayed() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = nsp_db::open(&dir.path().join("processed.sqlite"))
+        .await
+        .unwrap();
+    let master = Arc::new(MasterKey::generate());
+    let projector = ManagedUsers::new(
+        pool.clone(),
+        master.data_key(),
+        None,
+        None,
+        None,
+        String::new(),
+        vec![],
+    );
+    let user: RichUser = serde_json::from_value(serde_json::json!({
+        "id": "alice", "name": "Alice", "note": null, "expires_at": null,
+        "proxy": {"username": "alice", "password": "supplied_password"}, "wg_peers": []
+    }))
+    .unwrap();
+    let outcomes = projector.reconcile("alice", Some(&user), "processed").await;
+    assert!(outcomes
+        .iter()
+        .any(|item| item.section == Section::Proxy && item.result == ResultKind::RuntimeFailure));
+    let initial_reports: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM managed_report_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        initial_reports, 1,
+        "control: exactly one processed attempt was recorded"
+    );
+    let pending_removals: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM server_config WHERE key LIKE 'managed.%'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        pending_removals, 0,
+        "control: no unfinished removal needs live retries"
+    );
+    let initial_results: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT sequence,cursor,result FROM managed_outcomes WHERE user_id='alice' AND section='proxy'")
+        .fetch_all(&pool).await.unwrap();
+    assert_eq!(initial_results.len(), 1);
+    assert_eq!(initial_results[0].2, "runtime_failure");
+    drop(projector);
+    let runtime = start(
+        pool.clone(),
+        master.clone(),
+        None,
+        None,
+        None,
+        &serde_json::json!({}),
+    )
+    .await
+    .unwrap();
+    // Allow startup convergence and a subsequent timer tick, without a center change or resync.
+    tokio::time::sleep(Duration::from_secs(6)).await;
+    let reports: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM managed_report_outbox")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let results: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT sequence,cursor,result FROM managed_outcomes WHERE user_id='alice' AND section='proxy'")
+        .fetch_all(&pool).await.unwrap();
+    assert_eq!(reports, initial_reports, "timer ticks must not enqueue an unchanged processed failure");
+    assert_eq!(results, initial_results, "timer ticks must not change the processed outcome sequence");
+    let explicit = runtime.projector.reconcile("alice", Some(&user), "explicit_resync").await;
+    assert!(explicit.iter().any(|item| item.section == Section::Proxy && item.result == ResultKind::RuntimeFailure));
+    let after_resync: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM managed_report_outbox").fetch_one(&pool).await.unwrap();
+    assert_eq!(after_resync, initial_reports + 1, "explicit resync remains a new processed attempt");
+    drop(runtime);
+}
+
     #[tokio::test]
     async fn managed_startup_registers_production_drivers_for_local_expiry() {
         let dir = tempfile::tempdir().unwrap();
@@ -1344,6 +1420,35 @@ mod tests {
                 .unwrap()
                 .0
         );
+        f.stop().await;
+    }
+
+    #[tokio::test]
+    async fn managed_expiry_partition_processed_failure_without_marker_is_not_replayed() {
+        let f = Fixture::new().await;
+        let bob = parsed(serde_json::json!({"id":"bob","name":"Bob","note":null,"expires_at":null,
+            "ss":{"psk":B64.encode([23;16])},"wg_peers":[]}));
+        completed(&f.projector.reconcile("bob", Some(&bob), "installed").await);
+        let stored: Vec<u8> = sqlx::query_scalar("SELECT psk_enc FROM ss_credentials WHERE user_id='bob'")
+            .fetch_one(&f.pool).await.unwrap();
+        sqlx::query("UPDATE ss_credentials SET psk_enc=X'00' WHERE user_id='bob'").execute(&f.pool).await.unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let alice = parsed(serde_json::json!({"id":"alice","name":"Alice","note":null,"expires_at":now-1,
+            "proxy":{"username":"alice","password":"supplied_password"},"wg_peers":[]}));
+        let failed = f.projector.reconcile("alice", Some(&alice), "processed").await;
+        assert!(failed.iter().any(|item| item.code == Some(FailureCode::SsApplyFailure)));
+        assert_eq!(UsersRepo::new(&f.pool).pending_managed_removals("alice").await.unwrap(), (false,false,vec![]));
+        let before: Vec<(i64,)> = sqlx::query_as("SELECT sequence FROM managed_outcomes WHERE user_id='alice' ORDER BY section")
+            .fetch_all(&f.pool).await.unwrap();
+        let reports: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM managed_report_outbox").fetch_one(&f.pool).await.unwrap();
+        assert_eq!(expire_due(&f.pool, now).await.unwrap(), 0);
+        assert_eq!(expire_due(&f.pool, now+1).await.unwrap(), 0);
+        let after: Vec<(i64,)> = sqlx::query_as("SELECT sequence FROM managed_outcomes WHERE user_id='alice' ORDER BY section")
+            .fetch_all(&f.pool).await.unwrap();
+        assert_eq!(after, before);
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM managed_report_outbox").fetch_one(&f.pool).await.unwrap();
+        assert_eq!(count, reports);
+        sqlx::query("UPDATE ss_credentials SET psk_enc=? WHERE user_id='bob'").bind(stored).execute(&f.pool).await.unwrap();
         f.stop().await;
     }
 
