@@ -1,6 +1,6 @@
 # Managed control processing
 
-- **status**: in_progress
+- **status**: completed
 - **createdAt**: 2026-09-30 09:43
 - **approvedAt**: 2026-09-30 09:43
 
@@ -43,3 +43,9 @@ The repaired source was committed before focused acceptance and the complete Rus
 The managed packet scenario reached companion execution but the mounted path was a directory. Short bind syntax created a host directory because the fresh checkout had no release companion. Native node image building produces only the node server and does not populate the host companion path. Build and identify the managed companion before composing its fixture, require a regular executable artifact, and prevent bind source directory creation. Retain the existing QUIC build target and supplied-companion workflow. Validate the executable in the actual tester ABI and leave packet acceptance pending until the Docker suites execute.
 
 The companion prerequisite regressions first failed when a directory and missing file were accepted. Executing the actual companion also exposed that `--version` is unsupported, so the executable probe now uses its supported `--help` command. The three focused checks now pass. The managed runner builds the native release package with locked dependencies, selects the executable path from Cargo artifact metadata, verifies execution and records its digest before Compose. A supplied companion is validated without changing its permissions. The shared bind is read-only and rejects a missing source instead of creating a directory. The original QUIC Docker build instructions and its supplied release companion workflow remain unchanged.
+
+## Executable fixture verification
+
+The native release companion built successfully. Both managed and default tester images built, and both complete overlay configurations passed validation. Each real tester executed seven required traffic tools successfully and carried the current companion helper source. The managed tester additionally identified the read-only mounted companion as a regular executable file and matched its digest to the Cargo release artifact before executing its supported help command successfully. This validates the actual mount and glibc ABI. Default mode has no companion mount, and the existing QUIC Docker build instructions are byte-identical.
+
+Focused acceptance and the complete Rust and UI self-check ran against a committed clean source tree and exited zero. Control tests reported 13 passed, fixture tests reported 14 passed, the node binary suite reported 88 passed, and UI tests reported 84 passed across 16 files. The prior Docker suite reported seven passed and one failed before packet setup; that remains a failed diagnostic run. Real tester executable probes are prerequisite verification, not packet or standalone application acceptance. Managed and default Docker suites remain pending, with all packet assertions and the existing skip baseline retained.
