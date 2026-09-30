@@ -1,8 +1,7 @@
 # Managed control processing
 
-- **status**: done
+- **status**: in_progress
 - **createdAt**: 2026-09-30 09:43
-- **completedAt**: 2026-09-30 18:42
 - **approvedAt**: 2026-09-30 09:43
 
 ## Context
@@ -228,3 +227,13 @@ The default node image manifest-list SHA-256 was `1262d8f15d38f01cf1e4f0d93f072b
 Focused acceptance and the complete Rust/UI self-check remain passing on the same executable source: control 23 passed, managed 57 unit and five contract passed, split-driver 96 passed with one existing ignored case, fixture/helper 32 passed with 221 assertions across ten files, node binary 105 passed and UI 84 passed across 16 files. Formatting, Clippy, locked all-feature workspace tests, UI typecheck and lint all exited zero. Managed, default and standalone QUIC Compose configuration checks passed. Failing-first recordings and subsequent checks remain retained for the implementation and corrected fixtures.
 
 Acceptance records are complete. The only changes after the measured sources are these two documentation records; production, fixtures, assertions and quarantine remain identical. The isolated inventories are review evidence, not repository full-check acceptance. The full check still follows composition, and shared indexes and changelog are left for that operation. No repeated application measurement or production repair was performed for this documentation completion.
+
+## Route snapshot structural validation
+
+The route snapshot reader checks reconstructed array delimiters but does not validate JSON syntax inside an object. Invalid owned or filtered-out rows can therefore produce a successful snapshot. Reopen acceptance and require full structural JSON parsing before table filtering. Preserve absent tables as empty snapshots and retain all command, binary and semantic route errors. Establish parser and shell snapshot regressions for invalid object syntax in both owned and unrelated tables, including malformed nested values. Use an existing JSON parsing capability without changing dependencies or unrelated production paths. Verification and fresh isolated managed/default measurements remain pending.
+
+## Route validation dependency scope
+
+The parser regression executed all owned and filtered-out malformed rows before asserting, including invalid nested objects. It reported three passed and two failed: both the parser and actual shell snapshot manager accepted invalid rows. The original failing-first recordings are retained. An attempted use of the existing SQLx JSON type failed compilation because that type is not exported under the current dependency features. That production attempt was removed; route behavior is not repaired yet.
+
+A maintained JSON parser is the appropriate structural validation and field-reading implementation. Add the existing JSON parsing package as a direct dependency in the split-driver manifest after dependency scope is authorized. This requires extending the edit scope to that manifest; no dependency or other production site was changed. Keep the regression tests and both acceptance records in progress. The full local check will report the known failing regressions, not acceptance of the old parser. Prior isolated measurements do not accept a subsequent executable correction. Fresh managed/default measurements remain required after repair.

@@ -898,6 +898,51 @@ mod tests {
         }
     }
 
+    #[test]
+    fn route_snapshot_rejects_invalid_object_syntax_before_table_filtering() {
+        let mut accepted = Vec::new();
+        for table in [200, 202] {
+            for row in [
+                format!(r#"[{{"table":{table},"dst":"198.51.100.0/24",}}]"#),
+                format!(r#"[{{"table":{table},"dst":"198.51.100.0/24" garbage}}]"#),
+                format!(r#"[{{"table":{table},"metadata":{{"nested":true,}}}}]"#),
+            ] {
+                if !matches!(parse_routes_json(&row), Err(PolicyError::Command(_))) {
+                    accepted.push(row);
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "accepted invalid rows: {accepted:?}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn route_snapshot_shell_rejects_invalid_object_syntax_before_filtering() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("ip");
+        let output = dir.path().join("routes.json");
+        std::fs::write(&bin, format!("#!/bin/sh\ncat '{}'\n", output.display())).unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let manager = ShellPolicyManager::with_test_binary(bin.to_string_lossy().into_owned());
+        let mut accepted = Vec::new();
+        for table in [200, 202] {
+            for row in [
+                format!(r#"[{{"table":{table},"dst":"198.51.100.0/24",}}]"#),
+                format!(r#"[{{"table":{table},"dst":"198.51.100.0/24" garbage}}]"#),
+            ] {
+                std::fs::write(&output, &row).unwrap();
+                if !matches!(
+                    manager.list_nsp_routes().await,
+                    Err(PolicyError::Command(_))
+                ) {
+                    accepted.push(row);
+                }
+            }
+        }
+        assert!(accepted.is_empty(), "accepted invalid rows: {accepted:?}");
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn route_snapshot_preserves_command_and_missing_binary_errors() {
