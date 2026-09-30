@@ -1,6 +1,6 @@
 # Shadowsocks access isolation
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **createdAt**: 2026-09-30 07:23
 
@@ -64,4 +64,12 @@ A deterministic real-crypto test first calibrates successful decryption, then ch
 
 Every new UDP acceptance client now receives a cryptographically random session ID and starts at packet ID one, as required for a new protocol session. Retained associations keep their original session and advance packet IDs. All audited managed lifecycle, shared reset, standalone lifecycle, and driver authenticated-user controls use this constructor. Temporary global debug tracing is removed. The two-second positive bounds, successful TCP/UDP calibration, authenticated user attribution, stable repeated association readings, required shared reset and revoked-user refusal assertions are unchanged. This corrects protocol-client setup; it does not change the upstream pointer-keyed cache or server authorization behavior.
 
-Validation of the corrected committed source is pending.
+Validation of the corrected committed source is complete; results follow.
+
+## Corrected-source acceptance results
+
+The two concurrent focused runs and complete Rust/UI validation passed after the UDP session correction. Each `cargo test -p nsp-ss-driver --locked -- --test-threads=8` run passed 84 tests, with zero failures and one existing ignored unit test. All four encrypted integration tests ran with zero ignores, including the deterministic credential allocation reuse regression. Each `cargo test -p nsp managed_revocation --locked -- --test-threads=8` run passed all 13 selected tests with zero failures or ignores, preserving the original two-second positive UDP bound. Each managed reconciliation run passed all four selected tests with zero failures or ignores.
+
+Format and Clippy passed. `cargo test --workspace --all-features --locked` passed 808 tests, with zero failures and six existing ignored tests across 50 suite summaries. UI typecheck and lint passed; all 84 UI tests across 16 files passed. The complete script exited zero. These corrected-source results supersede the earlier acceptance totals, which remain historical evidence.
+
+The source and lockfile SHA-256 manifest matches the validated revision. Executed artifact identities were recorded from the actual focused and workspace test log paths after the complete run, excluding unrelated historical binaries. The completion commit changes only these acceptance documents. The deterministic regression and transport evidence identify the upstream pointer-keyed cache limitation, while fresh random protocol session IDs correct the affected acceptance-client setup without changing server cryptography, authorization or revocation behavior.

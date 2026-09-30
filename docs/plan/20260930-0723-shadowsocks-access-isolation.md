@@ -1,6 +1,6 @@
 # Shadowsocks access isolation
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-09-30 07:23
 - **approvedAt**: 2026-09-30 07:23
 
@@ -42,4 +42,10 @@ A deterministic real-crypto test first calibrates successful decryption, then ch
 
 Every new UDP acceptance client now receives a cryptographically random session ID and starts at packet ID one, as required for a new protocol session. Retained associations keep their original session and advance packet IDs. All audited managed lifecycle, shared reset, standalone lifecycle, and driver authenticated-user controls use this constructor. Temporary global debug tracing is removed. The two-second positive bounds, successful TCP/UDP calibration, authenticated user attribution, stable repeated association readings, required shared reset and revoked-user refusal assertions are unchanged. This corrects protocol-client setup; it does not change the upstream pointer-keyed cache or server authorization behavior.
 
-Validation of the corrected committed source is pending.
+Validation of the corrected committed source is complete; results follow.
+
+## Corrected-source results
+
+The deterministic encrypted session regression passes with fresh per-client random session IDs. Two focused concurrent runs each passed 84 driver tests, 13 managed revocation tests and four managed reconciliation tests. One existing driver unit test remains ignored; every new protocol test ran without skips. The original two-second positive UDP bound and all positive, reset, retained TCP and refusal assertions remain intact.
+
+Format and Clippy passed. Workspace Rust tests passed 808 tests with no failures and six existing ignored tests; UI typecheck and lint passed, and 84 tests across 16 UI files passed. The complete script exited zero. Source hashes matched, and actual executed focused/workspace binaries were recorded independently of historical artifacts. These results supersede the earlier historical acceptance totals.
