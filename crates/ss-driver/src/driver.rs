@@ -865,6 +865,13 @@ impl SsDriver {
         ProxyClientStream::connect(Context::new_shared(ServerType::Local), &config, target).await
     }
 
+    /// Create control data for a new encrypted UDP acceptance client.
+    #[cfg(debug_assertions)]
+    pub fn acceptance_udp_control(
+    ) -> shadowsocks_service::shadowsocks::relay::udprelay::options::UdpSocketControlData {
+        Default::default()
+    }
+
     /// Connect a real UDP client with captured credentials for revocation acceptance tests.
     #[cfg(debug_assertions)]
     pub async fn connect_acceptance_udp_client_url(

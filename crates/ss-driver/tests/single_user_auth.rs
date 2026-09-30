@@ -371,3 +371,68 @@ async fn udp_roundtrip(
     })
     .await?
 }
+
+#[test]
+fn udp_clients_refresh_sessions_when_credentials_change() {
+    use shadowsocks_service::shadowsocks::relay::udprelay::crypto_io::{
+        decrypt_client_payload, encrypt_client_payload,
+    };
+    let context = Context::new(ServerType::Local);
+    let method = "2022-blake3-aes-128-gcm".parse().unwrap();
+    let target = "127.0.0.1:12345"
+        .parse::<std::net::SocketAddr>()
+        .unwrap()
+        .into();
+    // Reuse one allocation to model a released client's key address being reassigned.
+    let mut sender_key = vec![17u8; 16];
+    let first_receiver_key = vec![17u8; 16];
+    let first_control = SsDriver::acceptance_udp_control();
+    let mut first_packet = Default::default();
+    encrypt_client_payload(
+        &context,
+        method,
+        &sender_key,
+        &target,
+        &first_control,
+        &[],
+        b"control",
+        &mut first_packet,
+    );
+    let (n, _, _) = decrypt_client_payload(
+        &context,
+        method,
+        &first_receiver_key,
+        &mut first_packet,
+        None,
+    )
+    .unwrap();
+    assert_eq!(&first_packet[..n], b"control");
+
+    sender_key.fill(29);
+    let second_receiver_key = vec![29u8; 16];
+    let second_control = SsDriver::acceptance_udp_control();
+    let mut second_packet = Default::default();
+    encrypt_client_payload(
+        &context,
+        method,
+        &sender_key,
+        &target,
+        &second_control,
+        &[],
+        b"replacement",
+        &mut second_packet,
+    );
+    let (n, _, _) = decrypt_client_payload(
+        &context,
+        method,
+        &second_receiver_key,
+        &mut second_packet,
+        None,
+    )
+    .expect("a new client session must encrypt with the replacement credential");
+    assert_eq!(&second_packet[..n], b"replacement");
+    assert_ne!(
+        first_control.client_session_id,
+        second_control.client_session_id
+    );
+}
