@@ -1359,6 +1359,16 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(&control, b"before");
+        // A standalone-style listener rebuild must not hide previously accepted sessions.
+        let additional = parsed(serde_json::json!({
+            "id":"dave", "name":"dave", "note":null, "expires_at":null,
+            "ss":{"psk":B64.encode([31;16])}, "wg_peers":[]
+        }));
+        completed(
+            &projector
+                .reconcile("dave", Some(&additional), "installed")
+                .await,
+        );
         // Establish transport before removal but send the authenticated handshake afterwards.
         let mut pending_alice = SsDriver::connect_acceptance_client_url(&alice_url, target)
             .await
