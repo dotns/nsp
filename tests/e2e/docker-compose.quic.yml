@@ -94,8 +94,9 @@ services:
   tester:
     build: !override
       context: .
+      target: ${E2E_QUIC_TESTER_TARGET:-quic}
       dockerfile_inline: |
-        FROM oven/bun:1.3.12
+        FROM oven/bun:1.3.12 AS quic
         RUN apt-get update \
          && apt-get install -y --no-install-recommends \
               ca-certificates \
@@ -109,6 +110,28 @@ services:
         RUN bun install --no-progress
         COPY tsconfig.json bunfig.toml ./
         COPY src ./src
+
+        # Keep Alpine tool libraries isolated from the glibc companion.
+        FROM oven/bun:1.3.12-alpine AS managed-tools
+        RUN apk add --no-cache curl docker-cli shadowsocks-rust sqlite \
+         && mkdir -p /managed-tools/bin /managed-tools/wrappers \
+         && for tool in curl docker sslocal sqlite3; do \
+              source="$$(command -v "$$tool")"; \
+              cp "$$source" "/managed-tools/bin/$$tool"; \
+              if ldd "$$source" >/dev/null 2>&1; then \
+                printf '#!/bin/sh\nexec /opt/managed-tools/lib/ld-musl-*.so.1 --library-path /opt/managed-tools/lib:/opt/managed-tools/usr-lib /opt/managed-tools/bin/%s "$$@"\n' "$$tool"; \
+              else \
+                printf '#!/bin/sh\nexec /opt/managed-tools/bin/%s "$$@"\n' "$$tool"; \
+              fi >"/managed-tools/wrappers/$$tool"; \
+              chmod +x "/managed-tools/wrappers/$$tool"; \
+            done
+
+        FROM quic AS managed
+        COPY --from=managed-tools /lib /opt/managed-tools/lib
+        COPY --from=managed-tools /usr/lib /opt/managed-tools/usr-lib
+        COPY --from=managed-tools /managed-tools/bin /opt/managed-tools/bin
+        COPY --from=managed-tools /managed-tools/wrappers /usr/local/bin
+        RUN mkdir -p /results && chmod 0777 /results
     image: ${E2E_QUIC_TESTER_IMAGE:?}
     environment:
       E2E_TESTER_IMAGE: ${E2E_QUIC_TESTER_IMAGE:?}

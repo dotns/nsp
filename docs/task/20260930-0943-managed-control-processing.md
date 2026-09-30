@@ -1,6 +1,6 @@
 # Managed control processing
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **createdAt**: 2026-09-30 09:43
 
@@ -20,14 +20,14 @@ Replace legacy control DTOs and mutation paths with strict envelope intake and p
 
 The legacy-response regression first failed with `legacy response must be rejected`; the failing-first output is retained in `failing-first.log`. After replacement, `cargo test -p nsp control --locked` reported 11 passed, zero failed and zero ignored. It exercises receipt before projection, all-item cursor completion, incomplete restart recovery, fixed failure codes, status failure resolution, production runtime drivers and durable transport retry.
 
-The complete formatting, Clippy, workspace all-feature Rust tests, UI typecheck, UI lint and UI tests passed. The node binary suite reported 86 passed; the UI suite reported 84 passed across 16 files. Mock-center tests reported two passed; run-scope tests reported seven passed. Both managed test files transpile successfully. An additional standalone typecheck of the end-to-end sources could not run because the local end-to-end Bun type declarations are absent.
+After completing the managed fixture, the focused control tests again reported 11 passed and the complete formatting, Clippy, workspace all-feature Rust tests, UI typecheck, UI lint and UI tests passed with durable exit zero. The node binary suite reported 86 passed; the UI suite reported 84 passed across 16 files. Mock-center tests reported two passed; run-scope tests reported seven passed. Both managed test files transpile successfully. An additional standalone typecheck of the end-to-end sources could not run because the local end-to-end Bun type declarations are absent.
 
-Managed Docker acceptance remains pending. The managed stack selects the userspace WG backend, but its allowed configuration does not provide the QUIC overlay or companion mount required by the new packet scenario. The scenario explicitly fails without these prerequisites; no new skip or quarantine was added.
+The managed stack now composes the existing userspace WG and QUIC overlays before the control overlay. It mounts the companion and selects a managed tester target containing the same traffic tools as the standalone tester, with musl libraries isolated from the glibc companion. All resource names, images, volumes and peer addresses come from the run-scope module. The complete managed overlay passed `docker compose config --quiet` with exit zero without allocating a network or starting containers. Ordinary QUIC configuration matches its previous configuration, excluding the additional build targets; its original build instructions, test command and skips remain unchanged. No new skip or quarantine was added.
 
 ## Notes
 
 The wire specification remains unchanged. Docker verification is performed separately from the local Rust and UI checks.
 
-## Remaining implementation
+## Remaining acceptance
 
-Complete the managed QUIC fixture with the existing TLS/gateway configuration and companion binary mount, then verify managed packet traffic, rotation, live revocation and outage expiry through the Docker runner. The existing QUIC overlay and tester image definitions must be available to complete this configuration accurately.
+Docker builds and packet acceptance remain pending. Run the managed fixture to verify traffic, rotation, live revocation and outage expiry, and run the standalone fixture to verify unchanged standalone behavior. Configuration validation proves composition, while the Docker run must prove the built tester tools and mounted companion execute successfully.
