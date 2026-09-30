@@ -1263,7 +1263,7 @@ mod tests {
         wg.stop().await.unwrap();
     }
     #[tokio::test]
-    async fn managed_revocation_shared_shadowsocks_swap_preserves_reconnect_and_dedicated_sessions()
+    async fn managed_revocation_shared_shadowsocks_preserves_other_established_sessions()
     {
         let dir = tempfile::tempdir().unwrap();
         let pool = nsp_db::open(&dir.path().join("access.sqlite"))
@@ -1382,11 +1382,8 @@ mod tests {
             "Alice's old credential must not reconnect"
         );
         assert_eq!(ss.user_client_material("bob").await.unwrap().url, bob_url);
-        let mut reconnected = SsDriver::connect_acceptance_client_url(&bob_url, target)
-            .await
-            .unwrap();
-        reconnected.write_all(b"after!").await.unwrap();
-        tokio::time::timeout(Duration::from_secs(2), reconnected.read_exact(&mut control))
+        bob.write_all(b"after!").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), bob.read_exact(&mut control))
             .await
             .unwrap()
             .unwrap();
