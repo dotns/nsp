@@ -758,6 +758,256 @@ mod tests {
         serde_json::json!([users, ss, proxy, wg])
     }
     #[tokio::test]
+    async fn managed_revocation_absent_wireguard_runtime_keeps_removal_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("access.sqlite"))
+            .await
+            .unwrap();
+        let key = Arc::new(MasterKey::generate());
+        let backend = Arc::new(Backend::default());
+        let wg = WgDriver::with_backend(
+            WgConfig {
+                interface: "wg-removal-test".into(),
+                listen_port: 51820,
+                subnet: Some("10.66.66.0/24".parse().unwrap()),
+                endpoint_host: Some("example.test".into()),
+                wan_interface: None,
+                backend: BackendKind::Userspace,
+            },
+            pool.clone(),
+            key.clone(),
+            backend.clone(),
+            ResolvedBackend {
+                requested: BackendKind::Userspace,
+                effective: BackendKind::Userspace,
+            },
+        );
+        wg.spawn_real().await.unwrap();
+        let projector = ManagedUsers::new(
+            pool.clone(),
+            key.data_key(),
+            None,
+            None,
+            Some(wg.clone()),
+            "10.66.66.0/24".into(),
+            vec![],
+        );
+        let user: RichUser = serde_json::from_value(serde_json::json!({
+            "id": "alice", "name": "Alice", "note": null, "expires_at": null,
+            "wg_peers": [{"id": "alice-peer", "label": "client", "public_key": B64.encode([19; 32]),
+                "psk": null, "allowed_ip": "10.66.66.3", "rate_kbps": 0}]
+        }))
+        .unwrap();
+        let installed = projector.reconcile("alice", Some(&user), "installed").await;
+        assert!(
+            installed
+                .iter()
+                .all(|item| item.result == ResultKind::Completed),
+            "{installed:?}"
+        );
+        assert_eq!(backend.peers.read().await.len(), 1);
+        let unavailable = ManagedUsers::new(
+            pool.clone(),
+            key.data_key(),
+            None,
+            None,
+            None,
+            "10.66.66.0/24".into(),
+            vec![],
+        );
+        let removed = unavailable.reconcile("alice", None, "removed").await;
+        let remaining = backend.peers.read().await.len();
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM server_config WHERE key='managed.wg_apply.alice'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        wg.stop().await.unwrap();
+        assert_eq!(
+            remaining, 1,
+            "control: the untouched backend still has the live peer"
+        );
+        assert!(removed.iter().any(|item| item.section == Section::Wg && item.result == ResultKind::RuntimeFailure)
+            && pending == 1, "a missing runtime must preserve pending removal and report WG failure: {removed:?}, pending={pending}");
+    }
+    #[tokio::test]
+    async fn managed_revocation_preserves_shared_shadowsocks_sessions() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("access.sqlite"))
+            .await
+            .unwrap();
+        let key = Arc::new(MasterKey::generate());
+        let reserved = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = reserved.local_addr().unwrap().port();
+        drop(reserved);
+        let ss = SsDriver::new(
+            SsDriverConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port, "127.0.0.1".into(), 1),
+            pool.clone(),
+            key.clone(),
+        );
+        ss.start().await.unwrap();
+        let projector = ManagedUsers::new(
+            pool.clone(),
+            key.data_key(),
+            Some(ss.clone()),
+            None,
+            None,
+            "10.66.66.0/24".into(),
+            vec![],
+        );
+        for (id, byte) in [("alice", 17), ("bob", 23)] {
+            let user: RichUser = serde_json::from_value(serde_json::json!({
+                "id": id, "name": id, "note": null, "expires_at": null,
+                "ss": {"psk": B64.encode([byte; 16])}, "wg_peers": []
+            }))
+            .unwrap();
+            let outcomes = projector.reconcile(id, Some(&user), "installed").await;
+            assert!(
+                outcomes
+                    .iter()
+                    .all(|item| item.result == ResultKind::Completed),
+                "{outcomes:?}"
+            );
+        }
+        let echo = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let target = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = echo.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut bytes = [0; 32];
+                    while let Ok(n) = stream.read(&mut bytes).await {
+                        if n == 0 || stream.write_all(&bytes[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        let mut bob = ss.connect_acceptance_client("bob", target).await.unwrap();
+        bob.write_all(b"before").await.unwrap();
+        let mut control = [0; 6];
+        tokio::time::timeout(Duration::from_secs(2), bob.read_exact(&mut control))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&control, b"before");
+        let outcomes = projector.reconcile("alice", None, "removed").await;
+        assert!(
+            outcomes
+                .iter()
+                .all(|item| item.result == ResultKind::Completed),
+            "{outcomes:?}"
+        );
+        let continued = tokio::time::timeout(Duration::from_secs(2), async {
+            bob.write_all(b"after!").await?;
+            bob.read_exact(&mut control).await?;
+            Ok::<_, std::io::Error>(control)
+        })
+        .await;
+        ss.stop().await.unwrap();
+        echo_task.abort();
+        assert!(
+            matches!(continued, Ok(Ok(bytes)) if bytes == *b"after!"),
+            "removing Alice must preserve Bob's established shared-port SS connection: {continued:?}"
+        );
+    }
+    #[tokio::test]
+    async fn managed_expiry_partition_failure_does_not_starve_other_users() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("access.sqlite"))
+            .await
+            .unwrap();
+        let key = Arc::new(MasterKey::generate());
+        let proxy = ProxyDriver::new(
+            ProxyDriverConfig::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0, 0, "127.0.0.1".into(), 1),
+            pool.clone(),
+            key.clone(),
+        );
+        proxy.start().await.unwrap();
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        drop(rx);
+        let wg = WgDriver::new(
+            WgConfig {
+                interface: "wg-expiry-test".into(),
+                listen_port: 51820,
+                subnet: Some("10.66.66.0/24".parse().unwrap()),
+                endpoint_host: Some("example.test".into()),
+                wan_interface: None,
+                backend: BackendKind::Userspace,
+            },
+            pool.clone(),
+            key.clone(),
+            Some(tx),
+        );
+        let projector = ManagedUsers::new(
+            pool.clone(),
+            key.data_key(),
+            None,
+            Some(proxy.clone()),
+            Some(wg),
+            "10.66.66.0/24".into(),
+            vec![],
+        );
+        let now = chrono::Utc::now().timestamp();
+        let alice: RichUser = serde_json::from_value(serde_json::json!({
+            "id": "alice", "name": "Alice", "note": null, "expires_at": now + 60,
+            "wg_peers": [{"id": "alice-peer", "label": "client", "public_key": B64.encode([19; 32]),
+                "psk": null, "allowed_ip": "10.66.66.3", "rate_kbps": 0,
+                "tunnel": {"psk": B64.encode([29; 32])}}]
+        }))
+        .unwrap();
+        let bob: RichUser = serde_json::from_value(serde_json::json!({
+            "id": "bob", "name": "Bob", "note": null, "expires_at": now + 60,
+            "proxy": {"username": "bob", "password": "supplied_password"}, "wg_peers": []
+        }))
+        .unwrap();
+        for user in [&alice, &bob] {
+            let installed = projector
+                .reconcile(user.id(), Some(user), "installed")
+                .await;
+            assert!(
+                installed
+                    .iter()
+                    .all(|item| item.result == ResultKind::Completed),
+                "{installed:?}"
+            );
+        }
+        assert!(
+            nsp_db::UsersRepo::new(&pool)
+                .get("bob")
+                .await
+                .unwrap()
+                .unwrap()
+                .proxy_enabled
+        );
+        let first = expire_due(&pool, now + 120).await;
+        assert!(
+            first.is_err(),
+            "control: closed tunnel channel must fail Alice's expiry"
+        );
+        let second = expire_due(&pool, now + 120).await;
+        assert!(
+            second.is_err(),
+            "control: the same durable tunnel failure remains pending"
+        );
+        let bob_enabled = nsp_db::UsersRepo::new(&pool)
+            .get("bob")
+            .await
+            .unwrap()
+            .unwrap()
+            .proxy_enabled;
+        let credentials: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM proxy_credentials WHERE user_id='bob'")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        proxy.stop().await.unwrap();
+        assert!(!bob_enabled && credentials == 0,
+            "two sweeps past Bob's expiry must remove his grant despite Alice's tunnel failure: enabled={bob_enabled}, credentials={credentials}");
+    }
+    #[tokio::test]
     async fn managed_user_reconcile_supplied_grants_replay_replacement_and_deletion() {
         let f = Fixture::new().await;
         let desired = parsed(user_value("alice", f.port));
