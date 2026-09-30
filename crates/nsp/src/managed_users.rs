@@ -1429,6 +1429,39 @@ mod tests {
             &dedicated_control, b"after!",
             "the separate dedicated listener must retain its established session"
         );
+        completed(&projector.reconcile("bob", None, "removed").await);
+        completed(&projector.reconcile("dave", None, "removed").await);
+        let root_password = B64
+            .encode(ss.ensure_server_psk().await.unwrap())
+            .replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D");
+        let root_url = format!(
+            "ss://{}:{root_password}@127.0.0.1:{port}",
+            ss.status().await.method
+        );
+        let mut root = SsDriver::connect_acceptance_client_url(&root_url, target)
+            .await
+            .unwrap();
+        let root_refused = tokio::time::timeout(Duration::from_secs(2), async {
+            root.write_all(b"root!!").await?;
+            root.read(&mut control).await
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(root_refused, Ok(0)) || root_refused.is_err(),
+            "Revoking the last managed user must not enable root-key authentication"
+        );
+        carol.write_all(b"final!").await.unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            carol.read_exact(&mut dedicated_control),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(&dedicated_control, b"final!");
         ss.stop().await.unwrap();
         echo_task.abort();
     }

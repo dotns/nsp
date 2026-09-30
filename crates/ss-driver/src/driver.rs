@@ -1571,12 +1571,14 @@ async fn do_swap_with_previous_listen(
         let desired_applied = desired_slot.applied();
         if let Some(slot) = state.slots.get_mut(&port) {
             if slot.applied == desired_applied && !slot.managed_sessions.cancel.is_cancelled() {
+                slot.users = desired_active_users.get(&port).cloned().unwrap_or_default();
                 continue;
             }
             if slot.applied.same_runtime_except_rate(&desired_applied)
                 && !slot.managed_sessions.cancel.is_cancelled()
             {
                 slot.applied.rate_kbps = desired_applied.rate_kbps;
+                slot.users = desired_active_users.get(&port).cloned().unwrap_or_default();
                 continue;
             }
         }
@@ -2239,6 +2241,7 @@ async fn run_rated_server_futures(
 
 #[derive(Default)]
 struct ManagedSsSessions {
+    managed_authentication: bool,
     cancel: CancellationToken,
     tasks: tokio_util::task::TaskTracker,
     users: Mutex<HashMap<Vec<u8>, Arc<ManagedSsUserSessions>>>,
@@ -2272,6 +2275,7 @@ impl ManagedSsSessions {
             })
             .unwrap_or_default();
         Self {
+            managed_authentication: config.user_manager().is_some(),
             users: Mutex::new(users),
             ..Self::default()
         }
@@ -2397,7 +2401,11 @@ impl MarkedTcpServer {
                 local_stream,
                 self.svr_cfg.method(),
                 self.svr_cfg.key(),
-                Some(self.managed_sessions.user_manager().await),
+                if self.managed_sessions.managed_authentication {
+                    Some(self.managed_sessions.user_manager().await)
+                } else {
+                    None
+                },
             );
 
             if self.context.check_client_blocked(&peer_addr) {
@@ -2775,6 +2783,9 @@ impl MarkedTcpServerClient {
             }
         };
 
+        if !self.managed_sessions.managed_authentication {
+            return self.relay(target_addr).await;
+        }
         let key = self
             .stream
             .user_key()
@@ -4552,10 +4563,8 @@ mod tests {
         assert_eq!(tc_manager.applies(), initial_applies);
         let state = driver.inner.state.read().await;
         let slot = state.slots.get(&4523).expect("previous slot remains");
-        assert_eq!(
-            slot.applied.users,
-            vec![("alice".to_owned(), [1u8; PSK_LEN])]
-        );
+        assert_eq!(slot.applied.users, vec![("u1".to_owned(), [1u8; PSK_LEN])]);
+        assert_eq!(slot.users[0].user_name.as_ref(), "alice");
         drop(state);
         driver.stop().await.expect("stop");
     }
@@ -5048,10 +5057,8 @@ mod tests {
         let state = driver.inner.state.read().await;
         let slot = state.slots.get(&4500).expect("restored slot");
         assert_eq!(slot.users[0].user_id, "u1");
-        assert_eq!(
-            slot.applied.users,
-            vec![("alice".to_owned(), [1u8; PSK_LEN])]
-        );
+        assert_eq!(slot.applied.users, vec![("u1".to_owned(), [1u8; PSK_LEN])]);
+        assert_eq!(slot.users[0].user_name.as_ref(), "alice");
         drop(state);
         driver.stop().await.expect("stop");
     }
@@ -5123,7 +5130,8 @@ mod tests {
             assert_eq!(slot.users.len(), 1);
             assert_eq!(slot.users[0].user_id, "u1");
             assert_eq!(slot.applied.users.len(), 1);
-            assert_eq!(slot.applied.users[0].0, "alice");
+            assert_eq!(slot.applied.users[0].0, "u1");
+            assert_eq!(slot.users[0].user_name.as_ref(), "alice");
             assert_eq!(state.active_users, 1);
         }
         let reloads = driver.inner.metrics.reload_count.load(Ordering::Relaxed);
@@ -5136,6 +5144,44 @@ mod tests {
             "unchanged desired state must not reload"
         );
         driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_refreshes_display_names_for_unchanged_and_rate_only_runtime() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let (driver, _dir) = test_driver(4433).await;
+        create_ss_user(&driver, "u1", "alice", 1, Some(4434)).await;
+        do_swap(&driver.inner).await.unwrap();
+        let initial_spawns = spawn_call_count(4434);
+        for (name, rate) in [("alicia", 0), ("ally", 50)] {
+            nsp_db::UsersRepo::new(&driver.inner.db)
+                .rename("u1", name)
+                .await
+                .unwrap();
+            SsRepo::new(&driver.inner.db)
+                .set_rate("u1", rate)
+                .await
+                .unwrap();
+            do_swap(&driver.inner).await.unwrap();
+            let state = driver.inner.state.read().await;
+            let slot = state.slots.get(&4434).unwrap();
+            assert_eq!(slot.applied.users, vec![("u1".into(), [1; PSK_LEN])]);
+            assert_eq!(slot.users[0].user_name.as_ref(), name);
+            assert_eq!(slot.applied.rate_kbps, rate);
+            drop(state);
+            assert_eq!(spawn_call_count(4434), initial_spawns);
+            let snapshot = driver.slots_snapshot().await;
+            assert_eq!(
+                snapshot
+                    .iter()
+                    .find(|slot| slot.port == 4434)
+                    .unwrap()
+                    .users,
+                [name]
+            );
+        }
+        driver.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -5155,7 +5201,8 @@ mod tests {
             let slot = state.slots.get(&4433).expect("default slot");
             assert_eq!(slot.users.len(), 1);
             assert_eq!(slot.users[0].user_id, "u1");
-            assert_eq!(slot.applied.users[0].0, "alice");
+            assert_eq!(slot.applied.users[0].0, "u1");
+            assert_eq!(slot.users[0].user_name.as_ref(), "alice");
             assert_eq!(state.active_users, 1);
         }
         driver.stop().await.expect("stop");
@@ -5184,7 +5231,16 @@ mod tests {
                 .iter()
                 .map(|(name, _)| name.as_str())
                 .collect::<Vec<_>>();
-            assert_eq!(names, vec!["alice", "bob"]);
+            assert_eq!(names, vec!["u1", "u2"]);
+            assert_eq!(
+                slot.users
+                    .iter()
+                    .map(|user| user.user_name.as_ref())
+                    .collect::<Vec<_>>(),
+                vec!["alice", "bob"]
+            );
+            assert_eq!(slot.applied.users[0].1, [1; PSK_LEN]);
+            assert_eq!(slot.applied.users[1].1, [2; PSK_LEN]);
             assert_eq!(state.active_users, 2);
             assert_eq!(state.last_rx, 0);
             assert_eq!(state.last_tx, 0);

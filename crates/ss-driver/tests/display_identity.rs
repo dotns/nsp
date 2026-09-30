@@ -22,6 +22,7 @@ async fn reconcile_refreshes_display_name_without_changing_credentials() {
     assert_ne!(alice.id, "alice");
     assert_eq!(driver.slots_snapshot().await[0].users, ["alice"]);
 
+    let reload_count = driver.status().await.reload_count;
     assert!(UsersRepo::new(&db)
         .rename(&alice.id, "alicia")
         .await
@@ -36,6 +37,11 @@ async fn reconcile_refreshes_display_name_without_changing_credentials() {
     assert_eq!(material.psk_hex, alice.psk_hex);
     assert_eq!(material.server_psk_hex, alice.server_psk_hex);
     assert!(material.url.ends_with("#alicia"));
+    assert_eq!(
+        driver.status().await.reload_count,
+        reload_count,
+        "name-only reconciliation must preserve the listener"
+    );
     let slots = driver.slots_snapshot().await;
     driver.stop().await.expect("stop driver");
     assert_eq!(slots[0].users, ["alicia"]);
