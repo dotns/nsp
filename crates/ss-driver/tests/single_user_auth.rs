@@ -177,8 +177,10 @@ mod udp_revocation {
         let alice_udp = ProxySocket::connect(Context::new_shared(ServerType::Local), &alice_config)
             .await
             .unwrap();
+        let mut alice_control = control.clone();
+        alice_control.client_session_id += 1;
         alice_udp
-            .send_with_ctrl(&target, &control, b"alice-before")
+            .send_with_ctrl(&target, &alice_control, b"alice-before")
             .await
             .unwrap();
         let (n, _, _, _) =
@@ -215,9 +217,9 @@ mod udp_revocation {
                 .await
                 .unwrap(),
         ] {
-            control.packet_id += 1;
+            alice_control.packet_id += 1;
             client
-                .send_with_ctrl(&target, &control, b"alice-after")
+                .send_with_ctrl(&target, &alice_control, b"alice-after")
                 .await
                 .unwrap();
             assert!(tokio::time::timeout(
@@ -226,6 +228,7 @@ mod udp_revocation {
             )
             .await
             .is_err());
+            alice_control.client_session_id += 1;
         }
         driver.stop().await.unwrap();
         echo_task.abort();
