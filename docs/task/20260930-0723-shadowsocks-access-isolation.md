@@ -1,6 +1,6 @@
 # Shadowsocks access isolation
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **createdAt**: 2026-09-30 07:23
 
@@ -18,7 +18,7 @@ Always install a user manager, including an empty one. Prove empty-manager denia
 
 ## Acceptance
 
-Pending failing-first evidence, focused traffic and reconciliation tests, and Rust/UI self-checks. The standalone test previously accepting server identity authentication is changed to assert refusal. The duplicate-key behavioral reproductions first demonstrate the current defect, then their setup will assert atomic conflict rejection because equal keys cannot identify separate users. The UDP reproduction retains its attribution and stable-session controls, then asserts the required reset and revoked-user refusal.
+Failing-first evidence, focused traffic and reconciliation tests, and Rust/UI self-checks are complete. The standalone test previously accepting server identity authentication is changed to assert refusal. The duplicate-key behavioral reproductions first demonstrate the current defect, then their setup will assert atomic conflict rejection because equal keys cannot identify separate users. The UDP reproduction retains its attribution and stable-session controls, then asserts the required reset and revoked-user refusal.
 
 ## Implementation
 
@@ -36,4 +36,18 @@ The equal-key tests now use distinct accepted keys, reject the attempted duplica
 
 ## Validation
 
-Pending detached focused acceptance runs and the complete Rust/UI self-check. Tests cover TCP and UDP at empty startup, final shared and dedicated grant removal, stop/start, and a fresh driver on the same database, for both standalone issuance and managed projection. Transactional tests compare sealed grant and desired-intent rows plus runtime URLs after conflicts on shared and dedicated ports and against the identity key. Existing managed tests cover other users' established TCP traffic, late authentication racing revocation, and failed removal acknowledgements.
+Both focused acceptance runs and the complete Rust/UI self-check passed. Tests cover TCP and UDP at empty startup, final shared and dedicated grant removal, stop/start, and a fresh driver on the same database, for both standalone issuance and managed projection. Transactional tests compare sealed grant and desired-intent rows plus runtime URLs after conflicts on shared and dedicated ports and against the identity key. Existing managed tests cover other users' established TCP traffic, late authentication racing revocation, and failed removal acknowledgements.
+
+## Acceptance results
+
+- `cargo test -p nsp-ss-driver --locked`: both runs passed 83 tests, with zero failures and one existing ignored unit test. The new encrypted authentication and lifecycle suite passed all three tests with zero ignored tests.
+- `cargo test -p nsp managed_revocation --locked`: both runs passed all 13 selected tests, with zero failures or ignored tests. These include the final dedicated-grant reproduction, retained TCP continuity, retired TCP cancellation, removal races, runtime failure reporting, shared UDP reset and revoked-credential denial.
+- `cargo test -p nsp managed_user_reconcile --locked`: both runs passed all four selected tests, with zero failures or ignored tests. Supplied-key conflicts on shared and dedicated ports and against the node identity reject the whole user with its digest while preserving sealed grants, desired intent and runtime credentials.
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings`: passed.
+- `cargo test --workspace --all-features --locked`: 807 passed, zero failed, six existing ignored tests across 50 suite summaries. No new test is ignored.
+- `bun run typecheck` and `bun run lint`: passed.
+- `bun run test`: 84 passed across 16 test files, with zero failures.
+
+The complete validation script exited zero. Source and lockfile SHA-256 hashes and the encrypted protocol test binary hash matched the validation artifacts. The final acceptance metadata changes documentation only; executable source is unchanged from the validated revision.
+
+An initial test construction error was corrected by default-constructing the upstream non-exhaustive UDP control type. Independent Alice and Bob client-session IDs prevent the positive controls from colliding in the upstream session map and replay window. Both retained server-session readings remain stable before and after the required reset; Alice's old association and a new association using her removed credential are refused.

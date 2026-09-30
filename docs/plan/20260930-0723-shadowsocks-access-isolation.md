@@ -1,6 +1,6 @@
 # Shadowsocks access isolation
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-09-30 07:23
 - **approvedAt**: 2026-09-30 07:23
 
@@ -23,3 +23,9 @@ Shadowsocks driver configuration and traffic tests, managed Shadowsocks validati
 ## Alternatives
 
 If an empty manager accepts identity-only traffic, suppress the empty listener. Distinct user labels cannot disambiguate equal cryptographic credentials. Selective UDP teardown is unavailable through the current embedded service API.
+
+## Results
+
+The common configuration builder retains an empty user manager. Real TCP and UDP tests reject identity-only traffic at startup, after final shared and dedicated removal, after restart and with fresh drivers over the same database. Managed validation rejects node-wide duplicate credentials and the identity key before persistence. Existing per-user TCP cancellation preserves other users' established streams; UDP revocation resets the shared associations and retained users resume with unchanged credentials.
+
+Two focused acceptance runs each passed 83 driver tests, 13 managed revocation tests and four managed reconciliation tests. The driver retains one existing ignored unit test; all new protocol tests ran without skips. Format and Clippy passed. Workspace tests passed 807 tests with six existing ignored tests and no failures. UI typecheck and lint passed; all 84 UI tests across 16 files passed. The complete validation exited zero and recorded source and executable SHA-256 identities.
