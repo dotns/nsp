@@ -1,6 +1,6 @@
 # Shadowsocks access isolation
 
-- **status**: completed
+- **status**: in-progress
 - **priority**: P1
 - **createdAt**: 2026-09-30 07:23
 
@@ -73,3 +73,13 @@ The two concurrent focused runs and complete Rust/UI validation passed after the
 Format and Clippy passed. `cargo test --workspace --all-features --locked` passed 808 tests, with zero failures and six existing ignored tests across 50 suite summaries. UI typecheck and lint passed; all 84 UI tests across 16 files passed. The complete script exited zero. These corrected-source results supersede the earlier acceptance totals, which remain historical evidence.
 
 The source and lockfile SHA-256 manifest matches the validated revision. Executed artifact identities were recorded from the actual focused and workspace test log paths after the complete run, excluding unrelated historical binaries. The completion commit changes only these acceptance documents. The deterministic regression and transport evidence identify the upstream pointer-keyed cache limitation, while fresh random protocol session IDs correct the affected acceptance-client setup without changing server cryptography, authorization or revocation behavior.
+
+## Data-plane shutdown correction
+
+Encrypted TCP reproductions showed that stop refused new connections but current and retired authenticated streams still echoed payloads. Both tests failed after their successful encrypted positive controls, including the retained-stream control after ordinary listener replacement.
+
+Stopping now cancels the generation-wide session tokens for both current and retired listeners. It joins current listener tasks before closing and awaiting every generation task tracker, covering handshakes as well as authenticated relays. Startup and shutdown share a lifecycle mutex so a concurrent stop cannot acknowledge another incomplete stop, and a restart cannot overlap teardown. Ordinary listener replacement retains its separate listener token and does not cancel generation-wide sessions. Per-user removal continues to remove keys before canceling and awaiting that user's tracked tasks.
+
+The driver trait shutdown and local protocol stop endpoint both await the corrected stop method. Tracker ownership, retired weak references, accept-task registration, authenticated user registration, listener removal, replacement and per-user cancellation have been inspected. Corrected-source acceptance remains pending; previous results are historical evidence.
+
+UDP proxy forwarding tasks also register in their listener generation's tracker, so the shutdown barrier waits for their existing abort-on-drop cleanup. The apply task is canceled while the state lock is held to prevent a queued configuration swap from installing another listener during teardown.
