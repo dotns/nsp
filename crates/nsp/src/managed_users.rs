@@ -2412,4 +2412,435 @@ mod tests {
         assert_eq!(WgRepo::new(&f.pool).list().await.unwrap().len(), 1);
         f.stop().await;
     }
+    #[tokio::test]
+    async fn managed_revocation_last_dedicated_grant_does_not_enable_identity_only_access() {
+        let f = Fixture::new().await;
+        let dedicated_port = reserve_port();
+        assert_ne!(dedicated_port, f.port);
+        let desired = parsed(serde_json::json!({
+            "id":"alice", "name":"alice", "note":null, "expires_at":null,
+            "ss":{"psk":B64.encode([17;16]),"port":dedicated_port}, "wg_peers":[]
+        }));
+        completed(&f.apply(&desired).await);
+        let (target, echo_task) = echo().await;
+        let mut alice =
+            f.ss.connect_acceptance_client("alice", target)
+                .await
+                .unwrap();
+        alice.write_all(b"before").await.unwrap();
+        let mut bytes = [0; 6];
+        tokio::time::timeout(Duration::from_secs(2), alice.read_exact(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes, b"before");
+        let password = B64
+            .encode(f.ss.ensure_server_psk().await.unwrap())
+            .replace('+', "%2B")
+            .replace('/', "%2F")
+            .replace('=', "%3D");
+        let identity_url = format!(
+            "ss://{}:{password}@127.0.0.1:{}",
+            f.ss.status().await.method,
+            f.port
+        );
+        completed(&f.projector.reconcile("alice", None, "removed").await);
+        let identity_access = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut stream = SsDriver::connect_acceptance_client_url(&identity_url, target).await?;
+            stream.write_all(b"after!").await?;
+            let mut data = [0; 6];
+            stream.read_exact(&mut data).await?;
+            Ok::<_, std::io::Error>(data)
+        })
+        .await;
+        f.stop().await;
+        echo_task.abort();
+        assert!(
+        !matches!(identity_access, Ok(Ok(data)) if &data == b"after!"),
+        "Removing the last dedicated grant must not open identity-only access on the default port: {identity_access:?}"
+    );
+    }
+
+    #[tokio::test]
+    async fn managed_revocation_rejected_duplicate_preserves_the_retained_users_stream() {
+        let f = Fixture::new().await;
+        for (id, byte) in [("alice", 17), ("bob", 23)] {
+            let desired = parsed(serde_json::json!({
+                "id":id, "name":id, "note":null, "expires_at":null,
+                "ss":{"psk":B64.encode([byte;16])}, "wg_peers":[]
+            }));
+            completed(&f.apply(&desired).await);
+        }
+        let before = snapshot(&f.pool).await;
+        let duplicate = parsed(serde_json::json!({
+            "id":"bob", "name":"bob", "note":null, "expires_at":null,
+            "ss":{"psk":B64.encode([17;16])}, "wg_peers":[]
+        }));
+        let rejected = f.apply(&duplicate).await;
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].result, ResultKind::Rejected);
+        assert_eq!(rejected[0].code, Some(FailureCode::InvalidUser));
+        assert!(rejected[0].content_digest.is_some());
+        assert_eq!(snapshot(&f.pool).await, before);
+        let (target, echo_task) = echo().await;
+        let mut alice =
+            f.ss.connect_acceptance_client("alice", target)
+                .await
+                .unwrap();
+        let mut bob = f.ss.connect_acceptance_client("bob", target).await.unwrap();
+        for stream in [&mut alice, &mut bob] {
+            stream.write_all(b"before").await.unwrap();
+            let mut bytes = [0; 6];
+            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&bytes, b"before");
+        }
+        completed(&f.projector.reconcile("alice", None, "removed").await);
+        let retained = tokio::time::timeout(Duration::from_secs(2), async {
+            bob.write_all(b"after!").await?;
+            let mut bytes = [0; 6];
+            bob.read_exact(&mut bytes).await?;
+            Ok::<_, std::io::Error>(bytes)
+        })
+        .await;
+        f.stop().await;
+        echo_task.abort();
+        assert!(
+        matches!(retained, Ok(Ok(data)) if &data == b"after!"),
+        "Revoking Alice must preserve Bob's established stream after a duplicate credential update was rejected: {retained:?}"
+    );
+    }
+
+    #[tokio::test]
+    async fn managed_revocation_rejected_duplicate_closes_alices_retired_listener_stream() {
+        let f = Fixture::new().await;
+        for (id, byte) in [("alice", 17), ("bob", 23)] {
+            let desired = parsed(serde_json::json!({
+                "id":id, "name":id, "note":null, "expires_at":null,
+                "ss":{"psk":B64.encode([byte;16])}, "wg_peers":[]
+            }));
+            completed(&f.apply(&desired).await);
+        }
+        let before = snapshot(&f.pool).await;
+        let duplicate = parsed(serde_json::json!({
+            "id":"bob", "name":"bob", "note":null, "expires_at":null,
+            "ss":{"psk":B64.encode([17;16])}, "wg_peers":[]
+        }));
+        let rejected = f.apply(&duplicate).await;
+        assert_eq!(rejected.len(), 1);
+        assert_eq!(rejected[0].result, ResultKind::Rejected);
+        assert_eq!(rejected[0].code, Some(FailureCode::InvalidUser));
+        assert!(rejected[0].content_digest.is_some());
+        assert_eq!(snapshot(&f.pool).await, before);
+        let (target, echo_task) = echo().await;
+        let mut alice =
+            f.ss.connect_acceptance_client("alice", target)
+                .await
+                .unwrap();
+        for payload in [b"before", b"stable"] {
+            alice.write_all(payload).await.unwrap();
+            let mut bytes = [0; 6];
+            tokio::time::timeout(Duration::from_secs(2), alice.read_exact(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&bytes, payload);
+        }
+        let added = parsed(serde_json::json!({
+            "id":"charlie", "name":"charlie", "note":null, "expires_at":null,
+            "ss":{"psk":B64.encode([29;16])}, "wg_peers":[]
+        }));
+        completed(&f.apply(&added).await);
+        completed(&f.projector.reconcile("alice", None, "removed").await);
+        let removed = tokio::time::timeout(Duration::from_secs(2), async {
+            alice.write_all(b"after!").await?;
+            let mut bytes = [0; 6];
+            alice.read_exact(&mut bytes).await?;
+            Ok::<_, std::io::Error>(bytes)
+        })
+        .await;
+        f.stop().await;
+        echo_task.abort();
+        assert!(
+        !matches!(removed, Ok(Ok(data)) if &data == b"after!"),
+        "Revoking Alice must close the established stream from the retired listener after another user attempted to supply the same key: {removed:?}"
+    );
+    }
+
+    #[tokio::test]
+    async fn managed_user_reconcile_rejects_duplicate_ss_credentials_atomically() {
+        let f = Fixture::new().await;
+        for (id, byte) in [("alice", 17), ("bob", 23)] {
+            let user = parsed(serde_json::json!({
+                "id":id,"name":id,"note":null,"expires_at":null,
+                "ss":{"psk":B64.encode([byte;16])},"wg_peers":[]
+            }));
+            completed(&f.apply(&user).await);
+        }
+        let before = snapshot(&f.pool).await;
+        let intents: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "SELECT user_id,sealed_content FROM managed_desired_users ORDER BY user_id",
+        )
+        .fetch_all(&f.pool)
+        .await
+        .unwrap();
+        let alice_url = f.ss.user_client_material("alice").await.unwrap().url;
+        let bob_url = f.ss.user_client_material("bob").await.unwrap().url;
+        let identity = f.ss.ensure_server_psk().await.unwrap();
+        for id in ["bob", "new-user"] {
+            for port in [None, Some(reserve_port())] {
+                for psk in [[17; 16], identity] {
+                    let mut value = serde_json::json!({
+                        "id":id,"name":"changed","note":null,"expires_at":null,
+                        "ss":{"psk":B64.encode(psk)},"wg_peers":[]
+                    });
+                    if let Some(port) = port {
+                        value["ss"]["port"] = port.into();
+                    }
+                    let user = parsed(value);
+                    let rejected = f.apply(&user).await;
+                    assert_eq!(rejected.len(), 1);
+                    assert_eq!(rejected[0].section, Section::User);
+                    assert_eq!(rejected[0].result, ResultKind::Rejected);
+                    assert_eq!(rejected[0].code, Some(FailureCode::InvalidUser));
+                    assert_eq!(
+                        rejected[0].content_digest,
+                        Some(hash_users(&serde_json::json!([user])).unwrap())
+                    );
+                    assert_eq!(snapshot(&f.pool).await, before);
+                    let after: Vec<(String, Vec<u8>)> = sqlx::query_as(
+                        "SELECT user_id,sealed_content FROM managed_desired_users ORDER BY user_id",
+                    )
+                    .fetch_all(&f.pool)
+                    .await
+                    .unwrap();
+                    assert_eq!(after, intents);
+                    assert_eq!(
+                        f.ss.user_client_material("alice").await.unwrap().url,
+                        alice_url
+                    );
+                    assert_eq!(f.ss.user_client_material("bob").await.unwrap().url, bob_url);
+                }
+            }
+        }
+        f.stop().await;
+    }
+
+    #[tokio::test]
+    async fn managed_revocation_udp_resets_other_users_and_refuses_removed_credentials() {
+        let f = Fixture::new().await;
+        for (id, byte) in [("alice", 17), ("bob", 23)] {
+            completed(
+                &f.apply(&parsed(serde_json::json!({
+                    "id":id,"name":id,"note":null,"expires_at":null,
+                    "ss":{"psk":B64.encode([byte;16])},"wg_peers":[]
+                })))
+                .await,
+            );
+        }
+        let alice_url = f.ss.user_client_material("alice").await.unwrap().url;
+        let bob_url = f.ss.user_client_material("bob").await.unwrap().url;
+        let alice = SsDriver::connect_acceptance_udp_client_url(&alice_url)
+            .await
+            .unwrap();
+        let bob = SsDriver::connect_acceptance_udp_client_url(&bob_url)
+            .await
+            .unwrap();
+        let echo = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let target = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            let mut bytes = [0; 128];
+            loop {
+                let (n, peer) = echo.recv_from(&mut bytes).await.unwrap();
+                echo.send_to(&bytes[..n], peer).await.unwrap();
+            }
+        });
+        // The initial real exchange also supplies the inferred upstream control type.
+        let mut control = {
+            let control = Default::default();
+            bob.send_with_ctrl(&target.into(), &control, b"before")
+                .await
+                .unwrap();
+            control
+        };
+        let mut bytes = [0; 128];
+        let (n, _, _, metadata) =
+            tokio::time::timeout(Duration::from_secs(2), bob.recv_with_ctrl(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&bytes[..n], b"before");
+        let before = metadata.unwrap().server_session_id;
+        control.packet_id = 1;
+        bob.send_with_ctrl(&target.into(), &control, b"stable")
+            .await
+            .unwrap();
+        let (n, _, _, metadata) =
+            tokio::time::timeout(Duration::from_secs(2), bob.recv_with_ctrl(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&bytes[..n], b"stable");
+        assert_eq!(metadata.unwrap().server_session_id, before);
+        alice
+            .send_with_ctrl(&target.into(), &control, b"alice-before")
+            .await
+            .unwrap();
+        let (n, _, _, _) =
+            tokio::time::timeout(Duration::from_secs(2), alice.recv_with_ctrl(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(&bytes[..n], b"alice-before");
+        completed(&f.projector.reconcile("alice", None, "removed").await);
+        let mut after = Vec::new();
+        for packet_id in 2..=3 {
+            control.packet_id = packet_id;
+            bob.send_with_ctrl(&target.into(), &control, b"after")
+                .await
+                .unwrap();
+            let (n, _, _, metadata) =
+                tokio::time::timeout(Duration::from_secs(2), bob.recv_with_ctrl(&mut bytes))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(&bytes[..n], b"after");
+            after.push(metadata.unwrap().server_session_id);
+        }
+        assert_eq!(after[0], after[1]);
+        assert_ne!(before, after[0]);
+        assert_eq!(f.ss.user_client_material("bob").await.unwrap().url, bob_url);
+        for socket in [
+            alice,
+            SsDriver::connect_acceptance_udp_client_url(&alice_url)
+                .await
+                .unwrap(),
+        ] {
+            control.packet_id += 1;
+            socket
+                .send_with_ctrl(&target.into(), &control, b"removed")
+                .await
+                .unwrap();
+            assert!(tokio::time::timeout(
+                Duration::from_secs(1),
+                socket.recv_with_ctrl(&mut bytes)
+            )
+            .await
+            .is_err());
+        }
+        f.stop().await;
+        echo_task.abort();
+    }
+
+    async fn assert_managed_identity_refused(
+        url: &str,
+        tcp_target: SocketAddr,
+        udp_target: SocketAddr,
+    ) {
+        let tcp = tokio::time::timeout(Duration::from_secs(2), async {
+            let mut stream = SsDriver::connect_acceptance_client_url(url, tcp_target).await?;
+            stream.write_all(b"after!").await?;
+            let mut bytes = [0; 6];
+            stream.read_exact(&mut bytes).await?;
+            Ok::<_, std::io::Error>(bytes)
+        })
+        .await;
+        assert!(
+            !matches!(tcp, Ok(Ok(data)) if &data == b"after!"),
+            "identity-only TCP access must be refused: {tcp:?}"
+        );
+        let udp = SsDriver::connect_acceptance_udp_client_url(url)
+            .await
+            .unwrap();
+        udp.send(&udp_target.into(), b"identity").await.unwrap();
+        let mut bytes = [0; 128];
+        assert!(
+            tokio::time::timeout(Duration::from_secs(1), udp.recv_with_ctrl(&mut bytes))
+                .await
+                .is_err(),
+            "identity-only UDP access must be refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn managed_revocation_empty_users_refuse_identity_across_lifecycle() {
+        for dedicated in [false, true] {
+            let f = Fixture::new().await;
+            let (tcp_target, tcp_echo) = echo().await;
+            let udp = tokio::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .unwrap();
+            let udp_target = udp.local_addr().unwrap();
+            let udp_echo = tokio::spawn(async move {
+                let mut bytes = [0; 128];
+                loop {
+                    let (n, peer) = udp.recv_from(&mut bytes).await.unwrap();
+                    udp.send_to(&bytes[..n], peer).await.unwrap();
+                }
+            });
+            let password = B64
+                .encode(f.ss.ensure_server_psk().await.unwrap())
+                .replace('+', "%2B")
+                .replace('/', "%2F")
+                .replace('=', "%3D");
+            let identity_url = format!(
+                "ss://{}:{password}@127.0.0.1:{}",
+                f.ss.status().await.method,
+                f.port
+            );
+            assert_managed_identity_refused(&identity_url, tcp_target, udp_target).await;
+            let mut value = serde_json::json!({
+                "id":"alice","name":"alice","note":null,"expires_at":null,
+                "ss":{"psk":B64.encode([17;16])},"wg_peers":[]
+            });
+            if dedicated {
+                value["ss"]["port"] = reserve_port().into();
+            }
+            completed(&f.apply(&parsed(value)).await);
+            // Successful traffic establishes that both echo targets and protocol clients work.
+            let url = f.ss.user_client_material("alice").await.unwrap().url;
+            let mut tcp = SsDriver::connect_acceptance_client_url(&url, tcp_target)
+                .await
+                .unwrap();
+            tcp.write_all(b"before").await.unwrap();
+            let mut bytes = [0; 6];
+            tokio::time::timeout(Duration::from_secs(2), tcp.read_exact(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&bytes, b"before");
+            let udp = SsDriver::connect_acceptance_udp_client_url(&url)
+                .await
+                .unwrap();
+            udp.send(&udp_target.into(), b"before").await.unwrap();
+            let mut bytes = [0; 128];
+            let (n, _, _, _) =
+                tokio::time::timeout(Duration::from_secs(2), udp.recv_with_ctrl(&mut bytes))
+                    .await
+                    .unwrap()
+                    .unwrap();
+            assert_eq!(&bytes[..n], b"before");
+            completed(&f.projector.reconcile("alice", None, "removed").await);
+            assert_managed_identity_refused(&identity_url, tcp_target, udp_target).await;
+            f.ss.stop().await.unwrap();
+            f.ss.start().await.unwrap();
+            assert_managed_identity_refused(&identity_url, tcp_target, udp_target).await;
+            f.ss.stop().await.unwrap();
+            let fresh = SsDriver::new(
+                SsDriverConfig::new(Ipv4Addr::LOCALHOST.into(), f.port, "127.0.0.1".into(), 1),
+                f.pool.clone(),
+                f.master.clone(),
+            );
+            fresh.start().await.unwrap();
+            assert_managed_identity_refused(&identity_url, tcp_target, udp_target).await;
+            fresh.stop().await.unwrap();
+            f.stop().await;
+            tcp_echo.abort();
+            udp_echo.abort();
+        }
+    }
 }

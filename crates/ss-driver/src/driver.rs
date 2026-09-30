@@ -865,6 +865,25 @@ impl SsDriver {
         ProxyClientStream::connect(Context::new_shared(ServerType::Local), &config, target).await
     }
 
+    /// Connect a real UDP client with captured credentials for revocation acceptance tests.
+    #[cfg(debug_assertions)]
+    pub async fn connect_acceptance_udp_client_url(
+        url: &str,
+    ) -> io::Result<
+        shadowsocks_service::shadowsocks::relay::udprelay::ProxySocket<
+            shadowsocks_service::shadowsocks::net::UdpSocket,
+        >,
+    > {
+        use shadowsocks_service::shadowsocks::{
+            config::ServerType, context::Context, relay::udprelay::ProxySocket,
+        };
+        let config =
+            ServerConfig::from_url(url).map_err(|error| io::Error::other(error.to_string()))?;
+        ProxySocket::connect(Context::new_shared(ServerType::Local), &config)
+            .await
+            .map_err(Into::into)
+    }
+
     /// Acquire the same per-user mutation lock used by enable, disable,
     /// remove, and rotate operations.
     pub async fn lock_user_mutation(&self, user_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
@@ -3194,13 +3213,11 @@ fn build_service_config(
     let password = B64.encode(server_psk);
     let mut sc = ServerConfig::new(addr, password, method)
         .map_err(|e| SsError::Config(format!("server config: {e}")))?;
-    if !users.is_empty() {
-        let mut mgr = ServerUserManager::new();
-        for (name, psk) in users {
-            mgr.add_user(ServerUser::new(name, psk.to_vec()));
-        }
-        sc.set_user_manager(mgr);
+    let mut mgr = ServerUserManager::new();
+    for (name, psk) in users {
+        mgr.add_user(ServerUser::new(name, psk.to_vec()));
     }
+    sc.set_user_manager(mgr);
     let inst = ServerInstanceConfig::with_server_config(sc);
     let mut cfg = SsServiceConfig::new(ConfigType::Server);
     cfg.server.push(inst);
@@ -5529,6 +5546,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.server.len(), 1);
+        let manager = cfg.server[0]
+            .config
+            .user_manager()
+            .expect("empty user manager");
+        assert_eq!(manager.users_iter().count(), 0);
     }
 
     #[test]
