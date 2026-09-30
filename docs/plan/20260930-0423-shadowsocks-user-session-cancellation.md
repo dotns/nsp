@@ -24,4 +24,4 @@ Real encrypted shared-port connections establish for two users. Revocation close
 
 ## Validation
 
-Pending. The strengthened real shared-port regression is run before implementation.
+The strengthened real shared-port regression failed before implementation with an EOF on the retained connection. The first TCP implementation passed that regression. UDP uses independent upstream replacement because private session state has no exposed cancellation API. Final focused and full verification remain pending.
