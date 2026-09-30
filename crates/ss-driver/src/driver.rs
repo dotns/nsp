@@ -2476,9 +2476,14 @@ impl MarkedUdpServer {
                     stop.cancel();
                     let mut recovered = proxy.await?;
                     // Await every forwarding task before acknowledging removal.
+                    let mut failure = None;
                     for (_, mut entry) in recovered.associations.drain() {
                         entry.assoc.handle.abort();
-                        let _ = (&mut entry.assoc.handle).await;
+                        if let Err(error) = (&mut entry.assoc.handle).await {
+                            if !error.is_cancelled() {
+                                failure = Some(error.to_string());
+                            }
+                        }
                     }
                     drop(upstream);
                     {
@@ -2491,7 +2496,7 @@ impl MarkedUdpServer {
                     upstream = Box::pin(server.run());
                     stop = CancellationToken::new();
                     proxy = Box::pin(recovered.run_until(stop.clone()));
-                    let _ = update.done.send(Ok(()));
+                    let _ = update.done.send(failure.map_or(Ok(()), Err));
                 }
             }
         }
@@ -2537,6 +2542,7 @@ impl MarkedUdpProxy {
         let mut buffer = vec![0u8; MAXIMUM_UDP_PAYLOAD_SIZE];
         loop {
             tokio::select! {
+                biased;
                 _ = stop.cancelled() => return Ok(self),
                 _ = cleanup_timer.tick() => {
                     let now = Instant::now();
@@ -2997,7 +3003,8 @@ async fn build_single_server_with_marker(
             .udp_server()
             .ok_or_else(|| io::Error::other("ss udp upstream missing"))?
             .local_addr()?;
-        let proxy = MarkedUdpProxy::bind(public_addr, upstream_addr, accept_opts, limiter).await?;
+        let proxy =
+            MarkedUdpProxy::bind(public_addr, upstream_addr, accept_opts.clone(), limiter).await?;
         let flow = Arc::new(std::sync::Mutex::new(UdpFlowStat {
             current: udp_flow_stat,
             retired_rx: 0,
@@ -3010,7 +3017,7 @@ async fn build_single_server_with_marker(
             upstream,
             proxy,
             config: udp_svr_cfg,
-            accept_opts: AcceptOpts::default(),
+            accept_opts,
             updates: receiver,
             flow,
         }))
@@ -5216,7 +5223,7 @@ mod tests {
             context::Context,
             relay::{
                 tcprelay::ProxyClientStream,
-                udprelay::{ProxySocket, UdpSocketControlData},
+                udprelay::{options::UdpSocketControlData, ProxySocket},
             },
         };
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -5321,16 +5328,32 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut control = UdpSocketControlData {
-            client_session_id: 1234,
-            packet_id: 1,
-            ..Default::default()
-        };
+        let mut control = UdpSocketControlData::default();
+        control.client_session_id = 1234;
+        control.packet_id = 1;
         udp.send_with_ctrl(&udp_target, &control, b"before")
             .await
             .unwrap();
         let mut bytes = [0; 128];
         let (n, _, _) = tokio::time::timeout(Duration::from_secs(2), udp.recv(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes[..n], b"before");
+        let bob_udp = ProxySocket::connect(
+            Context::new_shared(ServerType::Local),
+            &client_config(udp_addr, &bob_key),
+        )
+        .await
+        .unwrap();
+        let mut bob_control = UdpSocketControlData::default();
+        bob_control.client_session_id = 4321;
+        bob_control.packet_id = 1;
+        bob_udp
+            .send_with_ctrl(&udp_target, &bob_control, b"before")
+            .await
+            .unwrap();
+        let (n, _, _) = tokio::time::timeout(Duration::from_secs(2), bob_udp.recv(&mut bytes))
             .await
             .unwrap()
             .unwrap();
@@ -5359,6 +5382,20 @@ mod tests {
             tokio::time::timeout(Duration::from_millis(100), udp.recv(&mut bytes))
                 .await
                 .is_err()
+        );
+        bob_control.packet_id += 1;
+        bob_udp
+            .send_with_ctrl(&udp_target, &bob_control, b"after!")
+            .await
+            .unwrap();
+        let (n, _, _) = tokio::time::timeout(Duration::from_secs(2), bob_udp.recv(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            &bytes[..n],
+            b"after!",
+            "UDP service must remain usable for the retained user"
         );
         server_task.abort();
         let _ = server_task.await;
