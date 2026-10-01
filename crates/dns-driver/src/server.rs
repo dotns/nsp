@@ -60,6 +60,20 @@ pub struct ServerListener {
     pub group: UpstreamSlot,
 }
 
+/// Actual socket addresses owned by a live listener pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListenerAddresses {
+    pub udp: SocketAddr,
+    pub tcp: SocketAddr,
+}
+
+/// Bound addresses and lifecycle handles returned after both sockets bind.
+pub struct SpawnedListener {
+    pub addresses: ListenerAddresses,
+    pub udp_handle: JoinHandle<()>,
+    pub tcp_handle: JoinHandle<()>,
+}
+
 impl ServerListener {
     /// Bind UDP + TCP sockets on `self.bind`, then spawn one task per
     /// transport. Bind happens synchronously so a port-in-use / EACCES
@@ -68,11 +82,12 @@ impl ServerListener {
     /// relies on this to roll back partial spawns and propagate the
     /// underlying [`std::io::Error`].
     ///
-    /// On success returns `(udp_handle, tcp_handle)`. If TCP bind fails
+    /// Port zero is selected independently by each transport. On success,
+    /// returns both actual addresses and task handles. If TCP bind fails
     /// after UDP bind succeeded the UDP socket is dropped (closing the
     /// port) before the error is returned — no orphaned listener tasks
     /// are spawned.
-    pub async fn spawn(self) -> Result<(JoinHandle<()>, JoinHandle<()>), DnsError> {
+    pub async fn spawn(self) -> Result<SpawnedListener, DnsError> {
         let ServerListener { bind, group } = self;
         let udp_sock = Arc::new(UdpSocket::bind(bind).await?);
         let tcp_listener = match TcpListener::bind(bind).await {
@@ -85,9 +100,17 @@ impl ServerListener {
                 return Err(DnsError::Io(e));
             }
         };
+        let addresses = ListenerAddresses {
+            udp: udp_sock.local_addr()?,
+            tcp: tcp_listener.local_addr()?,
+        };
         let udp = tokio::spawn(run_udp(udp_sock, group.clone()));
         let tcp = tokio::spawn(run_tcp(tcp_listener, group));
-        Ok((udp, tcp))
+        Ok(SpawnedListener {
+            addresses,
+            udp_handle: udp,
+            tcp_handle: tcp,
+        })
     }
 }
 
