@@ -1,6 +1,6 @@
 # Idempotent SS shaping
 
-- **status**: completed
+- **status**: in_progress
 - **priority**: P1
 - **createdAt**: 2026-10-01 18:13
 
@@ -72,3 +72,11 @@ The complete corrected-source formatting, strict Clippy, locked all-feature work
 Exact whole-file reconstruction from the previously measured source proves that the only code changes remove two release/rebind lines and replace the final competing-owner drop with the original owner's drop, entirely within the `cfg(test)` witness. The production prefix hash stays `a809cb57bc47534c02e1ece41e6af81b635c4e0cd3cf89b4c3f45a2a04f08d4b`. Every other tracked code/build/test input is unchanged; only this test file and the two own records differ. The real upstream forwarding test is byte-identical. These proofs are retained in `dns-continuous-ownership-source-proof.json` and exact source diffs. No fresh Docker execution is claimed. The two earlier whole managed results remain associated with source `3a08c827`, their executed test hash, both running image identities and actual node executable hash recorded above.
 
 The complete changed-site audit covers this witness, the real forwarding fixture and its owned upstream workers/client, the DNS listener state/accessor/spawn adoption, the existing availability-checking spawner, port-zero validation regression and actual server binds/results. No other changed site releases and reclaims a selected address. The unrelated port-probe helper remains deferred. A whole-file textual search also matches an unchanged DNS-disabled policy fixture's temporary port sampling expression; no additional required edit is established and it remains outside this fixture correction.
+
+## Inspection and validation recovery
+
+Real command-boundary and repository controls show that failed traffic-control inspection and malformed JSON are accepted as an empty inventory, allowing owner removal to delete its recovery intent. Both shaping and ingress readers/parsers must reject unreadable or invalid inventories while preserving a successfully read empty array. Owner removal and desired-set replacement must commit persistence only after owned selectors/classes and obsolete ingress redirects are successfully handled. The broad delete-error text checks are reviewed candidates, not defects demonstrated by these controls.
+
+A successful lazy device install currently publishes the fast-path cache before the fallible post-install currency check. A failed check or stale-removal failure then skips future authoritative lookup. Preserve the successful physical installation timestamp independently from validated fast-path eligibility: validation errors clear eligibility, not physical lifetime. Routine sync keeps the origin, successful removal clears it, and handshaken expiry remains unchanged. No packet or transport behavior changes.
+
+Both supplied behavioral regressions and all controls are consolidated into the existing traffic-control and lazy-backend test modules. The traffic-control fixture uses a per-instance executable path instead of mutating process-wide PATH, preserving the actual command/parser/repository boundary under concurrent tests. Both regressions fail before implementation, with complete logs, actual exits 101, committed source and executed native hashes retained. Corrected-source focused checks, complete workspace validation and two new whole managed acceptance commands remain pending. Earlier results stay associated with their measured sources.

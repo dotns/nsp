@@ -1,6 +1,6 @@
 # Idempotent SS shaping
 
-- **status**: completed
+- **status**: implementing
 - **createdAt**: 2026-10-01 18:13
 - **approvedAt**: 2026-10-01 18:13
 - **relatedTask**: [Idempotent SS shaping](../task/20261001-1813-idempotent-ss-shaping.md)
@@ -40,3 +40,11 @@ Kernel logical storage remains separate from live selector handles. The direct/l
 The correction removes only the test witness's release and rebind gap. Production code and managed executable/test inputs remain unchanged; previously measured managed results stay associated with their original source. Verify the corrected committed test source with both real DNS regressions and the complete workspace command, and retain an exact source diff and native executable hashes.
 
 The committed continuous-ownership witness passes both focused real DNS regressions and the complete corrected-source workspace/UI command, all actual exits 0. The complete command reports 844 Rust passed, six existing ignored and 84 UI passed, and all executed native test binaries are identified. Exact source reconstruction shows that changes are confined to the `cfg(test)` ownership witness and the two own records. Production, peer-age controls, real forwarding code and managed executable/test inputs are unchanged. Earlier successful managed results retain their measured source `3a08c827` and actual artifact identities; no new Docker run is claimed. The changed DNS fixture/test/publication sites are all reviewed for release/rebind gaps, and the unrelated port-probe helper stays unchanged and separately tracked.
+
+## Inspection and validation recovery
+
+Real command-boundary and repository controls show that failed traffic-control inspection and malformed JSON are accepted as an empty inventory, allowing owner removal to delete its recovery intent. Both shaping and ingress readers/parsers must reject unreadable or invalid inventories while preserving a successfully read empty array. Owner removal and desired-set replacement must commit persistence only after owned selectors/classes and obsolete ingress redirects are successfully handled. The broad delete-error text checks are reviewed candidates, not defects demonstrated by these controls.
+
+A successful lazy device install currently publishes the fast-path cache before the fallible post-install currency check. A failed check or stale-removal failure then skips future authoritative lookup. Preserve the successful physical installation timestamp independently from validated fast-path eligibility: validation errors clear eligibility, not physical lifetime. Routine sync keeps the origin, successful removal clears it, and handshaken expiry remains unchanged. No packet or transport behavior changes.
+
+Both supplied behavioral regressions and all controls are consolidated into the existing traffic-control and lazy-backend test modules. The traffic-control fixture uses a per-instance executable path instead of mutating process-wide PATH, preserving the actual command/parser/repository boundary under concurrent tests. Both regressions fail before implementation, with complete logs, actual exits 101, committed source and executed native hashes retained. Corrected-source focused checks, complete workspace validation and two new whole managed acceptance commands remain pending. Earlier results stay associated with their measured sources.

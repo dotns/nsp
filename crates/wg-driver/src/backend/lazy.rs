@@ -100,16 +100,21 @@ pub(crate) trait AddPeerCallback: Send + Sync {
     async fn remove(&self, public_key: [u8; 32]) -> Result<()>;
 }
 
+struct InstalledPeer {
+    installed_at: Instant,
+    validated: bool,
+}
+
 /// Shared state between the wrapped UDP recv tasks and the rest of
 /// the backend (eviction loop, post-build wiring).
 pub struct LazyContext {
     server_private: StaticSecret,
     server_public: PublicKey,
     resolver: Arc<dyn PeerResolver>,
-    /// Successful installation instants for pubkeys present on the device.
-    /// Consulted as a fast-path: if present, the inbound packet skips
-    /// resolution entirely. Mutated when we install or evict.
-    installed: StdRwLock<HashMap<[u8; 32], Instant>>,
+    /// Physical installation lifetime and independently validated lookup eligibility.
+    /// Only validated entries skip authoritative resolution; every installed
+    /// entry retains its original age until successful removal.
+    installed: StdRwLock<HashMap<[u8; 32], InstalledPeer>>,
     installation_clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     /// Pubkeys the resolver reported as unknown, and when. Pruned by
     /// the eviction task.
@@ -168,11 +173,15 @@ impl LazyContext {
             .map_err(|_| WgError::Invalid("lazy add_peer already installed".into()))
     }
 
-    /// Snapshot of currently-installed pubkeys.
+    /// Snapshot of installed pubkeys with successful currency validation.
     pub fn installed_keys(&self) -> Vec<[u8; 32]> {
         self.installed
             .read()
-            .map(|s| s.keys().copied().collect())
+            .map(|s| {
+                s.iter()
+                    .filter_map(|(key, peer)| peer.validated.then_some(*key))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -180,11 +189,43 @@ impl LazyContext {
     /// resolve flow. Used when the operator explicitly adds a peer
     /// via the API so the recv-path fast-path skips redundant work.
     pub fn note_installed(&self, pubkey: [u8; 32]) {
+        self.record_installation(pubkey, true);
+    }
+
+    fn record_installation(&self, pubkey: [u8; 32], validated: bool) {
         if let Ok(mut installed) = self.installed.write() {
-            installed
-                .entry(pubkey)
-                .or_insert_with(|| (self.installation_clock)());
+            let peer = installed.entry(pubkey).or_insert_with(|| InstalledPeer {
+                installed_at: (self.installation_clock)(),
+                validated,
+            });
+            peer.validated = validated;
         }
+    }
+
+    fn invalidate_validation(&self, pubkey: &[u8; 32]) {
+        if let Ok(mut installed) = self.installed.write() {
+            if let Some(peer) = installed.get_mut(pubkey) {
+                peer.validated = false;
+            }
+        }
+        if let Ok(mut negative) = self.negative.lock() {
+            negative.remove(pubkey);
+        }
+    }
+
+    fn publish_validation(&self, pubkey: &[u8; 32]) {
+        if let Ok(mut installed) = self.installed.write() {
+            if let Some(peer) = installed.get_mut(pubkey) {
+                peer.validated = true;
+            }
+        }
+    }
+
+    fn is_validated_installed(&self, pubkey: &[u8; 32]) -> bool {
+        self.installed
+            .read()
+            .map(|installed| installed.get(pubkey).is_some_and(|peer| peer.validated))
+            .unwrap_or(false)
     }
 
     /// Age since the first successful installation; updates retain that origin.
@@ -193,7 +234,7 @@ impl LazyContext {
             .read()
             .ok()?
             .get(pubkey)
-            .map(|installed| (self.installation_clock)().duration_since(*installed))
+            .map(|installed| (self.installation_clock)().duration_since(installed.installed_at))
     }
 
     /// Drop a pubkey from the installed mirror. Called by the
@@ -237,12 +278,7 @@ impl LazyContext {
             return;
         };
 
-        if self
-            .installed
-            .read()
-            .map(|s| s.contains_key(&pubkey))
-            .unwrap_or(false)
-        {
+        if self.is_validated_installed(&pubkey) {
             return;
         }
 
@@ -325,6 +361,7 @@ impl LazyContext {
         R: FnOnce([u8; 32]) -> RFut + Send,
         RFut: Future<Output = Result<()>> + Send,
     {
+        self.invalidate_validation(&pubkey);
         let Some(peer) = self.resolver.resolve(pubkey).await? else {
             if let Ok(mut neg) = self.negative.lock() {
                 neg.insert(pubkey, Instant::now());
@@ -352,7 +389,7 @@ impl LazyContext {
 
         match install(peer.clone()).await {
             Ok(()) => {
-                self.note_installed(pubkey);
+                self.record_installation(pubkey, false);
                 if !self.resolver.is_current(&peer).await? {
                     if let Err(err) = remove(pubkey).await {
                         tracing::warn!(
@@ -366,8 +403,11 @@ impl LazyContext {
                     self.forget_installed(&pubkey);
                     if let Some(current_peer) = self.resolver.resolve(pubkey).await? {
                         if self.resolver.is_current(&current_peer).await? {
-                            install(current_peer).await?;
-                            self.note_installed(pubkey);
+                            install(current_peer.clone()).await?;
+                            self.record_installation(pubkey, false);
+                            if self.resolver.is_current(&current_peer).await? {
+                                self.publish_validation(&pubkey);
+                            }
                         }
                     }
                     tracing::debug!(
@@ -377,6 +417,7 @@ impl LazyContext {
                     );
                     return Ok(false);
                 }
+                self.publish_validation(&pubkey);
                 if let Ok(mut neg) = self.negative.lock() {
                     neg.remove(&pubkey);
                 }
@@ -531,10 +572,10 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         #[derive(Debug)]
-        struct CurrentReadFailure {
-            peer: BackendPeer,
-            fail_at: Option<usize>,
-            checks: AtomicUsize,
+        pub(super) struct CurrentReadFailure {
+            pub(super) peer: BackendPeer,
+            pub(super) fail_at: Option<usize>,
+            pub(super) checks: AtomicUsize,
         }
 
         #[async_trait]
@@ -601,6 +642,111 @@ mod tests {
                     (None, false, 1, 2, 1),
                 ],
                 "failed currency validation must not populate the cache that skips incoming handshake lookup"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn currency_errors_preserve_physical_age_without_cache_eligibility() {
+        use currency_validation::CurrentReadFailure;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let key = [9; 32];
+        let resolver = Arc::new(CurrentReadFailure {
+            peer: dummy_peer(key),
+            fail_at: Some(2),
+            checks: AtomicUsize::new(0),
+        });
+        let (ctx, clock) = controlled_installation_context(resolver.clone());
+        let origin = *clock.lock().unwrap();
+        let result = ctx
+            .resolve_and_install_for_test(
+                key,
+                |_| {
+                    *clock.lock().unwrap() = origin + Duration::from_secs(20);
+                    async { Ok(()) }
+                },
+                |_| async { Ok(()) },
+            )
+            .await;
+        // Calibrate completion time before reading installation age.
+        assert_eq!(
+            clock.lock().unwrap().duration_since(origin),
+            Duration::from_secs(20)
+        );
+        assert!(result.is_err());
+        assert!(ctx.installed_keys().is_empty());
+        assert!(!ctx.is_validated_installed(&key));
+        assert_eq!(ctx.installation_age(&key), Some(Duration::ZERO));
+        *clock.lock().unwrap() = origin + Duration::from_secs(200);
+        assert_eq!(ctx.installation_age(&key), Some(Duration::from_secs(180)));
+        assert!(ctx
+            .resolve_and_install_for_test(key, |_| async { Ok(()) }, |_| async { Ok(()) })
+            .await
+            .unwrap());
+        assert_eq!(resolver.checks.load(Ordering::SeqCst), 4);
+        assert!(ctx.is_validated_installed(&key));
+        assert_eq!(ctx.installed_keys(), vec![key]);
+        assert_eq!(ctx.installation_age(&key), Some(Duration::from_secs(180)));
+        *clock.lock().unwrap() = origin + Duration::from_secs(201);
+        assert_eq!(ctx.installation_age(&key), Some(Duration::from_secs(181)));
+        ctx.forget_installed(&key);
+        assert_eq!(ctx.installation_age(&key), None);
+        assert!(!ctx.is_validated_installed(&key));
+    }
+
+    #[derive(Debug)]
+    struct StaleAfterInstallation {
+        peer: BackendPeer,
+        checks: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl PeerResolver for StaleAfterInstallation {
+        async fn resolve(&self, _: [u8; 32]) -> Result<Option<BackendPeer>> {
+            Ok(Some(self.peer.clone()))
+        }
+        async fn is_current(&self, _: &BackendPeer) -> Result<bool> {
+            Ok(self
+                .checks
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0)
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_removal_failure_keeps_age_and_lookup_eligibility() {
+        for remove_fails in [false, true] {
+            let key = [10; 32];
+            let resolver = Arc::new(StaleAfterInstallation {
+                peer: dummy_peer(key),
+                checks: std::sync::atomic::AtomicUsize::new(0),
+            });
+            let (ctx, clock) = controlled_installation_context(resolver);
+            let origin = *clock.lock().unwrap();
+            let result = ctx
+                .resolve_and_install_for_test(
+                    key,
+                    |_| async { Ok(()) },
+                    |_| async move {
+                        if remove_fails {
+                            Err(WgError::Invalid("stale removal rejected".into()))
+                        } else {
+                            Ok(())
+                        }
+                    },
+                )
+                .await;
+            *clock.lock().unwrap() = origin + Duration::from_secs(7);
+            assert_eq!(
+                clock.lock().unwrap().duration_since(origin),
+                Duration::from_secs(7)
+            );
+            assert_eq!(result.is_err(), remove_fails);
+            assert!(ctx.installed_keys().is_empty());
+            assert!(!ctx.is_validated_installed(&key));
+            assert_eq!(
+                ctx.installation_age(&key),
+                remove_fails.then_some(Duration::from_secs(7))
             );
         }
     }
