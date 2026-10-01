@@ -1,0 +1,57 @@
+# Idempotent SS shaping
+
+- **status**: in_progress
+- **priority**: P1
+- **createdAt**: 2026-10-01 18:13
+
+## Description
+
+Keep a dedicated SS listener at its configured rate when managed settings change the domain. Settings application must complete, traffic must continue, and accounting must remain independent.
+
+## Investigation
+
+Initial rated traffic succeeds. Reapplying shaping after a domain change repeatedly returns kernel ENOSPC and also prevents settings rollback. The live filters have handles `800::153` and `801::153` at priorities 16 and 17, while command generation derives numeric handle `0x1153` from listener port 4435. Root qdiscs are `1:`, with class `1:1153` at 256 kbit/s. A real kernel reproduction confirms that the incomplete selector handle is the rejection cause. SS class allocation depends on listener port and occupied class slots; domain is not an input.
+
+## Proposal
+
+### Confirmed kernel rejection
+
+The managed traffic regression reproduced the failure after successful dedicated traffic and positive per-user accounting. The settings outcome is `runtime_failure` with code `runtime_revert_failure`.
+
+The first rejecting device-setup command is:
+
+```text
+tc filter replace dev eth0 parent ffff: protocol ip prio 1 handle 0x1 u32 match u32 0 0 action mirred egress redirect dev nsp-ifb-eth0
+```
+
+The subsequent class replacement succeeds, but the shaping filter command also rejects the incomplete handle:
+
+```text
+tc filter replace dev eth0 parent 1: protocol ip prio 16 handle 0x1153 u32 match ip protocol 6 0xff match ip sport 4435 0xffff flowid 1:1153
+```
+
+Before and after the domain change, persisted shaping identities remain class `0x1153`, logical filter handle `0x1153`, priorities 16/17, and devices `eth0`/`nsp-ifb-eth0`. Live shaping filters remain `800::153`/`801::153`; HTB qdiscs remain `1:` and classes remain `1:1153` at the configured rate. No second class or filter is installed. The kernel attempts to allocate another selector for an incomplete handle that does not identify the existing selector, and rejects its colliding node identity. A single class remains present, and replacing that class succeeds: this is an identity/replacement defect rather than exhausted class capacity. The listener port and logical identities do not change with the domain.
+
+The kernel handle contains hash-table, bucket and node fields. Parse it completely, identify shaping ownership through the reserved priority and flowid class, and keep the actual live kernel handle separate from the persisted logical class identity. Let the kernel allocate new selector handles; replace and delete existing selectors using their observed full handle. Apply the same algorithm to ingress redirects. No qdisc reset, retry or rate change is needed.
+
+First reproduce rated traffic through a domain mutation, preserving initial traffic, rate and accounting controls and kernel snapshots. Pin the confirmed identity defect with a focused regression. Correct identity generation, replacement and deletion without removing qdiscs, changing rates, retrying failures or weakening outcomes.
+
+A kernel identity check completed settings application but found a second ingress selector. Actual mirred JSON names its target `to_dev`, not `dev`. The before/after ingress handles were `800::800` and then `800::800` plus `800::801`, both at priority 1 and targeting the same IFB. Parsing the real target field is also required for replacement and deletion ownership. The live action must be an egress redirect to an owned IFB, not an unrelated mirror action.
+
+## Acceptance
+
+- Managed rated SS traffic survives a domain change with a completed settings outcome.
+- Repeated shaping application preserves exact owned identities; changed shaping removes only obsolete identities.
+- Focused traffic-control and SS tests, two independent managed end-to-end runs, and the complete workspace checks pass.
+
+## Results
+
+Initialization succeeded. Both handle and ingress-target regressions failed before their fixes. A shared-class deletion regression also failed before separating filter deletion from unused-class deletion.
+
+The focused traffic-control and SS package command passed 131 tests, with one existing ignored test. The workspace formatting and strict Clippy checks passed. The final complete workspace command stopped in the existing DNS forwarding test with `AddrInUse` before reaching the remaining workspace suites and UI checks. Its UDP-port selection at `managed_policy.rs:1382` releases the selected socket before `DnsDriver::spawn` at `managed_policy.rs:1398`, leaving a bind race. This failure does not exercise traffic control and remains outside the shaping implementation scope. An earlier complete command passed 839 Rust tests, with six existing ignored tests, and 84 UI tests, before the final ingress-target parsing correction; that earlier result does not replace the final failed complete command.
+
+The preserved logs are `failing-first.log`, `managed-failing-first.log`, `managed-selector-identity-failure.json`, `focused-verified.log`, and `self-check-final.log`, each accompanied by actual command exit files. The final managed command ran 11 tests with zero skips: 10 passed and one failed. The rated SS regression passed with stable ingress and shaping selector handles, completed settings, unchanged 256 kbit/s classes and two increasing accounting observations. Moving the dedicated port replaced class `1:1153` with `1:1154` and left exactly the desired TCP/UDP filters on each shaping device; traffic continued on the new port. Its node executable and executed test source were hashed from the running process and tester source.
+
+The existing managed WG packet test failed its initial direct ping with zero handshakes and zero received bytes despite completed grant outcomes and correct interface addressing and routes. Its cause, including any relationship to shaping cleanup, remains unestablished; traffic-control snapshots at that failure were not captured. No assertion or retry was added to hide it. The required two complete passing managed commands have not been achieved.
+
+Completion remains blocked on the DNS fixture, diagnosis of the WG packet failure, a passing final complete workspace command and repeated full managed acceptance. The records remain in progress.

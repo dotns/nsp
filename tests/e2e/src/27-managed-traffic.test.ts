@@ -3,7 +3,7 @@ import { describe, expect, test } from "bun:test";
 import { captures, center, descriptor, managedSettings, publish, richUser } from "./lib/managed-center.ts";
 import { companion, liveProxy, liveSs, proxyTraffic, ssTraffic, wgClient, proxyDenied, ssDenied, requireCompanionDenial } from "./lib/managed-traffic.ts";
 import { bootstrapClient } from "./lib/setup.ts";
-import { dockerExec, dockerRestart } from "./lib/docker.ts";
+import { dockerExec, dockerRestart, sqliteAgainstNspDb } from "./lib/docker.ts";
 import { generateWgKeypair, sh } from "./lib/sh.ts";
 import { waitForApi, waitUntil } from "./lib/wait.ts";
 import { runValue } from "./lib/run-scope.ts";
@@ -13,6 +13,127 @@ const managed = process.env["E2E_CONTROL_MODE"] === "managed";
 function secret(bytes: number): string { return Buffer.from(crypto.getRandomValues(new Uint8Array(bytes))).toString("base64"); }
 
 if (managed) describe("center-supplied managed traffic", () => {
+  test("rated dedicated SS keeps traffic and accounting after a domain change", async () => {
+    const service = await descriptor();
+    const client = await bootstrapClient();
+    const user = richUser("managed-rated-ss");
+    const psk = secret(16);
+    const port = service.ss_dedicated_port_start + 2;
+    user.ss = { psk, port, rate_kbps: 256 };
+    const dedicated = { ...service, ss_shared_port: port };
+    const frames: Record<string, unknown> = {};
+    const snapshot = async () => {
+      const commands = [];
+      const process = await dockerExec(["pidof", "nsp"]);
+      const pid = process.stdout.trim();
+      if (!/^\d+$/.test(pid)) throw new Error("running node process is ambiguous");
+      for (const argv of [["sha256sum", `/proc/${pid}/exe`], ["readlink", `/proc/${pid}/exe`], ["ip", "-j", "link", "show"], ["tc", "-j", "qdisc", "show"], ["tc", "-j", "filter", "show", "dev", "eth0", "parent", "ffff:"],
+        ...["eth0", "nsp-ifb-eth0"].flatMap((dev) => [["tc", "-j", "class", "show", "dev", dev], ["tc", "-j", "filter", "show", "dev", dev]])]) {
+        commands.push({ argv, ...await dockerExec(argv, { failOk: true }) });
+      }
+      const persisted = await sqliteAgainstNspDb("SELECT json_group_array(json_object('owner',owner,'class_dev',class_dev,'parent',parent,'class_id',class_id,'rate_kbps',rate_kbps,'filter_prio',filter_prio,'filter_handle',filter_handle,'filter_kind',filter_kind,'filter_spec',filter_spec)) FROM tc_rules;", { failOk: true });
+      return { commands, persisted };
+    };
+    const traffic = () => client.ok<{ total_rx_bytes: number; total_tx_bytes: number }>("GET", `/api/users/${user.id}/ss/traffic`);
+    try {
+      await publish({ kind: "full", cursor: "rated-ss-installed", users: [user], settings: managedSettings(service), firewall: [] });
+      frames.before = await snapshot();
+      const before = frames.before as Awaited<ReturnType<typeof snapshot>>;
+      expect(before.persisted.code).toBe(0);
+      const initialRules = JSON.parse(before.persisted.stdout).filter((rule: Record<string, any>) => rule.owner === "ss-driver");
+      expect(initialRules.length).toBeGreaterThan(0);
+      expect(initialRules.every((rule: Record<string, any>) => rule.rate_kbps === 256)).toBe(true);
+      for (const result of before.commands.filter((result) => result.argv.includes("class"))) {
+        expect(result.code).toBe(0);
+        const classes = JSON.parse(result.stdout);
+        expect(classes).toHaveLength(1);
+        expect(classes[0].rate).toBe(32000); expect(classes[0].ceil).toBe(32000);
+      }
+      const first = await ssTraffic(dedicated, psk);
+      expect(first.code).toBe(0); expect(first.stdout).toContain('"ok":true');
+      const initial = await waitUntil(15_000, async () => { const value = await traffic(); return value.total_rx_bytes > 0 && value.total_tx_bytes > 0 ? value : undefined; }, { label: "dedicated SS accounting control" });
+      frames.initialAccounting = initial;
+      const settings = { ...managedSettings(service), domain: "rated-ss.e2e.local" };
+      await publish({ kind: "delta", cursor: "rated-ss-domain", settings });
+      frames.after = await snapshot();
+      const outcomes = await waitUntil(15_000, async () => {
+        const reports = (await captures()).report.filter((capture) => capture.body.cursor === "rated-ss-domain");
+        const outcomes = reports.flatMap((capture) => capture.body.outcomes ?? []).filter((outcome: Record<string, any>) => outcome.section === "settings");
+        return outcomes.length ? outcomes : undefined;
+      }, { label: "settings application outcome" });
+      frames.outcomes = outcomes;
+      expect(outcomes.length).toBeGreaterThan(0);
+      expect(outcomes.every((outcome: Record<string, any>) => outcome.result === "completed")).toBe(true);
+      const after = frames.after as Awaited<ReturnType<typeof snapshot>>;
+      for (const result of before.commands.filter((result) => result.argv.includes("filter"))) {
+        const reapplied = after.commands.find((candidate) => JSON.stringify(candidate.argv) === JSON.stringify(result.argv))!;
+        const identities = (stdout: string) => JSON.parse(stdout).filter((filter: Record<string, any>) => filter.options?.fh)
+          .map((filter: Record<string, any>) => `${filter.pref}:${filter.options.fh}:${filter.options.flowid ?? ""}`).sort();
+        expect(reapplied.code).toBe(0);
+        expect(identities(reapplied.stdout)).toEqual(identities(result.stdout));
+      }
+      for (const phase of ["before", "after"]) {
+        const frame = frames[phase] as Awaited<ReturnType<typeof snapshot>>;
+        for (const result of frame.commands) expect(result.code).toBe(0);
+        expect(frame.persisted.code).toBe(0);
+        const rules = JSON.parse(frame.persisted.stdout).filter((rule: Record<string, any>) => rule.owner === "ss-driver");
+        expect(rules.length).toBeGreaterThan(0);
+        expect(rules.every((rule: Record<string, any>) => rule.rate_kbps === 256)).toBe(true);
+        for (const result of frame.commands.filter((result) => result.argv.includes("class"))) {
+          const classes = JSON.parse(result.stdout);
+          expect(classes).toHaveLength(1);
+          expect(classes[0].rate).toBe(32000); expect(classes[0].ceil).toBe(32000);
+        }
+      }
+      let baseline = initial;
+      for (let sample = 0; sample < 2; sample++) {
+        const result = await ssTraffic(dedicated, psk);
+        expect(result.code).toBe(0); expect(result.stdout).toContain('"ok":true');
+        const accounted = await waitUntil(15_000, async () => { const value = await traffic(); return value.total_rx_bytes > baseline.total_rx_bytes && value.total_tx_bytes > baseline.total_tx_bytes ? value : undefined; }, { label: "rated SS accounting after domain change" });
+        frames[`accounting${sample}`] = accounted;
+        baseline = accounted;
+      }
+      user.ss.port = port + 1;
+      await publish({ kind: "delta", cursor: "rated-ss-port", upsert: [user] });
+      frames.changed = await snapshot();
+      const changed = frames.changed as Awaited<ReturnType<typeof snapshot>>;
+      const classId = (0x1000 + ((port + 1) & 0xfff)).toString(16);
+      for (const result of changed.commands.filter((result) => result.argv.includes("class"))) {
+        expect(result.code).toBe(0);
+        const classes = JSON.parse(result.stdout);
+        expect(classes).toHaveLength(1);
+        expect(classes[0].handle).toBe(`1:${classId}`);
+        expect(classes[0].rate).toBe(32000); expect(classes[0].ceil).toBe(32000);
+      }
+      for (const result of changed.commands.filter((result) => result.argv.includes("filter") && !result.argv.includes("ffff:"))) {
+        expect(result.code).toBe(0);
+        const filters = JSON.parse(result.stdout).filter((filter: Record<string, any>) => filter.options?.flowid);
+        expect(filters).toHaveLength(2);
+        expect(filters.every((filter: Record<string, any>) => filter.options.flowid === `1:${classId}`)).toBe(true);
+      }
+      const moved = await ssTraffic({ ...dedicated, ss_shared_port: port + 1 }, psk);
+      expect(moved.code).toBe(0); expect(moved.stdout).toContain('"ok":true');
+    } finally {
+      frames.final = await snapshot();
+      frames.sourceSha256 = new Bun.CryptoHasher("sha256").update(await Bun.file(import.meta.path).arrayBuffer()).digest("hex");
+      frames.settingsOutcomes = (await captures()).report.filter((capture) => capture.body.cursor === "rated-ss-domain")
+        .flatMap((capture) => capture.body.outcomes ?? []).map((outcome: Record<string, any>) => ({ section: outcome.section, result: outcome.result, code: outcome.code }));
+      if (frames.initialAccounting && !frames.accounting1) {
+        const classId = (0x1000 + (port & 0xfff)).toString(16);
+        const probes = [
+          ["tc", "filter", "replace", "dev", "eth0", "parent", "ffff:", "protocol", "ip", "prio", "1", "handle", "0x1", "u32", "match", "u32", "0", "0", "action", "mirred", "egress", "redirect", "dev", "nsp-ifb-eth0"],
+          ["tc", "class", "replace", "dev", "eth0", "parent", "1:", "classid", `1:${classId}`, "htb", "rate", "256kbit", "ceil", "256kbit"],
+          ["tc", "filter", "replace", "dev", "eth0", "parent", "1:", "protocol", "ip", "prio", "16", "handle", `0x${classId}`, "u32", "match", "ip", "protocol", "6", "0xff", "match", "ip", "sport", String(port), "0xffff", "flowid", `1:${classId}`],
+        ];
+        frames.reapplyCommands = [];
+        for (const argv of probes) (frames.reapplyCommands as unknown[]).push({ argv, ...await dockerExec(argv, { failOk: true }) });
+        frames.afterCommandProbes = await snapshot();
+      }
+      console.error("managed SS shaping diagnostics", JSON.stringify(frames));
+      await Bun.write("/results/managed-ss-shaping.json", JSON.stringify(frames, null, 2));
+    }
+  }, 120_000);
+
   test("SS, SOCKS5 and HTTP CONNECT credentials rotate and revoke live access", async () => {
     const service = await descriptor();
     for (const capability of ["ss", "socks5", "http_connect"]) expect(service.capabilities).toContain(capability);
