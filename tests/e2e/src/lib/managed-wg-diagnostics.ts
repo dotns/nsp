@@ -89,3 +89,29 @@ export async function captureWgPacket(options: {
     managed: managedPacketSummary(await captures(), options.cursor),
   };
 }
+
+/** Observe shared shaping and packet state without changing kernel resources. */
+export async function captureShapingPacketState() {
+  const { dockerExec, sqliteAgainstNspDb } = await import("./docker.ts");
+  const { runValue } = await import("./run-scope.ts");
+  const process = await dockerExec(["pidof", "nsp"]);
+  const pid = process.stdout.trim();
+  if (!/^\d+$/.test(pid)) throw new Error("running node process is ambiguous");
+  const links = await dockerExec(["ip", "-s", "-j", "link", "show"]);
+  const devices = JSON.parse(links.stdout).map((link: { ifname: string }) => link.ifname);
+  const commands = await captureCommands([
+    ["docker", "inspect", "--format", "{{.Image}}", runValue("E2E_NSP_CONTAINER")],
+    ...[["sha256sum", `/proc/${pid}/exe`], ["readlink", `/proc/${pid}/exe`],
+      ["tc", "-s", "-j", "qdisc", "show"], ["wg", "show", "all", "public-key"],
+      ["wg", "show", "all", "latest-handshakes"], ["wg", "show", "all", "transfer"],
+      ["cat", "/proc/net/udp"], ["ss", "-u", "-l", "-n", "-p"],
+      ...devices.flatMap((dev: string) => [["tc", "-s", "-j", "class", "show", "dev", dev],
+        ["tc", "-s", "-j", "filter", "show", "dev", dev],
+        ["tc", "-s", "-j", "filter", "show", "dev", dev, "parent", "ffff:"]])]
+      .map((argv) => ["docker", "exec", runValue("E2E_NSP_CONTAINER"), ...argv]),
+    ["ip", "-s", "-j", "link", "show"], ["wg", "show", "all", "latest-handshakes"], ["wg", "show", "all", "transfer"],
+  ]);
+  const persisted = await sqliteAgainstNspDb("SELECT json_group_array(json_object('owner',owner,'class_dev',class_dev,'parent',parent,'class_id',class_id,'rate_kbps',rate_kbps,'filter_prio',filter_prio,'filter_handle',filter_handle,'filter_kind',filter_kind,'filter_spec',filter_spec)) FROM tc_rules;", { failOk: true });
+  return { at: new Date().toISOString(), links, commands, persisted,
+    sourceSha256: new Bun.CryptoHasher("sha256").update(await Bun.file(new URL("../27-managed-traffic.test.ts", import.meta.url)).arrayBuffer()).digest("hex") };
+}
