@@ -44,8 +44,11 @@ override the defaults; invocations using the same id must remain serial.
 The compose project, containers, locally built image tags, named volumes,
 network names and cleanup label values all include this id. The wrapper passes
 these values to compose and the tester. Cleanup queries only `nsp.e2e=<id>`
-and removes this run's containers, volumes and networks. Built images remain
-available for `NO_BUILD=1`.
+and removes this run's containers, volumes and networks. Cleanup removes the
+four scoped image tags without forcing removal after containers are gone,
+including in the pre-build stale sweep, preserves the
+BuildKit cache, and retains all image tags in `NO_BUILD=1` invocations because
+they reuse images they did not build.
 
 The wrapper creates the bridge before compose starts. It tries /24 pools in
 `10.231.0.0/16` in a fixed cyclic order, starting from an offset derived from
