@@ -48,3 +48,42 @@ test("report rejection selects the scripted cursor despite older pending reports
   expect((await request("/api/v1/nodes/node-correlated/report", "POST", report("selected"), bearer)).status).toBe(503);
   expect((await request("/api/v1/nodes/node-correlated/report", "POST", report("selected"), bearer)).status).toBe(204);
 });
+
+test("authenticated stream announces, emits, stalls, drops and rejects", async () => {
+  const bootstrap = await (await request("/__test__/bootstrap", "POST", { node_id: "node-stream" })).json() as { bootstrap_token: string };
+  const registered = await fetch(base + "/api/v1/nodes/register", { method: "POST", headers: { "content-type": "application/json", "x-nsp-bootstrap-token": bootstrap.bootstrap_token }, body: JSON.stringify({ service: { public_host: "node.invalid", capabilities: [] } }) });
+  const { bearer } = await registered.json() as { bearer: string };
+  const path = "/api/v1/nodes/node-stream/events";
+  expect((await request(path)).status).toBe(401);
+  await request("/__test__/snapshot", "PUT", { kind: "delta", cursor: "initial", delete: [] });
+  const before = await (await request("/__test__/events")).json() as { connections: number; generation: number };
+  expect(before.connections).toBe(0);
+  const abort = new AbortController();
+  const response = await fetch(base + path, { headers: { authorization: `Bearer ${bearer}` }, signal: abort.signal });
+  try {
+    expect(response.status).toBe(200);
+    const connected = await (await request("/__test__/events")).json() as { connections: number; generation: number };
+    expect(connected.connections).toBe(1);
+    expect(connected.generation).toBe(before.generation + 1);
+    expect(response.headers.get("content-type")).toBe("text/event-stream");
+    const reader = response.body!.getReader();
+    const read = async () => new TextDecoder().decode((await reader.read()).value);
+    expect(await read()).toBe('event: config_changed\ndata: {"cursor":"initial"}\n\n');
+    await request("/__test__/events", "PUT", { stall: true });
+    await request("/__test__/snapshot", "PUT", { kind: "delta", cursor: "stalled", delete: [] });
+    await request("/__test__/events", "PUT", { stall: false, emit: "explicit" });
+    expect(await read()).toBe('event: config_changed\ndata: {"cursor":"explicit"}\n\n');
+    await request("/__test__/events", "PUT", { drop: true, reject: 401 });
+    expect((await reader.read()).done).toBe(true);
+    expect((await request(path, "GET", undefined, bearer)).status).toBe(401);
+    await request("/__test__/events", "PUT", { reject: 0 });
+    const reconnected = await fetch(base + path, { headers: { authorization: `Bearer ${bearer}` }, signal: abort.signal });
+    const readerAgain = reconnected.body!.getReader();
+    expect(new TextDecoder().decode((await readerAgain.read()).value)).toBe('event: config_changed\ndata: {"cursor":"stalled"}\n\n');
+    const current = await (await request("/__test__/events")).json() as { connections: number; generation: number };
+    expect(current.connections).toBe(1);
+    expect(current.generation).toBe(connected.generation + 1);
+    expect((await (await request("/__test__/captures")).json() as { config: unknown[] }).config.length).toBeGreaterThan(0);
+    await readerAgain.cancel();
+  } finally { abort.abort(); }
+}, 5_000);

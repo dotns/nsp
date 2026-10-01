@@ -27,5 +27,5 @@ export async function descriptor(): Promise<Record<string, any>> {
 export async function publish(snapshot: Record<string, unknown>): Promise<void> {
   await center("snapshot", "PUT", snapshot);
   if (snapshot.kind === "reset") return;
-  await waitUntil(30_000, async () => (await captures()).status.some((capture) => capture.body.cursor === snapshot.cursor), { label: "processed managed cursor" });
+  await waitUntil(45_000, async () => (await captures()).status.some((capture) => capture.body.cursor === snapshot.cursor), { label: "processed managed cursor" });
 }

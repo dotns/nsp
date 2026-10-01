@@ -22,7 +22,7 @@ services:
       NSP_CONTROL_URL: http://mock-control:9090
       NSP_CONTROL_BOOTSTRAP_TOKEN: ${NSP_CONTROL_BOOTSTRAP_TOKEN:?issue a bootstrap token}
       NSP_CONTROL_ALLOW_INSECURE_HTTP: "true"
-      NSP_CONTROL_INTERVAL_SECS: ${NSP_CONTROL_INTERVAL_SECS:-2}
+      NSP_CONTROL_INTERVAL_SECS: ${NSP_CONTROL_INTERVAL_SECS:-30}
       NSP_CONTROL_STATUS_INTERVAL_SECS: ${NSP_CONTROL_STATUS_INTERVAL_SECS:-2}
     depends_on:
       mock-control:
@@ -58,7 +58,7 @@ services:
       # phase-13 file self-skips entirely (see test 0 below).
       MOCK_CONTROL_BASE: http://mock-control:9090
       MOCK_CONTROL_NODE_ID: node-e2e
-      NSP_CONTROL_INTERVAL_SECS: ${NSP_CONTROL_INTERVAL_SECS:-2}
+      NSP_CONTROL_INTERVAL_SECS: ${NSP_CONTROL_INTERVAL_SECS:-30}
       E2E_CONTROL_MODE: ${E2E_CONTROL_MODE:-default}
       E2E_MODE: ${E2E_CONTROL_MODE:-default}
       E2E_NSP_IP: ${E2E_NSP_IP:?}
