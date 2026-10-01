@@ -1,8 +1,9 @@
 # Managed control processing
 
-- **status**: in_progress
+- **status**: done
 - **priority**: P1
 - **createdAt**: 2026-09-30 09:43
+- **completedAt**: 2026-10-01 00:36
 
 ## Description
 
@@ -30,7 +31,7 @@ The wire specification remains unchanged. Docker verification is performed separ
 
 ## Acceptance status
 
-Implementation acceptance is in progress. Live rule-mask and route next-hop projection is corrected, and the current managed inventory passes. Fresh standalone evidence remains pending. Earlier inventories cover their recorded source only. Default skipped behavior is excluded from accepted coverage; repository full-check acceptance remains pending after composition.
+Implementation acceptance is complete within the recorded coverage. Live rule-mask and route next-hop projection, preserved regressions and current managed and standalone inventories pass on identical executable/test/fixture source. Default skipped behavior is excluded from accepted coverage; repository full-check acceptance remains pending after composition.
 
 ## Processing regressions
 
@@ -423,3 +424,11 @@ Default log SHA-256 is `71e81b9b176fc4afddb6088b2a98d7ae371a783111a3449dfcb7b36f
 Eleven skipped names carry existing quarantine reasons: kernel WireGuard five, userspace-client WireGuard packets two, expiry/WireGuard timing one, dependent metrics one, WireGuard rate cap one and Shadowsocks rate cap one. Mode conditions can also apply. The other 37 configured mode-specific/deferred names comprise static TLS five, self-signed TLS five, ACME six including the explicitly deferred certificate/rotation case, ACME override three, read-only API seven, disabled API four, master-key rotation three, missing-key startup two, userspace availability one and QUIC one. Skipped behavior is not accepted; no new skip or quarantine declaration was introduced.
 
 The verified managed inventory remains eight passed, 72 assertions and zero failures, errors or executed skips on `96561cedf0322a22fa8fc86178b9c6e68823c502`. All executable, test and fixture source is identical between those managed and default measured heads; their difference affects only these two records. Ancestry validation passed and upstream synchronization changed nothing. Production, tests, fixtures, manifests/dependencies, authentication/traffic/packet assertions, producer-derived schema/printer references, original independent regression bodies, failing-first records, affected-consumer audit and temporary-directory controls remain unchanged. Both isolated inventories are review evidence; repository full-check acceptance and shared index/changelog updates remain after composition.
+
+## Completed live-wire-schema acceptance
+
+Both records are done after verifying the current managed and standalone inventories and complete foreground self-check. Managed source `96561cedf0322a22fa8fc86178b9c6e68823c502` reports eight passed, 72 assertions and zero failures, errors or executed skips. Default source `06395f598a7e467ee378cd4c96a42dbf1a0eb0df` reports 121 passed, 48 executed skips, zero failures or errors, 328 assertions and 169 cases across 31 files. Their source/artifact identities and actual skip limits are recorded above; skipped behavior is not accepted.
+
+The mandatory complete foreground command (`cargo fmt --all -- --check && cargo clippy --workspace --all-targets --locked -- -D warnings && cargo test --workspace --all-features --locked && cd ui && bun run typecheck && bun run lint && bun run test`) on clean committed source `369b5a6d29b3fe62bf82b0270bd5b34fe1492812` exited zero, with complete streaming log and final exit retained. Rust workspace totals are 816 passed, zero failed and six existing ignored tests; split-driver is 117 passed with one existing ignored; node is 105 passed; UI is 84 passed across 16 files. Source and executing-artifact hashes identify the checked implementation. Original focused managed results remain 57 unit and five contract tests passed; all live-mask/via, numeric/type/mixed-document, cold-table, disabled/compensation and TempDir assertions remain intact.
+
+Final differences from both measured sources affect only these two records. Production, tests, fixtures, manifests/dependencies, authentication/traffic/packet assertions, exact producer references, failing-first evidence, affected-consumer audit and quarantine are unchanged. No production repair, diagnostic import, new test/include, Docker operation or repeated unchanged-source measurement accompanied completion. These isolated inventories are review evidence; shared indexes/changelog and repository full-check acceptance remain after composition.
