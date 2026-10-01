@@ -1,6 +1,6 @@
 # Idempotent SS shaping
 
-- **status**: completed
+- **status**: in_progress
 - **priority**: P1
 - **createdAt**: 2026-10-01 18:13
 
@@ -29,7 +29,7 @@ Packet observations before SS, after SS and at the first failed WG ping show no 
 
 The traffic-control implementation separates persisted logical owner/class identities from actual kernel u32 handles, preserving table, bucket and node fields. New selectors let the kernel allocate their handles; replacement and deletion use observed full handles. Ownership uses reserved priority and flowid for shaping, and the actual target and direction for ingress redirects. Live identities are read once per desired-rule batch. Obsolete filters are removed before each unused class is deleted once; retained selectors keep their shared class.
 
-UDP and TCP DNS listeners bind the configured address independently, including port zero, and publish both actual addresses before returning their existing task handles. The driver stores these endpoints separately from the logical configured bind, so upstream-only updates retain both listeners. Nonzero configured binds and startup-error propagation are preserved. The managed fixture uses the actual UDP and TCP endpoints for real forwarding before and after a settings update, with an independent retained-owner exclusion witness.
+UDP and TCP DNS listeners bind the configured address independently, including port zero, and publish both actual addresses before returning their existing task handles. The driver stores these endpoints separately from the logical configured bind, so upstream-only updates retain both listeners. Nonzero configured binds and startup-error propagation are preserved. The managed fixture uses the actual UDP and TCP endpoints for real forwarding before and after a settings update, with an independent retained-owner exclusion witness. The final witness keeps its originally bound UDP socket alive continuously through the exclusion control, real driver startup and shutdown; it never releases and reclaims that address.
 
 The WG installed-key mirror records a monotonic instant only after successful direct or lazy installation. Updates preserve the first installation instant. Successful explicit removal, eviction and stale-install rollback clear the entry; reinstalling starts a new interval. Never-handshaken peers expire only when installation age exceeds the existing 180-second interval. Handshaken peers retain the former last-handshake predicate and strict boundary. Disable still drops the device and context immediately. Packet forwarding, transport format and tc apply behavior are unchanged.
 
@@ -45,7 +45,7 @@ The focused backend command passes 16 tests with one existing ignored test, reco
 
 ## Acceptance results
 
-The final executable source is committed as `3a08c82700ac7bef83f29dc4238cee1d33cde8c5`. Formatting, strict workspace Clippy, locked all-feature workspace tests, UI type checking, lint and tests all pass, actual exit 0 in `self-check-installation-age.log` and its exit file: 844 Rust tests passed, six existing tests ignored, and 84 UI tests passed. Focused `cargo test -p nsp-netctl -p nsp-ss-driver --locked` passes 131 tests with one existing ignored test, actual exit 0 in `focused-installation-age.log`.
+The previously measured executable source is committed as `3a08c82700ac7bef83f29dc4238cee1d33cde8c5`. Formatting, strict workspace Clippy, locked all-feature workspace tests, UI type checking, lint and tests all pass, actual exit 0 in `self-check-installation-age.log` and its exit file: 844 Rust tests passed, six existing tests ignored, and 84 UI tests passed. Focused `cargo test -p nsp-netctl -p nsp-ss-driver --locked` passes 131 tests with one existing ignored test, actual exit 0 in `focused-installation-age.log`.
 
 Two complete nonoverlapping `E2E_MODE=managed bun run e2e` commands each pass 11 tests, zero failures, zero skips and 169 assertions, with actual exits 0. Complete streams, exits and JUnit reports are retained as `managed-installation-age-one` and `managed-installation-age-two`. Each run verifies initial rated SS traffic and accounting, completed domain settings, unchanged 256 kbit/s shaping and exact stable selector identities. Accounting increases from 4244/4014 to 6366/6021 received/transmitted bytes in both runs. Moving the dedicated port from 4435 to 4436 replaces class `1:1153` with `1:1154` and retains only the desired TCP/UDP selectors on both shaping devices.
 
@@ -60,3 +60,7 @@ All established kernel identity and cleanup sites are corrected in the traffic-c
 The installation-age review covers direct add, lazy success and replacement, explicit remove, eviction, routine sync and shutdown. Other handshake matches publish statistics or construct fixtures; they do not implement another idle predicate. No WG tc correction is justified or included.
 
 An unrelated DNS test helper, `pick_listener_port` at `dns-driver/src/lib.rs:597-607`, still releases both reservations before later fixture binds. It remains unchanged and separately tracked for an ownership-preserving fixture correction. The required acceptance checks pass. Shared tracking indexes and changelog are unchanged.
+
+## Continuous witness ownership
+
+The earlier ownership witness released its original socket and rebound the address as a competing owner. A different allocator could claim that address between those operations, causing the witness itself to fail before driver startup. Remove that release and rebind, and keep the original socket until after the real DNS driver shuts down. All original exclusion controls, nonzero actual UDP/TCP endpoint assertions and real upstream forwarding assertions remain intact. Historical released-address failures and successful managed measurements retain their original source and artifact identities. Corrected-source focused DNS and complete workspace validation remain pending.

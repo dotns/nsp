@@ -1360,8 +1360,6 @@ pub(crate) mod tests {
         let address = retained.local_addr().unwrap();
         let excluded = std::net::UdpSocket::bind(address).unwrap_err();
         assert_eq!(excluded.kind(), std::io::ErrorKind::AddrInUse);
-        drop(retained);
-        let competing_owner = std::net::UdpSocket::bind(address).unwrap();
         let mut config = ProxyConfig::default();
         config.dns.enabled = true;
         config.dns.port = Some(0);
@@ -1384,7 +1382,7 @@ pub(crate) mod tests {
         let excluded = std::net::TcpListener::bind(endpoints[0].tcp).unwrap_err();
         assert_eq!(excluded.kind(), std::io::ErrorKind::AddrInUse);
         dns.abort().await;
-        drop(competing_owner);
+        drop(retained);
     }
 
     #[tokio::test]
