@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-10-01 10:45 [completed]
+
+Published QUIC listener addresses clear when the gateway future returns, unwinds
+or is aborted. A lifetime guard preserves existing binding, readiness and policy
+publication behavior. Real cancellation, abort, address reclamation and unwind
+checks passed, alongside repeated listener and reconnect tests. See
+[QUIC listener publication lifetime](task/20261001-1009-quic-listener-publication-lifetime.md).
+
 ## 2026-10-01 10:02 [completed]
 
 Authenticated bounded event notifications prompt managed configuration pulls
