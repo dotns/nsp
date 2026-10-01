@@ -1,6 +1,6 @@
 # Idempotent SS shaping
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-10-01 18:13
 - **approvedAt**: 2026-10-01 18:13
 - **relatedTask**: [Idempotent SS shaping](../task/20261001-1813-idempotent-ss-shaping.md)
@@ -29,7 +29,7 @@ Establish failing-first kernel identity, class retention, real managed domain tr
 
 Managed acceptance keeps initial rated traffic, real kernel rate and accounting controls, completed settings outcomes, stable identities through domain changes, exact port replacement, two increasing accounting observations, the original first-ping assertion and an independent fresh-peer control. Existing credential rotation, revocation and independent packet controls stay intact.
 
-The final committed executable source passes the complete formatting, strict Clippy, locked all-feature workspace and UI checks: 844 Rust tests passed with six existing ignored, and 84 UI tests passed, actual exit 0. Focused traffic-control and SS tests pass 131 tests with one existing ignored. Two whole nonoverlapping managed commands each pass 11 tests with zero failures/skips and 169 assertions, actual exits 0. The running images, real node executables, native test binaries, executed test source and all before/after packet and ownership observations are identified in retained evidence. Detailed command results and failing-first evidence are recorded in the linked completion record.
+The previously measured production source `3a08c827` passes the complete formatting, strict Clippy, locked all-feature workspace and UI checks: 844 Rust tests passed with six existing ignored, and 84 UI tests passed, actual exit 0. Focused traffic-control and SS tests pass 131 tests with one existing ignored. Two whole nonoverlapping managed commands each pass 11 tests with zero failures/skips and 169 assertions, actual exits 0. The running images, real node executables, native test binaries, executed test source and all before/after packet and ownership observations are identified in retained evidence. Detailed command results and failing-first evidence are recorded in the linked completion record.
 
 ## Related-site review
 
@@ -38,3 +38,5 @@ Kernel logical storage remains separate from live selector handles. The direct/l
 ## Continuous witness ownership
 
 The correction removes only the test witness's release and rebind gap. Production code and managed executable/test inputs remain unchanged; previously measured managed results stay associated with their original source. Verify the corrected committed test source with both real DNS regressions and the complete workspace command, and retain an exact source diff and native executable hashes.
+
+The committed continuous-ownership witness passes both focused real DNS regressions and the complete corrected-source workspace/UI command, all actual exits 0. The complete command reports 844 Rust passed, six existing ignored and 84 UI passed, and all executed native test binaries are identified. Exact source reconstruction shows that changes are confined to the `cfg(test)` ownership witness and the two own records. Production, peer-age controls, real forwarding code and managed executable/test inputs are unchanged. Earlier successful managed results retain their measured source `3a08c827` and actual artifact identities; no new Docker run is claimed. The changed DNS fixture/test/publication sites are all reviewed for release/rebind gaps, and the unrelated port-probe helper stays unchanged and separately tracked.
