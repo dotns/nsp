@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-10-01 10:02 [completed]
+
+Authenticated bounded event notifications prompt managed configuration pulls
+through the serialized periodic processing loop. Distinct pending announcements
+survive duplicate cursors and in-flight responses. Fetch spacing, reconnect
+convergence, periodic outage recovery and enrolled write ownership are preserved.
+Stream redirects refuse credential forwarding, and delivery and recovery tests
+retain independent controls. See
+[Managed event delivery](task/20261001-0131-managed-event-delivery.md).
+
 ## 2026-10-01 09:17 [completed]
 
 QUIC fixtures use live bound addresses and retain socket ownership across server
