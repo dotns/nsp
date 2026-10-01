@@ -9,6 +9,8 @@ use async_trait::async_trait;
 use ipnetwork::Ipv4Network;
 use tokio::{io::AsyncWriteExt, process::Command};
 
+use crate::policy::spawn_with_retry;
+
 /// Stable name of the production ipset that policy-routing mangle rules match against.
 pub const PRIMARY_SET_NAME: &str = "nsp_cn";
 
@@ -158,10 +160,11 @@ impl ShellIpSetManager {
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
+            .stderr(Stdio::piped());
+        let child = spawn_with_retry(&mut command)
             .await
-            .map_err(map_spawn_error)
+            .map_err(map_spawn_error)?;
+        child.wait_with_output().await.map_err(map_spawn_error)
     }
 
     async fn set_type(&self, name: &str) -> Result<Option<String>, IpSetError> {
@@ -242,12 +245,13 @@ impl IpSetManager for ShellIpSetManager {
         if let Some(path) = &self.search_path {
             command.env("PATH", path);
         }
-        let mut child = command
+        command
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut child = spawn_with_retry(&mut command)
+            .await
             .map_err(map_spawn_error)?;
 
         let mut stdin = child.stdin.take().ok_or_else(|| {
