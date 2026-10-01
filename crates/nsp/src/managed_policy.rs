@@ -1364,7 +1364,7 @@ pub(crate) mod tests {
         let competing_owner = std::net::UdpSocket::bind(address).unwrap();
         let mut config = ProxyConfig::default();
         config.dns.enabled = true;
-        config.dns.port = Some(address.port());
+        config.dns.port = Some(0);
         config.dns.primary_bind = Some(address.ip());
         config.dns.primary_upstreams = vec![DnsUpstream {
             url: "udp://127.0.0.1:53".into(),
@@ -1374,13 +1374,23 @@ pub(crate) mod tests {
         let dns = DnsDriver::spawn(&config.dns, None)
             .await
             .expect("the DNS fixture must retain ownership until listener startup");
+        let endpoints = dns.listener_addresses().await;
+        assert_eq!(endpoints.len(), 1);
+        assert_ne!(endpoints[0].udp.port(), 0);
+        assert_ne!(endpoints[0].tcp.port(), 0);
+        assert_ne!(endpoints[0].udp, address);
+        let excluded = std::net::UdpSocket::bind(endpoints[0].udp).unwrap_err();
+        assert_eq!(excluded.kind(), std::io::ErrorKind::AddrInUse);
+        let excluded = std::net::TcpListener::bind(endpoints[0].tcp).unwrap_err();
+        assert_eq!(excluded.kind(), std::io::ErrorKind::AddrInUse);
         dns.abort().await;
         drop(competing_owner);
     }
 
     #[tokio::test]
     async fn managed_settings_apply_changes_live_dns_forwarding() {
-        use tokio::net::UdpSocket;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpStream, UdpSocket};
         async fn upstream(address: [u8; 4]) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
             let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
             let endpoint = socket.local_addr().unwrap();
@@ -1403,16 +1413,9 @@ pub(crate) mod tests {
         let pool = nsp_db::open(&dir.path().join("dns.db")).await.unwrap();
         let (first, first_worker) = upstream([192, 0, 2, 1]).await;
         let (second, second_worker) = upstream([192, 0, 2, 2]).await;
-        let port = std::net::UdpSocket::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let mut config = ProxyConfig::default();
-        config.dns.port = Some(port);
+        config.dns.port = Some(0);
         config.dns.primary_bind = Some("127.0.0.1".parse().unwrap());
-        // Bind the real listener before creating the client: otherwise the
-        // client's ephemeral socket can claim the selected, still-free port.
         config.dns.enabled = true;
         config.dns.primary_upstreams = vec![DnsUpstream {
             url: format!("udp://{first}"),
@@ -1420,6 +1423,8 @@ pub(crate) mod tests {
             tls_server_name: None,
         }];
         let dns = DnsDriver::spawn(&config.dns, None).await.unwrap();
+        let endpoints = dns.listener_addresses().await;
+        assert_eq!(endpoints.len(), 1);
         let runtime = projector(pool.clone(), config, Some(dns.clone()), None, None);
         let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let query = [
@@ -1435,7 +1440,8 @@ pub(crate) mod tests {
                 runtime.apply_settings(&desired).await.result,
                 ResultKind::Completed
             );
-            client.send_to(&query, ("127.0.0.1", port)).await.unwrap();
+            assert_eq!(dns.listener_addresses().await, endpoints);
+            client.send_to(&query, endpoints[0].udp).await.unwrap();
             let mut reply = [0; 512];
             let (size, _) = tokio::time::timeout(
                 std::time::Duration::from_secs(2),
@@ -1445,6 +1451,21 @@ pub(crate) mod tests {
             .unwrap()
             .unwrap();
             assert_eq!(&reply[size - 4..size], &expected);
+            let mut stream = TcpStream::connect(endpoints[0].tcp).await.unwrap();
+            stream
+                .write_all(&(query.len() as u16).to_be_bytes())
+                .await
+                .unwrap();
+            stream.write_all(&query).await.unwrap();
+            let response = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                let size = stream.read_u16().await.unwrap();
+                let mut reply = vec![0; usize::from(size)];
+                stream.read_exact(&mut reply).await.unwrap();
+                reply
+            })
+            .await
+            .unwrap();
+            assert_eq!(&response[response.len() - 4..], &expected);
         }
         dns.abort().await;
         first_worker.abort();
