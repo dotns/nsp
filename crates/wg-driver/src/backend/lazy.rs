@@ -343,7 +343,7 @@ impl LazyContext {
     where
         F: Fn(BackendPeer) -> Fut + Send,
         Fut: Future<Output = Result<()>> + Send,
-        R: FnOnce([u8; 32]) -> RFut + Send,
+        R: FnOnce([u8; 32]) -> RFut + Clone + Send,
         RFut: Future<Output = Result<()>> + Send,
     {
         self.resolve_and_install_with(pubkey, install, remove).await
@@ -358,7 +358,7 @@ impl LazyContext {
     where
         F: Fn(BackendPeer) -> Fut + Send,
         Fut: Future<Output = Result<()>> + Send,
-        R: FnOnce([u8; 32]) -> RFut + Send,
+        R: FnOnce([u8; 32]) -> RFut + Clone + Send,
         RFut: Future<Output = Result<()>> + Send,
     {
         self.invalidate_validation(&pubkey);
@@ -391,7 +391,8 @@ impl LazyContext {
             Ok(()) => {
                 self.record_installation(pubkey, false);
                 if !self.resolver.is_current(&peer).await? {
-                    if let Err(err) = remove(pubkey).await {
+                    // Each successful installation may need its own rollback.
+                    if let Err(err) = remove.clone()(pubkey).await {
                         tracing::warn!(
                             target: "nsp::wg::lazy",
                             %err,
@@ -407,6 +408,9 @@ impl LazyContext {
                             self.record_installation(pubkey, false);
                             if self.resolver.is_current(&current_peer).await? {
                                 self.publish_validation(&pubkey);
+                            } else {
+                                remove(pubkey).await?;
+                                self.forget_installed(&pubkey);
                             }
                         }
                     }
