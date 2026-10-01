@@ -1,7 +1,8 @@
 # Managed event delivery
 
-- **status**: in_progress
+- **status**: completed
 - **createdAt**: 2026-10-01 01:31
+- **completedAt**: 2026-10-01 02:49
 - **approvedAt**: 2026-10-01 01:31
 - **relatedTask**: 20261001-0131-managed-event-delivery
 
@@ -29,7 +30,7 @@ Polling alone cannot provide prompt delivery. Independent event-driven fetches w
 
 The authenticated incremental event client and serialized periodic/event loop are implemented without dependency changes. Fetches have a minimum 250-millisecond spacing. Reconnect delays grow exponentially with jitter and cap at 30 seconds; successful connections request convergence independently of cursor notifications. Stream errors cannot update enrollment.
 
-Focused delivery and recovery tests, repeated mock tests, and the complete Rust/frontend self-check passed. Source and executable identities are retained with verification output. The isolated managed Docker acceptance remains required before integration; its scenarios are implemented with a 30-second periodic interval. The shared publication helper retains its processed-cursor assertion with a longer allowance covering the new periodic floor and status delivery.
+Focused delivery and recovery tests, repeated mock tests, and the complete Rust/frontend self-check passed. Source and executable identities are retained with verification output. The isolated managed Docker inventory passed with a 30-second periodic interval; repository-wide full-check acceptance remains separate. The shared publication helper retains its processed-cursor assertion with a longer allowance covering the new periodic floor and status delivery.
 
 ## Failed managed measurement
 
@@ -39,7 +40,7 @@ The retained complete measurement log has SHA-256 `f5fc61dfff50c80ff6d9b7440a6a3
 
 ## Current observation design
 
-Retain previous capture history and establish a new lifecycle explicitly after preceding managed work. Record the monotonic clock before starting the stopped node and verify its actual configured interval. That start-call time plus the interval is a conservative lower bound for the next periodic deadline, since the node cannot create its timer before being started. Reject streams during initial startup, then connect a stalled stream and acknowledge a unique cursor through the production configuration loop. Check stream generation, stable capture counts and unfinished-work count before publishing. During the measurement, require an unchanged stream generation, exactly one new fetch carrying the acknowledged cursor, two duration readings and completion before the independently bounded periodic deadline. A fresh isolated managed inventory is still required.
+Retain previous capture history and establish a new lifecycle explicitly after preceding managed work. Record the monotonic clock before starting the stopped node and verify its actual configured interval. That start-call time plus the interval is a conservative lower bound for the next periodic deadline, since the node cannot create its timer before being started. Reject streams during initial startup, then connect a stalled stream and acknowledge a unique cursor through the production configuration loop. Check stream generation, stable capture counts and unfinished-work count before publishing. During the measurement, require an unchanged stream generation, exactly one new fetch carrying the acknowledged cursor, two duration readings and completion before the independently bounded periodic deadline. The successful isolated managed inventory verifies these properties.
 
 The desired change is first published with stream announcements stalled. The user must remain absent and the settled capture count must remain unchanged before the explicit notification is emitted. This negative control excludes delivery without the event within the independently verified periodic window. The delivery budget includes publication and the negative-control observation; the timely bound is unchanged.
 
@@ -53,4 +54,14 @@ The prompt-delivery source has SHA-256 `4e58eac4b414b2095c19cd43f336c75e1e49b16d
 
 Changed paths for this correction are the matching plan and task records, `tests/e2e/mock-control/server.ts`, `tests/e2e/mock-control/server.test.ts`, `tests/e2e/src/14-control-center.test.ts`, `tests/e2e/src/lib/managed-event-window.ts` and `tests/e2e/src/lib/managed-event-window.test.ts`. Other managed scenarios retain their traffic, packet, authentication and ownership assertions. Publication, retry, restart and reset baselines use current capture counts or cursor acknowledgments; none uses an original startup timestamp as a future deadline.
 
-Acceptance remains pending a fresh isolated managed run of `E2E_MODE=managed bun run tests/e2e/src/runner.ts`. The failed inventory is retained as initial evidence, and the records remain in progress until the corrected managed inventory passes. Shared index and changelog entries remain unchanged.
+The corrected isolated managed inventory passed. The failed inventory is retained as initial evidence. Shared index and changelog entries remain unchanged.
+
+## Successful managed measurement
+
+`E2E_MODE=managed bun run tests/e2e/src/runner.ts` on source commit `d140cb096b78ab43c57b127a4825f5d3963faf7b` exited 0. The preserved JUnit inventory reports 10 executed tests across two files, 89 assertions, zero failures and zero executed skips. All three managed traffic scenarios and all seven control scenarios passed.
+
+With a 30,000-millisecond periodic interval, event delivery readings were 504.061571 and 504.403544 milliseconds. The stream generation remained 3 with one active connection; configuration captures advanced from 19 to 20. Completion at monotonic time 76507.920473 preceded the independently bounded periodic deadline 99277.571682. The negative control excluded delivery without notification, and the fetch used the acknowledged cursor. Periodic delivery under stream authentication rejection also passed while preserving enrollment ownership and refusal of local business writes.
+
+The successful measurement log has SHA-256 `3d86a1cfc377a91ceed2b1bf5c1847e2166a302d13e6eee81222a7f718a27ff9`; its preserved JUnit inventory has SHA-256 `f938a5b7d2fd8d8c3da20993ec52468a7ca2dcc2d629c9dd5ae7f3a26e9f3046`. The initial failed measurement and failing-first regression evidence remain retained. This successful managed inventory completes the implementation acceptance records; it does not establish acceptance by the repository-wide full check, which has not yet accepted this candidate. The completion update changes only these two records, leaving executable sources identical to the measured commit.
+
+The completion update passed the prescribed complete local self-check with exit status 0: formatting, workspace Clippy with warnings denied, locked all-feature workspace tests, frontend typecheck, lint and tests. Rust reported 824 passed, zero failed and 6 existing ignored tests; frontend tests reported 84 passed across 16 files. This local result remains distinct from repository-wide full-check acceptance.
