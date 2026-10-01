@@ -1355,6 +1355,30 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn managed_dns_forwarding_fixture_retains_listener_ownership() {
+        let retained = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let address = retained.local_addr().unwrap();
+        let excluded = std::net::UdpSocket::bind(address).unwrap_err();
+        assert_eq!(excluded.kind(), std::io::ErrorKind::AddrInUse);
+        drop(retained);
+        let competing_owner = std::net::UdpSocket::bind(address).unwrap();
+        let mut config = ProxyConfig::default();
+        config.dns.enabled = true;
+        config.dns.port = Some(address.port());
+        config.dns.primary_bind = Some(address.ip());
+        config.dns.primary_upstreams = vec![DnsUpstream {
+            url: "udp://127.0.0.1:53".into(),
+            tls_insecure: false,
+            tls_server_name: None,
+        }];
+        let dns = DnsDriver::spawn(&config.dns, None)
+            .await
+            .expect("the DNS fixture must retain ownership until listener startup");
+        dns.abort().await;
+        drop(competing_owner);
+    }
+
+    #[tokio::test]
     async fn managed_settings_apply_changes_live_dns_forwarding() {
         use tokio::net::UdpSocket;
         async fn upstream(address: [u8; 4]) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {

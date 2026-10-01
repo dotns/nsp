@@ -7,13 +7,14 @@ import { dockerExec, dockerRestart, sqliteAgainstNspDb } from "./lib/docker.ts";
 import { generateWgKeypair, sh } from "./lib/sh.ts";
 import { waitForApi, waitUntil } from "./lib/wait.ts";
 import { runValue } from "./lib/run-scope.ts";
-import { captureWgPacket } from "./lib/managed-wg-diagnostics.ts";
+import { captureWgPacket, captureShapingPacketState } from "./lib/managed-wg-diagnostics.ts";
 
 const managed = process.env["E2E_CONTROL_MODE"] === "managed";
 function secret(bytes: number): string { return Buffer.from(crypto.getRandomValues(new Uint8Array(bytes))).toString("base64"); }
 
 if (managed) describe("center-supplied managed traffic", () => {
   test("rated dedicated SS keeps traffic and accounting after a domain change", async () => {
+    await Bun.write("/results/packet-before-ss.json", JSON.stringify(await captureShapingPacketState(), null, 2));
     const service = await descriptor();
     const client = await bootstrapClient();
     const user = richUser("managed-rated-ss");
@@ -114,6 +115,7 @@ if (managed) describe("center-supplied managed traffic", () => {
       const moved = await ssTraffic({ ...dedicated, ss_shared_port: port + 1 }, psk);
       expect(moved.code).toBe(0); expect(moved.stdout).toContain('"ok":true');
     } finally {
+      await Bun.write("/results/packet-after-ss.json", JSON.stringify(await captureShapingPacketState(), null, 2));
       frames.final = await snapshot();
       frames.sourceSha256 = new Bun.CryptoHasher("sha256").update(await Bun.file(import.meta.path).arrayBuffer()).digest("hex");
       frames.settingsOutcomes = (await captures()).report.filter((capture) => capture.body.cursor === "rated-ss-domain")
@@ -197,6 +199,7 @@ if (managed) describe("center-supplied managed traffic", () => {
     const direct = await wgClient(service, keys.privateKey, psk, user.wg_peers[0].allowed_ip);
     try {
       const ping = await direct.ping();
+      await Bun.write("/results/packet-wg-first.json", JSON.stringify(await captureShapingPacketState(), null, 2));
       if (ping.code !== 0) {
         console.error("direct WG ping", JSON.stringify(ping));
         try {
