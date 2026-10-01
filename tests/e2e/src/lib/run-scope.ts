@@ -53,6 +53,16 @@ export function createRunScope(repositoryRoot: string, override?: string) {
 
 export type RunScope = ReturnType<typeof createRunScope>;
 
+/** Exact locally built tags belonging to this run scope. */
+export function runImageTags(scope: RunScope): string[] {
+  return [
+    scope.env.E2E_NSP_IMAGE,
+    scope.env.E2E_TESTER_IMAGE,
+    scope.env.E2E_QUIC_TESTER_IMAGE,
+    scope.env.E2E_MOCK_IMAGE,
+  ];
+}
+
 interface DockerResult {
   code: number;
   stdout: string;

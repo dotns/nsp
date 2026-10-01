@@ -30,6 +30,27 @@ describe("run scope", () => {
     ].sort());
   });
 
+  test("image tag lists contain exactly the four tags owned by each scope", async () => {
+    const { createRunScope, runImageTags } = await import("./run-scope.ts");
+    const first = createRunScope("/checkout/first", "first");
+    const second = createRunScope("/checkout/second", "second");
+    const firstTags = runImageTags(first);
+    const secondTags = runImageTags(second);
+    expect(firstTags).toEqual([
+      "nsp:e2e-first",
+      "nsp-e2e-tester:e2e-first",
+      "nsp-e2e-tester-quic:e2e-first",
+      "nsp-e2e-mock-control:e2e-first",
+    ]);
+    expect(secondTags).toEqual([
+      "nsp:e2e-second",
+      "nsp-e2e-tester:e2e-second",
+      "nsp-e2e-tester-quic:e2e-second",
+      "nsp-e2e-mock-control:e2e-second",
+    ]);
+    for (const tag of firstTags) expect(secondTags).not.toContain(tag);
+  });
+
   test("explicit run ids override the root hash and reject invalid values", async () => {
     const { createRunScope } = await import("./run-scope.ts");
     expect(createRunScope("/checkout/first", "custom-01").id).toBe("custom-01");
