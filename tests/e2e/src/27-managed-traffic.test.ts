@@ -210,9 +210,9 @@ if (managed) describe("center-supplied managed traffic", () => {
           await Bun.write("/results/managed-wg-packet.json", JSON.stringify(diagnostic, null, 2));
         } catch (error) { console.error("WG diagnostic collection failed", String(error)); }
       }
-      if (ping.code !== 0) {
-        // A distinct, freshly granted peer establishes that this packet path
-        // works while preserving the original peer's first packet failure.
+      {
+        // A distinct freshly granted peer controls the same packet path before
+        // checking the original peer's first packet result.
         const freshKeys = await generateWgKeypair();
         const fresh = richUser("managed-wg-first-packet-control");
         const freshPsk = secret(32);
@@ -228,7 +228,10 @@ if (managed) describe("center-supplied managed traffic", () => {
           await Bun.write("/results/managed-wg-fresh-control.json", JSON.stringify({ originalPing: ping, control: diagnostic }, null, 2));
           console.error("WG fresh peer packet control", JSON.stringify(freshPing));
           expect(freshPing.code).toBe(0);
-        } finally { await freshClient.close(); }
+        } finally {
+          await freshClient.close();
+          await publish({ kind: "delta", cursor: "wg-first-packet-control-removed", delete: [fresh.id] });
+        }
       }
       expect(ping.code).toBe(0);
     } finally { await direct.close(); }
