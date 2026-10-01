@@ -106,10 +106,11 @@ pub struct LazyContext {
     server_private: StaticSecret,
     server_public: PublicKey,
     resolver: Arc<dyn PeerResolver>,
-    /// Set of pubkeys we have already installed on the device.
+    /// Successful installation instants for pubkeys present on the device.
     /// Consulted as a fast-path: if present, the inbound packet skips
     /// resolution entirely. Mutated when we install or evict.
-    installed: StdRwLock<HashSet<[u8; 32]>>,
+    installed: StdRwLock<HashMap<[u8; 32], Instant>>,
+    installation_clock: Arc<dyn Fn() -> Instant + Send + Sync>,
     /// Pubkeys the resolver reported as unknown, and when. Pruned by
     /// the eviction task.
     negative: StdMutex<HashMap<[u8; 32], Instant>>,
@@ -147,7 +148,8 @@ impl LazyContext {
             server_private,
             server_public,
             resolver,
-            installed: StdRwLock::new(HashSet::new()),
+            installed: StdRwLock::new(HashMap::new()),
+            installation_clock: Arc::new(Instant::now),
             negative: StdMutex::new(HashMap::new()),
             in_flight: StdMutex::new(HashSet::new()),
             add_peer: OnceCell::new(),
@@ -170,7 +172,7 @@ impl LazyContext {
     pub fn installed_keys(&self) -> Vec<[u8; 32]> {
         self.installed
             .read()
-            .map(|s| s.iter().copied().collect())
+            .map(|s| s.keys().copied().collect())
             .unwrap_or_default()
     }
 
@@ -178,9 +180,20 @@ impl LazyContext {
     /// resolve flow. Used when the operator explicitly adds a peer
     /// via the API so the recv-path fast-path skips redundant work.
     pub fn note_installed(&self, pubkey: [u8; 32]) {
-        if let Ok(mut s) = self.installed.write() {
-            s.insert(pubkey);
+        if let Ok(mut installed) = self.installed.write() {
+            installed
+                .entry(pubkey)
+                .or_insert_with(|| (self.installation_clock)());
         }
+    }
+
+    /// Age since the first successful installation; updates retain that origin.
+    pub(crate) fn installation_age(&self, pubkey: &[u8; 32]) -> Option<Duration> {
+        self.installed
+            .read()
+            .ok()?
+            .get(pubkey)
+            .map(|installed| (self.installation_clock)().duration_since(*installed))
     }
 
     /// Drop a pubkey from the installed mirror. Called by the
@@ -227,7 +240,7 @@ impl LazyContext {
         if self
             .installed
             .read()
-            .map(|s| s.contains(&pubkey))
+            .map(|s| s.contains_key(&pubkey))
             .unwrap_or(false)
         {
             return;
@@ -339,6 +352,7 @@ impl LazyContext {
 
         match install(peer.clone()).await {
             Ok(()) => {
+                self.note_installed(pubkey);
                 if !self.resolver.is_current(&peer).await? {
                     if let Err(err) = remove(pubkey).await {
                         tracing::warn!(
@@ -349,12 +363,11 @@ impl LazyContext {
                         );
                         return Err(err);
                     }
+                    self.forget_installed(&pubkey);
                     if let Some(current_peer) = self.resolver.resolve(pubkey).await? {
                         if self.resolver.is_current(&current_peer).await? {
                             install(current_peer).await?;
-                            if let Ok(mut s) = self.installed.write() {
-                                s.insert(pubkey);
-                            }
+                            self.note_installed(pubkey);
                         }
                     }
                     tracing::debug!(
@@ -363,9 +376,6 @@ impl LazyContext {
                         "lazy resolve: peer row changed or disappeared during install",
                     );
                     return Ok(false);
-                }
-                if let Ok(mut s) = self.installed.write() {
-                    s.insert(pubkey);
                 }
                 if let Ok(mut neg) = self.negative.lock() {
                     neg.remove(&pubkey);
@@ -575,6 +585,88 @@ mod tests {
             keepalive: None,
             preshared_key: None,
         }
+    }
+
+    fn controlled_installation_context(
+        resolver: Arc<dyn PeerResolver>,
+    ) -> (Arc<LazyContext>, Arc<StdMutex<Instant>>) {
+        let clock = Arc::new(StdMutex::new(Instant::now()));
+        let source = Arc::clone(&clock);
+        let mut ctx = LazyContext::new(StaticSecret::random(), resolver);
+        Arc::get_mut(&mut ctx).unwrap().installation_clock =
+            Arc::new(move || *source.lock().unwrap());
+        (ctx, clock)
+    }
+
+    #[test]
+    fn installation_age_survives_sync_and_ends_on_explicit_removal() {
+        let (ctx, clock) = controlled_installation_context(Arc::new(MapResolver::default()));
+        let key = [7; 32];
+        let origin = *clock.lock().unwrap();
+        ctx.note_installed(key);
+        assert_eq!(ctx.installation_age(&key), Some(Duration::ZERO));
+        *clock.lock().unwrap() = origin + Duration::from_secs(7);
+        // The time source advances exactly seven seconds, independently of age storage.
+        assert_eq!(
+            clock.lock().unwrap().duration_since(origin),
+            Duration::from_secs(7)
+        );
+        assert_eq!(ctx.installation_age(&key), Some(Duration::from_secs(7)));
+        for elapsed in [179, 180, 181] {
+            *clock.lock().unwrap() = origin + Duration::from_secs(elapsed);
+            ctx.note_installed(key);
+            assert_eq!(
+                ctx.installation_age(&key),
+                Some(Duration::from_secs(elapsed))
+            );
+        }
+        ctx.forget_installed(&key);
+        assert_eq!(ctx.installation_age(&key), None);
+        assert!(ctx.installed_keys().is_empty());
+        ctx.note_installed(key);
+        assert_eq!(ctx.installation_age(&key), Some(Duration::ZERO));
+    }
+
+    #[tokio::test]
+    async fn lazy_installation_starts_age_only_after_success() {
+        let key = [8; 32];
+        let resolver = Arc::new(MapResolver::default());
+        resolver.insert(key, dummy_peer(key));
+        let (ctx, clock) = controlled_installation_context(resolver);
+        let origin = *clock.lock().unwrap();
+        let failed = ctx
+            .resolve_and_install_for_test(
+                key,
+                |_| async { Err(WgError::Invalid("installation rejected".into())) },
+                |_| async { Ok(()) },
+            )
+            .await
+            .unwrap();
+        assert!(!failed);
+        assert_eq!(ctx.installation_age(&key), None);
+        let successful_clock = Arc::clone(&clock);
+        assert!(ctx
+            .resolve_and_install_for_test(
+                key,
+                move |_| {
+                    *successful_clock.lock().unwrap() = origin + Duration::from_secs(20);
+                    async { Ok(()) }
+                },
+                |_| async { Ok(()) }
+            )
+            .await
+            .unwrap());
+        assert_eq!(
+            clock.lock().unwrap().duration_since(origin),
+            Duration::from_secs(20)
+        );
+        assert_eq!(ctx.installation_age(&key), Some(Duration::ZERO));
+        *clock.lock().unwrap() = origin + Duration::from_secs(200);
+        assert!(ctx
+            .resolve_and_install_for_test(key, |_| async { Ok(()) }, |_| async { Ok(()) })
+            .await
+            .unwrap());
+        assert_eq!(ctx.installation_age(&key), Some(Duration::from_secs(180)));
     }
 
     fn build_init_packet(client_priv: &StaticSecret, server_pub: &PublicKey) -> (Packet, [u8; 32]) {
