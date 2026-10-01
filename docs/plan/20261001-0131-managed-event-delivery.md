@@ -1,7 +1,8 @@
 # Managed event delivery
 
-- **status**: in_progress
+- **status**: completed
 - **createdAt**: 2026-10-01 01:31
+- **completedAt**: 2026-10-01 03:50
 - **approvedAt**: 2026-10-01 01:31
 - **relatedTask**: 20261001-0131-managed-event-delivery
 
@@ -77,7 +78,7 @@ The redirect receiving-endpoint control previously constructed its first reqwest
 
 Notification audit covered the announcement writer, reconnect-generation writer, channel construction, duplicate comparisons, watch reads and pre-fetch consumption in `control.rs` and `control/events.rs`. The shared pending state fixes both idle and in-flight loss boundaries; generation changes remain independent of cursor equality. Other processed-cursor uses validate authoritative responses or persist/report acknowledged state and do not coalesce announcements. TLS audit covered both control client builders and the direct redirect request, enrollment's builder and test initialization, production startup, managed-policy setup and TLS builders. Only the direct redirect request required correction. Outside this change, the split source client receives provider initialization from startup or its explicit test helper; DNS TLS tests initialize explicitly, and QUIC and static-certificate code initialize or supply a provider. These sites remain unchanged.
 
-This correction changes production notification state in `crates/nsp/src/control.rs` and `crates/nsp/src/control/events.rs`, in addition to regression tests and these two records. The successful managed inventory on `d140cb096b78ab43c57b127a4825f5d3963faf7b` covers the earlier executable sources. A fresh isolated managed measurement is required for the changed notification implementation; repository-wide full-check acceptance remains separate.
+This correction changes production notification state in `crates/nsp/src/control.rs` and `crates/nsp/src/control/events.rs`, in addition to regression tests and these two records. The successful managed inventory on `d140cb096b78ab43c57b127a4825f5d3963faf7b` covers the earlier executable sources. The corrected notification implementation passed its isolated managed measurement on `70b815b6d7716ad446af91dbef67f63667e7193d`; repository-wide full-check acceptance remains separate and outstanding.
 
 ## Notification correction validation
 
@@ -85,4 +86,14 @@ The committed executable sources at `f691bdf3715aa1e1fd0626c9f7f03b1451bd1272` p
 
 Both pending-change regressions passed twice, with exact additional fetch counts of one and two and durable applied state verified. The isolated redirect witness and the original cross-origin recovery test each passed twice in fresh processes selecting exactly one test. Delivery and recovery selections reported 5 and 3 passed respectively, both with exit status 0. An intermediate compilation failure from a remaining reference to the old cursor field was corrected by replacing that instrumentation with the direct parsed-announcement counter; its output remains retained separately from behavioral failures.
 
-The notification correction source SHA-256 values are `2dcf3ab64c17c43900d87006a9862ba5f36383b3b109ee9155adbc15c5e41ea1` for `control.rs` and `6a507cbca43cfa8ea5abaa1e5a326869684ac09e63a831922f1bd31ea8e84ed2` for `control/events.rs`. The executed focused test binary has SHA-256 `4cd91feca6652cbbe933d638b76efaefc032c16f8658112eb70b10a30ceff033` and the all-feature binary has SHA-256 `7f579140d7189a1c48dfc19f19ff3bf952a94db9170def82aebb7d0dd03a0150`. All command logs and actual exits remain retained. A fresh isolated managed run of `E2E_MODE=managed bun run tests/e2e/src/runner.ts` remains required for this production correction; no Docker suite was run locally.
+The notification correction source SHA-256 values are `2dcf3ab64c17c43900d87006a9862ba5f36383b3b109ee9155adbc15c5e41ea1` for `control.rs` and `6a507cbca43cfa8ea5abaa1e5a326869684ac09e63a831922f1bd31ea8e84ed2` for `control/events.rs`. The executed focused test binary has SHA-256 `4cd91feca6652cbbe933d638b76efaefc032c16f8658112eb70b10a30ceff033` and the all-feature binary has SHA-256 `7f579140d7189a1c48dfc19f19ff3bf952a94db9170def82aebb7d0dd03a0150`. All command logs and actual exits remain retained. The isolated managed run of `E2E_MODE=managed bun run tests/e2e/src/runner.ts` passed for this production correction on `70b815b6d7716ad446af91dbef67f63667e7193d`; no additional Docker suite was run locally.
+
+## Corrected notification source measurement
+
+`E2E_MODE=managed bun run tests/e2e/src/runner.ts` on source commit `70b815b6d7716ad446af91dbef67f63667e7193d` exited 0. The preserved JUnit inventory reports 10 executed tests across two files, 89 assertions, zero failures and zero executed skips. All three managed traffic scenarios and all seven control scenarios passed, including the negative publication control, prompt event delivery, periodic delivery under stream authentication rejection with ownership and local write refusal preserved, and durable recovery.
+
+Under a 30,000-millisecond periodic interval, event delivery readings were 503.012118 and 503.395123 milliseconds. Stream generation remained 3 with one active stream; configuration captures advanced from 18 to 19. Completion at monotonic time 74396.427897 preceded the conservative periodic deadline 97313.290275. These results cover the corrected pending-notification implementation; older inventories remain associated with their original source commits.
+
+The corrected-source measurement log has SHA-256 `3caa5854e9d9ad11127e80c5ab11075fcacfb7ef07207b2684b64dea59c989fb`; the preserved JUnit inventory has SHA-256 `341c56178a5a4a9b834532007ec9a6b163b90696536e77b9807fcc4b53e17de6`. Counts and hashes were independently verified from the durable copies. The implementation records are complete. Repository-wide full-check acceptance remains separate and outstanding. Original failing-first evidence, both corrections, regression passes and the notification/TLS audit remain retained. Executable sources are unchanged from the measured commit; only the two implementation records change, and the measurement does not require repetition.
+
+The completed records passed a fresh complete local self-check with exit status 0: formatting, workspace Clippy with warnings denied, locked all-feature workspace tests, frontend typecheck, lint and tests. Rust reported 827 passed, zero failed and 6 existing ignored tests; frontend tests reported 84 passed across 16 files. The focused pending-notification and isolated redirect runs above are retained prior executions, not fresh focused runs. Repository-wide full-check acceptance remains outstanding.
