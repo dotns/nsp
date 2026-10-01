@@ -1,6 +1,6 @@
 # Managed event delivery
 
-- **status**: completed
+- **status**: in_progress
 - **priority**: P1
 - **owner**: (assigned)
 - **createdAt**: 2026-10-01 01:31
@@ -22,7 +22,7 @@ Implementing and verifying managed event delivery.
 
 Investigation and proposal are recorded in the matching plan. Preparation completed successfully. Acceptance requires delivery/parser/recovery tests, managed stream and periodic scenarios, and the complete Rust and frontend self-check.
 
-The initial delivery regression failed because the periodic-only loop never opened the event stream. A test-support mutex initially remained live across an await; limiting its lexical scope corrected that compilation failure before the runtime regression was observed. The mock regression independently observed 404 instead of the required authenticated endpoint response. The parser, coalesced notifications and reconnect loop now pass the focused tests. Review strengthened the live-stream regression to separate event delivery from startup convergence and the protocol rejection regression to prohibit reconnect convergence from hiding a spurious fetch.
+The initial delivery regression failed because the periodic-only loop never opened the event stream. A test-support mutex initially remained live across an await; limiting its lexical scope corrected that compilation failure before the runtime regression was observed. The mock regression independently observed 404 instead of the required authenticated endpoint response. The parser, coalesced notifications and reconnect loop now pass the focused tests. The live-stream regression asserts delivery after startup convergence has settled. The protocol rejection regression asserts that malformed frames neither dispatch a cursor nor trigger a fetch while reconnect attempts are rejected.
 
 ## Acceptance results
 
@@ -37,4 +37,14 @@ The initial delivery regression failed because the periodic-only loop never open
 
 ## Remaining verification
 
-Implementation and local verification are complete. The isolated managed Docker scenarios still need execution through `E2E_MODE=managed bun run tests/e2e/src/runner.ts`. They assert prompt delivery before the deliberately long periodic deadline and periodic delivery with the stream rejected, including the HTTP write lock. No Docker suite or real-center latency measurement was run locally.
+Implementation is present; managed acceptance remains pending. The isolated managed Docker scenarios still need execution through `E2E_MODE=managed bun run tests/e2e/src/runner.ts`. They assert prompt delivery before the deliberately long periodic deadline and periodic delivery with the stream rejected, including the HTTP write lock. No Docker suite or real-center latency measurement was run locally.
+
+## Failed managed measurement
+
+The managed command `E2E_MODE=managed bun run tests/e2e/src/runner.ts` on source commit `48f1f0df848a0129f79fc1890f002e975c8d43e2` exited 1: 10 executed tests, 9 passed, 1 failed, 81 assertions and zero executed skips. The three traffic scenarios ran first and included node restarts. The prompt-delivery test then rejected its stale original-startup deadline before publishing a measured snapshot. Its expected timestamp was below 1790819901279 and the observed timestamp was 1790819948366. Timely event acceptance was not established. TLS initialization and periodic delivery under stream authentication rejection passed.
+
+The retained complete measurement log has SHA-256 `f5fc61dfff50c80ff6d9b7440a6a3516fa33b508f8fccad4a9ea22d92363c58e`; its JUnit inventory has SHA-256 `94d9359afe2f7508c2f57dc8bf14ff010ecf01ae3b690e543e6f6bab00512e43`. The executed companion identified in that log has SHA-256 `544f126a103dfe84fed37894823b5bbeff3632aae46112844fc530db67109f33`. This failed measurement is not repository acceptance.
+
+## Current observation design
+
+Retain previous capture history and establish a new lifecycle explicitly after preceding managed work. Record the monotonic clock before starting the stopped node and verify its actual configured interval. That start-call time plus the interval is a conservative lower bound for the next periodic deadline, since the node cannot create its timer before being started. Reject streams during initial startup, then connect a stalled stream and acknowledge a unique cursor through the production configuration loop. Check stream generation, stable capture counts and unfinished-work count before publishing. During the measurement, require an unchanged stream generation, exactly one new fetch carrying the acknowledged cursor, two duration readings and completion before the independently bounded periodic deadline. A fresh isolated managed inventory is still required.

@@ -23,6 +23,7 @@ let rejectedReportCursor: string | null = null;
 let configOutage = false;
 let eventReject = 0;
 let eventStall = false;
+let eventGeneration = 0;
 const eventClients = new Set<ReadableStreamDefaultController<Uint8Array>>();
 function emit(cursor: string): void {
   if (eventStall) return;
@@ -46,6 +47,7 @@ function events(req: Request, nodeId: string): Response {
     start(controller) {
       active = controller;
       eventClients.add(controller);
+      eventGeneration++;
       // A comment flushes response headers even while announcements are stalled.
       if (eventStall) controller.enqueue(new TextEncoder().encode(": connected\n\n"));
       else controller.enqueue(new TextEncoder().encode(`event: config_changed\ndata: ${JSON.stringify({ cursor: scriptedSnapshot["cursor"] ?? "" })}\n\n`));
@@ -197,7 +199,7 @@ async function testHook(req: Request, path: string): Promise<Response> {
     return new Response(stream, { headers: { "content-type": "text/plain" } });
   }
   if (path === "/__test__/events") {
-    if (req.method === "GET") return json({ connections: eventClients.size, reject: eventReject, stall: eventStall });
+    if (req.method === "GET") return json({ connections: eventClients.size, generation: eventGeneration, reject: eventReject, stall: eventStall });
     if (req.method === "PUT") {
       const body = await req.json() as { emit?: string; stall?: boolean; drop?: boolean; reject?: number };
       if (body.reject !== undefined) {
