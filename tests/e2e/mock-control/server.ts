@@ -21,6 +21,39 @@ let scriptedSnapshot: Record<string, unknown> = { kind: "noop" };
 let rejectedReports = 0;
 let rejectedReportCursor: string | null = null;
 let configOutage = false;
+let eventReject = 0;
+let eventStall = false;
+const eventClients = new Set<ReadableStreamDefaultController<Uint8Array>>();
+function emit(cursor: string): void {
+  if (eventStall) return;
+  const frame = new TextEncoder().encode(`event: config_changed\ndata: ${JSON.stringify({ cursor })}\n\n`);
+  for (const controller of eventClients) {
+    try { controller.enqueue(frame); } catch { eventClients.delete(controller); }
+  }
+}
+function dropEvents(): void {
+  for (const controller of eventClients) {
+    try { controller.close(); } finally { eventClients.delete(controller); }
+  }
+}
+function events(req: Request, nodeId: string): Response {
+  if (req.method !== "GET") return new Response(null, { status: 405 });
+  const node = nodes.get(nodeId);
+  if (!node?.bearer || req.headers.get("authorization") !== `Bearer ${node.bearer}`) return error("unauthorized", "Invalid node bearer", 401);
+  if (eventReject) return new Response(null, { status: eventReject });
+  let active: ReadableStreamDefaultController<Uint8Array>;
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      active = controller;
+      eventClients.add(controller);
+      // A comment flushes response headers even while announcements are stalled.
+      if (eventStall) controller.enqueue(new TextEncoder().encode(": connected\n\n"));
+      else controller.enqueue(new TextEncoder().encode(`event: config_changed\ndata: ${JSON.stringify({ cursor: scriptedSnapshot["cursor"] ?? "" })}\n\n`));
+    },
+    cancel() { eventClients.delete(active); },
+  });
+  return new Response(stream, { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } });
+}
 
 function object(value: unknown, keys: string[], required = keys): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("expected object");
@@ -163,6 +196,21 @@ async function testHook(req: Request, path: string): Promise<Response> {
     });
     return new Response(stream, { headers: { "content-type": "text/plain" } });
   }
+  if (path === "/__test__/events") {
+    if (req.method === "GET") return json({ connections: eventClients.size, reject: eventReject, stall: eventStall });
+    if (req.method === "PUT") {
+      const body = await req.json() as { emit?: string; stall?: boolean; drop?: boolean; reject?: number };
+      if (body.reject !== undefined) {
+        if (![0, 401, 503].includes(body.reject)) return new Response(null, { status: 400 });
+        eventReject = body.reject;
+      }
+      eventStall = body.stall ?? eventStall;
+      if (body.drop || eventReject) dropEvents();
+      if (body.emit !== undefined) emit(body.emit);
+      return json({ ok: true });
+    }
+    return new Response(null, { status: 405 });
+  }
   if (path === "/__test__/health") return json({ status: "ok" });
   if (path === "/__test__/bootstrap" && req.method === "POST") {
     const body = await req.json() as { node_id?: string };
@@ -183,6 +231,7 @@ async function testHook(req: Request, path: string): Promise<Response> {
       const value = await req.json() as Record<string, unknown>;
       assertConfig(value);
       scriptedSnapshot = value;
+      emit(typeof value["cursor"] === "string" ? value["cursor"] : "");
       return json({ ok: true });
     }
     if (req.method === "GET") return json(scriptedSnapshot);
@@ -212,12 +261,16 @@ async function testHook(req: Request, path: string): Promise<Response> {
 
 const reversePattern = /^\/api\/v1\/nodes\/([^/]+)\/(config|status|report)$/;
 const server = Bun.serve({
+  // Event connections remain open between configuration changes.
+  idleTimeout: 0,
   port: PORT,
   hostname: "0.0.0.0",
   async fetch(req) {
     const path = new URL(req.url).pathname;
     if (path.startsWith("/__test__/")) return testHook(req, path);
     if (path === "/api/v1/nodes/register") return register(req);
+    const streamMatch = path.match(/^\/api\/v1\/nodes\/([^/]+)\/events$/);
+    if (streamMatch) return events(req, streamMatch[1]!);
     const match = path.match(reversePattern);
     if (match) return reverseApi(req, match[1]!, match[2] as "config" | "status" | "report");
     return new Response(null, { status: 404 });

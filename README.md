@@ -342,6 +342,13 @@ Disabling control on an enrolled database is a startup error. HTTPS is required
 unless `NSP_CONTROL_ALLOW_INSECURE_HTTP=true` is explicitly set for local tests.
 The node posts configuration state and runtime status to the center on
 separate intervals. Every status includes its current service descriptor.
+An authenticated event stream prompts earlier configuration pulls. Notifications
+are bounded to 4096 bytes, compared with the processed cursor by equality, and
+coalesced through the same serialized fetch/apply loop as periodic pulls. Fetches
+are spaced by at least 250 milliseconds. Stream reconnects use capped exponential
+backoff with jitter and always fetch for convergence; periodic pulls continue
+through stream outages. Stream authentication failures preserve enrollment and
+the local business write lock. Redirects are refused without forwarding credentials.
 
 The center supplies rich users, complete managed settings and firewall rules
 with stable identities through strict full, delta, reset and noop responses.
