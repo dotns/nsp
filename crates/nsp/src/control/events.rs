@@ -9,7 +9,35 @@ pub(super) const FETCH_SPACING: Duration = Duration::from_millis(250);
 #[derive(Clone, Default)]
 pub(super) struct Wake {
     pub generation: u64,
-    pub cursor: Option<String>,
+    pub announcements: u64,
+    pending: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+impl Wake {
+    fn announce(&mut self, cursor: String) {
+        self.announcements = self.announcements.wrapping_add(1);
+        let mut pending = self.pending.lock().expect("event pending lock");
+        if !pending.contains(&cursor) {
+            // Two distinct opaque values suffice to witness a change relative to
+            // any authoritative cursor, including a response still in flight.
+            if pending.len() == 2 {
+                pending.remove(0);
+            }
+            pending.push(cursor);
+        }
+    }
+
+    pub(super) fn differs_from(&self, cursor: Option<&str>) -> bool {
+        self.pending
+            .lock()
+            .expect("event pending lock")
+            .iter()
+            .any(|pending| Some(pending.as_str()) != cursor)
+    }
+
+    pub(super) fn clear_pending(&self) {
+        self.pending.lock().expect("event pending lock").clear();
+    }
 }
 
 #[derive(Default)]
@@ -98,7 +126,7 @@ impl Client {
         while let Some(chunk) = response.chunk().await? {
             for byte in chunk {
                 if let Some(cursor) = parser.byte(byte)? {
-                    wakes.send_modify(|wake| wake.cursor = Some(cursor));
+                    wakes.send_modify(|wake| wake.announce(cursor));
                 }
             }
         }

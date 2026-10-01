@@ -479,7 +479,7 @@ impl ControlClient {
             let reconnect = wake.generation != generation;
             generation = wake.generation;
             let needed = match self.repo().processed_cursor().await {
-                Ok(cursor) => wake.cursor.is_some() && wake.cursor != cursor,
+                Ok(cursor) => wake.differs_from(cursor.as_deref()),
                 Err(error) => {
                     tracing::warn!(%error, "managed cursor read failed");
                     true
@@ -491,7 +491,13 @@ impl ControlClient {
             tokio::time::sleep_until(next_fetch).await;
             // Notifications preceding this fetch are covered by its authoritative response.
             // Notifications received during the fetch remain unread for the next iteration.
-            generation = notifications.borrow_and_update().generation;
+            generation = {
+                // Hold the watch read guard while clearing: an announcement cannot
+                // be added between clearing pending state and consuming its version.
+                let wake = notifications.borrow_and_update();
+                wake.clear_pending();
+                wake.generation
+            };
             if let Err(error) = async {
                 self.resume().await?;
                 self.retry_policies().await?;
@@ -974,7 +980,7 @@ mod tests {
         f.center.state.script.lock().unwrap().push(
             json!({"kind":"delta", "cursor":"during-pending", "upsert":[user("second-inflight")]}),
         );
-        witness.borrow_and_update();
+        let consumed = witness.borrow_and_update().announcements;
         send_frame(
             &f,
             b"event: config_changed\ndata: {\"cursor\":\"during-pending\"}\n\nevent: config_changed\ndata: {\"cursor\":\"fetch-result\"}\n\n",
@@ -982,7 +988,7 @@ mod tests {
         // Observe actual stream consumption before releasing the authoritative response.
         until(async || {
             witness.has_changed().unwrap()
-                && witness.borrow().cursor.as_deref() == Some("fetch-result")
+                && witness.borrow().announcements.wrapping_sub(consumed) == 2
         })
         .await;
         f.center.state.config_release.notify_one();
@@ -1017,6 +1023,13 @@ mod tests {
             "an in-flight pending change was erased by a duplicate: cursor={cursor:?}, fetches before={before}, after={after}",
         );
         assert_eq!(after, before + 2);
+        assert!(f
+            .client()
+            .repo()
+            .desired_user("second-inflight")
+            .await
+            .unwrap()
+            .is_some());
     }
     #[test]
     fn redirect_witness_initializes_tls_without_prior_test_execution() {
@@ -2010,6 +2023,7 @@ mod tests {
         let _server = RunningControl(tokio::spawn(async move {
             axum::serve(listener, app).await.unwrap()
         }));
+        crate::tls::install_default_crypto_provider();
         // Calibrate the receiving endpoint by making one known unauthenticated request.
         reqwest::get(&location).await.unwrap();
         assert_eq!(received.lock().unwrap().len(), 1);

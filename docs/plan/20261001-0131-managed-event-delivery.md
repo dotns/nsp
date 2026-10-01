@@ -1,8 +1,7 @@
 # Managed event delivery
 
-- **status**: completed
+- **status**: in_progress
 - **createdAt**: 2026-10-01 01:31
-- **completedAt**: 2026-10-01 02:49
 - **approvedAt**: 2026-10-01 01:31
 - **relatedTask**: 20261001-0131-managed-event-delivery
 
@@ -62,6 +61,20 @@ The corrected isolated managed inventory passed. The failed inventory is retaine
 
 With a 30,000-millisecond periodic interval, event delivery readings were 504.061571 and 504.403544 milliseconds. The stream generation remained 3 with one active connection; configuration captures advanced from 19 to 20. Completion at monotonic time 76507.920473 preceded the independently bounded periodic deadline 99277.571682. The negative control excluded delivery without notification, and the fetch used the acknowledged cursor. Periodic delivery under stream authentication rejection also passed while preserving enrollment ownership and refusal of local business writes.
 
-The successful measurement log has SHA-256 `3d86a1cfc377a91ceed2b1bf5c1847e2166a302d13e6eee81222a7f718a27ff9`; its preserved JUnit inventory has SHA-256 `f938a5b7d2fd8d8c3da20993ec52468a7ca2dcc2d629c9dd5ae7f3a26e9f3046`. The initial failed measurement and failing-first regression evidence remain retained. This successful managed inventory completes the implementation acceptance records; it does not establish acceptance by the repository-wide full check, which has not yet accepted this candidate. The completion update changes only these two records, leaving executable sources identical to the measured commit.
+The successful measurement log has SHA-256 `3d86a1cfc377a91ceed2b1bf5c1847e2166a302d13e6eee81222a7f718a27ff9`; its preserved JUnit inventory has SHA-256 `f938a5b7d2fd8d8c3da20993ec52468a7ca2dcc2d629c9dd5ae7f3a26e9f3046`. The initial failed measurement and failing-first regression evidence remain retained. This successful managed inventory completes the implementation acceptance records; it does not establish acceptance by the repository-wide full check, which has not yet accepted this candidate. That completion update changed only these two records; the subsequent notification correction below changes executable sources.
 
 The completion update passed the prescribed complete local self-check with exit status 0: formatting, workspace Clippy with warnings denied, locked all-feature workspace tests, frontend typecheck, lint and tests. Rust reported 824 passed, zero failed and 6 existing ignored tests; frontend tests reported 84 passed across 16 files. This local result remains distinct from repository-wide full-check acceptance.
+
+## Pending notification preservation and isolated redirect verification
+
+A latest-cursor slot lost a differing pending announcement when a later duplicate equaled the processed cursor or the held response cursor. The idle regression stayed at `already-processed` with no additional fetch; the in-flight regression stayed at `fetch-result` after only one additional fetch. Both assertions failed with exit status 101 after being moved into the existing control test module. The original failing-first stream evidence and earlier failed and successful managed inventories remain retained.
+
+Pending notifications now retain at most two distinct opaque cursor values. Two distinct values preserve evidence of a difference from any single authoritative cursor without ordering cursors or allocating an unbounded queue. Duplicate announcements cannot replace that evidence. Pending state and the watch version are consumed together immediately before a serialized fetch while holding the watch read guard, so a concurrent writer cannot slip between clearing the state and consuming its version. Notifications during a fetch remain available after the authoritative response. Minimum fetch spacing, periodic pulling and reconnect generation convergence are unchanged.
+
+The in-flight regression observes exactly two parsed announcements through a monotonically incremented consumption counter before releasing the held response. Its positive control, processed-cursor checks, applied-user checks and exact additional fetch count remain intact. The idle case requires one additional fetch; the in-flight case requires two, including the held fetch. No timing sleep substitutes for the consumption witness.
+
+The redirect receiving-endpoint control previously constructed its first reqwest client without initializing the required TLS provider. Its standalone witness failed with `No provider set` and exit status 101. The test now installs the provider before its first request, retaining the known unauthenticated receiving-endpoint control and assertions that a redirect forwards neither a request nor a bearer. This corrects test initialization; it does not establish any production credential-forwarding defect.
+
+Notification audit covered the announcement writer, reconnect-generation writer, channel construction, duplicate comparisons, watch reads and pre-fetch consumption in `control.rs` and `control/events.rs`. The shared pending state fixes both idle and in-flight loss boundaries; generation changes remain independent of cursor equality. Other processed-cursor uses validate authoritative responses or persist/report acknowledged state and do not coalesce announcements. TLS audit covered both control client builders and the direct redirect request, enrollment's builder and test initialization, production startup, managed-policy setup and TLS builders. Only the direct redirect request required correction. Outside this change, the split source client receives provider initialization from startup or its explicit test helper; DNS TLS tests initialize explicitly, and QUIC and static-certificate code initialize or supply a provider. These sites remain unchanged.
+
+This correction changes production notification state in `crates/nsp/src/control.rs` and `crates/nsp/src/control/events.rs`, in addition to regression tests and these two records. The successful managed inventory on `d140cb096b78ab43c57b127a4825f5d3963faf7b` covers the earlier executable sources. A fresh isolated managed measurement is required for the changed notification implementation; repository-wide full-check acceptance remains separate.
