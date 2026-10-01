@@ -1482,6 +1482,7 @@ fn epoch_seconds() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    include!("ipset_cleanup_survives_inherited_executable_writers.rs");
     use super::*;
 
     use std::{
