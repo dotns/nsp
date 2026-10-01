@@ -1,6 +1,6 @@
 # Idempotent SS shaping
 
-- **status**: completed
+- **status**: implementing
 - **createdAt**: 2026-10-01 18:13
 - **approvedAt**: 2026-10-01 18:13
 - **relatedTask**: [Idempotent SS shaping](../task/20261001-1813-idempotent-ss-shaping.md)
@@ -17,7 +17,7 @@ Preserve shaping rates, exact ownership, driver apply/revert failures and traffi
 
 ## Additional lifecycle corrections
 
-The managed DNS fixture must own its actual listener endpoints. A retained-owner exclusion control and a competing owner on the old released address establish the race before correction. Bind UDP and TCP to configured port zero independently and publish both actual endpoints through the existing spawn result and driver accessor. They may differ. Keep exact nonzero configured binds and startup-error propagation. Real UDP/TCP forwarding before and after an upstream change uses the published addresses and confirms stable sockets.
+The managed DNS fixture must own its actual listener endpoints. Historical retained-owner exclusion and released-address failure evidence establish the original fixture defect. The final witness continuously retains its first UDP socket through the exclusion control, real driver startup and shutdown, without releasing and reclaiming its address. Bind UDP and TCP to configured port zero independently and publish both actual endpoints through the existing spawn result and driver accessor. They may differ. Keep exact nonzero configured binds and startup-error propagation. Real UDP/TCP forwarding before and after an upstream change uses the published addresses and confirms stable sockets.
 
 Three-point shaping and packet observations establish that SS cleanup removes no WG-owned state. The userspace backend prematurely evicts a never-handshaken peer despite successful installation less than a second earlier. A distinct fresh peer's first packet succeeds while the original first packet fails, without retry.
 
@@ -34,3 +34,7 @@ The final committed executable source passes the complete formatting, strict Cli
 ## Related-site review
 
 Kernel logical storage remains separate from live selector handles. The direct/lazy WG install and removal paths all maintain the same installation-age ownership. Other handshake matches expose statistics or fixtures. The unrelated DNS port-probe helper remains unchanged and separately tracked; it does not weaken the managed fixture's ownership assertions. Shared tracking indexes and changelog are unchanged.
+
+## Continuous witness ownership
+
+The correction removes only the test witness's release and rebind gap. Production code and managed executable/test inputs remain unchanged; previously measured managed results stay associated with their original source. Verify the corrected committed test source with both real DNS regressions and the complete workspace command, and retain an exact source diff and native executable hashes.
