@@ -1,6 +1,6 @@
 # Idempotent SS shaping
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **createdAt**: 2026-10-01 18:13
 
@@ -63,4 +63,12 @@ An unrelated DNS test helper, `pick_listener_port` at `dns-driver/src/lib.rs:597
 
 ## Continuous witness ownership
 
-The earlier ownership witness released its original socket and rebound the address as a competing owner. A different allocator could claim that address between those operations, causing the witness itself to fail before driver startup. Remove that release and rebind, and keep the original socket until after the real DNS driver shuts down. All original exclusion controls, nonzero actual UDP/TCP endpoint assertions and real upstream forwarding assertions remain intact. Historical released-address failures and successful managed measurements retain their original source and artifact identities. Corrected-source focused DNS and complete workspace validation remain pending.
+The earlier ownership witness released its original socket and rebound the address as a competing owner. A different allocator could claim that address between those operations, causing the witness itself to fail before driver startup. Remove that release and rebind, and keep the original socket until after the real DNS driver shuts down. All original exclusion controls, nonzero actual UDP/TCP endpoint assertions and real upstream forwarding assertions remain intact. Historical released-address failures and successful managed measurements retain their original source and artifact identities. Corrected-source focused DNS and complete workspace validation now pass.
+
+The corrected witness source is committed as `69cf2416e80108e07f734e3bc09c1d18771a6d48`. Each focused real DNS command passes one test with actual exit 0: `cargo test -p nsp --locked managed_dns_forwarding_fixture_retains_listener_ownership -- --nocapture` in `dns-continuous-ownership.log`, and `cargo test -p nsp --locked managed_settings_apply_changes_live_dns_forwarding -- --nocapture` in `dns-continuous-forwarding.log`. Both run the actual native test executable with SHA256 `00ead0b6041b7bf01a9753e8b89a41e7502b95da0b0367a1341cdb062438a523`.
+
+The complete corrected-source formatting, strict Clippy, locked all-feature workspace and UI command passes, actual exit 0 in `self-check-continuous-ownership.log` and its exit file: 844 Rust tests passed, six existing ignored, and 84 UI tests passed. Its actual node test executable SHA256 is `57060bf5dec4a86e2fd3ce62afc6fa146904489f47352b64c5896aa4ecb7b2bc`; all 41 native executables are separately identified. The ownership and real before/after UDP/TCP forwarding assertions run again in this complete command. All existing peer-age controls remain unchanged and pass.
+
+Exact whole-file reconstruction from the previously measured source proves that the only code changes remove two release/rebind lines and replace the final competing-owner drop with the original owner's drop, entirely within the `cfg(test)` witness. The production prefix hash stays `a809cb57bc47534c02e1ece41e6af81b635c4e0cd3cf89b4c3f45a2a04f08d4b`. Every other tracked code/build/test input is unchanged; only this test file and the two own records differ. The real upstream forwarding test is byte-identical. These proofs are retained in `dns-continuous-ownership-source-proof.json` and exact source diffs. No fresh Docker execution is claimed. The two earlier whole managed results remain associated with source `3a08c827`, their executed test hash, both running image identities and actual node executable hash recorded above.
+
+The complete changed-site audit covers this witness, the real forwarding fixture and its owned upstream workers/client, the DNS listener state/accessor/spawn adoption, the existing availability-checking spawner, port-zero validation regression and actual server binds/results. No other changed site releases and reclaims a selected address. The unrelated port-probe helper remains deferred. A whole-file textual search also matches an unchanged DNS-disabled policy fixture's temporary port sampling expression; no additional required edit is established and it remains outside this fixture correction.
