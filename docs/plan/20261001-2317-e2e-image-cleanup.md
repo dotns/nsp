@@ -1,30 +1,34 @@
 # Remove run-owned end-to-end image tags
 
-- **status**: proposed
+- **status**: completed
 - **createdAt**: 2026-10-01 23:17
 
 ## Context
 
-The run scope defines four locally built image tags: node, tester, QUIC tester, and mock control. Container, volume, and network cleanup currently leaves those tags behind. Cleanup must remove only these exact names after containers are gone, without forcing image removal or pruning build caches.
-
-The runner builds the node image in `main()` before `runMode()` calls its pre-run teardown. Each mode also tears down before returning, and `main()` can run multiple modes. Removing image tags in every existing teardown therefore deletes the freshly built node image before its first use and between modes. The split-tunnel path also has separate pre-run and final teardown calls.
+The run scope defines four locally built image tags: node, tester, QUIC tester, and mock control. Existing cleanup leaves those tags behind. The node image is built before per-mode cleanup, so deleting images during every cleanup would remove the fresh node tag and prevent later modes from using it.
 
 ## Proposal
 
-Expose an explicit list of the scope's four image tags and test exact ownership against another scope. Remove tags by name using non-forced Docker image removal; ignore an already absent tag and report other removal failures. Keep cleanup after the container sweep.
+Expose the scope's four exact image tag names and test ownership against another scope. Sweep stale containers, volumes, networks, and tags before the node build. Keep intermediate mode cleanup limited to containers, volumes, and networks. Remove the exact tags after container cleanup when the invocation finishes, including exceptions, signals, and split-tunnel execution.
 
-Run the stale-resource cleanup before building the node image. Preserve images through intermediate mode cleanup and remove them at the final run teardown, including failure and signal cleanup. This requires changes to lifecycle call sites in addition to the teardown body. Restricting edits to the teardown body cannot express this ordering faithfully.
+Image removal uses exact tag names and no force flag. Already absent tags are acceptable. Check for containers using each image and retain and report images still in use. Do not prune BuildKit caches or remove base images or another scope's tags.
+
+With `NO_BUILD=1`, retain all image tags during both pre-run and final cleanup because the invocation reuses images it does not own. Resource cleanup is unchanged. Keep the image build function, execution modes, and their controls unchanged.
 
 ## Scope
 
-The image list, its focused tests, the runner cleanup lifecycle, and one README sentence describing image cleanup. No cache pruning, base-image removal, or unrelated cleanup.
+The image list, its tests, the runner's teardown lifecycle, and one README sentence describing image cleanup and the reuse boundary. No unrelated cleanup or shared documentation changes.
 
 ## Validation
 
-Establish a failing ownership-list test before implementing it. Run the focused run-scope tests and the complete Rust and UI self-check. Docker lifecycle verification remains outstanding until the runner lifecycle can be changed safely.
+Establish a failing four-tag ownership test before implementing the list. Run focused run-scope acceptance and the complete Rust and UI self-check with recorded exit statuses. Container and image lifecycle verification uses the Docker suite separately.
 
-## Open constraint
+## Results
 
-The permitted runner edits currently cover teardown only. Implementation requires permission to change the pre-run, intermediate, and final cleanup call sites and move the node build after the stale-resource sweep. No executable changes have been made while this constraint is unresolved.
+The initial ownership regression failed because `runImageTags` was absent: `TypeError: runImageTags is not a function`. After implementation, the focused tests reported 8 passed and 0 failed, including exact ownership for two distinct scopes.
 
-The existing Rust and UI self-check completed successfully. The existing run-scope tests also passed. These results establish the current baseline; image cleanup has not been implemented or verified.
+The runner now sweeps stale tags before building, retains images between modes, and requests image cleanup on normal completion, exceptions, and signals. Split-tunnel execution also reaches final cleanup. `NO_BUILD=1` disables image cleanup during both sweeps. Existing image names are matched against the four owned tags; containers using an image cause it to be retained and reported. Removal uses tag names without force and tolerates an already absent tag.
+
+Formatting, Clippy, Rust tests, UI typecheck, UI lint, and UI tests completed with exit status zero. Rust test summaries reported 854 passed, 0 failed, and 6 existing ignored tests. UI tests reported 84 passed across 16 files. Runner bundling also passed. The image build function is unchanged.
+
+Implementation completed at 2026-10-01 23:34 UTC. Docker lifecycle verification remains external to these unit and workspace checks.

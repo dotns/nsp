@@ -12,7 +12,7 @@
 // Run from anywhere: `bun run e2e` inside `tests/e2e/`, or
 // `bun run tests/e2e/src/runner.ts` from the repo root.
 
-import { createRunScope, createRunNetwork } from "./lib/run-scope.ts";
+import { createRunScope, createRunNetwork, runImageTags } from "./lib/run-scope.ts";
 import { prepareManagedCompanion } from "./lib/companion.ts";
 import { captureManagedSetupFailure } from "./lib/managed-setup-diagnostics.ts";
 import { chmod, mkdir, rm } from "node:fs/promises";
@@ -374,7 +374,10 @@ async function listByLabel(kind: "ps" | "volume" | "network"): Promise<string[]>
     .filter((s) => s.length > 0);
 }
 
-async function teardown(composeFiles: string[] = [COMPOSE_FILE]): Promise<void> {
+async function teardown(
+  composeFiles: string[] = [COMPOSE_FILE],
+  removeImages = false,
+): Promise<void> {
   header("tearing down compose project");
   const composeArgs = composeFiles.flatMap((f) => ["-f", f]);
   if (activeEnv) {
@@ -413,6 +416,36 @@ async function teardown(composeFiles: string[] = [COMPOSE_FILE]): Promise<void> 
     await run(["docker", "network", "rm", ...networks], { failOk: true });
   }
   activeEnv = undefined;
+
+  // Reused images are not owned by a NO_BUILD invocation. Intermediate
+  // mode cleanup also retains the tags needed by subsequent modes.
+  if (removeImages && process.env["NO_BUILD"] !== "1") {
+    const images = await run([
+      "docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}",
+    ]);
+    if (images.code !== 0) {
+      throw new Error(`docker image query failed: ${images.stderr.trim()}`);
+    }
+    const present = new Set(images.stdout.trim().split("\n"));
+    for (const image of runImageTags(SCOPE)) {
+      if (!present.has(image)) continue;
+      const users = await run([
+        "docker", "ps", "-aq", "--filter", `ancestor=${image}`,
+      ]);
+      if (users.code !== 0) {
+        console.warn(`WARNING: retaining ${image}; container query failed: ${users.stderr.trim()}`);
+        continue;
+      }
+      if (users.stdout.trim()) {
+        console.warn(`WARNING: retaining ${image}; still in use by container(s): ${users.stdout.trim()}`);
+        continue;
+      }
+      const removed = await run(["docker", "image", "rm", image], { failOk: true });
+      if (removed.code !== 0 && !removed.stderr.includes(`No such image: ${image}`)) {
+        console.warn(`WARNING: could not remove ${image}: ${removed.stderr.trim()}`);
+      }
+    }
+  }
 }
 
 // Active compose-file set used by the signal-handler teardown so it
@@ -423,7 +456,7 @@ function installSignalHandlers(): void {
   const onSignal = (signal: string, exitCode: number) => {
     void (async () => {
       console.log(`\n==> received ${signal}; cleaning up`);
-      await teardown(activeComposeFiles);
+      await teardown(activeComposeFiles, true);
       process.exit(exitCode);
     })();
   };
@@ -559,6 +592,8 @@ async function runMode(
 async function main(): Promise<number> {
   installSignalHandlers();
   await checkWireguardModule();
+  // Sweep a crashed invocation before creating any new image tags.
+  await teardown(activeComposeFiles, true);
   if (process.env["E2E_MODE"] !== "split-tunnel") await buildImage();
   await prepareResultsDir();
 
@@ -613,9 +648,10 @@ async function main(): Promise<number> {
 
 try {
   const code = await main();
+  await teardown(activeComposeFiles, true);
   process.exit(code);
 } catch (err) {
   console.error(err instanceof Error ? err.message : String(err));
-  await teardown(activeComposeFiles);
+  await teardown(activeComposeFiles, true);
   process.exit(1);
 }
