@@ -251,7 +251,13 @@ predicate that timed out so triage is straightforward.
 The managed mode runs `14-control-center.test.ts` and `27-managed-traffic.test.ts`.
 The processing suite checks full/delta outcomes, isolated user rejection and
 correction, durable report redelivery, incomplete receipt recovery, completed-item
-preservation and reset/noop cursors. Traffic uses credentials supplied by the
+preservation and reset/noop cursors. A deliberately long 30-second configuration
+interval demonstrates prompt event delivery and periodic delivery while the event
+stream rejects authentication, including preservation of the local write lock.
+The private mock exposes `/__test__/events` controls for `emit`, `stall`, `drop`
+and `reject` (0, 401 or 503). Rust in-process stream tests cover parser bounds,
+coalescing, serialized fetch/application, in-flight wakes, redirects and reconnect
+convergence independently of Docker. Traffic uses credentials supplied by the
 mock center for Shadowsocks through sslocal, SOCKS5, HTTP CONNECT, WireGuard and
 WireGuard over QUIC. Rotation rejects superseded credentials; revocation and
 expiry during an outage remain effective through restart until an extension.

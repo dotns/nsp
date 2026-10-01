@@ -24,6 +24,49 @@ if (managed) describe("managed control processing", () => {
     expect(response.body.code).toBe("managed_by_center");
   });
 
+  test("an event delivers a desired change well before the periodic interval", async () => {
+    const intervalMs = Number(runValue("NSP_CONTROL_INTERVAL_SECS")) * 1000;
+    expect(intervalMs).toBeGreaterThanOrEqual(30_000);
+    const elapsed = (start: number, end: number) => end - start;
+    // Independently known timestamps calibrate the duration calculation.
+    expect(elapsed(100, 1100)).toBe(1000);
+    await waitUntil(10_000, async () => (await center("events")).connections > 0, { label: "active managed event stream" });
+    const firstPull = (await captures()).config[0]!;
+    // The first periodic deadline has not arrived and cannot deliver this change.
+    expect(Date.now() + 5000).toBeLessThan(firstPull.at + intervalMs);
+    const cursor = `stream-${uniqueSuffix()}`;
+    const id = `stream-user-${uniqueSuffix()}`;
+    const started = performance.now();
+    await center("snapshot", "PUT", { kind: "delta", cursor, upsert: [richUser(id)] });
+    await waitUntil(5000, async () => (await client.status("GET", `/api/users/${id}`)).status === 200, { label: "stream-delivered user" });
+    const first = elapsed(started, performance.now());
+    expect((await client.ok<User>("GET", `/api/users/${id}`)).source).toBe("control");
+    const second = elapsed(started, performance.now());
+    expect(first).toBeLessThan(intervalMs / 4);
+    expect(second).toBeLessThan(intervalMs / 4);
+  });
+
+  test("periodic pull delivers while the event stream rejects authentication and retains ownership", async () => {
+    const cursor = `periodic-${uniqueSuffix()}`;
+    const id = `periodic-user-${uniqueSuffix()}`;
+    const enrollmentCount = (await captures()).register.length;
+    await center("events", "PUT", { reject: 401, drop: true });
+    try {
+      expect((await center("events")).connections).toBe(0);
+      await center("snapshot", "PUT", { kind: "delta", cursor, upsert: [richUser(id)] });
+      await waitUntil(45_000, async () => (await client.status("GET", `/api/users/${id}`)).status === 200, { label: "periodic delivery without stream" });
+      expect((await center("events")).connections).toBe(0);
+      expect((await captures()).register.length).toBe(enrollmentCount);
+      expect((await client.ok<User>("GET", `/api/users/${id}`)).source).toBe("control");
+      const write = await client.status<{ code: string }>("POST", "/api/users", { name: "still-refused" });
+      expect(write.status).toBe(409);
+      expect(write.body.code).toBe("managed_by_center");
+    } finally {
+      await center("events", "PUT", { reject: 0 });
+      await waitUntil(35_000, async () => (await center("events")).connections > 0, { label: "event stream recovery after rejection" });
+    }
+  }, 90_000);
+
   test("full then delta processes valid users despite rejection and clears corrected failures", async () => {
     const service = await descriptor();
     const cursor = `  full|\ncafé-${uniqueSuffix()}  `;
@@ -90,7 +133,7 @@ if (managed) describe("managed control processing", () => {
   test("reset removes the cursor and the next noop leaves it absent", async () => {
     const before = (await captures()).config.length;
     await center("snapshot", "PUT", { kind: "reset" });
-    await waitUntil(20_000, async () => (await captures()).config.slice(before).some((capture) => !("cursor" in capture.body)), { label: "unconditional pull after reset" });
+    await waitUntil(40_000, async () => (await captures()).config.slice(before).some((capture) => !("cursor" in capture.body)), { label: "unconditional pull after reset" });
     const count = await sqliteAgainstNspDb("SELECT COUNT(*) FROM managed_config_work WHERE completed=0;");
     expect(count.stdout.trim()).toBe("0");
   });
