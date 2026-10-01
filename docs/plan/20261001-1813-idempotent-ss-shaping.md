@@ -24,3 +24,19 @@ Kernel u32 identities encode table, bucket and node fields. Identity conversion 
 ## Alternatives
 
 Removing shaping or clearing qdiscs loses the configured behavior. Retrying the same invalid identity cannot establish idempotence.
+
+## Listener and packet-path verification
+
+The DNS forwarding fixture releases its UDP probe before startup. A retained socket must exclude a competing owner; after releasing it, an independently retained competing socket exposes the fixture defect deterministically. Configure the real listener with port zero and publish its actual bound address while preserving configured addresses and startup failures. Address publication currently requires inspecting the socket-binding implementation.
+
+Capture owned traffic-control state, persisted ownership, interface counters and WireGuard observations before rated SS traffic, after its domain and port changes, and at the first WireGuard packet result. The completed control-plane outcomes do not establish packet delivery. Preserve failed results until their causal explanation is established.
+
+## Ownership and packet diagnosis results
+
+The deterministic DNS ownership witness first proves that a retained UDP socket excludes a second owner. It then releases that address, retains a competing owner there, and starts the real DNS driver using the current fixture shape. Startup fails with `AddrInUse`, exposing the released-address defect without a timing-dependent race. The failing assertion and command exit are preserved in `dns-ownership-failing-first.log` and `dns-ownership-failing-first.exit`.
+
+The listener spawner currently returns only UDP/TCP task handles, and configuration validation rejects port zero. Publishing the address actually bound requires reading and possibly extending the socket-binding implementation in `dns-driver/src/server.rs`. That path has not been inspected or modified; address publication and the forwarding fixture repair remain incomplete.
+
+Managed packet diagnostics now capture kernel qdiscs, classes, filters, persisted owners, interface counters, WireGuard observations, running image identity, actual executable hash and executed test hash at three points: before the SS case, after it, and at the first WG packet result. The diagnostic command stopped before any node or tester started: the Docker build could not download Rust toolchain metadata because the connection was reset. Its actual exit is 1, with complete output in `managed-packet-diagnosis.log`. No new executed artifact or packet snapshots exist for this run, and no acceptance pass is claimed.
+
+The earlier packet log records an idle peer removal before lazy installation on the first handshake. The userspace backend disables its tc apply path. Neither observation alone establishes the cause of the original packet failure; the required real packet comparison has not run. The deterministic DNS regression intentionally remains failing until the real listener fixture can be repaired. Earlier shaping results and failing evidence remain preserved. No retries, replaced addresses, relaxed outcomes or production behavior changes were added.
