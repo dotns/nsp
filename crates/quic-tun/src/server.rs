@@ -289,6 +289,14 @@ struct PolicyCommand {
     reply: oneshot::Sender<Result<(), ServerError>>,
 }
 
+struct BoundAddrGuard(Arc<ArcSwapOption<SocketAddr>>);
+
+impl Drop for BoundAddrGuard {
+    fn drop(&mut self) {
+        self.0.store(None);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AcceptResult {
     Accepted,
@@ -740,6 +748,7 @@ async fn run_inner(
     bound_addr: Arc<ArcSwapOption<SocketAddr>>,
     socket: Option<std::net::UdpSocket>,
 ) -> Result<(), ServerError> {
+    let _bound_addr_guard = BoundAddrGuard(bound_addr.clone());
     if args.tls_quic.alpn_protocols.len() != 1
         || args.tls_quic.alpn_protocols[0].as_slice() != ALPN_NSPWG
     {
