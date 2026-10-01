@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-10-01 00:36 [completed]
+
+Managed control stores envelopes before runtime projection, resumes incomplete
+work, queues correlated outcomes and reports, and advances cursors after
+processing. User removals precede policy changes and user upserts. Policy
+snapshots validate complete JSON documents and consumed field domains while
+preserving live rule masks and next-hop families for reconciliation. Isolated
+managed traffic and standalone inventories passed within their recorded coverage;
+skipped behavior remains outside accepted coverage. See
+[20260930-0943-managed-control-processing](task/20260930-0943-managed-control-processing.md).
+
+The installation guard still rejects an unspecified default destination with an
+IPv6 gateway. Current default producers and split/WireGuard data paths use IPv4;
+gateway-based family inference remains follow-up work.
+
 ## 2026-09-30 16:13 [completed]
 
 The runtime image now includes ipset for enabled split tunnels. The bootstrap
