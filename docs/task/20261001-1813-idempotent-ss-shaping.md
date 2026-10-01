@@ -1,6 +1,6 @@
 # Idempotent SS shaping
 
-- **status**: completed
+- **status**: in_progress
 - **priority**: P1
 - **createdAt**: 2026-10-01 18:13
 
@@ -101,3 +101,10 @@ Both managed commands preserve initial 256 kbit/s rated SS traffic/accounting, c
 The two running node image manifests are `sha256:c02a59da4c92bf57d3d50426de8cc9405776a236090d82f6eb4b2858c6db8f44` and `sha256:91bc7b49efa3ad64e74a72e132cb332d12f91a9f7a1b1e3e597c6eda00ca7b01`. Both actual node executables have SHA256 `3717754be0f84bfefa444a6ec6a833ea619ec83b98635df2403c9353d7a586f7`; executed managed test-source SHA256 remains `50babb6b811c83506eb064727611a03e0e0e81d34d86ef2c11a05bae6cbb3690`. Each run retains three ownership/counter/WG snapshots, SS before/after/change identities and fresh-peer observations. Historical measurements retain their original source/artifact identities; all 48 files in the prior evidence manifest still match their preserved hashes.
 
 The complete related-site review covers both inventory readers, all parsers and consumers, apply/reconcile/removal and ingress cleanup, both persistent commit points, exact teardown and shared-class checks, SS/WG callers, every backend cache publication/removal/currency check/error exit/fast-path reader, direct installation, routine sync, expiry and shutdown. Unchanged driver shutdown logging retains recovery rows after owner-removal errors. Broad delete-error string predicates remain reviewed, unconfirmed candidates. No additional confirmed correction outside the authorized traffic-control and lazy-backend files is established. Earlier DNS continuous ownership and independent actual UDP/TCP endpoint corrections and the unrelated deferred port helper remain unchanged.
+
+
+## Replacement revocation cleanup
+
+The replacement's final currency check withholds validation after explicit rejection but leaves the successfully installed replacement alive. The initial rollback has already consumed its one-use removal callback. Allow a cloneable callback to remove after either successful installation, using the same underlying backend. Forget physical bookkeeping only after removal succeeds; propagate removal failure while retaining age and withholding validated eligibility. Preserve authoritative read-error and return semantics, routine-sync origin, idle expiry and explicit revoke/disable.
+
+The original revocation regression, unchanged assertion consolidation and 13-case installation boundary matrix are retained as separate commits. Establish their original failing observations before applying the production correction. Verify both rollback boundaries, removal/read errors, successful validation and independent physical-age/cache controls, then run the complete committed-source workspace command and two new complete sequential managed acceptances. Acceptance remains outstanding; historical results remain associated with their original source and artifacts.
