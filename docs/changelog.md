@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-10-01 23:38 [completed]
+
+The end-to-end runner removes its four exact image tags after container cleanup
+on completion, exceptions and signals, and sweeps stale tags before building.
+Intermediate mode cleanup retains images for subsequent modes. Removal uses no
+force flag; images still in use are retained and reported. `NO_BUILD=1` retains
+all image tags, and BuildKit caches and other scopes remain untouched. Ownership
+tests and the complete Rust and UI checks passed. See
+[Remove run-owned end-to-end image tags](task/20261001-2317-e2e-image-cleanup.md).
+
 ## 2026-10-01 22:56 [completed]
 
 Dedicated Shadowsocks shaping uses complete observed kernel selector handles

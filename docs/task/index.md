@@ -79,3 +79,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261001-0131-managed-event-delivery Managed event delivery**](20261001-0131-managed-event-delivery.md) `P1`
 - [x] [**20261001-1009-quic-listener-publication-lifetime QUIC listener publication lifetime**](20261001-1009-quic-listener-publication-lifetime.md) `P1`
 - [x] [**20261001-1813-idempotent-ss-shaping Idempotent SS shaping**](20261001-1813-idempotent-ss-shaping.md) `P1`
+- [x] [**20261001-2317-e2e-image-cleanup Remove run-owned end-to-end image tags**](20261001-2317-e2e-image-cleanup.md) `P1`
