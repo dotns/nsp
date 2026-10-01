@@ -82,6 +82,28 @@ pub async fn build(
     Ok(Value::Object(service))
 }
 
+/// Refresh business policy and node-local endpoint overrides for every status.
+pub async fn refresh(
+    pool: &nsp_db::Pool,
+    config: &ProxyConfig,
+    ss: Option<&SsDriver>,
+    wg: Option<&WgDriver>,
+    quic_pin: Option<&str>,
+) -> Result<Value> {
+    let mut effective = config.clone();
+    if let Some(policy) = nsp_db::SettingsRepo::new(pool)
+        .effective_managed_policy()
+        .await?
+    {
+        effective = crate::managed_policy::merge(&effective, &policy)
+            .map_err(|code| anyhow!(code.as_str()))?;
+    }
+    let host = nsp_db::SettingsRepo::new(pool).get().await?;
+    effective.shadowsocks.port = u16::try_from(host.ss_listen_port)?;
+    effective.wireguard.port = u16::try_from(host.wg_listen_port)?;
+    build(&effective, ss, wg, quic_pin).await
+}
+
 fn reserved_address(subnet: &str) -> Result<String> {
     let (network, prefix) = subnet
         .split_once('/')

@@ -2921,6 +2921,7 @@ dependencies = [
  "nsp-netctl",
  "reqwest",
  "rustls",
+ "serde_json",
  "sqlx",
  "tempfile",
  "thiserror 1.0.69",

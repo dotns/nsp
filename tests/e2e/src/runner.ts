@@ -13,6 +13,8 @@
 // `bun run tests/e2e/src/runner.ts` from the repo root.
 
 import { createRunScope, createRunNetwork } from "./lib/run-scope.ts";
+import { prepareManagedCompanion } from "./lib/companion.ts";
+import { captureManagedSetupFailure } from "./lib/managed-setup-diagnostics.ts";
 import { chmod, mkdir, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -101,11 +103,13 @@ const MODES: Record<string, E2eMode> = {
   // A clean node enrolls before the managed scenarios run.
   managed: {
     tag: "managed",
-    composeFiles: [COMPOSE_FILE, COMPOSE_CONTROL_OVERLAY],
+    composeFiles: [COMPOSE_FILE, COMPOSE_GOTATUN_OVERLAY, COMPOSE_QUIC_OVERLAY, COMPOSE_CONTROL_OVERLAY],
     env: {
       NSP_CONTROL_INTERVAL_SECS: "2",
       NSP_CONTROL_STATUS_INTERVAL_SECS: "2",
       E2E_CONTROL_MODE: "managed",
+      E2E_QUIC_TESTER_TARGET: "managed",
+      E2E_WG_BACKEND: "userspace",
     },
   },
   // Admin surface in `readonly` lockdown: GET/HEAD/OPTIONS pass
@@ -445,6 +449,15 @@ async function runMode(
   baseEnv: Record<string, string>,
 ): Promise<number> {
   header(`==[ mode: ${mode.tag} ]==`);
+  const companion = mode.tag === "managed"
+    ? await prepareManagedCompanion(REPO_ROOT, run, baseEnv)
+    : undefined;
+  if (companion) {
+    const probe = await run([companion, "--help"]);
+    if (probe.code !== 0) throw new Error(`managed companion execution failed: ${probe.stderr}`);
+    const digest = new Bun.CryptoHasher("sha256").update(await Bun.file(companion).arrayBuffer()).digest("hex");
+    header(`managed companion artifact ${companion} sha256=${digest}`);
+  }
   activeComposeFiles = mode.composeFiles;
   // Always tear down before each mode so a prior run's anonymous
   // volume (sealed sqlite DB) doesn't leak into this nsp boot.
@@ -453,6 +466,7 @@ async function runMode(
   const env: Record<string, string> = {
     ...baseEnv,
     ...mode.env,
+    ...(companion ? { NSP_QUIC_TUN_BIN: companion } : {}),
     ...SCOPE.env,
     ...await createRunNetwork(SCOPE, run),
   };
@@ -494,6 +508,11 @@ async function runMode(
   );
 
   if (up.code !== 0) {
+    if (mode.tag === "managed") {
+      const diagnostic = await captureManagedSetupFailure(env, (argv) => run(argv, { env, failOk: true }));
+      console.error("managed setup dependency diagnostics", JSON.stringify(diagnostic));
+      await Bun.write(join(RESULTS_DIR, "managed-setup-failure.json"), JSON.stringify(diagnostic, null, 2));
+    }
     header(`mode ${mode.tag} FAILED — capturing last 200 lines of nsp logs`);
     await run(
       [
