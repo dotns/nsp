@@ -75,3 +75,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20260930-0723-shadowsocks-access-isolation Shadowsocks access isolation**](20260930-0723-shadowsocks-access-isolation.md) `P1`
 - [x] [**20260930-1613-runtime-ipset Runtime ipset availability**](20260930-1613-runtime-ipset.md) `P1`
 - [x] [**20260930-0943-managed-control-processing Managed control processing**](20260930-0943-managed-control-processing.md) `P1`
+- [x] [**20261001-0455-test-fixture-ownership Test fixture ownership**](20261001-0455-test-fixture-ownership.md) `P1`
