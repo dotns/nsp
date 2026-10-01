@@ -210,6 +210,26 @@ if (managed) describe("center-supplied managed traffic", () => {
           await Bun.write("/results/managed-wg-packet.json", JSON.stringify(diagnostic, null, 2));
         } catch (error) { console.error("WG diagnostic collection failed", String(error)); }
       }
+      if (ping.code !== 0) {
+        // A distinct, freshly granted peer establishes that this packet path
+        // works while preserving the original peer's first packet failure.
+        const freshKeys = await generateWgKeypair();
+        const fresh = richUser("managed-wg-first-packet-control");
+        const freshPsk = secret(32);
+        fresh.wg_peers = [{ id: "fresh-packet-peer", label: "fresh packet control", public_key: freshKeys.publicKey,
+          psk: freshPsk, allowed_ip: runValue("E2E_WG_CONTROL_IP"), rate_kbps: 0 }];
+        await publish({ kind: "delta", cursor: "wg-first-packet-control", upsert: [fresh] });
+        const freshClient = await wgClient(service, freshKeys.privateKey, freshPsk, fresh.wg_peers[0].allowed_ip);
+        try {
+          const freshPing = await freshClient.ping();
+          const diagnostic = await captureWgPacket({ client, clientInterface: freshClient.name, nodeInterface: status.interface,
+            userId: fresh.id, peerId: fresh.wg_peers[0].id, cursor: "wg-first-packet-control", since: diagnosticStart, ping: freshPing,
+            desired: { subnet: runValue("E2E_WG_SUBNET"), peer_address: fresh.wg_peers[0].allowed_ip, peer_public_key: freshKeys.publicKey } });
+          await Bun.write("/results/managed-wg-fresh-control.json", JSON.stringify({ originalPing: ping, control: diagnostic }, null, 2));
+          console.error("WG fresh peer packet control", JSON.stringify(freshPing));
+          expect(freshPing.code).toBe(0);
+        } finally { await freshClient.close(); }
+      }
       expect(ping.code).toBe(0);
     } finally { await direct.close(); }
     const controlKeys = await generateWgKeypair();
