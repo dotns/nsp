@@ -661,6 +661,156 @@ mod tests {
         }
     }
 
+    mod installation_boundaries {
+        use super::*;
+        use std::collections::VecDeque;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        #[derive(Debug)]
+        struct CurrencySequence {
+            peer: BackendPeer,
+            checks: StdMutex<VecDeque<&'static str>>,
+        }
+
+        #[async_trait]
+        impl PeerResolver for CurrencySequence {
+            async fn resolve(&self, _: [u8; 32]) -> Result<Option<BackendPeer>> {
+                Ok(Some(self.peer.clone()))
+            }
+
+            async fn is_current(&self, _: &BackendPeer) -> Result<bool> {
+                match self.checks.lock().unwrap().pop_front().unwrap() {
+                    "yes" => Ok(true),
+                    "no" => Ok(false),
+                    "read" => Err(WgError::Invalid("read".into())),
+                    _ => unreachable!(),
+                }
+            }
+        }
+
+        #[tokio::test]
+        async fn every_installation_boundary_preserves_cleanup_and_validation() {
+            // Expected counts and state are independent of the implementation.
+            let cases = [
+                (vec!["yes", "yes"], 0, 0, 1, 0, "true", true, true),
+                (vec!["no"], 0, 0, 0, 0, "false", false, false),
+                (vec!["read"], 0, 0, 0, 0, "read", false, false),
+                (vec!["yes", "read"], 0, 0, 1, 0, "read", true, false),
+                (vec!["yes"], 1, 0, 1, 0, "false", false, false),
+                (vec!["yes", "no"], 0, 1, 1, 1, "remove", true, false),
+                (vec!["yes", "no", "no"], 0, 0, 1, 1, "false", false, false),
+                (vec!["yes", "no", "read"], 0, 0, 1, 1, "read", false, false),
+                (vec!["yes", "no", "yes"], 2, 0, 2, 1, "add", false, false),
+                (
+                    vec!["yes", "no", "yes", "yes"],
+                    0,
+                    0,
+                    2,
+                    1,
+                    "false",
+                    true,
+                    true,
+                ),
+                (
+                    vec!["yes", "no", "yes", "read"],
+                    0,
+                    0,
+                    2,
+                    1,
+                    "read",
+                    true,
+                    false,
+                ),
+                (
+                    vec!["yes", "no", "yes", "no"],
+                    0,
+                    0,
+                    2,
+                    2,
+                    "false",
+                    false,
+                    false,
+                ),
+                (
+                    vec!["yes", "no", "yes", "no"],
+                    0,
+                    2,
+                    2,
+                    2,
+                    "remove",
+                    true,
+                    false,
+                ),
+            ];
+            for (checks, fail_add, fail_remove, adds, removes, outcome, live, validated) in cases {
+                let key = [23; 32];
+                let resolver = Arc::new(CurrencySequence {
+                    peer: dummy_peer(key),
+                    checks: StdMutex::new(checks.into()),
+                });
+                let (ctx, clock) = controlled_installation_context(resolver.clone());
+                let origin = *clock.lock().unwrap();
+                let add_calls = AtomicUsize::new(0);
+                let remove_calls = AtomicUsize::new(0);
+                let backend_live = StdMutex::new(false);
+                let result = ctx
+                    .resolve_and_install_for_test(
+                        key,
+                        |_| {
+                            let count = add_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            let result = if count == fail_add {
+                                Err(WgError::Invalid("add".into()))
+                            } else {
+                                *backend_live.lock().unwrap() = true;
+                                *clock.lock().unwrap() =
+                                    origin + Duration::from_secs(count as u64 * 20);
+                                Ok(())
+                            };
+                            async { result }
+                        },
+                        |_| {
+                            let count = remove_calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            let result = if count == fail_remove {
+                                Err(WgError::Invalid("remove".into()))
+                            } else {
+                                *backend_live.lock().unwrap() = false;
+                                Ok(())
+                            };
+                            async { result }
+                        },
+                    )
+                    .await;
+                let actual_outcome = match result {
+                    Ok(true) => "true".to_owned(),
+                    Ok(false) => "false".to_owned(),
+                    Err(WgError::Invalid(message)) => message,
+                    Err(err) => panic!("unexpected error: {err}"),
+                };
+                assert_eq!(actual_outcome, outcome);
+                assert_eq!(add_calls.load(Ordering::SeqCst), adds);
+                assert_eq!(remove_calls.load(Ordering::SeqCst), removes);
+                assert!(resolver.checks.lock().unwrap().is_empty());
+                assert_eq!(*backend_live.lock().unwrap(), live);
+                assert_eq!(ctx.is_validated_installed(&key), validated);
+                assert_eq!(
+                    ctx.installed_keys(),
+                    if validated { vec![key] } else { vec![] }
+                );
+                for elapsed in [100, 101] {
+                    *clock.lock().unwrap() = origin + Duration::from_secs(elapsed);
+                    assert_eq!(
+                        clock.lock().unwrap().duration_since(origin),
+                        Duration::from_secs(elapsed)
+                    );
+                    assert_eq!(
+                        ctx.installation_age(&key),
+                        live.then(|| Duration::from_secs(elapsed - adds as u64 * 20))
+                    );
+                }
+            }
+        }
+    }
+
     mod currency_validation {
         use super::*;
         use std::sync::atomic::{AtomicUsize, Ordering};
