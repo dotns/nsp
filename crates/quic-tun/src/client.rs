@@ -21,6 +21,7 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use tokio::{
     net::UdpSocket,
+    sync::oneshot,
     time::{self, Instant, MissedTickBehavior},
 };
 use tokio_util::sync::CancellationToken;
@@ -97,7 +98,20 @@ pub enum ClientError {
 
 pub async fn run(args: ClientArgs) -> Result<(), ClientError> {
     let config = client_config(&args.trust)?;
-    run_with_config(args, config).await
+    run_with_config(args, config, None).await
+}
+
+/// Run the client and report its bound local UDP address after binding.
+/// The socket remains owned by the client across reconnects until this call exits.
+///
+/// # Errors
+/// Returns the same configuration, bind, and terminal authentication errors as [`run`].
+pub async fn run_with_ready(
+    args: ClientArgs,
+    ready: oneshot::Sender<SocketAddr>,
+) -> Result<(), ClientError> {
+    let config = client_config(&args.trust)?;
+    run_with_config(args, config, Some(ready)).await
 }
 
 #[cfg(feature = "insecure-skip-verify")]
@@ -114,6 +128,7 @@ pub(crate) async fn run_insecure(args: InsecureClientArgs) -> Result<(), ClientE
             cancel: args.cancel,
         },
         config,
+        None,
     )
     .await
 }
@@ -128,8 +143,15 @@ pub(crate) struct InsecureClientArgs {
     pub cancel: CancellationToken,
 }
 
-async fn run_with_config(args: ClientArgs, config: ClientConfig) -> Result<(), ClientError> {
+async fn run_with_config(
+    args: ClientArgs,
+    config: ClientConfig,
+    ready: Option<oneshot::Sender<SocketAddr>>,
+) -> Result<(), ClientError> {
     let local = UdpSocket::bind(args.local).await?;
+    if let Some(ready) = ready {
+        let _ = ready.send(local.local_addr()?);
+    }
     let mut backoff = INITIAL_BACKOFF;
     let mut local_peer = None;
     let mut consecutive_auth_failures = 0_usize;

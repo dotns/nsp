@@ -1,6 +1,6 @@
 # Test fixture ownership
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **createdAt**: 2026-10-01 04:55
 
@@ -10,7 +10,7 @@ Remove the released UDP address gap in QUIC test listeners and tolerate the boun
 
 ## ActiveForm
 
-Correcting listener and executable fixture ownership.
+Verified listener, client, and executable fixture ownership.
 
 ## Dependencies
 
@@ -26,14 +26,16 @@ The listener ownership witness first failed with `Start(Io(Custom { kind: AddrIn
 
 The corrected policy suite passed seven tests, including live-address ownership and occupied fixed-port startup. The executable recovery and retry-exhaustion cases both passed. Twenty initial package-test iterations passed with exit zero: 31 QUIC tests and 119 split tests per iteration, with one existing split test ignored. The complete self-check then exposed a public-structure compatibility error during Clippy: adding a private field to `RunningServer` broke an existing complete destructuring pattern. The address storage now belongs to the already private internals of `GatewayPolicyHandle`, preserving the public `RunningServer` field set. Twenty fresh package-test iterations passed with exit zero on the corrected structure, again reporting 31 QUIC tests and 119 split tests per iteration. All forty per-package exit files contain zero. The complete self-check passed with exit zero: format and Clippy succeeded, Rust tests reported 820 passed and 6 existing ignored tests, and UI typecheck, lint, and all 84 tests passed. No full integration check or Docker suite was run.
 
-## Remaining work
+## Client fixture migration
 
-`reserve_udp_addr_pair` still serves the client loopback and reconnect fixtures. These tests need a discoverable client-local UDP address and verify its ownership across reconnects. `ClientArgs` supplies a bind address to `client::run`. These fixtures need a supported way to discover or supply the live bound client socket before the paired helper can be removed safely. Its listener callers remain unconverted, so this change is incomplete even if the current tests pass.
+The client binds its local UDP socket once before its reconnect loop. The separate `run_with_ready` entry point now sends the actual bound address after startup while preserving the public argument structure and the original `run` entry point. All paired helper callers now use listener-owned and client-owned port-zero allocations, and the paired helper is deleted.
+
+An additional failing-first client ownership witness used the real paired helper, retained a legal intervening allocation, and failed `client::run` with `Io(Os { code: 98, kind: AddrInUse, message: "Address already in use" })`, exit 101. The retained-socket exclusion control passed before the witness. The corrected witness passed with a published client-owned address and real loopback traffic. The fixed occupied client-address control confirms the original and readiness entry points return the same bind error and that failed startup publishes no address. Datagram and stream echo, reconnect traffic, ownership during server downtime and after reconnect, cancellation, and terminal authentication failure all passed focused tests. On the final source, twenty package iterations passed: 33 QUIC tests and 119 split-driver tests per iteration, totaling 660 and 2380 passed respectively. One existing split-driver test was ignored per iteration. All forty per-package exit files and the aggregate exit file contain zero. The complete self-check passed with exit zero: format and Clippy succeeded; Rust reported 822 passed, zero failed, and six existing ignored tests; UI typecheck and lint succeeded, and 84 tests passed in 16 files.
 
 ## Evidence
 
-The complete setup output and exit status, failing-first runtime witnesses, focused regressions, both sets of twenty package iterations, the failed structure-compatibility check, and the final passing self-check are retained as separate logs and exit files. The corrected package executables are identified by their SHA-256 hashes.
+The complete setup output and exit status, failing-first runtime witnesses, focused regressions, all package iteration runs, the failed structure-compatibility check, and the final passing self-check after client fixture migration are retained as separate logs and exit files. The executed package and workspace test binaries are identified by their SHA-256 hashes. The original failing-first logs remain unchanged, and the additional client failing-first trace is retained separately.
 
 ## Outcome
 
-Executable spawn recovery and the single-address listener fixtures are verified. The paired client fixtures still need a live socket/address contract, so the records remain in progress and the helper migration is not complete.
+Listener and client fixtures own their ephemeral addresses throughout their lifetimes, including listener re-enablement and client reconnection. The command runner recovers from transient inherited-writer exclusions and reports a persistent ETXTBSY after bounded retries. Existing fixed-address failures, cancellation, authentication failure, command output, and command status handling remain intact. All prescribed acceptance commands passed on the final source. No reservation helper remains, and no new test file or dependency was added. The full integration check was not run.

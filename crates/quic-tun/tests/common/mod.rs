@@ -7,7 +7,7 @@ use nsp_quic_tun::{
     server::{
         BridgeReap, BridgeSlotKey, InMemoryPskResolver, PskIdentity, RunningServer, ServerArgs,
     },
-    ModeOverride,
+    ClientArgs, ClientError, ModeOverride,
 };
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig};
 use rustls::{
@@ -17,13 +17,18 @@ use rustls::{
     RootCertStore,
 };
 use sha2::{Digest, Sha256};
-use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle};
+use tokio::{
+    net::UdpSocket,
+    sync::{mpsc, oneshot},
+    task::JoinHandle,
+};
 use tokio_util::sync::CancellationToken;
 
 pub type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 pub type TestTls = (Arc<rustls::ServerConfig>, ClientConfig);
 pub type TestServer = RunningServer;
+pub type TestClient = (SocketAddr, JoinHandle<Result<(), ClientError>>);
 pub type ClientConn = (Endpoint, Connection, SendStream, RecvStream, ProtoMode);
 pub type EchoServer = (SocketAddr, CancellationToken, JoinHandle<TestResult<()>>);
 
@@ -46,10 +51,16 @@ pub fn resolver(entries: Vec<([u8; 32], PskIdentity)>) -> Arc<InMemoryPskResolve
     Arc::new(InMemoryPskResolver::new(HashMap::from_iter(entries)))
 }
 
-pub fn reserve_udp_addr_pair() -> TestResult<(SocketAddr, SocketAddr)> {
-    let first = std::net::UdpSocket::bind("127.0.0.1:0")?;
-    let second = std::net::UdpSocket::bind("127.0.0.1:0")?;
-    Ok((first.local_addr()?, second.local_addr()?))
+pub async fn spawn_client(args: ClientArgs) -> TestResult<TestClient> {
+    let (ready, bound) = oneshot::channel();
+    let handle = tokio::spawn(nsp_quic_tun::client::run_with_ready(args, ready));
+    match bound.await {
+        Ok(address) => Ok((address, handle)),
+        Err(_) => {
+            handle.await??;
+            Err("client exited before publishing its bound address".into())
+        }
+    }
 }
 
 pub fn test_tls(alpn: Vec<Vec<u8>>) -> TestResult<TestTls> {
