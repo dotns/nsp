@@ -1724,13 +1724,14 @@ mod tests {
 
     #[test]
     fn inventories_reject_invalid_shape_without_partial_results() {
+        assert_eq!(parse_u16_value(&serde_json::json!("bad")), Some(0x0bad));
         for invalid in [
             "not-json",
             "{}",
             "null",
             "[null]",
             "[{}]",
-            r#"[{"kind":"u32","protocol":"ip","pref":"bad"}]"#,
+            r#"[{"kind":"u32","protocol":"ip","pref":"invalid-priority"}]"#,
             r#"[{"kind":"u32","protocol":"ip","pref":16,"options":null}]"#,
             r#"[{"kind":"u32","protocol":"ip","pref":16,"options":{"fh":"invalid"}}]"#,
             r#"[{"kind":"u32","protocol":"ip","pref":16,"options":{"flowid":"1:1153"}}]"#,
