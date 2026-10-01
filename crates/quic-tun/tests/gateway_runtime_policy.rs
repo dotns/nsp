@@ -2,8 +2,8 @@ mod common;
 
 use std::{io::ErrorKind, time::Duration};
 
-use common::{dial_with_psk, identity, psk, resolver, test_tls, TestResult};
-use nsp_quic_tun::proto::{write_control_preamble, ControlMsg, DenyReason};
+use common::{dial_with_psk, identity, psk, resolver, spawn_server, test_tls, TestResult};
+use nsp_quic_tun::proto::{write_control_preamble, ControlMsg, DenyReason, ALPN_NSPWG};
 use nsp_quic_tun::server::{
     self, GatewayPolicy, HelloRateLimits, ModeOverride, ServerArgs, TunnelLimits,
 };
@@ -529,6 +529,66 @@ async fn occupied_fixed_port_still_fails_startup() -> TestResult<()> {
             server.handle.await??;
             return Err("an occupied fixed port must fail startup".into());
         }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn terminated_gateway_clears_the_published_address() -> TestResult<()> {
+    let tls = test_tls(vec![ALPN_NSPWG.to_vec()])?;
+    let upstream = UdpSocket::bind("127.0.0.1:0").await?;
+
+    // Normal cancellation is the control for address publication and release.
+    for abort in [false, true] {
+        let mut server = spawn_server(
+            "127.0.0.1:0".parse()?,
+            upstream.local_addr()?,
+            tls.0.clone(),
+            resolver(vec![]),
+        )
+        .await?;
+        let address = server.local_addr().ok_or("listener not published")?;
+        assert_eq!(server.local_addr(), Some(address));
+        let occupied = UdpSocket::bind(address)
+            .await
+            .expect_err("the published address must belong to the running gateway");
+        assert_eq!(occupied.kind(), ErrorKind::AddrInUse);
+
+        if abort {
+            server.handle.abort();
+            let stopped = (&mut server.handle)
+                .await
+                .expect_err("task must be aborted");
+            assert!(stopped.is_cancelled());
+            // Clean up the detached reaper after the gateway task has ended.
+            server.cancel.cancel();
+        } else {
+            server.cancel.cancel();
+            (&mut server.handle).await??;
+        }
+        assert!(server.handle.is_finished());
+
+        // A successful bind proves the actual listener is gone; unrelated errors fail.
+        let reclaimed = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                match UdpSocket::bind(address).await {
+                    Ok(socket) => break Ok::<_, std::io::Error>(socket),
+                    Err(error) if error.kind() == ErrorKind::AddrInUse => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(error) => break Err(error),
+                }
+            }
+        })
+        .await??;
+        assert_eq!(reclaimed.local_addr()?, address);
+        let first = server.local_addr();
+        let second = server.local_addr();
+        assert_eq!(
+            (first, second),
+            (None, None),
+            "a terminated gateway still publishes an address that another socket owns; abort={abort}",
+        );
     }
     Ok(())
 }
