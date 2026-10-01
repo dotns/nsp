@@ -24,12 +24,14 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::forwarder::UpstreamSet;
-use crate::server::{ServerListener, UpstreamSlot};
+pub use crate::server::ListenerAddresses;
+use crate::server::{ServerListener, SpawnedListener, UpstreamSlot};
 
 /// One bind's worth of state: the two listener tasks plus the hot-swap
 /// slot they share. Aborting the handles tears the listener down.
 struct Listener {
     bind: SocketAddr,
+    addresses: ListenerAddresses,
     upstreams: UpstreamSlot,
     udp_handle: JoinHandle<()>,
     tcp_handle: JoinHandle<()>,
@@ -43,7 +45,7 @@ impl Listener {
 }
 
 type ListenerSpawnFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<(JoinHandle<()>, JoinHandle<()>), DnsError>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<SpawnedListener, DnsError>> + Send + 'a>>;
 
 trait ListenerSpawner: Send + Sync + std::fmt::Debug {
     fn spawn(&self, listener: ServerListener) -> ListenerSpawnFuture<'_>;
@@ -109,9 +111,6 @@ impl std::fmt::Debug for DnsDriver {
 /// - [`DnsError::UnsupportedScheme`] when an upstream URL uses a scheme
 ///   the driver does not support (e.g. `doh://`).
 pub fn validate(cfg: &DnsConfig) -> Result<(), DnsError> {
-    if cfg.port == Some(0) {
-        return Err(DnsError::InvalidUrl("dns: port must be 1..=65535".into()));
-    }
     if !cfg.enabled {
         return Ok(());
     }
@@ -156,6 +155,17 @@ pub fn validate(cfg: &DnsConfig) -> Result<(), DnsError> {
 }
 
 impl DnsDriver {
+    /// Actual UDP and TCP endpoints, retained across upstream-only changes.
+    pub async fn listener_addresses(&self) -> Vec<ListenerAddresses> {
+        self.inner
+            .lock()
+            .await
+            .listeners
+            .iter()
+            .map(|listener| listener.addresses)
+            .collect()
+    }
+
     /// Snapshot the effective policy for managed application and compensation.
     pub async fn effective_config(&self) -> DnsConfig {
         self.inner.lock().await.config.clone()
@@ -313,7 +323,7 @@ impl DnsDriver {
                     group: slot.clone(),
                 };
                 match self.listener_spawner.spawn(listener).await {
-                    Ok((udp_handle, tcp_handle)) => {
+                    Ok(spawned) => {
                         tracing::info!(
                             target: "dns_driver",
                             bind = %spec.bind,
@@ -321,9 +331,10 @@ impl DnsDriver {
                         );
                         fresh.push(Listener {
                             bind: spec.bind,
+                            addresses: spawned.addresses,
                             upstreams: slot,
-                            udp_handle,
-                            tcp_handle,
+                            udp_handle: spawned.udp_handle,
+                            tcp_handle: spawned.tcp_handle,
                         });
                     }
                     Err(e) => {
@@ -692,7 +703,14 @@ mod tests {
                 }
                 let udp = tokio::spawn(std::future::pending::<()>());
                 let tcp = tokio::spawn(std::future::pending::<()>());
-                Ok((udp, tcp))
+                Ok(SpawnedListener {
+                    addresses: ListenerAddresses {
+                        udp: listener.bind,
+                        tcp: listener.bind,
+                    },
+                    udp_handle: udp,
+                    tcp_handle: tcp,
+                })
             })
         }
     }
@@ -917,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_port_zero() {
+    fn validate_accepts_independent_port_zero_listeners() {
         let mut cfg = DnsConfig {
             enabled: true,
             primary_upstreams: vec![upstream("udp://1.1.1.1:53")],
@@ -925,10 +943,7 @@ mod tests {
         };
 
         cfg.port = Some(0);
-        match validate(&cfg) {
-            Err(DnsError::InvalidUrl(msg)) => assert_eq!(msg, "dns: port must be 1..=65535"),
-            other => panic!("expected InvalidUrl, got {other:?}"),
-        }
+        validate(&cfg).expect("port zero lets each transport select its own bound address");
 
         cfg.port = None;
         validate(&cfg).expect("None defaults to port 53");
