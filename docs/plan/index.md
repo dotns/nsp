@@ -53,3 +53,4 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20260930-1613-runtime-ipset Runtime ipset availability**](20260930-1613-runtime-ipset.md) `2026-09-30`
 - [x] [**20260930-0943-managed-control-processing Managed control processing**](20260930-0943-managed-control-processing.md) `2026-09-30`
 - [x] [**20261001-0455-test-fixture-ownership Test fixture ownership**](20261001-0455-test-fixture-ownership.md) `2026-10-01`
+- [x] [**20261001-0131-managed-event-delivery Managed event delivery**](20261001-0131-managed-event-delivery.md) `2026-10-01`
