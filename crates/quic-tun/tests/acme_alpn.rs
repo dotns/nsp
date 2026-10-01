@@ -3,8 +3,8 @@ mod common;
 use std::time::Duration;
 
 use common::{
-    client_config, generate_cert, identity, psk, reserve_udp_addr, resolver, shutdown,
-    spawn_server, static_resolver, test_tls, TestResult,
+    client_config, generate_cert, identity, psk, resolver, shutdown, spawn_server, static_resolver,
+    test_tls, TestResult,
 };
 use nsp_quic_tun::{
     proto::ALPN_NSPWG,
@@ -22,7 +22,7 @@ async fn acme_tls_alpn_is_rejected_by_quic_config() -> TestResult<()> {
     let tls = build_quic_server_config(cert_resolver)?;
     assert_eq!(tls.alpn_protocols, vec![ALPN_NSPWG.to_vec()]);
 
-    let server_addr = reserve_udp_addr()?;
+    let server_addr = "127.0.0.1:0".parse()?;
     let upstream = UdpSocket::bind("127.0.0.1:0").await?;
     let upstream_addr = upstream.local_addr()?;
     let server = spawn_server(
@@ -30,7 +30,11 @@ async fn acme_tls_alpn_is_rejected_by_quic_config() -> TestResult<()> {
         upstream_addr,
         std::sync::Arc::new(tls),
         resolver(vec![(psk(3), identity(3))]),
-    );
+    )
+    .await?;
+    let server_addr = server
+        .local_addr()
+        .ok_or("listener not bound after readiness")?;
 
     let mut endpoint = Endpoint::client("127.0.0.1:0".parse()?)?;
     endpoint.set_default_client_config(client_config(cert_der, vec![b"acme-tls/1".to_vec()])?);
@@ -58,7 +62,7 @@ async fn run_rejects_mutated_quic_alpn_config() -> TestResult<()> {
     let mut server_tls = (*tls.0).clone();
     server_tls.alpn_protocols = vec![ALPN_NSPWG.to_vec(), b"h2".to_vec()];
 
-    let server_addr = reserve_udp_addr()?;
+    let server_addr = "127.0.0.1:0".parse()?;
     let upstream = UdpSocket::bind("127.0.0.1:0").await?;
     let (_bridge_reap_tx, bridge_reap) = mpsc::channel(1);
     let err = nsp_quic_tun::server::run(ServerArgs::new(
