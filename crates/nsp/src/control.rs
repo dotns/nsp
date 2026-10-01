@@ -851,6 +851,7 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    include!("control/pending_cursor_survives_equal_announcement.rs");
     #[tokio::test]
     async fn control_full_can_transfer_explicit_credential_from_omitted_identity() {
         let mut previous = user("z-previous");
