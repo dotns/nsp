@@ -466,8 +466,9 @@ pub async fn spawn(
     spawn_inner(args, readiness_timeout, None).await
 }
 
-/// Spawn using an already-bound UDP socket instead of binding `args.listen`.
+/// Spawn initially using an already-bound UDP socket instead of binding `args.listen`.
 /// The caller can retain another clone to own the address across server restarts.
+/// Subsequent policy re-enablement binds the configured `args.listen` address.
 ///
 /// # Errors
 /// Returns the same readiness and startup errors as [`spawn`].
@@ -781,6 +782,7 @@ async fn run_inner(
     } else {
         None
     };
+    drop(socket);
     let state = Arc::new(ServerState {
         upstream: args.upstream,
         psk_resolver: args.psk_resolver,
@@ -820,7 +822,7 @@ async fn run_inner(
             command = commands.recv(), if !commands_closed => {
                 match command {
                     Some(command) => {
-                        let result = apply_policy(&args.tls_quic, args.listen, socket.as_ref(), &state, &mut endpoint, command.policy).await;
+                        let result = apply_policy(&args.tls_quic, args.listen, &state, &mut endpoint, command.policy).await;
                         if result.is_ok() {
                             let address = endpoint.as_ref().map(Endpoint::local_addr).transpose()?;
                             bound_addr.store(address.map(Arc::new));
@@ -911,7 +913,6 @@ fn bind_endpoint(
 async fn apply_policy(
     tls: &rustls::ServerConfig,
     listen: SocketAddr,
-    socket: Option<&std::net::UdpSocket>,
     state: &ServerState,
     endpoint: &mut Option<Endpoint>,
     policy: GatewayPolicy,
@@ -938,7 +939,7 @@ async fn apply_policy(
             }));
         }
         (None, Some((config, limiter))) => {
-            let bound = bind_endpoint(config, listen, socket)?;
+            let bound = Endpoint::server(config, listen)?;
             state.policy.store(Arc::new(AppliedPolicy {
                 config: policy,
                 hello_limiter: limiter,
