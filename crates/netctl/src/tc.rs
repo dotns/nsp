@@ -2,7 +2,7 @@
 //!
 //! The manager owns the persistent `tc_rules` desired state and reconciles it
 //! against kernel filters/classes through a small backend trait. Production
-//! uses `tc`; tests use an in-memory backend and never spawn external tools.
+//! uses `tc`; tests cover in-memory state and isolated command boundaries.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -2130,8 +2130,7 @@ mod tests {
             live.len(),
             2,
             "both kernel filters must retain their owned identity"
-        )
-        .unwrap();
+        );
         assert_eq!(live[0].identity.class_id().unwrap(), 0x1153);
         assert_eq!(live[0].handle, 0x80000153);
         assert_eq!(live[1].identity.class_id().unwrap(), 0x1153);
