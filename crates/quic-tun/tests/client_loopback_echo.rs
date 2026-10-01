@@ -32,7 +32,11 @@ async fn assert_mode_echo(server_mode: ModeOverride, client_mode: ClientMode) ->
         resolver(vec![(psk(3), identity(3))]),
         server_mode,
         Arc::new(|| Some(1500)),
-    );
+    )
+    .await?;
+    let server_addr = server
+        .local_addr()
+        .ok_or("listener not bound after readiness")?;
 
     let cancel = CancellationToken::new();
     let client = tokio::spawn(nsp_quic_tun::client::run(ClientArgs {

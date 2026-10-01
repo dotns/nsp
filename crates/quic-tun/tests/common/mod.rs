@@ -4,7 +4,9 @@ use std::{collections::HashMap, error::Error, net::SocketAddr, sync::Arc, time::
 
 use nsp_quic_tun::{
     proto::{write_control_preamble, ControlMsg, ProtoMode, ALPN_NSPWG},
-    server::{BridgeReap, BridgeSlotKey, InMemoryPskResolver, PskIdentity, ServerArgs},
+    server::{
+        BridgeReap, BridgeSlotKey, InMemoryPskResolver, PskIdentity, RunningServer, ServerArgs,
+    },
     ModeOverride,
 };
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, TransportConfig};
@@ -21,10 +23,7 @@ use tokio_util::sync::CancellationToken;
 pub type TestResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 pub type TestTls = (Arc<rustls::ServerConfig>, ClientConfig);
-pub type TestServer = (
-    CancellationToken,
-    JoinHandle<Result<(), nsp_quic_tun::ServerError>>,
-);
+pub type TestServer = RunningServer;
 pub type ClientConn = (Endpoint, Connection, SendStream, RecvStream, ProtoMode);
 pub type EchoServer = (SocketAddr, CancellationToken, JoinHandle<TestResult<()>>);
 
@@ -45,11 +44,6 @@ pub fn identity(byte: u8) -> PskIdentity {
 
 pub fn resolver(entries: Vec<([u8; 32], PskIdentity)>) -> Arc<InMemoryPskResolver> {
     Arc::new(InMemoryPskResolver::new(HashMap::from_iter(entries)))
-}
-
-pub fn reserve_udp_addr() -> TestResult<SocketAddr> {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;
-    Ok(socket.local_addr()?)
 }
 
 pub fn reserve_udp_addr_pair() -> TestResult<(SocketAddr, SocketAddr)> {
@@ -136,12 +130,12 @@ impl ResolvesServerCert for StaticResolver {
     }
 }
 
-pub fn spawn_server(
+pub async fn spawn_server(
     listen: SocketAddr,
     upstream: SocketAddr,
     tls: Arc<rustls::ServerConfig>,
     psk_resolver: Arc<InMemoryPskResolver>,
-) -> TestServer {
+) -> TestResult<TestServer> {
     let (_bridge_reap_tx, bridge_reap_rx) = mpsc::channel(8);
     spawn_server_inner(
         listen,
@@ -152,16 +146,17 @@ pub fn spawn_server(
         ModeOverride::Auto,
         None,
     )
+    .await
 }
 
-pub fn spawn_server_with_reap(
+pub async fn spawn_server_with_reap(
     listen: SocketAddr,
     upstream: SocketAddr,
     tls: Arc<rustls::ServerConfig>,
     psk_resolver: Arc<InMemoryPskResolver>,
-) -> (TestServer, mpsc::Sender<BridgeReap>) {
+) -> TestResult<(TestServer, mpsc::Sender<BridgeReap>)> {
     let (bridge_reap_tx, bridge_reap_rx) = mpsc::channel(8);
-    (
+    Ok((
         spawn_server_inner(
             listen,
             upstream,
@@ -170,18 +165,19 @@ pub fn spawn_server_with_reap(
             bridge_reap_rx,
             ModeOverride::Auto,
             None,
-        ),
+        )
+        .await?,
         bridge_reap_tx,
-    )
+    ))
 }
 
-pub fn spawn_server_with_datagram_size_override(
+pub async fn spawn_server_with_datagram_size_override(
     listen: SocketAddr,
     upstream: SocketAddr,
     tls: Arc<rustls::ServerConfig>,
     psk_resolver: Arc<InMemoryPskResolver>,
     datagram_size_override: Arc<dyn Fn() -> Option<usize> + Send + Sync>,
-) -> TestServer {
+) -> TestResult<TestServer> {
     let (_bridge_reap_tx, bridge_reap_rx) = mpsc::channel(8);
     spawn_server_inner(
         listen,
@@ -192,16 +188,17 @@ pub fn spawn_server_with_datagram_size_override(
         ModeOverride::Auto,
         Some(datagram_size_override),
     )
+    .await
 }
 
-pub fn spawn_server_with_mode_override(
+pub async fn spawn_server_with_mode_override(
     listen: SocketAddr,
     upstream: SocketAddr,
     tls: Arc<rustls::ServerConfig>,
     psk_resolver: Arc<InMemoryPskResolver>,
     mode_override: ModeOverride,
     datagram_size_override: Arc<dyn Fn() -> Option<usize> + Send + Sync>,
-) -> TestServer {
+) -> TestResult<TestServer> {
     let (_bridge_reap_tx, bridge_reap_rx) = mpsc::channel(8);
     spawn_server_inner(
         listen,
@@ -212,9 +209,10 @@ pub fn spawn_server_with_mode_override(
         mode_override,
         Some(datagram_size_override),
     )
+    .await
 }
 
-fn spawn_server_inner(
+async fn spawn_server_inner(
     listen: SocketAddr,
     upstream: SocketAddr,
     tls: Arc<rustls::ServerConfig>,
@@ -222,7 +220,7 @@ fn spawn_server_inner(
     bridge_reap: mpsc::Receiver<BridgeReap>,
     mode_override: ModeOverride,
     datagram_size_override: Option<Arc<dyn Fn() -> Option<usize> + Send + Sync>>,
-) -> TestServer {
+) -> TestResult<TestServer> {
     let cancel = CancellationToken::new();
     let mut args = ServerArgs::new(
         listen,
@@ -236,8 +234,7 @@ fn spawn_server_inner(
     if let Some(datagram_size_override) = datagram_size_override {
         args = args.with_datagram_size_override(datagram_size_override);
     }
-    let task = tokio::spawn(nsp_quic_tun::server::run(args));
-    (cancel, task)
+    Ok(nsp_quic_tun::server::spawn(args, Duration::from_secs(5)).await?)
 }
 
 pub async fn dial_with_psk(
@@ -260,8 +257,8 @@ pub async fn dial_with_psk(
 }
 
 pub async fn shutdown(server: TestServer) -> TestResult<()> {
-    server.0.cancel();
-    let result = tokio::time::timeout(Duration::from_secs(2), server.1).await??;
+    server.cancel.cancel();
+    let result = tokio::time::timeout(Duration::from_secs(2), server.handle).await??;
     result?;
     Ok(())
 }

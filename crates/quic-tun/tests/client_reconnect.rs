@@ -17,7 +17,10 @@ async fn reconnect_keeps_loopback_udp_socket_bound() -> TestResult<()> {
     let (tls, pin) = test_server_tls_with_pin()?;
     let echo = spawn_echo_upstream().await?;
     let (server_addr, local_addr) = reserve_udp_addr_pair()?;
-    let server = spawn_server(server_addr, echo.0, tls.clone());
+    let server = spawn_server(server_addr, echo.0, tls.clone()).await?;
+    let server_addr = server
+        .local_addr()
+        .ok_or("listener not bound after readiness")?;
 
     let cancel = CancellationToken::new();
     let client = tokio::spawn(nsp_quic_tun::client::run(ClientArgs {
@@ -37,7 +40,7 @@ async fn reconnect_keeps_loopback_udp_socket_bound() -> TestResult<()> {
     assert_addr_in_use(local_addr).await?;
     wait_addr_free(server_addr).await?;
 
-    let restarted = spawn_server(server_addr, echo.0, tls);
+    let restarted = spawn_server(server_addr, echo.0, tls).await?;
     assert_loopback_echo(local_addr, b"after-reconnect", Duration::from_secs(8)).await?;
 
     cancel.cancel();
@@ -58,7 +61,11 @@ async fn wrong_psk_returns_auth_failed_without_reconnecting_forever() -> TestRes
         resolver(vec![(psk(10), identity(10))]),
         ModeOverride::ForceDatagram,
         Arc::new(|| Some(1500)),
-    );
+    )
+    .await?;
+    let server_addr = server
+        .local_addr()
+        .ok_or("listener not bound after readiness")?;
 
     let result = tokio::time::timeout(
         Duration::from_secs(3),
@@ -82,11 +89,11 @@ async fn wrong_psk_returns_auth_failed_without_reconnecting_forever() -> TestRes
     shutdown(server).await
 }
 
-fn spawn_server(
+async fn spawn_server(
     listen: std::net::SocketAddr,
     upstream: std::net::SocketAddr,
     tls: std::sync::Arc<rustls::ServerConfig>,
-) -> common::TestServer {
+) -> TestResult<common::TestServer> {
     spawn_server_with_mode_override(
         listen,
         upstream,
@@ -95,6 +102,7 @@ fn spawn_server(
         ModeOverride::ForceDatagram,
         Arc::new(|| Some(1500)),
     )
+    .await
 }
 
 async fn assert_addr_in_use(addr: std::net::SocketAddr) -> TestResult<()> {
