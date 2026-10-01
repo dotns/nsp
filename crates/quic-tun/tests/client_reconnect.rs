@@ -16,8 +16,8 @@ use tokio_util::sync::CancellationToken;
 async fn reconnect_keeps_loopback_udp_socket_bound() -> TestResult<()> {
     let (tls, pin) = test_server_tls_with_pin()?;
     let echo = spawn_echo_upstream().await?;
-    let server_addr = "127.0.0.1:0".parse()?;
-    let server = spawn_server(server_addr, echo.0, tls.clone()).await?;
+    let listener = std::net::UdpSocket::bind("127.0.0.1:0")?;
+    let server = spawn_server(&listener, echo.0, tls.clone()).await?;
     let server_addr = server
         .local_addr()
         .ok_or("listener not bound after readiness")?;
@@ -39,9 +39,10 @@ async fn reconnect_keeps_loopback_udp_socket_bound() -> TestResult<()> {
 
     shutdown(server).await?;
     assert_addr_in_use(local_addr).await?;
-    wait_addr_free(server_addr).await?;
+    assert_addr_in_use(server_addr).await?;
 
-    let restarted = spawn_server(server_addr, echo.0, tls).await?;
+    let restarted = spawn_server(&listener, echo.0, tls).await?;
+    assert_eq!(restarted.local_addr(), Some(server_addr));
     assert_loopback_echo(local_addr, b"after-reconnect", Duration::from_secs(8)).await?;
     assert_addr_in_use(local_addr).await?;
 
@@ -90,19 +91,29 @@ async fn wrong_psk_returns_auth_failed_without_reconnecting_forever() -> TestRes
 }
 
 async fn spawn_server(
-    listen: std::net::SocketAddr,
+    listener: &std::net::UdpSocket,
     upstream: std::net::SocketAddr,
     tls: std::sync::Arc<rustls::ServerConfig>,
 ) -> TestResult<common::TestServer> {
-    spawn_server_with_mode_override(
-        listen,
+    let (_reap_tx, reap_rx) = tokio::sync::mpsc::channel(8);
+    let args = nsp_quic_tun::server::ServerArgs::new(
+        listener.local_addr()?,
         upstream,
         tls,
         resolver(vec![(psk(4), identity(4))]),
-        ModeOverride::ForceDatagram,
-        Arc::new(|| Some(1500)),
+        reap_rx,
+        CancellationToken::new(),
     )
-    .await
+    .with_mode_override(ModeOverride::ForceDatagram)
+    .with_datagram_size_override(Arc::new(|| Some(1500)));
+    Ok(
+        nsp_quic_tun::server::spawn_with_socket(
+            args,
+            listener.try_clone()?,
+            Duration::from_secs(5),
+        )
+        .await?,
+    )
 }
 
 async fn assert_addr_in_use(addr: std::net::SocketAddr) -> TestResult<()> {
@@ -114,21 +125,4 @@ async fn assert_addr_in_use(addr: std::net::SocketAddr) -> TestResult<()> {
         Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => Ok(()),
         Err(err) => Err(err.into()),
     }
-}
-
-async fn wait_addr_free(addr: std::net::SocketAddr) -> TestResult<()> {
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while tokio::time::Instant::now() < deadline {
-        match UdpSocket::bind(addr).await {
-            Ok(socket) => {
-                drop(socket);
-                return Ok(());
-            }
-            Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    Err(format!("timed out waiting for {addr} to be free").into())
 }

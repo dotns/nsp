@@ -8,7 +8,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::{fs, process::Command};
+use tokio::{
+    fs,
+    process::{Child, Command},
+};
 
 /// Reserved ip-rule priority band. Anything in this band is nsp-owned;
 /// anything outside it is operator territory and the reconciler never touches it.
@@ -208,17 +211,24 @@ impl ShellPolicyManager {
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let mut retries = 5;
-        loop {
-            match command.spawn() {
-                Ok(child) => return child.wait_with_output().await.map_err(map_spawn_error),
-                Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && retries > 0 => {
-                    // A concurrent fork can retain a CLOEXEC writer until its exec.
-                    retries -= 1;
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-                Err(err) => return Err(map_spawn_error(err)),
+        let child = spawn_with_retry(&mut command)
+            .await
+            .map_err(map_spawn_error)?;
+        child.wait_with_output().await.map_err(map_spawn_error)
+    }
+}
+
+pub(crate) async fn spawn_with_retry(command: &mut Command) -> std::io::Result<Child> {
+    let mut retries = 5;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && retries > 0 => {
+                // A concurrent fork can retain a CLOEXEC writer until its exec.
+                retries -= 1;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
+            Err(err) => return Err(err),
         }
     }
 }
