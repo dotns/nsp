@@ -68,8 +68,15 @@ if (managed) describe("managed control processing", () => {
       const id = `stream-user-${uniqueSuffix()}`;
       expect((await client.status("GET", `/api/users/${id}`)).status).toBe(404);
       assertSettledEventWindow(window, await observe(), 5000);
+      await center("events", "PUT", { stall: true });
       const started = performance.now();
       await center("snapshot", "PUT", { kind: "delta", cursor, upsert: [richUser(id)] });
+      // Publishing without a notification is a negative control: the existing node
+      // must remain idle with the user absent throughout the verified timer window.
+      await Bun.sleep(300);
+      expect((await client.status("GET", `/api/users/${id}`)).status).toBe(404);
+      assertSettledEventWindow(window, await observe(), 5000);
+      await center("events", "PUT", { stall: false, emit: cursor });
       await waitUntil(5000, async () => (await client.status("GET", `/api/users/${id}`)).status === 200, { label: "stream-delivered user" });
       const first = elapsed(started, performance.now());
       expect((await client.ok<User>("GET", `/api/users/${id}`)).source).toBe("control");
@@ -81,7 +88,9 @@ if (managed) describe("managed control processing", () => {
       const delivered = (await captures()).config.slice(configCount);
       expect(delivered).toHaveLength(1);
       expect(delivered[0]!.body.cursor).toBe(marker);
-      assertSettledEventWindow({ ...window, configCount: configCount + 1 }, await observe(), 0);
+      const completed = await observe();
+      assertSettledEventWindow({ ...window, configCount: configCount + 1 }, completed, 0);
+      console.info("managed event delivery observation", { intervalMs, restartRequestedAt, earliestPeriodicDeadline: restartRequestedAt + intervalMs, streamGeneration: connected.generation, configCount, completed, deliveryReadingsMs: [first, second] });
     } finally {
       await center("events", "PUT", { reject: 0, stall: false });
     }
