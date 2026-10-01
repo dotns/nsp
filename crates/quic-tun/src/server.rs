@@ -265,6 +265,7 @@ pub struct GatewayPolicy {
 pub struct GatewayPolicyHandle {
     commands: mpsc::Sender<PolicyCommand>,
     current: Arc<ArcSwap<GatewayPolicy>>,
+    bound_addr: Arc<ArcSwapOption<SocketAddr>>,
 }
 
 impl GatewayPolicyHandle {
@@ -430,6 +431,19 @@ pub struct RunningServer {
     pub policy: GatewayPolicyHandle,
 }
 
+impl RunningServer {
+    /// The active listener address after readiness or an acknowledged policy change.
+    /// Returns `None` while the listener is disabled.
+    #[must_use]
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.policy
+            .bound_addr
+            .load()
+            .as_ref()
+            .map(|address| **address)
+    }
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum ServerSpawnError {
     #[error("server failed to start: {0}")]
@@ -457,13 +471,15 @@ pub async fn spawn(
         mode_override: args.mode_override,
     }));
     let (commands, command_rx) = mpsc::channel(8);
+    let bound_addr = Arc::new(ArcSwapOption::empty());
     let policy = GatewayPolicyHandle {
         commands,
         current: current.clone(),
+        bound_addr: bound_addr.clone(),
     };
     let (ready_tx, ready_rx) = oneshot::channel();
     args.ready = Some(ready_tx);
-    let mut handle = tokio::spawn(run_inner(args, command_rx, current));
+    let mut handle = tokio::spawn(run_inner(args, command_rx, current, bound_addr));
 
     match time::timeout(readiness_timeout, ready_rx).await {
         Ok(Ok(Ok(()))) => Ok(RunningServer {
@@ -685,13 +701,14 @@ pub async fn run(args: ServerArgs) -> Result<(), ServerError> {
         mode_override: args.mode_override,
     }));
     let (_commands, command_rx) = mpsc::channel(1);
-    run_inner(args, command_rx, current).await
+    run_inner(args, command_rx, current, Arc::new(ArcSwapOption::empty())).await
 }
 
 async fn run_inner(
     mut args: ServerArgs,
     mut commands: mpsc::Receiver<PolicyCommand>,
     current: Arc<ArcSwap<GatewayPolicy>>,
+    bound_addr: Arc<ArcSwapOption<SocketAddr>>,
 ) -> Result<(), ServerError> {
     if args.tls_quic.alpn_protocols.len() != 1
         || args.tls_quic.alpn_protocols[0].as_slice() != ALPN_NSPWG
@@ -751,7 +768,9 @@ async fn run_inner(
     });
 
     if let Some(endpoint) = &endpoint {
-        info!(listen = %endpoint.local_addr()?, upstream = %state.upstream, "QUIC WG gateway listening");
+        let address = endpoint.local_addr()?;
+        bound_addr.store(Some(Arc::new(address)));
+        info!(listen = %address, upstream = %state.upstream, "QUIC WG gateway listening");
     }
     signal_ready_ok(&mut args.ready);
     let reaper = tokio::spawn(reap_bridge_slots(state.clone()));
@@ -762,6 +781,7 @@ async fn run_inner(
         tokio::select! {
             biased;
             _ = args.cancel.cancelled() => {
+                bound_addr.store(None);
                 if let Some(endpoint) = endpoint.take() {
                     endpoint.close(VarInt::from_u32(IDLE_CODE), b"shutdown");
                 }
@@ -773,6 +793,8 @@ async fn run_inner(
                     Some(command) => {
                         let result = apply_policy(&args.tls_quic, args.listen, &state, &mut endpoint, command.policy).await;
                         if result.is_ok() {
+                            let address = endpoint.as_ref().map(Endpoint::local_addr).transpose()?;
+                            bound_addr.store(address.map(Arc::new));
                             current.store(Arc::new(command.policy));
                         }
                         let _ = command.reply.send(result);

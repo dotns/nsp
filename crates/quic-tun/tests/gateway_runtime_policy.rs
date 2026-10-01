@@ -1,8 +1,8 @@
 mod common;
 
-use std::time::Duration;
+use std::{io::ErrorKind, time::Duration};
 
-use common::{dial_with_psk, identity, psk, reserve_udp_addr, resolver, test_tls, TestResult};
+use common::{dial_with_psk, identity, psk, resolver, test_tls, TestResult};
 use nsp_quic_tun::proto::{write_control_preamble, ControlMsg, DenyReason};
 use nsp_quic_tun::server::{
     self, GatewayPolicy, HelloRateLimits, ModeOverride, ServerArgs, TunnelLimits,
@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 #[tokio::test]
 async fn gateway_policy_disables_and_reenables_the_listener() -> TestResult<()> {
     let tls = test_tls(vec![nsp_quic_tun::proto::ALPN_NSPWG.to_vec()])?;
-    let listen = reserve_udp_addr()?;
+    let listen = "127.0.0.1:0".parse()?;
     let upstream = UdpSocket::bind("127.0.0.1:0").await?;
     let (_reap_tx, reap_rx) = mpsc::channel(8);
     let server = server::spawn(
@@ -28,6 +28,9 @@ async fn gateway_policy_disables_and_reenables_the_listener() -> TestResult<()> 
         Duration::from_secs(5),
     )
     .await?;
+    let listen = server
+        .local_addr()
+        .ok_or("listener not bound after readiness")?;
 
     let first = dial_with_psk(listen, tls.1.clone(), psk(1)).await?;
     let policy = GatewayPolicy {
@@ -38,6 +41,7 @@ async fn gateway_policy_disables_and_reenables_the_listener() -> TestResult<()> 
     };
     server.policy.apply(policy).await?;
     assert!(!server.policy.current().enabled);
+    assert_eq!(server.local_addr(), None);
     assert!(tokio::time::timeout(
         Duration::from_millis(500),
         dial_with_psk(listen, tls.1.clone(), psk(1))
@@ -49,6 +53,7 @@ async fn gateway_policy_disables_and_reenables_the_listener() -> TestResult<()> 
             .await
             .is_ok()
     );
+    let previous_address = UdpSocket::bind(listen).await?;
 
     server
         .policy
@@ -57,6 +62,10 @@ async fn gateway_policy_disables_and_reenables_the_listener() -> TestResult<()> 
             ..policy
         })
         .await?;
+    let listen = server
+        .local_addr()
+        .ok_or("listener not bound after re-enablement")?;
+    assert_ne!(listen, previous_address.local_addr()?);
     let second = dial_with_psk(listen, tls.1, psk(1)).await?;
     drop(second);
     server.cancel.cancel();
@@ -67,7 +76,7 @@ async fn gateway_policy_disables_and_reenables_the_listener() -> TestResult<()> 
 #[tokio::test]
 async fn invalid_policy_keeps_the_current_limits() -> TestResult<()> {
     let tls = test_tls(vec![nsp_quic_tun::proto::ALPN_NSPWG.to_vec()])?;
-    let listen = reserve_udp_addr()?;
+    let listen = "127.0.0.1:0".parse()?;
     let upstream = UdpSocket::bind("127.0.0.1:0").await?;
     let (_reap_tx, reap_rx) = mpsc::channel(8);
     let server = server::spawn(
@@ -82,6 +91,9 @@ async fn invalid_policy_keeps_the_current_limits() -> TestResult<()> {
         Duration::from_secs(5),
     )
     .await?;
+    let listen = server
+        .local_addr()
+        .ok_or("listener not bound after readiness")?;
     let before = GatewayPolicy {
         limits: TunnelLimits {
             max_conns: 1,
@@ -147,7 +159,7 @@ async fn invalid_policy_keeps_the_current_limits() -> TestResult<()> {
 #[tokio::test]
 async fn connection_and_hello_limits_change_for_new_connections() -> TestResult<()> {
     let tls = test_tls(vec![nsp_quic_tun::proto::ALPN_NSPWG.to_vec()])?;
-    let listen = reserve_udp_addr()?;
+    let listen = "127.0.0.1:0".parse()?;
     let upstream = UdpSocket::bind("127.0.0.1:0").await?;
     let (_reap_tx, reap_rx) = mpsc::channel(8);
     let server = server::spawn(
@@ -166,6 +178,9 @@ async fn connection_and_hello_limits_change_for_new_connections() -> TestResult<
         Duration::from_secs(5),
     )
     .await?;
+    let listen = server
+        .local_addr()
+        .ok_or("listener not bound after readiness")?;
     let first = dial_with_psk(listen, tls.1.clone(), psk(1)).await?;
     let baseline = server.policy.current();
     server
@@ -259,7 +274,7 @@ async fn hello_result(
 #[tokio::test]
 async fn stream_limit_changes_for_new_connections() -> TestResult<()> {
     let tls = test_tls(vec![nsp_quic_tun::proto::ALPN_NSPWG.to_vec()])?;
-    let listen = reserve_udp_addr()?;
+    let listen = "127.0.0.1:0".parse()?;
     let upstream = UdpSocket::bind("127.0.0.1:0").await?;
     let (_reap_tx, reap_rx) = mpsc::channel(8);
     let server = server::spawn(
@@ -282,6 +297,9 @@ async fn stream_limit_changes_for_new_connections() -> TestResult<()> {
         Duration::from_secs(5),
     )
     .await?;
+    let listen = server
+        .local_addr()
+        .ok_or("listener not bound after readiness")?;
     // The control connection independently proves a second stream is available at limit two.
     let first = dial_with_psk(listen, tls.1.clone(), psk(1)).await?;
     let extra = tokio::time::timeout(Duration::from_secs(1), first.1.open_bi()).await??;
@@ -318,7 +336,7 @@ async fn stream_limit_changes_for_new_connections() -> TestResult<()> {
 #[tokio::test]
 async fn idle_timeout_changes_for_new_connections() -> TestResult<()> {
     let tls = test_tls(vec![nsp_quic_tun::proto::ALPN_NSPWG.to_vec()])?;
-    let listen = reserve_udp_addr()?;
+    let listen = "127.0.0.1:0".parse()?;
     let upstream = UdpSocket::bind("127.0.0.1:0").await?;
     let (_reap_tx, reap_rx) = mpsc::channel(8);
     let server = server::spawn(
@@ -333,6 +351,9 @@ async fn idle_timeout_changes_for_new_connections() -> TestResult<()> {
         Duration::from_secs(5),
     )
     .await?;
+    let listen = server
+        .local_addr()
+        .ok_or("listener not bound after readiness")?;
     // A default-idle connection is the control case for the close observation.
     let first = dial_with_psk(listen, tls.1.clone(), psk(1)).await?;
     assert!(
@@ -371,5 +392,91 @@ async fn idle_timeout_changes_for_new_connections() -> TestResult<()> {
     drop(second);
     server.cancel.cancel();
     server.handle.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn listener_owns_its_address_despite_an_intervening_udp_allocation() -> TestResult<()> {
+    // Control: retaining the socket really does reserve its address.
+    let retained = UdpSocket::bind("127.0.0.1:0").await?;
+    assert_eq!(
+        UdpSocket::bind(retained.local_addr()?)
+            .await
+            .expect_err("a live socket must exclude a second bind")
+            .kind(),
+        ErrorKind::AddrInUse
+    );
+
+    let tls = test_tls(vec![nsp_quic_tun::proto::ALPN_NSPWG.to_vec()])?;
+    let listen = "127.0.0.1:0".parse()?;
+    // The upstream owns its allocation before the listener chooses an address.
+    let upstream = UdpSocket::bind("127.0.0.1:0").await?;
+    eprintln!(
+        "listener request={listen}; intervening upstream={}",
+        upstream.local_addr()?
+    );
+    let (_reap_tx, reap_rx) = mpsc::channel(8);
+    let server = server::spawn(
+        ServerArgs::new(
+            listen,
+            upstream.local_addr()?,
+            tls.0,
+            resolver(vec![(psk(1), identity(1))]),
+            reap_rx,
+            CancellationToken::new(),
+        ),
+        Duration::from_secs(5),
+    )
+    .await?;
+    let listen = server
+        .local_addr()
+        .ok_or("listener not bound after readiness")?;
+    assert_ne!(listen, upstream.local_addr()?);
+    assert_eq!(
+        UdpSocket::bind(listen)
+            .await
+            .expect_err("the listener must own the published address")
+            .kind(),
+        ErrorKind::AddrInUse
+    );
+    let client = dial_with_psk(listen, tls.1, psk(1)).await?;
+    drop(client);
+    server.cancel.cancel();
+    server.handle.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn occupied_fixed_port_still_fails_startup() -> TestResult<()> {
+    let tls = test_tls(vec![nsp_quic_tun::proto::ALPN_NSPWG.to_vec()])?;
+    let occupied = UdpSocket::bind("127.0.0.1:0").await?;
+    let expected = UdpSocket::bind(occupied.local_addr()?)
+        .await
+        .expect_err("the control socket owns the fixed address");
+    let (_reap_tx, reap_rx) = mpsc::channel(8);
+    let result = server::spawn(
+        ServerArgs::new(
+            occupied.local_addr()?,
+            occupied.local_addr()?,
+            tls.0,
+            resolver(vec![]),
+            reap_rx,
+            CancellationToken::new(),
+        ),
+        Duration::from_secs(5),
+    )
+    .await;
+    match result {
+        Err(server::ServerSpawnError::Start(server::ServerError::Io(error))) => {
+            assert_eq!(error.kind(), ErrorKind::AddrInUse);
+            assert_eq!(error.to_string(), expected.to_string());
+        }
+        Err(error) => return Err(format!("unexpected startup error: {error}").into()),
+        Ok(server) => {
+            server.cancel.cancel();
+            server.handle.await??;
+            return Err("an occupied fixed port must fail startup".into());
+        }
+    }
     Ok(())
 }
