@@ -10,7 +10,7 @@ use std::{
 
 use bytes::Bytes;
 use common::{
-    dial_with_psk, identity, psk, reserve_udp_addr, resolver, shutdown, spawn_echo_upstream,
+    dial_with_psk, identity, psk, resolver, shutdown, spawn_echo_upstream,
     spawn_server_with_datagram_size_override, test_tls, TestResult,
 };
 use nsp_quic_tun::proto::{
@@ -21,7 +21,7 @@ use tokio::time::timeout;
 #[tokio::test]
 async fn pmtu_downgrade_switches_to_stream_mode() -> TestResult<()> {
     let tls = test_tls(vec![ALPN_NSPWG.to_vec()])?;
-    let server_addr = reserve_udp_addr()?;
+    let server_addr = "127.0.0.1:0".parse()?;
     let (upstream_addr, echo_cancel, echo_task) = spawn_echo_upstream().await?;
     let size_checks = Arc::new(AtomicUsize::new(0));
     let max_datagram_size = {
@@ -41,7 +41,11 @@ async fn pmtu_downgrade_switches_to_stream_mode() -> TestResult<()> {
         tls.0,
         resolver(vec![(psk(8), identity(8))]),
         max_datagram_size,
-    );
+    )
+    .await?;
+    let server_addr = server
+        .local_addr()
+        .ok_or("listener not bound after readiness")?;
 
     let (_endpoint, conn, control_send, mut control_recv, mode) =
         dial_with_psk(server_addr, tls.1, psk(8)).await?;

@@ -8,7 +8,10 @@ use std::{
 };
 
 use async_trait::async_trait;
-use tokio::{fs, process::Command};
+use tokio::{
+    fs,
+    process::{Child, Command},
+};
 
 /// Reserved ip-rule priority band. Anything in this band is nsp-owned;
 /// anything outside it is operator territory and the reconciler never touches it.
@@ -202,14 +205,31 @@ impl ShellPolicyManager {
             "running ip command"
         );
 
-        Command::new(&self.bin)
+        let mut command = Command::new(&self.bin);
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
+            .stderr(Stdio::piped());
+        let child = spawn_with_retry(&mut command)
             .await
-            .map_err(map_spawn_error)
+            .map_err(map_spawn_error)?;
+        child.wait_with_output().await.map_err(map_spawn_error)
+    }
+}
+
+pub(crate) async fn spawn_with_retry(command: &mut Command) -> std::io::Result<Child> {
+    let mut retries = 5;
+    loop {
+        match command.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if err.kind() == std::io::ErrorKind::ExecutableFileBusy && retries > 0 => {
+                // A concurrent fork can retain a CLOEXEC writer until its exec.
+                retries -= 1;
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            Err(err) => return Err(err),
+        }
     }
 }
 
@@ -649,6 +669,102 @@ fn parse_u32_text(value: &str) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn shell_exec_reports_a_writer_that_outlives_the_retry_limit() {
+        use std::{io::Write, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("ip");
+        let marker = dir.path().join("executed");
+        let mut writer = std::fs::File::create(&executable).unwrap();
+        write!(
+            writer,
+            "#!/bin/sh\nprintf 'unexpected' > '{}'\n",
+            marker.display()
+        )
+        .unwrap();
+        writer
+            .set_permissions(std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        let manager = ShellPolicyManager::with_test_binary(executable.to_string_lossy().into());
+        let error = manager.output(&[]).await.unwrap_err();
+        assert!(matches!(error, PolicyError::Io(ref error) if error.raw_os_error() == Some(26)));
+        assert!(
+            !marker.exists(),
+            "a rejected spawn must never execute the script"
+        );
+        drop(writer);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    #[allow(unsafe_code)] // A real fork before exec is needed to retain the writer.
+    async fn shell_exec_recovers_after_a_concurrent_fork_releases_the_writer() {
+        use std::{
+            future::Future,
+            io::{Read, Write},
+            os::unix::{fs::PermissionsExt, process::CommandExt},
+            task::Poll,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let executable = dir.path().join("ip");
+        let marker = dir.path().join("executed");
+        let mut writer = std::fs::File::create(&executable).unwrap();
+        let (mut parent, mut child) = std::os::unix::net::UnixStream::pair().unwrap();
+        parent
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let fork = std::thread::spawn(move || {
+            let mut command = std::process::Command::new("/bin/true");
+            // SAFETY: after fork, only socket reads/writes occur before exec.
+            // The handshake keeps the inherited CLOEXEC writer alive until released.
+            unsafe {
+                command.pre_exec(move || {
+                    child.write_all(&[1])?;
+                    child.read_exact(&mut [0])?;
+                    Ok(())
+                });
+            }
+            command.status().unwrap()
+        });
+        parent.read_exact(&mut [0]).unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf 'inherited-writer-script' > '{}'\nprintf '[]'\n",
+            marker.display()
+        );
+        writer.write_all(script.as_bytes()).unwrap();
+        writer
+            .set_permissions(std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        drop(writer);
+
+        // Control: exec is still excluded after the original writer closes.
+        let busy = std::process::Command::new(&executable)
+            .output()
+            .expect_err("the concurrent fork still owns the writable descriptor");
+        assert_eq!(busy.raw_os_error(), Some(26));
+        eprintln!("original writer closed; concurrent fork retained writer; exec: {busy}");
+        assert!(!marker.exists(), "the rejected command must not run");
+
+        let manager = ShellPolicyManager::with_test_binary(executable.to_string_lossy().into());
+        let mut output = Box::pin(manager.output(&[]));
+        let first = std::future::poll_fn(|cx| Poll::Ready(output.as_mut().poll(cx))).await;
+        // Release and reap the real fork even when the first spawn fails.
+        parent.write_all(&[1]).unwrap();
+        assert!(fork.join().unwrap().success());
+        assert!(first.is_pending(), "spawn must retry ETXTBSY: {first:?}");
+        let result = output.await.unwrap();
+        assert!(result.status.success());
+        assert_eq!(result.stdout, b"[]");
+        assert_eq!(
+            std::fs::read_to_string(marker).unwrap(),
+            "inherited-writer-script"
+        );
+        assert_eq!(std::fs::read_to_string(executable).unwrap(), script);
+    }
+
     #[rustfmt::skip]
     #[cfg(unix)]
     #[tokio::test]

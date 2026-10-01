@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-10-01 09:17 [completed]
+
+QUIC fixtures use live bound addresses and retain socket ownership across server
+restarts. Policy re-enablement binds the configured address while ownership
+controls retain the original socket. Policy and ipset command spawning share
+five retries spaced ten milliseconds for transient executable-writer exclusion,
+preserving started-command handling and fixed-address startup errors. Real
+ownership, protocol traffic and executable-writer regression checks passed. See
+[Test fixture ownership](task/20261001-0455-test-fixture-ownership.md).
+
 ## 2026-10-01 00:36 [completed]
 
 Managed control stores envelopes before runtime projection, resumes incomplete
