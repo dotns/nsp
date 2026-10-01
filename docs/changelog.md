@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-10-01 22:56 [completed]
+
+Dedicated Shadowsocks shaping uses complete observed kernel selector handles
+when settings are reapplied, preserving rates, accounting and shared classes.
+Failed inspection or teardown retains persisted recovery intent. DNS listeners
+publish their independently bound UDP and TCP addresses for real forwarding
+checks. WireGuard peers receive the full installation idle interval; lazy
+validation failures remain eligible for lookup, and rejected replacement peers
+are removed from the live backend. Native checks and two complete managed
+traffic suites passed with the original failure controls preserved. See
+[Idempotent SS shaping](task/20261001-1813-idempotent-ss-shaping.md).
+
 ## 2026-10-01 10:45 [completed]
 
 Published QUIC listener addresses clear when the gateway future returns, unwinds
