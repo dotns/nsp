@@ -460,8 +460,29 @@ pub enum ServerSpawnError {
 /// this wrapper so bind failures and readiness timeouts exercise the same
 /// propagation behavior.
 pub async fn spawn(
+    args: ServerArgs,
+    readiness_timeout: Duration,
+) -> Result<RunningServer, ServerSpawnError> {
+    spawn_inner(args, readiness_timeout, None).await
+}
+
+/// Spawn using an already-bound UDP socket instead of binding `args.listen`.
+/// The caller can retain another clone to own the address across server restarts.
+///
+/// # Errors
+/// Returns the same readiness and startup errors as [`spawn`].
+pub async fn spawn_with_socket(
+    args: ServerArgs,
+    socket: std::net::UdpSocket,
+    readiness_timeout: Duration,
+) -> Result<RunningServer, ServerSpawnError> {
+    spawn_inner(args, readiness_timeout, Some(socket)).await
+}
+
+async fn spawn_inner(
     mut args: ServerArgs,
     readiness_timeout: Duration,
+    socket: Option<std::net::UdpSocket>,
 ) -> Result<RunningServer, ServerSpawnError> {
     let cancel = args.cancel.clone();
     let current = Arc::new(ArcSwap::from_pointee(GatewayPolicy {
@@ -479,7 +500,7 @@ pub async fn spawn(
     };
     let (ready_tx, ready_rx) = oneshot::channel();
     args.ready = Some(ready_tx);
-    let mut handle = tokio::spawn(run_inner(args, command_rx, current, bound_addr));
+    let mut handle = tokio::spawn(run_inner(args, command_rx, current, bound_addr, socket));
 
     match time::timeout(readiness_timeout, ready_rx).await {
         Ok(Ok(Ok(()))) => Ok(RunningServer {
@@ -701,7 +722,14 @@ pub async fn run(args: ServerArgs) -> Result<(), ServerError> {
         mode_override: args.mode_override,
     }));
     let (_commands, command_rx) = mpsc::channel(1);
-    run_inner(args, command_rx, current, Arc::new(ArcSwapOption::empty())).await
+    run_inner(
+        args,
+        command_rx,
+        current,
+        Arc::new(ArcSwapOption::empty()),
+        None,
+    )
+    .await
 }
 
 async fn run_inner(
@@ -709,6 +737,7 @@ async fn run_inner(
     mut commands: mpsc::Receiver<PolicyCommand>,
     current: Arc<ArcSwap<GatewayPolicy>>,
     bound_addr: Arc<ArcSwapOption<SocketAddr>>,
+    socket: Option<std::net::UdpSocket>,
 ) -> Result<(), ServerError> {
     if args.tls_quic.alpn_protocols.len() != 1
         || args.tls_quic.alpn_protocols[0].as_slice() != ALPN_NSPWG
@@ -741,7 +770,7 @@ async fn run_inner(
 
     let mut endpoint = if initial.enabled {
         match server_config(&args.tls_quic, initial)
-            .and_then(|config| Endpoint::server(config, args.listen).map_err(ServerError::Io))
+            .and_then(|config| bind_endpoint(config, args.listen, socket.as_ref()))
         {
             Ok(endpoint) => Some(endpoint),
             Err(err) => {
@@ -791,7 +820,7 @@ async fn run_inner(
             command = commands.recv(), if !commands_closed => {
                 match command {
                     Some(command) => {
-                        let result = apply_policy(&args.tls_quic, args.listen, &state, &mut endpoint, command.policy).await;
+                        let result = apply_policy(&args.tls_quic, args.listen, socket.as_ref(), &state, &mut endpoint, command.policy).await;
                         if result.is_ok() {
                             let address = endpoint.as_ref().map(Endpoint::local_addr).transpose()?;
                             bound_addr.store(address.map(Arc::new));
@@ -859,9 +888,30 @@ fn server_config(
     Ok(config)
 }
 
+fn bind_endpoint(
+    config: quinn::ServerConfig,
+    listen: SocketAddr,
+    socket: Option<&std::net::UdpSocket>,
+) -> Result<Endpoint, ServerError> {
+    match socket {
+        Some(socket) => {
+            let socket = socket.try_clone()?;
+            socket.set_nonblocking(true)?;
+            Ok(Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(config),
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )?)
+        }
+        None => Ok(Endpoint::server(config, listen)?),
+    }
+}
+
 async fn apply_policy(
     tls: &rustls::ServerConfig,
     listen: SocketAddr,
+    socket: Option<&std::net::UdpSocket>,
     state: &ServerState,
     endpoint: &mut Option<Endpoint>,
     policy: GatewayPolicy,
@@ -888,7 +938,7 @@ async fn apply_policy(
             }));
         }
         (None, Some((config, limiter))) => {
-            let bound = Endpoint::server(config, listen)?;
+            let bound = bind_endpoint(config, listen, socket)?;
             state.policy.store(Arc::new(AppliedPolicy {
                 config: policy,
                 hello_limiter: limiter,

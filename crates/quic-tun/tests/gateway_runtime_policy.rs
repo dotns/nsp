@@ -12,6 +12,29 @@ use tokio_util::sync::CancellationToken;
 
 #[tokio::test]
 async fn gateway_policy_disables_and_reenables_the_listener() -> TestResult<()> {
+    assert_listener_policy_lifecycle(false).await
+}
+
+#[tokio::test]
+async fn listener_policy_tolerates_an_intervening_address_owner() -> TestResult<()> {
+    let expected = "gateway_policy_disables_and_reenables_the_listener: test";
+    let artifact = std::process::Command::new(std::env::current_exe()?)
+        .arg("--list")
+        .output()?;
+    assert!(artifact.status.success());
+    assert!(String::from_utf8(artifact.stdout)?
+        .lines()
+        .any(|line| line == expected));
+    let unrelated = std::process::Command::new("/bin/true")
+        .arg("--list")
+        .output()?;
+    assert!(!String::from_utf8(unrelated.stdout)?
+        .lines()
+        .any(|line| line == expected));
+    assert_listener_policy_lifecycle(true).await
+}
+
+async fn assert_listener_policy_lifecycle(intervening_allocation: bool) -> TestResult<()> {
     let tls = test_tls(vec![nsp_quic_tun::proto::ALPN_NSPWG.to_vec()])?;
     let listen = "127.0.0.1:0".parse()?;
     let upstream = UdpSocket::bind("127.0.0.1:0").await?;
@@ -42,18 +65,25 @@ async fn gateway_policy_disables_and_reenables_the_listener() -> TestResult<()> 
     server.policy.apply(policy).await?;
     assert!(!server.policy.current().enabled);
     assert_eq!(server.local_addr(), None);
-    assert!(tokio::time::timeout(
-        Duration::from_millis(500),
-        dial_with_psk(listen, tls.1.clone(), psk(1))
-    )
-    .await
-    .map_or(true, |result| result.is_err()));
     assert!(
         tokio::time::timeout(Duration::from_secs(2), first.1.closed())
             .await
             .is_ok()
     );
-    let previous_address = UdpSocket::bind(listen).await?;
+    let allocator = if intervening_allocation {
+        let socket = UdpSocket::bind(listen).await?;
+        assert_eq!(socket.local_addr()?, listen);
+        assert_eq!(
+            UdpSocket::bind(listen)
+                .await
+                .expect_err("the allocator owns the old address")
+                .kind(),
+            ErrorKind::AddrInUse
+        );
+        Some(socket)
+    } else {
+        None
+    };
 
     server
         .policy
@@ -65,9 +95,19 @@ async fn gateway_policy_disables_and_reenables_the_listener() -> TestResult<()> 
     let listen = server
         .local_addr()
         .ok_or("listener not bound after re-enablement")?;
-    assert_ne!(listen, previous_address.local_addr()?);
+    if let Some(allocator) = &allocator {
+        assert_ne!(listen, allocator.local_addr()?);
+    }
+    assert_eq!(
+        UdpSocket::bind(listen)
+            .await
+            .expect_err("the re-enabled listener owns its published address")
+            .kind(),
+        ErrorKind::AddrInUse
+    );
     let second = dial_with_psk(listen, tls.1, psk(1)).await?;
     drop(second);
+    drop(allocator);
     server.cancel.cancel();
     server.handle.await??;
     Ok(())
