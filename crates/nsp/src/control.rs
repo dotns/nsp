@@ -20,6 +20,8 @@ use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
 
+mod events;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MIN_INTERVAL_SECS: u64 = 5;
 
@@ -456,6 +458,59 @@ impl ControlClient {
         Ok(())
     }
 
+    async fn config_loop(
+        &self,
+        interval: Duration,
+        mut notifications: tokio::sync::watch::Receiver<events::Wake>,
+    ) {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut generation = 0;
+        let mut next_fetch = tokio::time::Instant::now();
+        loop {
+            let periodic = tokio::select! {
+                _ = tick.tick() => true,
+                changed = notifications.changed() => {
+                    if changed.is_err() { return; }
+                    false
+                }
+            };
+            let wake = notifications.borrow_and_update().clone();
+            let reconnect = wake.generation != generation;
+            generation = wake.generation;
+            let needed = match self.repo().processed_cursor().await {
+                Ok(cursor) => wake.differs_from(cursor.as_deref()),
+                Err(error) => {
+                    tracing::warn!(%error, "managed cursor read failed");
+                    true
+                }
+            };
+            if !periodic && !reconnect && !needed {
+                continue;
+            }
+            tokio::time::sleep_until(next_fetch).await;
+            // Notifications preceding this fetch are covered by its authoritative response.
+            // Notifications received during the fetch remain unread for the next iteration.
+            generation = {
+                // Hold the watch read guard while clearing: an announcement cannot
+                // be added between clearing pending state and consuming its version.
+                let wake = notifications.borrow_and_update();
+                wake.clear_pending();
+                wake.generation
+            };
+            if let Err(error) = async {
+                self.resume().await?;
+                self.retry_policies().await?;
+                self.pull().await
+            }
+            .await
+            {
+                tracing::warn!(%error, "managed config processing failed");
+            }
+            next_fetch = tokio::time::Instant::now() + events::FETCH_SPACING;
+        }
+    }
+
     async fn pull(&self) -> Result<()> {
         self.resume().await?;
         let cursor = self.repo().processed_cursor().await?;
@@ -708,22 +763,9 @@ pub fn spawn(
     );
     let client = ControlClient::new(pool, source, identity, projectors, iptables, ss, wg)?;
     Ok(tokio::spawn(async move {
-        let config_loop = async {
-            let mut tick = tokio::time::interval(config_interval);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                if let Err(error) = async {
-                    client.resume().await?;
-                    client.retry_policies().await?;
-                    client.pull().await
-                }
-                .await
-                {
-                    tracing::warn!(%error, "managed config processing failed");
-                }
-            }
-        };
+        let (wakes, notifications) = tokio::sync::watch::channel(events::Wake::default());
+        let config_loop = client.config_loop(config_interval, notifications);
+        let events_loop = client.transport.events(wakes);
         let status_loop = async {
             let mut tick = tokio::time::interval(status_interval);
             loop {
@@ -742,11 +784,12 @@ pub fn spawn(
                 }
             }
         };
-        tokio::join!(config_loop, status_loop, reports_loop);
+        tokio::join!(config_loop, events_loop, status_loop, reports_loop);
     }))
 }
 struct Client {
     http: reqwest::Client,
+    events_http: reqwest::Client,
     base_url: String,
     node_id: String,
 }
@@ -780,6 +823,12 @@ fn build_client(cfg: &ControlConfig, identity: &crate::enroll::Identity) -> Resu
             .unwrap_or_else(|_| HeaderValue::from_static("nsp/control-poller")),
     );
 
+    let events_http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers.clone())
+        .build()
+        .context("build event client")?;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
         .redirect(reqwest::redirect::Policy::none())
@@ -788,6 +837,7 @@ fn build_client(cfg: &ControlConfig, identity: &crate::enroll::Identity) -> Resu
         .context("build reqwest client")?;
     Ok(Client {
         http,
+        events_http,
         base_url: url,
         node_id,
     })
@@ -807,6 +857,184 @@ impl Client {
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn changed_cursor_survives_processed_duplicate_in_one_chunk() {
+        let f = Fixture::new(vec![]).await;
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), 0);
+        f.client().pull().await.unwrap();
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), 1);
+        let _running = RunningControl(start_control(&f, 60));
+        until(async || !f.center.state.event_clients.lock().unwrap().is_empty()).await;
+        settled_count(&f).await;
+
+        // A real single notification is the positive control for stream delivery.
+        f.center.state.script.lock().unwrap().push(
+            json!({"kind":"delta", "cursor":"already-processed", "upsert":[user("positive-control")]}),
+        );
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"already-processed\"}\n\n",
+        );
+        processed(&f, "already-processed").await;
+        assert!(f
+            .client()
+            .repo()
+            .desired_user("positive-control")
+            .await
+            .unwrap()
+            .is_some());
+        let before = settled_count(&f).await;
+
+        f.center.state.script.lock().unwrap().push(
+            json!({"kind":"delta", "cursor":"pending-change", "upsert":[user("pending-user")]}),
+        );
+        // The equal announcement must be ignored without erasing the differing wake.
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"pending-change\"}\n\nevent: config_changed\ndata: {\"cursor\":\"already-processed\"}\n\n",
+        );
+        let delivered = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if f.client()
+                    .repo()
+                    .processed_cursor()
+                    .await
+                    .unwrap()
+                    .as_deref()
+                    == Some("pending-change")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let cursor = f.client().repo().processed_cursor().await.unwrap();
+        let after = f.center.state.configs.lock().unwrap().len();
+        assert!(
+            delivered.is_ok(),
+            "a processed duplicate erased the pending change: cursor={cursor:?}, fetches before={before}, after={after}",
+        );
+        assert!(f
+            .client()
+            .repo()
+            .desired_user("pending-user")
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(after, before + 1);
+    }
+
+    #[tokio::test]
+    async fn inflight_change_survives_returned_cursor_duplicate_in_one_chunk() {
+        use std::sync::atomic::Ordering::SeqCst;
+
+        let f = Fixture::new(vec![
+            json!({"kind":"delta", "cursor":"initially-processed", "upsert":[user("initial-control")]}),
+        ])
+        .await;
+        f.client().pull().await.unwrap();
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), 1);
+        assert_eq!(
+            f.client()
+                .repo()
+                .processed_cursor()
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("initially-processed")
+        );
+
+        let client = Arc::new(f.client());
+        let (wakes, notifications) = tokio::sync::watch::channel(events::Wake::default());
+        let mut witness = notifications.clone();
+        let loop_client = client.clone();
+        let _config = RunningControl(tokio::spawn(async move {
+            loop_client
+                .config_loop(Duration::from_secs(60), notifications)
+                .await;
+        }));
+        let stream_client = client.clone();
+        let _stream = RunningControl(tokio::spawn(async move {
+            stream_client.transport.events(wakes).await;
+        }));
+        until(async || !f.center.state.event_clients.lock().unwrap().is_empty()).await;
+        let before = settled_count(&f).await;
+
+        f.center.state.script.lock().unwrap().push(
+            json!({"kind":"delta", "cursor":"fetch-result", "upsert":[user("first-inflight")]}),
+        );
+        f.center.state.hold_config.store(true, SeqCst);
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"fetch-result\"}\n\n",
+        );
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            f.center.state.config_entered.notified(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), before + 1);
+
+        f.center.state.script.lock().unwrap().push(
+            json!({"kind":"delta", "cursor":"during-pending", "upsert":[user("second-inflight")]}),
+        );
+        let consumed = witness.borrow_and_update().announcements;
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"during-pending\"}\n\nevent: config_changed\ndata: {\"cursor\":\"fetch-result\"}\n\n",
+        );
+        // Observe actual stream consumption before releasing the authoritative response.
+        until(async || {
+            witness.has_changed().unwrap()
+                && witness.borrow().announcements.wrapping_sub(consumed) == 2
+        })
+        .await;
+        f.center.state.config_release.notify_one();
+        processed(&f, "fetch-result").await;
+        assert!(f
+            .client()
+            .repo()
+            .desired_user("first-inflight")
+            .await
+            .unwrap()
+            .is_some());
+        let delivered = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if f.client()
+                    .repo()
+                    .processed_cursor()
+                    .await
+                    .unwrap()
+                    .as_deref()
+                    == Some("during-pending")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let cursor = f.client().repo().processed_cursor().await.unwrap();
+        let after = f.center.state.configs.lock().unwrap().len();
+        assert!(
+            delivered.is_ok(),
+            "an in-flight pending change was erased by a duplicate: cursor={cursor:?}, fetches before={before}, after={after}",
+        );
+        assert_eq!(after, before + 2);
+        assert!(f
+            .client()
+            .repo()
+            .desired_user("second-inflight")
+            .await
+            .unwrap()
+            .is_some());
+    }
+    #[test]
+    fn redirect_witness_initializes_tls_without_prior_test_execution() {
+        node_sse_recovery_cross_origin_redirect_forwards_no_bearer();
+    }
     #[tokio::test]
     async fn control_full_can_transfer_explicit_credential_from_omitted_identity() {
         let mut previous = user("z-previous");
@@ -1201,7 +1429,7 @@ mod tests {
     use axum::{
         extract::State,
         http::{HeaderMap as AxumHeaders, StatusCode},
-        routing::post,
+        routing::{get, post},
         Json, Router,
     };
     use nsp_core::crypto::MasterKey;
@@ -1215,6 +1443,19 @@ mod tests {
         reports: Mutex<Vec<Value>>,
         reject_report: std::sync::atomic::AtomicBool,
         reject_section: Mutex<Option<String>>,
+        event_clients: Mutex<
+            Vec<tokio::sync::mpsc::UnboundedSender<Result<axum::body::Bytes, std::io::Error>>>,
+        >,
+        event_status: Mutex<Option<StatusCode>>,
+        event_redirect: Mutex<Option<String>>,
+        connections: std::sync::atomic::AtomicUsize,
+        hold_config: std::sync::atomic::AtomicBool,
+        config_entered: tokio::sync::Notify,
+        config_release: tokio::sync::Notify,
+        active_configs: std::sync::atomic::AtomicUsize,
+        overlapping_configs: std::sync::atomic::AtomicBool,
+        processing_pool: Mutex<Option<Pool>>,
+        fetch_times: Mutex<Vec<tokio::time::Instant>>,
     }
     struct Center {
         state: Arc<CenterState>,
@@ -1234,13 +1475,85 @@ mod tests {
         assert_eq!(headers["authorization"], "Bearer synthetic-bearer");
         let _: managed::ConfigRequest = serde_json::from_value(body.clone()).unwrap();
         state.configs.lock().unwrap().push(body);
-        let mut script = state.script.lock().unwrap();
-        Json(if script.is_empty() {
-            json!({"kind":"noop"})
-        } else {
-            script.remove(0)
-        })
+        state
+            .fetch_times
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
+        let response = {
+            let mut script = state.script.lock().unwrap();
+            if script.is_empty() {
+                json!({"kind":"noop"})
+            } else {
+                script.remove(0)
+            }
+        };
+        let processing_pool = state.processing_pool.lock().unwrap().clone();
+        if let Some(pool) = processing_pool {
+            let (pending,): (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM managed_config_work WHERE completed=0")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            if pending != 0 {
+                state
+                    .overlapping_configs
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        if state
+            .active_configs
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            != 0
+        {
+            state
+                .overlapping_configs
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if state
+            .hold_config
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            state.config_entered.notify_one();
+            state.config_release.notified().await;
+        }
+        state
+            .active_configs
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        Json(response)
     }
+    async fn events(
+        State(state): State<Arc<CenterState>>,
+        headers: AxumHeaders,
+    ) -> axum::response::Response {
+        assert_eq!(headers["authorization"], "Bearer synthetic-bearer");
+        state
+            .connections
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(location) = state.event_redirect.lock().unwrap().clone() {
+            return axum::response::Response::builder()
+                .status(302)
+                .header("location", location)
+                .body(axum::body::Body::empty())
+                .unwrap();
+        }
+        if let Some(status) = *state.event_status.lock().unwrap() {
+            return axum::response::Response::builder()
+                .status(status)
+                .body(axum::body::Body::empty())
+                .unwrap();
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        state.event_clients.lock().unwrap().push(tx);
+        let stream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|chunk| (chunk, rx))
+        });
+        axum::response::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from_stream(stream))
+            .unwrap()
+    }
+
     async fn status(State(state): State<Arc<CenterState>>, Json(body): Json<Value>) -> StatusCode {
         let _: managed::StatusRequest = serde_json::from_value(body.clone()).unwrap();
         state.statuses.lock().unwrap().push(body);
@@ -1276,6 +1589,7 @@ mod tests {
                 ..Default::default()
             });
             let app = Router::new()
+                .route("/api/v1/nodes/node-test/events", get(events))
                 .route("/api/v1/nodes/node-test/config", post(config))
                 .route("/api/v1/nodes/node-test/status", post(status))
                 .route("/api/v1/nodes/node-test/report", post(report))
@@ -1304,6 +1618,7 @@ mod tests {
                 .unwrap();
             let master = Arc::new(MasterKey::generate());
             let center = Center::new(script).await;
+            *center.state.processing_pool.lock().unwrap() = Some(pool.clone());
             let service = json!({"public_host":"127.0.0.1","capabilities":[]});
             let runtime = crate::managed_users::start(
                 pool.clone(),
@@ -1369,6 +1684,360 @@ mod tests {
             .unwrap()
         }
     }
+    fn start_control(f: &Fixture, interval_secs: u64) -> JoinHandle<()> {
+        let mut client = f.client();
+        client.source.config.control.interval_secs = interval_secs;
+        spawn(
+            client.pool,
+            client.source,
+            crate::enroll::Identity {
+                node_id: "node-test".into(),
+                center_url: f.center.url.clone(),
+                bearer: "synthetic-bearer".into(),
+            },
+            client.projectors,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    async fn until(mut predicate: impl AsyncFnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !predicate().await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("condition was not reached");
+    }
+
+    fn send_frame(f: &Fixture, bytes: &[u8]) {
+        let clients = f.center.state.event_clients.lock().unwrap();
+        let sender = clients
+            .iter()
+            .rev()
+            .find(|sender| !sender.is_closed())
+            .expect("live stream");
+        sender
+            .send(Ok(axum::body::Bytes::copy_from_slice(bytes)))
+            .unwrap();
+    }
+
+    async fn processed(f: &Fixture, cursor: &str) {
+        until(async || {
+            f.client()
+                .repo()
+                .processed_cursor()
+                .await
+                .unwrap()
+                .as_deref()
+                == Some(cursor)
+        })
+        .await;
+    }
+
+    struct RunningControl(JoinHandle<()>);
+    impl Drop for RunningControl {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn node_sse_delivery_fragmented_multiline_wakes_long_periodic_loop() {
+        let f = Fixture::new(vec![]).await;
+        // Calibrate the request counter through one independently invoked real pull.
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), 0);
+        f.client().pull().await.unwrap();
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), 1);
+        let _running = RunningControl(start_control(&f, 60));
+        until(async || f.center.state.configs.lock().unwrap().len() >= 2).await;
+        until(async || !f.center.state.event_clients.lock().unwrap().is_empty()).await;
+        settled_count(&f).await;
+        f.center
+            .state
+            .script
+            .lock()
+            .unwrap()
+            .push(json!({"kind":"delta", "cursor":"fragmented", "upsert":[user("stream-user")]}));
+        until(async || !f.center.state.event_clients.lock().unwrap().is_empty()).await;
+        for chunk in [
+            b": comment\r\neve".as_slice(),
+            b"nt: config_changed\r\ndata: {\r\ndata: \"cursor\":\"fragmented\"}\r\n\r\n",
+        ] {
+            send_frame(&f, chunk);
+        }
+        processed(&f, "fragmented").await;
+        assert!(f
+            .client()
+            .repo()
+            .desired_user("stream-user")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    async fn settled_count(f: &Fixture) -> usize {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let count = f.center.state.configs.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), count);
+        count
+    }
+
+    #[tokio::test]
+    async fn node_sse_delivery_equal_cursor_bursts_and_inflight_notification() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let f = Fixture::new(vec![]).await;
+        let anchor = tokio::time::Instant::now();
+        let known = anchor + Duration::from_secs(1);
+        assert_eq!(known.duration_since(anchor), Duration::from_secs(1));
+        assert_eq!(known.duration_since(anchor), Duration::from_secs(1));
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), 0);
+        f.client().pull().await.unwrap();
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), 1);
+        let _running = RunningControl(start_control(&f, 60));
+        until(async || !f.center.state.event_clients.lock().unwrap().is_empty()).await;
+        f.center
+            .state
+            .script
+            .lock()
+            .unwrap()
+            .push(json!({"kind":"delta","cursor":"same","upsert":[user("same-user")]}));
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"same\"}\n\n",
+        );
+        processed(&f, "same").await;
+        let baseline = settled_count(&f).await;
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"same\"}\n\n",
+        );
+        assert_eq!(
+            settled_count(&f).await,
+            baseline,
+            "equal processed cursor must not fetch"
+        );
+        f.center
+            .state
+            .script
+            .lock()
+            .unwrap()
+            .push(json!({"kind":"delta","cursor":"burst-19","upsert":[user("burst-user")]}));
+        let burst: String = (0..20)
+            .map(|i| format!("event: config_changed\ndata: {{\"cursor\":\"burst-{i}\"}}\n\n"))
+            .collect();
+        send_frame(&f, burst.as_bytes());
+        processed(&f, "burst-19").await;
+        let after_burst = settled_count(&f).await;
+        assert!(
+            after_burst - baseline <= 2,
+            "a burst must coalesce into at most two pulls"
+        );
+        f.center
+            .state
+            .script
+            .lock()
+            .unwrap()
+            .push(json!({"kind":"delta","cursor":"inflight","upsert":[user("inflight-user")]}));
+        f.center.state.hold_config.store(true, SeqCst);
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"inflight\"}\n\n",
+        );
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            f.center.state.config_entered.notified(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            f.center.state.configs.lock().unwrap().len(),
+            after_burst + 1
+        );
+        f.center.state.script.lock().unwrap().push(
+            json!({"kind":"delta","cursor":"during-fetch","upsert":[user("after-inflight")]}),
+        );
+        send_frame(&f, b"event: config_changed\ndata: {\"cursor\":\"during-fetch\"}\n\nevent: config_changed\ndata: {\"cursor\":\"during-fetch\"}\n\n");
+        // Hold the response open while the stream delivers the notification.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        f.center.state.config_release.notify_one();
+        processed(&f, "during-fetch").await;
+        assert_eq!(
+            settled_count(&f).await,
+            after_burst + 2,
+            "in-flight notification needs exactly one further fetch"
+        );
+        let times = f.center.state.fetch_times.lock().unwrap();
+        for pair in times[baseline..].windows(2) {
+            assert!(pair[1].duration_since(pair[0]) >= Duration::from_millis(250));
+            assert!(pair[1].duration_since(pair[0]) >= Duration::from_millis(250));
+        }
+        assert!(
+            !f.center.state.overlapping_configs.load(SeqCst),
+            "no fetch may overlap another fetch or unfinished application"
+        );
+    }
+
+    #[tokio::test]
+    async fn node_sse_delivery_protocol_error_closes_without_applying_cursor() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for invalid in [
+            b"event: config_changed\ndata: {\"cursor\":\"bad\",\"extra\":1}\n\n".to_vec(),
+            vec![b'x'; 4097],
+        ] {
+            let f = Fixture::new(vec![]).await;
+            let _running = RunningControl(start_control(&f, 60));
+            until(async || !f.center.state.event_clients.lock().unwrap().is_empty()).await;
+            let baseline = settled_count(&f).await;
+            f.center
+                .state
+                .script
+                .lock()
+                .unwrap()
+                .push(json!({"kind":"delta", "cursor":"bad", "upsert":[user("not-announced")]}));
+            *f.center.state.event_status.lock().unwrap() = Some(StatusCode::SERVICE_UNAVAILABLE);
+            send_frame(&f, &invalid);
+            until(async || {
+                f.center
+                    .state
+                    .event_clients
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|sender| sender.is_closed())
+            })
+            .await;
+            assert_eq!(f.client().repo().processed_cursor().await.unwrap(), None);
+            until(async || f.center.state.connections.load(SeqCst) >= 2).await;
+            assert_eq!(
+                settled_count(&f).await,
+                baseline,
+                "a rejected frame must not wake a fetch"
+            );
+            assert_eq!(f.client().repo().processed_cursor().await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn node_sse_recovery_drop_reconnects_and_fetches_without_announcement() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let f = Fixture::new(vec![
+            json!({"kind":"delta","cursor":"known","upsert":[user("known-user") ]}),
+        ])
+        .await;
+        let _running = RunningControl(start_control(&f, 60));
+        until(async || !f.center.state.event_clients.lock().unwrap().is_empty()).await;
+        processed(&f, "known").await;
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"known\"}\n\n",
+        );
+        settled_count(&f).await;
+        f.center
+            .state
+            .script
+            .lock()
+            .unwrap()
+            .push(json!({"kind":"delta","cursor":"missed","upsert":[user("missed-user")]}));
+        f.center.state.event_clients.lock().unwrap().clear();
+        processed(&f, "missed").await;
+        assert!(f.center.state.connections.load(SeqCst) >= 2);
+        assert!(f
+            .client()
+            .repo()
+            .desired_user("missed-user")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn node_sse_recovery_periodic_pull_survives_stream_auth_failure() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let f = Fixture::new(vec![]).await;
+        // Persist an enrolled identity and compare every ownership-bearing column.
+        sqlx::query("UPDATE managed_enrollment SET state='enrolled',node_id='node-test',center_url=?,sealed_bearer=? WHERE singleton=1")
+            .bind(&f.center.url).bind(b"synthetic-sealed-identity".as_slice()).execute(&f.pool).await.unwrap();
+        let identity: (String, String, String, Vec<u8>) = sqlx::query_as("SELECT state,node_id,center_url,sealed_bearer FROM managed_enrollment WHERE singleton=1").fetch_one(&f.pool).await.unwrap();
+        assert_eq!(identity.0, "enrolled");
+        *f.center.state.event_status.lock().unwrap() = Some(StatusCode::UNAUTHORIZED);
+        let client = f.client();
+        let (wakes, _) = tokio::sync::watch::channel(events::Wake::default());
+        assert!(client
+            .transport
+            .read_events(&wakes)
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("authentication failure"));
+        let _running = RunningControl(start_control(&f, 5));
+        until(async || !f.center.state.configs.lock().unwrap().is_empty()).await;
+        f.center
+            .state
+            .script
+            .lock()
+            .unwrap()
+            .push(json!({"kind":"delta","cursor":"periodic","upsert":[user("periodic-user")]}));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while client.repo().processed_cursor().await.unwrap().as_deref() != Some("periodic") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(f.center.state.connections.load(SeqCst) >= 2);
+        let after: (String, String, String, Vec<u8>) = sqlx::query_as("SELECT state,node_id,center_url,sealed_bearer FROM managed_enrollment WHERE singleton=1").fetch_one(&f.pool).await.unwrap();
+        assert_eq!(
+            after, identity,
+            "authentication failure must preserve enrolled ownership and bearer"
+        );
+        assert!(client
+            .repo()
+            .desired_user("periodic-user")
+            .await
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn node_sse_recovery_cross_origin_redirect_forwards_no_bearer() {
+        let f = Fixture::new(vec![]).await;
+        let received = Arc::new(Mutex::new(Vec::<AxumHeaders>::new()));
+        let witness = received.clone();
+        let app = Router::new().route(
+            "/target",
+            get(move |headers: AxumHeaders| {
+                let witness = witness.clone();
+                async move {
+                    witness.lock().unwrap().push(headers);
+                    StatusCode::OK
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!("http://{}/target", listener.local_addr().unwrap());
+        let _server = RunningControl(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap()
+        }));
+        crate::tls::install_default_crypto_provider();
+        // Calibrate the receiving endpoint by making one known unauthenticated request.
+        reqwest::get(&location).await.unwrap();
+        assert_eq!(received.lock().unwrap().len(), 1);
+        assert!(!received.lock().unwrap()[0].contains_key("authorization"));
+        received.lock().unwrap().clear();
+        *f.center.state.event_redirect.lock().unwrap() = Some(location);
+        let (wakes, _) = tokio::sync::watch::channel(events::Wake::default());
+        assert!(f.client().transport.read_events(&wakes).await.is_err());
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "redirect target must never receive a request or bearer"
+        );
+    }
+
     fn user(id: &str) -> Value {
         json!({"id":id,"name":id,"note":null,"expires_at":null,"wg_peers":[]})
     }
