@@ -553,7 +553,20 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
                     quic_pin: tls_bundle.as_ref().and_then(|bundle| bundle.pin.clone()),
                 },
                 identity,
-                state.reconciler.clone(),
+                control::Projectors {
+                    key: master_key.data_key(),
+                    users: _managed_runtime
+                        .as_ref()
+                        .expect("enrolled user runtime")
+                        .projector
+                        .clone(),
+                    policy: _managed_policy_runtime
+                        .as_ref()
+                        .expect("enrolled policy runtime")
+                        .projector
+                        .clone(),
+                    proxy: proxy_driver.clone(),
+                },
                 iptables.clone(),
                 ss_driver.clone(),
                 wg.clone(),

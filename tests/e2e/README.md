@@ -156,8 +156,9 @@ bun install                      # one-time, picks up @types/bun + tsc
 # Phase 13 self-skips.
 bun run e2e
 
-# Managed enrollment suite. The runner requests a per-node bootstrap token
-# from the mock before starting nsp.
+# Managed processing and supplied-credential traffic. The runner requests a
+# per-node bootstrap token, selects the userspace WG server backend and
+# builds its native release companion (or uses NSP_QUIC_TUN_BIN).
 bun run e2e:control
 
 # QUIC obfuscation smoke. Requires a host release companion at
@@ -244,3 +245,20 @@ State transitions (`wg/start`, `wg/stop`, reconciler convergence,
 counter updates) are checked with `waitUntil(timeoutMs, predicate, {
 label })` rather than fixed `setTimeout` calls — failures point at the
 predicate that timed out so triage is straightforward.
+
+## Managed control acceptance
+
+The managed mode runs `14-control-center.test.ts` and `27-managed-traffic.test.ts`.
+The processing suite checks full/delta outcomes, isolated user rejection and
+correction, durable report redelivery, incomplete receipt recovery, completed-item
+preservation and reset/noop cursors. Traffic uses credentials supplied by the
+mock center for Shadowsocks through sslocal, SOCKS5, HTTP CONNECT, WireGuard and
+WireGuard over QUIC. Rotation rejects superseded credentials; revocation and
+expiry during an outage remain effective through restart until an extension.
+
+The enrolled WG server must report the userspace backend. The packet client
+requires `ip`, `wg`, working WG client netlink and `ping`; QUIC requires the
+`nsp-quic-tun` companion and a descriptor advertising its certificate pin and
+profile. These prerequisites fail explicitly when unavailable. Required managed
+scenarios contain no quarantine or skip branches. Container names and network
+addresses come from the run scope.
