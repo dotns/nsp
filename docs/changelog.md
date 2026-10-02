@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-10-02 12:30 [completed]
+
+Managed node mode is complete across the node and the center. An enrolled node
+is center-managed for users, credentials and settings and rejects local business
+writes; a standalone node behaves as before. All ten scope items are delivered,
+including the real-node interoperability and partition journeys in the center
+repository. See
+[Managed node mode](plan/20260928-1331-managed-node-mode.md).
+
 ## 2026-10-01 23:38 [completed]
 
 The end-to-end runner removes its four exact image tags after container cleanup

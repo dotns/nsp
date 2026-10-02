@@ -1,6 +1,6 @@
 # 20260928-1331-managed-node-mode Managed node mode: center-authoritative users, credentials and settings
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **owner**: coordinator-6qew
 - **createdAt**: 2026-09-28 13:31
