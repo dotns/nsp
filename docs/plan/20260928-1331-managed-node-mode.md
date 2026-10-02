@@ -1,6 +1,6 @@
 # 20260928-1331-managed-node-mode Managed node mode: center-authoritative users, credentials and settings
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-09-28 13:31
 - **approvedAt**: 2026-09-29 (the owner replied "proceed")
 - **relatedTask**: 20260928-1331-managed-node-mode
