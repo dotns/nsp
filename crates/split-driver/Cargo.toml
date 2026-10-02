@@ -20,6 +20,7 @@ nsp-core = { path = "../core" }
 nsp-db = { path = "../db" }
 nsp-netctl = { path = "../netctl" }
 reqwest = { workspace = true, features = ["stream"] }
+serde_json = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true, features = ["process", "io-util", "macros", "fs"] }

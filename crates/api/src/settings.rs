@@ -301,18 +301,22 @@ mod tests {
         Arc::new(MasterKey::from_base64(&b64).expect("decode master key"))
     }
 
-    async fn pool() -> nsp_db::Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-settings-api-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        nsp_db::open(&dir.join("test.db")).await.expect("open db")
+    async fn pool() -> (tempfile::TempDir, nsp_db::Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-settings-api-test-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
-    async fn test_state_with_ss_range(port: u16, port_range: PortRange) -> Arc<AppState> {
-        let db = pool().await;
+    async fn test_state_with_ss_range(
+        port: u16,
+        port_range: PortRange,
+    ) -> (tempfile::TempDir, Arc<AppState>) {
+        let (dir, db) = pool().await;
         let master_key = master_key();
         let cfg = SsDriverConfig::new(
             IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -322,7 +326,10 @@ mod tests {
         )
         .with_port_range(port_range);
         let ss = SsDriver::new(cfg, db.clone(), master_key.clone());
-        Arc::new(AppState::new(db, master_key, 60, "test").with_ss_driver(ss))
+        (
+            dir,
+            Arc::new(AppState::new(db, master_key, 60, "test").with_ss_driver(ss)),
+        )
     }
 
     fn token(jwt_key: &JwtKey) -> String {
@@ -360,7 +367,7 @@ mod tests {
 
     #[tokio::test]
     async fn patch_settings_rejects_shadowsocks_port_outside_range() {
-        let state = test_state_with_ss_range(
+        let (_dir, state) = test_state_with_ss_range(
             5000,
             PortRange {
                 low: 5000,
@@ -401,7 +408,7 @@ mod tests {
 
     #[tokio::test]
     async fn reload_rejects_stored_shadowsocks_port_outside_range_before_set_listen() {
-        let state = test_state_with_ss_range(
+        let (_dir, state) = test_state_with_ss_range(
             5000,
             PortRange {
                 low: 5000,
@@ -435,7 +442,7 @@ mod tests {
 
     #[tokio::test]
     async fn patch_settings_rejects_default_port_claimed_by_explicit_override() {
-        let state = test_state_with_ss_range(
+        let (_dir, state) = test_state_with_ss_range(
             5000,
             PortRange {
                 low: 4500,

@@ -1,6 +1,6 @@
 # nsp - Plan Index
 
-> Updated: 2026-09-28
+> Updated: 2026-10-01
 
 ## Usage
 
@@ -33,3 +33,26 @@ Each plan is a single line linking to its detail file. All detailed information 
 
 - [~] [**20260522-0000-registry-center Registry-center: node enrollment + centralized peer/IPAM**](20260522-0000-registry-center.md) `2026-05-22`
 - [-] [**20260928-1331-managed-node-mode Managed node mode: center-authoritative users, credentials and settings**](20260928-1331-managed-node-mode.md) `2026-09-28`
+- [x] [**20260929-1114-managed-status-failures Managed status failures**](20260929-1114-managed-status-failures.md) `2026-09-29`
+- [x] [**20260929-1145-stabilize-dns-listener-tests Stabilize DNS listener tests**](20260929-1145-stabilize-dns-listener-tests.md) `2026-09-29`
+- [x] [**20260929-1301-managed-contract-core Managed contract core**](20260929-1301-managed-contract-core.md) `2026-09-29`
+- [x] [**20260929-1031-managed-local-api-ownership Managed local API ownership**](20260929-1031-managed-local-api-ownership.md) `2026-09-29`
+- [x] [**20260929-1650-unique-test-database-paths Unique test database paths**](20260929-1650-unique-test-database-paths.md) `2026-09-29`
+- [x] [**20260929-1621-managed-node-ui Managed node UI**](20260929-1621-managed-node-ui.md) `2026-09-29`
+- [x] [**20260929-1628-managed-control-state Managed control state**](20260929-1628-managed-control-state.md) `2026-09-29`
+- [x] [**20260929-1628-shadowsocks-managed-keys Managed Shadowsocks keys**](20260929-1628-shadowsocks-managed-keys.md) `2026-09-29`
+- [x] [**20260929-2000-clean-test-temporary-directories Clean test temporary directories**](20260929-2000-clean-test-temporary-directories.md) `2026-09-29`
+- [x] [**20260929-2034-reject-empty-machine-codes Reject empty machine codes**](20260929-2034-reject-empty-machine-codes.md) `2026-09-29`
+- [x] [**20260929-2151-path-safe-node-identifiers Path-safe node identifiers**](20260929-2151-path-safe-node-identifiers.md) `2026-09-29`
+- [x] [**20260929-1609-managed-node-enrollment Managed node enrollment**](20260929-1609-managed-node-enrollment.md) `2026-09-29`
+- [x] [**20260930-0223-isolate-docker-e2e-resources Isolate Docker end-to-end resources**](20260930-0223-isolate-docker-e2e-resources.md) `2026-09-30`
+- [x] [**20260930-0032-managed-user-projection Managed user projection**](20260930-0032-managed-user-projection.md) `2026-09-30`
+- [x] [**20260930-0424-managed-policy-projection Managed policy projection**](20260930-0424-managed-policy-projection.md) `2026-09-30`
+- [x] [**20260930-0423-shadowsocks-user-session-cancellation Shadowsocks user session cancellation**](20260930-0423-shadowsocks-user-session-cancellation.md) `2026-09-30`
+- [x] [**20260930-0723-shadowsocks-access-isolation Shadowsocks access isolation**](20260930-0723-shadowsocks-access-isolation.md) `2026-09-30`
+- [x] [**20260930-1613-runtime-ipset Runtime ipset availability**](20260930-1613-runtime-ipset.md) `2026-09-30`
+- [x] [**20260930-0943-managed-control-processing Managed control processing**](20260930-0943-managed-control-processing.md) `2026-09-30`
+- [x] [**20261001-0455-test-fixture-ownership Test fixture ownership**](20261001-0455-test-fixture-ownership.md) `2026-10-01`
+- [x] [**20261001-0131-managed-event-delivery Managed event delivery**](20261001-0131-managed-event-delivery.md) `2026-10-01`
+- [x] [**20261001-1813-idempotent-ss-shaping Idempotent SS shaping**](20261001-1813-idempotent-ss-shaping.md) `2026-10-01`
+- [x] [**20261001-2317-e2e-image-cleanup Remove run-owned end-to-end image tags**](20261001-2317-e2e-image-cleanup.md) `2026-10-01`

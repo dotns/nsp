@@ -1,0 +1,21 @@
+{
+  "message": "registration_request",
+  "valid": true,
+  "body": {
+    "service": {
+      "public_host": "node.example.invalid",
+      "quic_port": 443,
+      "quic_cert_pin": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "quic_profile": {
+        "alpn": "nsp-fake",
+        "server_name": "node.example.invalid"
+      },
+      "capabilities": [
+        "quic"
+      ]
+    }
+  },
+  "headers": {
+    "X-NSP-Bootstrap-Token": "FAKE-BOOTSTRAP-DO-NOT-USE"
+  }
+}

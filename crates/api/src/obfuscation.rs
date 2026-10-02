@@ -19,6 +19,11 @@ struct QuicStatusResponse {
     enabled: bool,
     listen: String,
     mode: ObfuscationMode,
+    max_conns: u32,
+    idle_timeout_secs: u32,
+    max_streams_per_conn: u32,
+    hello_rate_per_ip_per_min: u32,
+    hello_rate_global_per_min: u32,
     active_slots: i64,
     cert_source: &'static str,
 }
@@ -27,10 +32,20 @@ async fn status(State(state): State<Arc<AppState>>) -> Result<Json<QuicStatusRes
     let active_slots = nsp_db::WgRepo::new(&state.db)
         .count_tunnel_enabled()
         .await?;
+    let policy = state
+        .obfuscation
+        .policy
+        .read()
+        .expect("obfuscation policy lock poisoned");
     Ok(Json(QuicStatusResponse {
-        enabled: state.obfuscation.enabled,
-        listen: state.obfuscation.listen.to_string(),
-        mode: state.obfuscation.mode,
+        enabled: policy.enabled,
+        listen: policy.listen.to_string(),
+        mode: policy.mode,
+        max_conns: policy.max_conns,
+        idle_timeout_secs: policy.idle_timeout_secs,
+        max_streams_per_conn: policy.max_streams_per_conn,
+        hello_rate_per_ip_per_min: policy.hello_rate_per_ip_per_min,
+        hello_rate_global_per_min: policy.hello_rate_global_per_min,
         active_slots,
         cert_source: state.obfuscation.cert_source,
     }))

@@ -9,7 +9,7 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use async_trait::async_trait;
 use bytes::Bytes;
 use dashmap::DashMap;
@@ -50,10 +50,11 @@ const INITIAL_MTU: u16 = 1500;
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct BridgeSlotKey(pub [u8; 32]);
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct BridgeReap {
     pub bridge_slot_key: BridgeSlotKey,
     pub reason: BridgeReapReason,
+    pub acknowledged: Option<oneshot::Sender<()>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +120,7 @@ pub struct ServerArgs {
     pub limits: TunnelLimits,
     pub hello_rate: HelloRateLimits,
     pub mode_override: ModeOverride,
+    pub enabled: bool,
     pub metrics: MetricsHandle,
     pub ready: Option<oneshot::Sender<Result<(), ServerError>>>,
     pub bridge_reap: mpsc::Receiver<BridgeReap>,
@@ -146,6 +148,7 @@ impl ServerArgs {
             limits: TunnelLimits::default(),
             hello_rate: HelloRateLimits::default(),
             mode_override: ModeOverride::default(),
+            enabled: true,
             metrics: noop_metrics(),
             ready: None,
             bridge_reap,
@@ -169,6 +172,12 @@ impl ServerArgs {
     #[must_use]
     pub fn with_mode_override(mut self, value: ModeOverride) -> Self {
         self.mode_override = value;
+        self
+    }
+
+    #[must_use]
+    pub fn with_enabled(mut self, enabled: bool) -> Self {
+        self.enabled = enabled;
         self
     }
 
@@ -210,7 +219,7 @@ pub enum ModeOverride {
     ForceStream,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TunnelLimits {
     pub max_conns: usize,
     pub idle_timeout_secs: u64,
@@ -227,7 +236,7 @@ impl Default for TunnelLimits {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HelloRateLimits {
     pub per_ip_per_min: u32,
     pub global_per_min: u32,
@@ -241,6 +250,50 @@ impl Default for HelloRateLimits {
             global_per_min: 600,
             max_per_ip_entries: DEFAULT_HELLO_RATE_MAX_PER_IP_ENTRIES,
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GatewayPolicy {
+    pub enabled: bool,
+    pub limits: TunnelLimits,
+    pub hello_rate: HelloRateLimits,
+    pub mode_override: ModeOverride,
+}
+
+#[derive(Clone)]
+pub struct GatewayPolicyHandle {
+    commands: mpsc::Sender<PolicyCommand>,
+    current: Arc<ArcSwap<GatewayPolicy>>,
+    bound_addr: Arc<ArcSwapOption<SocketAddr>>,
+}
+
+impl GatewayPolicyHandle {
+    pub fn current(&self) -> GatewayPolicy {
+        **self.current.load()
+    }
+
+    pub async fn apply(&self, policy: GatewayPolicy) -> Result<(), ServerError> {
+        validate_policy(policy)?;
+        let (reply, result) = oneshot::channel();
+        self.commands
+            .send(PolicyCommand { policy, reply })
+            .await
+            .map_err(|_| ServerError::Stopped)?;
+        result.await.map_err(|_| ServerError::Stopped)?
+    }
+}
+
+struct PolicyCommand {
+    policy: GatewayPolicy,
+    reply: oneshot::Sender<Result<(), ServerError>>,
+}
+
+struct BoundAddrGuard(Arc<ArcSwapOption<SocketAddr>>);
+
+impl Drop for BoundAddrGuard {
+    fn drop(&mut self) {
+        self.0.store(None);
     }
 }
 
@@ -376,11 +429,27 @@ pub enum ServerError {
     InvalidLimits(String),
     #[error("QUIC server ALPN must be exactly nspwg/1")]
     AlpnConfigMismatch,
+    #[error("QUIC server stopped")]
+    Stopped,
 }
 
 pub struct RunningServer {
     pub cancel: CancellationToken,
     pub handle: JoinHandle<Result<(), ServerError>>,
+    pub policy: GatewayPolicyHandle,
+}
+
+impl RunningServer {
+    /// The active listener address after readiness or an acknowledged policy change.
+    /// Returns `None` while the listener is disabled.
+    #[must_use]
+    pub fn local_addr(&self) -> Option<SocketAddr> {
+        self.policy
+            .bound_addr
+            .load()
+            .as_ref()
+            .map(|address| **address)
+    }
 }
 
 #[derive(thiserror::Error, Debug)]
@@ -399,16 +468,55 @@ pub enum ServerSpawnError {
 /// this wrapper so bind failures and readiness timeouts exercise the same
 /// propagation behavior.
 pub async fn spawn(
-    mut args: ServerArgs,
+    args: ServerArgs,
     readiness_timeout: Duration,
 ) -> Result<RunningServer, ServerSpawnError> {
+    spawn_inner(args, readiness_timeout, None).await
+}
+
+/// Spawn initially using an already-bound UDP socket instead of binding `args.listen`.
+/// The caller can retain another clone to own the address across server restarts.
+/// Subsequent policy re-enablement binds the configured `args.listen` address.
+///
+/// # Errors
+/// Returns the same readiness and startup errors as [`spawn`].
+pub async fn spawn_with_socket(
+    args: ServerArgs,
+    socket: std::net::UdpSocket,
+    readiness_timeout: Duration,
+) -> Result<RunningServer, ServerSpawnError> {
+    spawn_inner(args, readiness_timeout, Some(socket)).await
+}
+
+async fn spawn_inner(
+    mut args: ServerArgs,
+    readiness_timeout: Duration,
+    socket: Option<std::net::UdpSocket>,
+) -> Result<RunningServer, ServerSpawnError> {
     let cancel = args.cancel.clone();
+    let current = Arc::new(ArcSwap::from_pointee(GatewayPolicy {
+        enabled: args.enabled,
+        limits: args.limits,
+        hello_rate: args.hello_rate,
+        mode_override: args.mode_override,
+    }));
+    let (commands, command_rx) = mpsc::channel(8);
+    let bound_addr = Arc::new(ArcSwapOption::empty());
+    let policy = GatewayPolicyHandle {
+        commands,
+        current: current.clone(),
+        bound_addr: bound_addr.clone(),
+    };
     let (ready_tx, ready_rx) = oneshot::channel();
     args.ready = Some(ready_tx);
-    let mut handle = tokio::spawn(run(args));
+    let mut handle = tokio::spawn(run_inner(args, command_rx, current, bound_addr, socket));
 
     match time::timeout(readiness_timeout, ready_rx).await {
-        Ok(Ok(Ok(()))) => Ok(RunningServer { cancel, handle }),
+        Ok(Ok(Ok(()))) => Ok(RunningServer {
+            cancel,
+            handle,
+            policy,
+        }),
         Ok(Ok(Err(err))) => {
             cleanup_failed_start(&cancel, &mut handle).await;
             Err(ServerSpawnError::Start(err))
@@ -440,15 +548,18 @@ async fn cleanup_failed_start(
 struct ServerState {
     upstream: SocketAddr,
     psk_resolver: Arc<dyn PskResolver>,
-    limits: TunnelLimits,
-    hello_limiter: HelloRateLimiter,
+    policy: Arc<ArcSwap<AppliedPolicy>>,
     metrics: MetricsHandle,
-    mode_override: ModeOverride,
     slots: DashMap<BridgeSlotKey, Arc<BridgeSlot>>,
     next_conn_id: AtomicU64,
     active_conns: AtomicUsize,
     cancel: CancellationToken,
     datagram_size_override: Option<Arc<dyn Fn() -> Option<usize> + Send + Sync>>,
+}
+
+struct AppliedPolicy {
+    config: GatewayPolicy,
+    hello_limiter: Arc<HelloRateLimiter>,
 }
 
 struct BridgeSlot {
@@ -612,7 +723,32 @@ impl HelloRateLimiter {
     }
 }
 
-pub async fn run(mut args: ServerArgs) -> Result<(), ServerError> {
+pub async fn run(args: ServerArgs) -> Result<(), ServerError> {
+    let current = Arc::new(ArcSwap::from_pointee(GatewayPolicy {
+        enabled: args.enabled,
+        limits: args.limits,
+        hello_rate: args.hello_rate,
+        mode_override: args.mode_override,
+    }));
+    let (_commands, command_rx) = mpsc::channel(1);
+    run_inner(
+        args,
+        command_rx,
+        current,
+        Arc::new(ArcSwapOption::empty()),
+        None,
+    )
+    .await
+}
+
+async fn run_inner(
+    mut args: ServerArgs,
+    mut commands: mpsc::Receiver<PolicyCommand>,
+    current: Arc<ArcSwap<GatewayPolicy>>,
+    bound_addr: Arc<ArcSwapOption<SocketAddr>>,
+    socket: Option<std::net::UdpSocket>,
+) -> Result<(), ServerError> {
+    let _bound_addr_guard = BoundAddrGuard(bound_addr.clone());
     if args.tls_quic.alpn_protocols.len() != 1
         || args.tls_quic.alpn_protocols[0].as_slice() != ALPN_NSPWG
     {
@@ -620,11 +756,21 @@ pub async fn run(mut args: ServerArgs) -> Result<(), ServerError> {
         signal_ready_error(&mut args.ready, &err);
         return Err(err);
     }
-    if let Err(err) = validate_limits(args.limits) {
+    let initial = GatewayPolicy {
+        enabled: args.enabled,
+        limits: args.limits,
+        hello_rate: args.hello_rate,
+        mode_override: args.mode_override,
+    };
+    if let Err(err) = validate_policy(initial) {
         signal_ready_error(&mut args.ready, &err);
         return Err(err);
     }
-    let hello_limiter = match HelloRateLimiter::new(args.hello_rate) {
+    let hello_limiter = match HelloRateLimiter::new(if initial.enabled {
+        args.hello_rate
+    } else {
+        HelloRateLimits::default()
+    }) {
         Ok(limiter) => limiter,
         Err(err) => {
             signal_ready_error(&mut args.ready, &err);
@@ -632,49 +778,28 @@ pub async fn run(mut args: ServerArgs) -> Result<(), ServerError> {
         }
     };
 
-    let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from((*args.tls_quic).clone())
-        .map_err(|err| ServerError::TlsConfig(err.to_string()));
-    let quic_tls = match quic_tls {
-        Ok(config) => config,
-        Err(err) => {
-            signal_ready_error(&mut args.ready, &err);
-            return Err(err);
+    let mut endpoint = if initial.enabled {
+        match server_config(&args.tls_quic, initial)
+            .and_then(|config| bind_endpoint(config, args.listen, socket.as_ref()))
+        {
+            Ok(endpoint) => Some(endpoint),
+            Err(err) => {
+                signal_ready_error(&mut args.ready, &err);
+                return Err(err);
+            }
         }
+    } else {
+        None
     };
-    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
-    let mut transport = TransportConfig::default();
-    let idle_ms = u32::try_from(args.limits.idle_timeout_secs.saturating_mul(1000))
-        .map_err(|_| ServerError::InvalidLimits("idle timeout too large".into()))?;
-    transport.max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(idle_ms))));
-    transport.max_concurrent_bidi_streams(VarInt::from_u32(args.limits.max_streams_per_conn));
-    transport.initial_mtu(INITIAL_MTU);
-    transport.datagram_receive_buffer_size(Some(DEFAULT_DATAGRAM_BUFFER_BYTES));
-    transport.datagram_send_buffer_size(DEFAULT_DATAGRAM_BUFFER_BYTES);
-    server_config.transport_config(Arc::new(transport));
-
-    let endpoint = match Endpoint::server(server_config, args.listen) {
-        Ok(endpoint) => endpoint,
-        Err(err) => {
-            let err = ServerError::Io(err);
-            signal_ready_error(&mut args.ready, &err);
-            return Err(err);
-        }
-    };
-    let local_addr = match endpoint.local_addr() {
-        Ok(addr) => addr,
-        Err(err) => {
-            let err = ServerError::Io(err);
-            signal_ready_error(&mut args.ready, &err);
-            return Err(err);
-        }
-    };
+    drop(socket);
     let state = Arc::new(ServerState {
         upstream: args.upstream,
         psk_resolver: args.psk_resolver,
-        limits: args.limits,
-        hello_limiter,
+        policy: Arc::new(ArcSwap::from_pointee(AppliedPolicy {
+            config: initial,
+            hello_limiter: Arc::new(hello_limiter),
+        })),
         metrics: args.metrics,
-        mode_override: args.mode_override,
         slots: DashMap::new(),
         next_conn_id: AtomicU64::new(1),
         active_conns: AtomicUsize::new(0),
@@ -682,24 +807,43 @@ pub async fn run(mut args: ServerArgs) -> Result<(), ServerError> {
         datagram_size_override: args.datagram_size_override,
     });
 
-    info!(listen = %local_addr, upstream = %state.upstream, "QUIC WG gateway listening");
+    if let Some(endpoint) = &endpoint {
+        let address = endpoint.local_addr()?;
+        bound_addr.store(Some(Arc::new(address)));
+        info!(listen = %address, upstream = %state.upstream, "QUIC WG gateway listening");
+    }
     signal_ready_ok(&mut args.ready);
     let reaper = tokio::spawn(reap_bridge_slots(state.clone()));
     let mut bridge_reap_closed = false;
+    let mut commands_closed = false;
 
     loop {
         tokio::select! {
             biased;
             _ = args.cancel.cancelled() => {
-                endpoint.close(VarInt::from_u32(IDLE_CODE), b"shutdown");
+                bound_addr.store(None);
+                if let Some(endpoint) = endpoint.take() {
+                    endpoint.close(VarInt::from_u32(IDLE_CODE), b"shutdown");
+                }
                 let _ = reaper.await;
                 return Ok(());
             }
-            incoming = endpoint.accept() => {
-                let Some(incoming) = incoming else {
-                    let _ = reaper.await;
-                    return Ok(());
-                };
+            command = commands.recv(), if !commands_closed => {
+                match command {
+                    Some(command) => {
+                        let result = apply_policy(&args.tls_quic, args.listen, &state, &mut endpoint, command.policy).await;
+                        if result.is_ok() {
+                            let address = endpoint.as_ref().map(Endpoint::local_addr).transpose()?;
+                            bound_addr.store(address.map(Arc::new));
+                            current.store(Arc::new(command.policy));
+                        }
+                        let _ = command.reply.send(result);
+                    }
+                    None => commands_closed = true,
+                }
+            }
+            incoming = async { endpoint.as_ref().expect("enabled endpoint").accept().await }, if endpoint.is_some() => {
+                let Some(incoming) = incoming else { continue };
                 let remote = incoming.remote_address();
                 let state = state.clone();
                 tokio::spawn(async move {
@@ -724,6 +868,110 @@ pub async fn run(mut args: ServerArgs) -> Result<(), ServerError> {
             }
         }
     }
+}
+
+fn validate_policy(policy: GatewayPolicy) -> Result<(), ServerError> {
+    if policy.enabled {
+        validate_limits(policy.limits)?;
+        let _ = HelloRateLimiter::new(policy.hello_rate)?;
+        let _ = u32::try_from(policy.limits.idle_timeout_secs.saturating_mul(1000))
+            .map_err(|_| ServerError::InvalidLimits("idle timeout too large".into()))?;
+    }
+    Ok(())
+}
+
+fn server_config(
+    tls: &rustls::ServerConfig,
+    policy: GatewayPolicy,
+) -> Result<quinn::ServerConfig, ServerError> {
+    let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls.clone())
+        .map_err(|err| ServerError::TlsConfig(err.to_string()))?;
+    let mut config = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
+    let mut transport = TransportConfig::default();
+    let idle_ms = u32::try_from(policy.limits.idle_timeout_secs.saturating_mul(1000))
+        .map_err(|_| ServerError::InvalidLimits("idle timeout too large".into()))?;
+    transport.max_idle_timeout(Some(IdleTimeout::from(VarInt::from_u32(idle_ms))));
+    transport.max_concurrent_bidi_streams(VarInt::from_u32(policy.limits.max_streams_per_conn));
+    transport.initial_mtu(INITIAL_MTU);
+    transport.datagram_receive_buffer_size(Some(DEFAULT_DATAGRAM_BUFFER_BYTES));
+    transport.datagram_send_buffer_size(DEFAULT_DATAGRAM_BUFFER_BYTES);
+    config.transport_config(Arc::new(transport));
+    Ok(config)
+}
+
+fn bind_endpoint(
+    config: quinn::ServerConfig,
+    listen: SocketAddr,
+    socket: Option<&std::net::UdpSocket>,
+) -> Result<Endpoint, ServerError> {
+    match socket {
+        Some(socket) => {
+            let socket = socket.try_clone()?;
+            socket.set_nonblocking(true)?;
+            Ok(Endpoint::new(
+                quinn::EndpointConfig::default(),
+                Some(config),
+                socket,
+                Arc::new(quinn::TokioRuntime),
+            )?)
+        }
+        None => Ok(Endpoint::server(config, listen)?),
+    }
+}
+
+async fn apply_policy(
+    tls: &rustls::ServerConfig,
+    listen: SocketAddr,
+    state: &ServerState,
+    endpoint: &mut Option<Endpoint>,
+    policy: GatewayPolicy,
+) -> Result<(), ServerError> {
+    validate_policy(policy)?;
+    let next = if policy.enabled {
+        let prior = state.policy.load();
+        let limiter = if prior.config.enabled && prior.config.hello_rate == policy.hello_rate {
+            prior.hello_limiter.clone()
+        } else {
+            Arc::new(HelloRateLimiter::new(policy.hello_rate)?)
+        };
+        Some((server_config(tls, policy)?, limiter))
+    } else {
+        None
+    };
+
+    match (endpoint.as_ref(), next) {
+        (Some(active), Some((config, limiter))) => {
+            active.set_server_config(Some(config));
+            state.policy.store(Arc::new(AppliedPolicy {
+                config: policy,
+                hello_limiter: limiter,
+            }));
+        }
+        (None, Some((config, limiter))) => {
+            let bound = Endpoint::server(config, listen)?;
+            state.policy.store(Arc::new(AppliedPolicy {
+                config: policy,
+                hello_limiter: limiter,
+            }));
+            *endpoint = Some(bound);
+        }
+        (Some(_), None) => {
+            let old = endpoint.take().expect("active endpoint");
+            old.close(VarInt::from_u32(IDLE_CODE), b"disabled");
+            old.wait_idle().await;
+            state.policy.store(Arc::new(AppliedPolicy {
+                config: policy,
+                hello_limiter: state.policy.load().hello_limiter.clone(),
+            }));
+        }
+        (None, None) => {
+            state.policy.store(Arc::new(AppliedPolicy {
+                config: policy,
+                hello_limiter: state.policy.load().hello_limiter.clone(),
+            }));
+        }
+    }
+    Ok(())
 }
 
 fn signal_ready_ok(ready: &mut Option<oneshot::Sender<Result<(), ServerError>>>) {
@@ -778,7 +1026,7 @@ async fn handle_connection(
         metrics_open: false,
     };
 
-    if !state.hello_limiter.check(remote.ip()) {
+    if !state.policy.load().hello_limiter.check(remote.ip()) {
         deny_and_close(
             &conn,
             &mut control_send,
@@ -877,7 +1125,7 @@ async fn handle_connection(
 fn reserve_connection(state: &ServerState) -> bool {
     loop {
         let current = state.active_conns.load(Ordering::Relaxed);
-        if current >= state.limits.max_conns {
+        if current >= state.policy.load().config.limits.max_conns {
             return false;
         }
         if state
@@ -1013,7 +1261,7 @@ fn datagram_size(state: &ServerState, conn: &Connection) -> Option<usize> {
 }
 
 fn initial_mode(state: &ServerState, conn: &Connection) -> ProtoMode {
-    match state.mode_override {
+    match state.policy.load().config.mode_override {
         ModeOverride::Auto => match datagram_size(state, conn) {
             Some(size) if size >= MIN_DATAGRAM_SIZE => ProtoMode::Datagram,
             _ => ProtoMode::Stream,
@@ -1037,7 +1285,7 @@ async fn bridge_datagram(
     conn_cancel: CancellationToken,
 ) -> Result<(), ServerError> {
     let mut udp_buf = vec![0_u8; UDP_BUFFER_BYTES];
-    let idle = Duration::from_secs(state.limits.idle_timeout_secs);
+    let idle = Duration::from_secs(state.policy.load().config.limits.idle_timeout_secs);
     let mut idle_tick = time::interval(REAPER_POLL_FLOOR);
     let mut active_tick = time::interval(ACTIVE_MISMATCH_POLL);
     let mut pmtu_window = PmtuDropWindow::new();
@@ -1192,7 +1440,7 @@ async fn bridge_stream_with_pair(
     mut stream_recv: RecvStream,
 ) -> Result<(), ServerError> {
     let mut udp_buf = vec![0_u8; UDP_BUFFER_BYTES];
-    let idle = Duration::from_secs(ctx.state.limits.idle_timeout_secs);
+    let idle = Duration::from_secs(ctx.state.policy.load().config.limits.idle_timeout_secs);
     let mut idle_tick = time::interval(REAPER_POLL_FLOOR);
     let mut active_tick = time::interval(ACTIVE_MISMATCH_POLL);
 
@@ -1267,6 +1515,9 @@ fn reap_bridge_slot(state: &ServerState, reap: BridgeReap) {
             "bridge_reap_slot_missing"
         );
     }
+    if let Some(acknowledged) = reap.acknowledged {
+        let _ = acknowledged.send(());
+    }
 }
 
 async fn handle_control_msg(
@@ -1289,9 +1540,17 @@ async fn handle_control_msg(
 }
 
 async fn reap_bridge_slots(state: Arc<ServerState>) {
-    let idle = Duration::from_secs(state.limits.idle_timeout_secs.saturating_mul(2));
-    let period = idle.min(Duration::from_secs(30)).max(REAPER_POLL_FLOOR);
     loop {
+        let idle = Duration::from_secs(
+            state
+                .policy
+                .load()
+                .config
+                .limits
+                .idle_timeout_secs
+                .saturating_mul(2),
+        );
+        let period = idle.min(Duration::from_secs(30)).max(REAPER_POLL_FLOOR);
         tokio::select! {
             biased;
             _ = state.cancel.cancelled() => return,

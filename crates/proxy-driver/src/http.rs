@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     counting::{ByteObserver, CountingStream, ProxyKind, TrafficCounters},
-    driver::{AuthEntry, AuthMap, DestinationPolicy, TrafficSample, TrafficSender},
+    driver::{AuthMap, AuthSession, DestinationPolicy, TrafficSample, TrafficSender, UserSessions},
     socks5::resolve_and_connect,
 };
 
@@ -128,7 +128,12 @@ async fn handle_http(
 
     let (host, port) = parse_target(&target).ok_or_else(|| io_other("malformed CONNECT target"))?;
 
-    let mut upstream = match resolve_and_connect(&host, port, policy, marker.as_ref()).await {
+    let connect = resolve_and_connect(&host, port, policy, marker.as_ref());
+    let connected = tokio::select! {
+        _ = entry.cancelled() => return Err(io_other("session revoked")),
+        result = connect => result,
+    };
+    let mut upstream = match connected {
         Ok(s) => s,
         Err(err) => {
             let status = match err.kind() {
@@ -157,6 +162,7 @@ async fn handle_http(
 
     let result = tokio::select! {
         _ = cancel.cancelled() => Ok(()),
+        _ = entry.cancelled() => Ok(()),
         result = io::copy_bidirectional(&mut wrapped, &mut upstream) => {
             result.map(|_| ())
         }
@@ -255,14 +261,14 @@ fn parse_target(target: &str) -> Option<(String, u16)> {
 
 /// Returns the matched [`AuthEntry`] on success, mirroring the SOCKS5
 /// listener. Password comparison stays constant-time.
-async fn check_creds(auth: &AuthMap, user: &str, pass: &[u8]) -> Option<AuthEntry> {
+async fn check_creds(auth: &AuthMap, user: &str, pass: &[u8]) -> Option<AuthSession> {
     let map = auth.read().await;
     let expected = map.get(user)?;
     if expected.password.len() != pass.len() {
         return None;
     }
     if expected.password.as_slice().ct_eq(pass).into() {
-        Some(expected.clone())
+        UserSessions::register(expected)
     } else {
         None
     }

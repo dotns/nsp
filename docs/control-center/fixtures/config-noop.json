@@ -1,0 +1,8 @@
+{
+  "message": "config_response",
+  "valid": true,
+  "body": {
+    "kind": "noop",
+    "cursor": "opaque-next"
+  }
+}

@@ -3,7 +3,7 @@
 // so the entire test pipeline lives under Bun.
 //
 // What it does:
-//   1. Builds the nsp:e2e image from the repo Dockerfile (skip with NO_BUILD=1).
+//   1. Builds the run-scoped node image from the repo Dockerfile (skip with NO_BUILD=1).
 //   2. Generates an ephemeral 32-byte master key.
 //   3. Brings up the e2e compose project (nsp + tester) on a private bridge.
 //   4. Streams the tester's stdout to the parent and propagates its exit code.
@@ -12,6 +12,9 @@
 // Run from anywhere: `bun run e2e` inside `tests/e2e/`, or
 // `bun run tests/e2e/src/runner.ts` from the repo root.
 
+import { createRunScope, createRunNetwork, runImageTags } from "./lib/run-scope.ts";
+import { prepareManagedCompanion } from "./lib/companion.ts";
+import { captureManagedSetupFailure } from "./lib/managed-setup-diagnostics.ts";
 import { chmod, mkdir, rm } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -36,7 +39,9 @@ const COMPOSE_MK_ROTATE_OVERLAY = join(E2E_DIR, "docker-compose.mk-rotate.yml");
 const COMPOSE_PEBBLE_OVERLAY = join(E2E_DIR, "docker-compose.pebble.yml");
 const RESULTS_DIR = join(E2E_DIR, "results");
 const QUARANTINE_FILE = join(E2E_DIR, "quarantine.json");
-const PROJECT = "nsp-e2e";
+const SCOPE = createRunScope(REPO_ROOT, process.env["E2E_RUN_ID"]);
+const PROJECT = SCOPE.env.E2E_PROJECT;
+let activeEnv: Record<string, string> | undefined;
 
 interface QuarantineCase {
   phase: string;
@@ -76,9 +81,8 @@ async function loadQuarantine(): Promise<QuarantineCase[]> {
  * One end-to-end run. Each iteration of the runner picks ONE entry
  * from the configured matrix, brings up an isolated compose stack
  * with the listed compose files + extra env, runs the tester, and
- * tears down. The control modes get their own clean nsp boot so
- * `NSP_CONTROL_*` settings (cadence, conflict_policy, …) actually
- * take effect — they're consumed at process startup.
+ * tears down. Managed mode receives a new bootstrap token on a
+ * clean database at process startup.
  */
 interface E2eMode {
   /** Display tag, also used as the JUnit suffix. */
@@ -96,29 +100,16 @@ const MODES: Record<string, E2eMode> = {
     composeFiles: [COMPOSE_FILE],
     env: {},
   },
-  // Reverse-API control center, conflict_policy = keep (the
-  // operator-side default). Phase 13 runs against this stack.
-  "control-keep": {
-    tag: "control-keep",
-    composeFiles: [COMPOSE_FILE, COMPOSE_CONTROL_OVERLAY],
+  // A clean node enrolls before the managed scenarios run.
+  managed: {
+    tag: "managed",
+    composeFiles: [COMPOSE_FILE, COMPOSE_GOTATUN_OVERLAY, COMPOSE_QUIC_OVERLAY, COMPOSE_CONTROL_OVERLAY],
     env: {
-      NSP_CONTROL_CONFLICT_POLICY: "keep",
-      NSP_CONTROL_INTERVAL_SECS: "2",
+      NSP_CONTROL_INTERVAL_SECS: "30",
       NSP_CONTROL_STATUS_INTERVAL_SECS: "2",
-      E2E_CONTROL_MODE: "control-keep",
-    },
-  },
-  // Reverse-API control center, conflict_policy = prune. Same
-  // scenarios but the policy-tagged subset asserts that local
-  // extras absent from the snapshot are deleted on full sync.
-  "control-prune": {
-    tag: "control-prune",
-    composeFiles: [COMPOSE_FILE, COMPOSE_CONTROL_OVERLAY],
-    env: {
-      NSP_CONTROL_CONFLICT_POLICY: "prune",
-      NSP_CONTROL_INTERVAL_SECS: "2",
-      NSP_CONTROL_STATUS_INTERVAL_SECS: "2",
-      E2E_CONTROL_MODE: "control-prune",
+      E2E_CONTROL_MODE: "managed",
+      E2E_QUIC_TESTER_TARGET: "managed",
+      E2E_WG_BACKEND: "userspace",
     },
   },
   // Admin surface in `readonly` lockdown: GET/HEAD/OPTIONS pass
@@ -229,8 +220,7 @@ function resolveModes(arg: string): E2eMode[] {
   if (arg === "all") {
     return [
       "default",
-      "control-keep",
-      "control-prune",
+      "managed",
       "api-readonly",
       "api-disabled",
       "wg-userspace",
@@ -240,7 +230,7 @@ function resolveModes(arg: string): E2eMode[] {
     ].map((k) => MODES[k]!);
   }
   if (arg === "control") {
-    return ["control-keep", "control-prune"].map((k) => MODES[k]!);
+    return [MODES["managed"]!];
   }
   if (arg === "lockdown") {
     return ["api-readonly", "api-disabled"].map((k) => MODES[k]!);
@@ -266,7 +256,7 @@ function junitPathFor(tag: string): string {
 // don't fall through. Anonymous volumes attached to those containers
 // (e.g. the production nsp Dockerfile's `VOLUME ["/work"]`) come
 // along for the ride via `docker rm -fv`.
-const E2E_LABEL = "nsp.e2e=true";
+const E2E_LABEL = SCOPE.env.E2E_LABEL;
 
 interface RunResult {
   code: number;
@@ -333,19 +323,21 @@ async function checkWireguardModule(): Promise<void> {
 
 async function buildImage(): Promise<void> {
   if (process.env["NO_BUILD"] === "1") {
-    header("NO_BUILD=1 — skipping nsp:e2e rebuild");
+    header("NO_BUILD=1 — skipping run-scoped image rebuild");
     return;
   }
-  header(`building nsp:e2e from ${REPO_ROOT}/Dockerfile`);
+  header(`building ${SCOPE.env.E2E_NSP_IMAGE} from ${REPO_ROOT}/Dockerfile`);
   const r = await run(
     [
       "docker",
       "build",
       "--progress=plain",
+      "--label",
+      E2E_LABEL,
       "-f",
       "Dockerfile",
       "-t",
-      "nsp:e2e",
+      SCOPE.env.E2E_NSP_IMAGE,
       REPO_ROOT,
     ],
     {
@@ -375,29 +367,34 @@ async function listByLabel(kind: "ps" | "volume" | "network"): Promise<string[]>
       ? ["docker", "ps", "-aq", "--filter", `label=${E2E_LABEL}`]
       : ["docker", kind, "ls", "-q", "--filter", `label=${E2E_LABEL}`];
   const r = await run(argv);
-  if (r.code !== 0) return [];
+  if (r.code !== 0) throw new Error(`docker ${kind} label query failed: ${r.stderr.trim()}`);
   return r.stdout
     .split("\n")
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
 }
 
-async function teardown(composeFiles: string[] = [COMPOSE_FILE]): Promise<void> {
+async function teardown(
+  composeFiles: string[] = [COMPOSE_FILE],
+  removeImages = false,
+): Promise<void> {
   header("tearing down compose project");
   const composeArgs = composeFiles.flatMap((f) => ["-f", f]);
-  await run(
-    [
-      "docker",
-      "compose",
-      ...composeArgs,
-      "-p",
-      PROJECT,
-      "down",
-      "--remove-orphans",
-      "--volumes",
-    ],
-    { failOk: true },
-  );
+  if (activeEnv) {
+    await run(
+      [
+        "docker",
+        "compose",
+        ...composeArgs,
+        "-p",
+        PROJECT,
+        "down",
+        "--remove-orphans",
+        "--volumes",
+      ],
+      { failOk: true, env: activeEnv },
+    );
+  }
 
   // Belt-and-braces sweep by label. Catches:
   // - Containers compose missed (renamed, partial-create, etc.).
@@ -414,6 +411,41 @@ async function teardown(composeFiles: string[] = [COMPOSE_FILE]): Promise<void> 
   if (volumes.length > 0) {
     await run(["docker", "volume", "rm", ...volumes], { failOk: true });
   }
+  const networks = await listByLabel("network");
+  if (networks.length > 0) {
+    await run(["docker", "network", "rm", ...networks], { failOk: true });
+  }
+  activeEnv = undefined;
+
+  // Reused images are not owned by a NO_BUILD invocation. Intermediate
+  // mode cleanup also retains the tags needed by subsequent modes.
+  if (removeImages && process.env["NO_BUILD"] !== "1") {
+    const images = await run([
+      "docker", "image", "ls", "--format", "{{.Repository}}:{{.Tag}}",
+    ]);
+    if (images.code !== 0) {
+      throw new Error(`docker image query failed: ${images.stderr.trim()}`);
+    }
+    const present = new Set(images.stdout.trim().split("\n"));
+    for (const image of runImageTags(SCOPE)) {
+      if (!present.has(image)) continue;
+      const users = await run([
+        "docker", "ps", "-aq", "--filter", `ancestor=${image}`,
+      ]);
+      if (users.code !== 0) {
+        console.warn(`WARNING: retaining ${image}; container query failed: ${users.stderr.trim()}`);
+        continue;
+      }
+      if (users.stdout.trim()) {
+        console.warn(`WARNING: retaining ${image}; still in use by container(s): ${users.stdout.trim()}`);
+        continue;
+      }
+      const removed = await run(["docker", "image", "rm", image], { failOk: true });
+      if (removed.code !== 0 && !removed.stderr.includes(`No such image: ${image}`)) {
+        console.warn(`WARNING: could not remove ${image}: ${removed.stderr.trim()}`);
+      }
+    }
+  }
 }
 
 // Active compose-file set used by the signal-handler teardown so it
@@ -424,7 +456,7 @@ function installSignalHandlers(): void {
   const onSignal = (signal: string, exitCode: number) => {
     void (async () => {
       console.log(`\n==> received ${signal}; cleaning up`);
-      await teardown(activeComposeFiles);
+      await teardown(activeComposeFiles, true);
       process.exit(exitCode);
     })();
   };
@@ -450,6 +482,15 @@ async function runMode(
   baseEnv: Record<string, string>,
 ): Promise<number> {
   header(`==[ mode: ${mode.tag} ]==`);
+  const companion = mode.tag === "managed"
+    ? await prepareManagedCompanion(REPO_ROOT, run, baseEnv)
+    : undefined;
+  if (companion) {
+    const probe = await run([companion, "--help"]);
+    if (probe.code !== 0) throw new Error(`managed companion execution failed: ${probe.stderr}`);
+    const digest = new Bun.CryptoHasher("sha256").update(await Bun.file(companion).arrayBuffer()).digest("hex");
+    header(`managed companion artifact ${companion} sha256=${digest}`);
+  }
   activeComposeFiles = mode.composeFiles;
   // Always tear down before each mode so a prior run's anonymous
   // volume (sealed sqlite DB) doesn't leak into this nsp boot.
@@ -458,8 +499,30 @@ async function runMode(
   const env: Record<string, string> = {
     ...baseEnv,
     ...mode.env,
+    ...(companion ? { NSP_QUIC_TUN_BIN: companion } : {}),
+    ...SCOPE.env,
+    ...await createRunNetwork(SCOPE, run),
   };
+  activeEnv = env;
   const composeArgs = mode.composeFiles.flatMap((f) => ["-f", f]);
+
+  if (mode.tag === "managed" || mode.tag === "api-disabled") {
+    // Compose resolves every service's required variables before selecting
+    // the mock service. Replace this value before nsp is created.
+    env["NSP_CONTROL_BOOTSTRAP_TOKEN"] = "pending-bootstrap";
+    const mock = await run(
+      ["docker", "compose", ...composeArgs, "-p", PROJECT, "up", "-d", "--wait", "--build", "mock-control"],
+      { env },
+    );
+    if (mock.code !== 0) throw new Error(`mock-control startup failed: ${mock.stderr}`);
+    const issued = await run([
+      "docker", "exec", SCOPE.env.E2E_MOCK_CONTAINER, "bun", "-e",
+      'const r = await fetch("http://127.0.0.1:9090/__test__/bootstrap", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ node_id: "node-e2e" }) }); if (!r.ok) process.exit(1); console.log(JSON.stringify(await r.json()));',
+    ]);
+    if (issued.code !== 0) throw new Error("bootstrap token issuance failed");
+    const body = JSON.parse(issued.stdout) as { bootstrap_token: string };
+    env["NSP_CONTROL_BOOTSTRAP_TOKEN"] = body.bootstrap_token;
+  }
 
   const up = await run(
     [
@@ -478,6 +541,11 @@ async function runMode(
   );
 
   if (up.code !== 0) {
+    if (mode.tag === "managed") {
+      const diagnostic = await captureManagedSetupFailure(env, (argv) => run(argv, { env, failOk: true }));
+      console.error("managed setup dependency diagnostics", JSON.stringify(diagnostic));
+      await Bun.write(join(RESULTS_DIR, "managed-setup-failure.json"), JSON.stringify(diagnostic, null, 2));
+    }
     header(`mode ${mode.tag} FAILED — capturing last 200 lines of nsp logs`);
     await run(
       [
@@ -502,7 +570,7 @@ async function runMode(
   // succeeds; `failOk` covers a tester that crashed before writing.
   const baseJunit = join(RESULTS_DIR, "junit.xml");
   await run(
-    ["docker", "cp", "nsp-e2e-tester:/results/junit.xml", baseJunit],
+    ["docker", "cp", `${SCOPE.env.E2E_TESTER_CONTAINER}:/results/junit.xml`, baseJunit],
     { failOk: true },
   );
 
@@ -524,7 +592,9 @@ async function runMode(
 async function main(): Promise<number> {
   installSignalHandlers();
   await checkWireguardModule();
-  await buildImage();
+  // Sweep a crashed invocation before creating any new image tags.
+  await teardown(activeComposeFiles, true);
+  if (process.env["E2E_MODE"] !== "split-tunnel") await buildImage();
   await prepareResultsDir();
 
   const quarantine = await loadQuarantine();
@@ -539,11 +609,26 @@ async function main(): Promise<number> {
 
   const baseEnv: Record<string, string> = {
     ...(process.env as Record<string, string>),
+    ...SCOPE.env,
     NSP_MASTER_KEY: process.env["NSP_MASTER_KEY"] ?? generateMasterKey(),
     NSP_ADMIN_PASSWORD: process.env["NSP_ADMIN_PASSWORD"] ?? "changeme-e2e",
   };
 
   const requested = process.env["E2E_MODE"] ?? "default";
+  if (requested === "split-tunnel") {
+    // The host-side harness consumes the same external networks and names.
+    await teardown();
+    activeEnv = {
+      ...baseEnv,
+      ...await createRunNetwork(SCOPE, run),
+      ...await createRunNetwork(SCOPE, run, "cn"),
+    };
+    const result = await run(["bun", "test", "22-split-tunnel.test.ts"], {
+      cwd: E2E_DIR, env: activeEnv, inherit: true,
+    });
+    await teardown();
+    return result.code;
+  }
   const modes = resolveModes(requested);
   header(`requested modes: ${modes.map((m) => m.tag).join(", ")}`);
 
@@ -563,9 +648,10 @@ async function main(): Promise<number> {
 
 try {
   const code = await main();
+  await teardown(activeComposeFiles, true);
   process.exit(code);
 } catch (err) {
   console.error(err instanceof Error ? err.message : String(err));
-  await teardown(activeComposeFiles);
+  await teardown(activeComposeFiles, true);
   process.exit(1);
 }

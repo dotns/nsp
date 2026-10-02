@@ -9,7 +9,11 @@
 mod backup;
 mod cli;
 mod control;
+mod descriptor;
+mod enroll;
 mod expiry;
+mod managed_policy;
+pub mod managed_users;
 mod observability;
 mod server;
 mod tls;
@@ -78,9 +82,11 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
 
     // Install the Prometheus recorder as early as possible so subsequent
     // metric calls (e.g. driver start-up counters) find a recorder.
-    let mut obs =
-        observability::Observability::install(&config.metrics, config.obfuscation.enabled)
-            .context("install metrics")?;
+    let mut obs = observability::Observability::install(
+        &config.metrics,
+        config.tls.enabled || config.obfuscation.enabled,
+    )
+    .context("install metrics")?;
     observability::note_config_reload("startup");
 
     let master_key = Arc::new(
@@ -127,6 +133,19 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         .await
         .context("open sqlite")?;
 
+    if !config.control.enabled
+        && nsp_db::ManagedEnrollmentRepo::new(&pool)
+            .get()
+            .await
+            .context("read enrollment state")?
+            .state
+            .is_managed()
+    {
+        return Err(anyhow!(
+            "control is disabled on a managed database; enable control or provision a separate empty database"
+        ));
+    }
+
     bootstrap_admin(&pool, config.security.admin_password.as_ref())
         .await
         .context("bootstrap admin")?;
@@ -134,7 +153,10 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     // Overlay the settings singleton onto the loaded config. Once a user
     // has edited /api/settings the DB row takes precedence over toml; the
     // toml still provides defaults for fields the user hasn't set.
-    hydrate_config_from_settings(&pool, &mut config).await?;
+    let mut host_http = config.http.clone();
+    if !managed_policy::hydrate(&pool, &mut config).await? {
+        host_http = config.http.clone();
+    }
     server::validate_obfuscation_config(&config.obfuscation, &config.wireguard)
         .context("validate obfuscation config")?;
 
@@ -161,7 +183,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     };
     let tc_manager = Arc::new(ShellTcManager::new(pool.clone()));
 
-    let (tunnel_reap_tx, tunnel_reap_rx) = if config.obfuscation.enabled {
+    let (tunnel_reap_tx, tunnel_reap_rx) = if config.tls.enabled || config.obfuscation.enabled {
         let (tx, rx) = tokio::sync::mpsc::channel(64);
         (Some(tx), Some(rx))
     } else {
@@ -303,18 +325,18 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         "admin surface configured",
     );
 
-    let mut app_state = nsp_api::AppState::new(
+    let obfuscation_policy = Arc::new(std::sync::RwLock::new(config.obfuscation.clone()));
+    let mut app_state = nsp_api::AppState::from_db(
         pool.clone(),
         master_key.clone(),
         config.security.jwt_ttl_secs,
         VERSION,
     )
+    .await
+    .context("load managed enrollment")?
     .with_api_mode(config.security.api)
     .with_obfuscation(ObfuscationApiState {
-        enabled: config.obfuscation.enabled,
-        listen: config.obfuscation.listen,
-        upstream: config.obfuscation.upstream,
-        mode: config.obfuscation.mode,
+        policy: obfuscation_policy.clone(),
         cert_source: cert_source_for_config(&config.tls),
     });
     if let Some(wg) = wg.clone() {
@@ -422,7 +444,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             pool.clone(),
             ss_driver.clone(),
             wg.clone(),
-            config.obfuscation.enabled,
+            config.tls.enabled || config.obfuscation.enabled,
         )
         .context("spawn metrics refresher")?;
     }
@@ -463,25 +485,9 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         None
     };
 
-    // Reverse-API control-center poller. Each tick POSTs a
-    // self-report (cursor + content hashes + service state) and
-    // reconciles the response into local DB + iptables. Disabled by
-    // default; enabled with NSP_CONTROL=true plus URL/NODE_ID/TOKEN.
-    // See docs/control-center.md for the full protocol. **Note:**
-    // independent of `security.api` — either, both, or
-    // neither can be on.
-    let control_task = control::spawn(
-        pool.clone(),
-        config.control.clone(),
-        state.reconciler.clone(),
-        iptables.clone(),
-        ss_driver.clone(),
-        wg.clone(),
-    );
-
-    let mut tls_bundle = if bind_listener || config.obfuscation.enabled {
+    let mut tls_bundle = if bind_listener || config.obfuscation.enabled || config.tls.enabled {
         Some(
-            tls::build(&config.http, &config.tls)
+            tls::build(&host_http, &config.tls)
                 .await
                 .context("listener setup")?,
         )
@@ -489,18 +495,97 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         None
     };
 
-    if config.obfuscation.enabled {
-        let bundle = tls_bundle
-            .as_ref()
-            .ok_or_else(|| anyhow!("obfuscation TLS bundle missing"))?;
-        if let Some(wg_driver) = wg.as_ref() {
-            wg_driver
-                .set_tunnel_cert_metadata(bundle.cert_source.as_str(), bundle.pin.clone())
-                .await;
-        }
+    let service = if config.control.enabled {
+        descriptor::build(
+            &config,
+            ss_driver.as_ref(),
+            wg.as_ref(),
+            tls_bundle.as_ref().and_then(|bundle| bundle.pin.as_deref()),
+        )
+        .await
+        .context("build control service descriptor")?
+    } else {
+        serde_json::Value::Null
+    };
+    let identity = enroll::resolve(&state, &config.control, &master_key, &service)
+        .await
+        .context("resolve managed identity")?;
+    let _managed_runtime = if identity.is_some() {
+        Some(
+            managed_users::start(
+                pool.clone(),
+                master_key.clone(),
+                ss_driver.clone(),
+                proxy_driver.clone(),
+                wg.clone(),
+                &service,
+            )
+            .await
+            .context("start managed protocol runtime")?,
+        )
+    } else {
+        None
+    };
+    let _managed_policy_runtime = if identity.is_some() {
+        managed_policy::start(
+            true,
+            pool.clone(),
+            config.clone(),
+            dns_driver.clone(),
+            split_driver.clone(),
+            wg.clone(),
+            ss_driver.clone(),
+            proxy_driver.clone(),
+            iptables.clone(),
+            &service,
+        )
+        .map_err(|code| anyhow::anyhow!(code.as_str()))?
+    } else {
+        None
+    };
+    config.control.bootstrap_token = None;
+    let control_task = identity
+        .map(|identity| {
+            control::spawn(
+                pool.clone(),
+                control::ServiceSource {
+                    config: config.clone(),
+                    quic_pin: tls_bundle.as_ref().and_then(|bundle| bundle.pin.clone()),
+                },
+                identity,
+                control::Projectors {
+                    key: master_key.data_key(),
+                    users: _managed_runtime
+                        .as_ref()
+                        .expect("enrolled user runtime")
+                        .projector
+                        .clone(),
+                    policy: _managed_policy_runtime
+                        .as_ref()
+                        .expect("enrolled policy runtime")
+                        .projector
+                        .clone(),
+                    proxy: proxy_driver.clone(),
+                },
+                iptables.clone(),
+                ss_driver.clone(),
+                wg.clone(),
+            )
+        })
+        .transpose()
+        .context("start managed control client")?;
+
+    if let (Some(bundle), Some(wg_driver)) = (tls_bundle.as_ref(), wg.as_ref()) {
+        server::publish_quic_certificate_metadata(
+            wg_driver,
+            bundle.tls_quic.as_ref(),
+            bundle.cert_source.as_str(),
+            bundle.pin.clone(),
+        )
+        .await;
     }
 
-    let obfuscation_gateway = if config.obfuscation.enabled {
+    let obfuscation_gateway = if config.tls.enabled || config.obfuscation.enabled {
         let bridge_reap =
             tunnel_reap_rx.ok_or_else(|| anyhow!("obfuscation bridge reap receiver missing"))?;
         let tls_quic = tls_bundle
@@ -509,6 +594,8 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             .ok_or_else(|| anyhow!("obfuscation.enabled requires tls.enabled=true"))?;
         Some(server::ObfuscationGateway {
             config: config.obfuscation.clone(),
+            policy: obfuscation_policy,
+            wireguard_port: config.wireguard.port,
             tls_quic,
             psk_resolver: Arc::new(SqlitePskResolver::new(pool.clone(), master_key.clone())),
             bridge_reap,
@@ -687,7 +774,7 @@ async fn hydrate_config_from_settings(
     let row = if seed.is_empty() {
         row
     } else {
-        repo.patch(seed).await?
+        repo.patch_host_seed(seed).await?
     };
 
     if let Some(d) = row.domain.as_ref() {
@@ -840,6 +927,28 @@ mod tests {
             .expect("hydrate settings");
 
         assert_eq!(config.shadowsocks.port, 5000);
+    }
+
+    #[tokio::test]
+    async fn managed_enrollment_host_seed_does_not_mark_business_override() {
+        let mut config = ProxyConfig::default();
+        config.http.domain = Some("node.example.invalid".into());
+        config.wireguard.subnet = "10.99.99.0/24".into();
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        hydrate_config_from_settings(&pool, &mut config)
+            .await
+            .expect("hydrate settings");
+
+        let marker: i64 =
+            sqlx::query_scalar("SELECT business_override_written FROM settings WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .expect("read business override marker");
+        assert_eq!(marker, 0);
     }
 
     #[test]

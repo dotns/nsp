@@ -1,1865 +1,800 @@
-//! Control-center poller (reverse API).
-//!
-//! Periodically pulls a snapshot from a remote control plane and
-//! reconciles it into the local SQLite database + iptables. The
-//! control center is the source of truth for membership; nsp is the
-//! data plane that converges to whatever the control center says.
-//! Pull semantics keep the deployment behind NAT firewall friendly:
-//! the control center never has to reach into nsp.
-//!
-//! The HTTP client is `reqwest` with rustls + ring (matching the rest
-//! of the binary). Failures during fetch or reconcile are logged and
-//! the loop sleeps until the next tick.
-//!
-//! ## Snapshot shape
-//!
-//! ```json
-//! {
-//!   "cursor":   "v42",          // opaque cursor; persisted, sent as ?since
-//!   "reset":    false,          // wipe the local cursor before applying
-//!   "mode":     "merge",        // "merge" (default) or "replace"
-//!   "settings": { ... },        // optional patch over the singleton row
-//!   "users":    [ ... ]         // Full users list; OR
-//!   "users":    {               // Delta users
-//!       "upsert": [ ... ],
-//!       "delete": [ ... ]
-//!   },
-//!   "iptables": [ ... ]         // declarative full set of control-source rules
-//! }
-//! ```
-//!
-//! ## User sync modes
-//!
-//! Two `users` shapes are accepted (`serde(untagged)` selects):
-//!
-//! * **Full** — `users: [...]`. Used on first sync, when the server
-//!   has no cursor state, or when the supplied cursor is too old.
-//!   * Users matched by `id`. Missing rows inserted; existing rows
-//!     have their `name` / `note` updated when they differ.
-//!   * Deletion of local users not in the snapshot is gated by the
-//!     `ConflictPolicy` switch — see *Conflict policy* below.
-//!
-//! * **Delta** — `users: { upsert, delete }`. The server states
-//!   exactly what changed since the cursor we sent. Upserts
-//!   create-or-update by `id`; deletes always remove (server is
-//!   authoritative for deletes in delta mode — `ConflictPolicy` and
-//!   `mode: "replace"` are irrelevant).
-//!
-//! ## Iptables
-//!
-//! `iptables`, when present in the snapshot, is the complete intended
-//! set of rules owned by `Source::Control`. Rules from other sources
-//! (`User`, `WgDriver`) are never touched.
-//!
-//! Inserts and content matches are unconditional; whether to delete
-//! existing control-source rules absent from the snapshot is driven
-//! by `ConflictPolicy` — same switch as users.
-//!
-//! ## Conflict policy
-//!
-//! `NSP_CONTROL_CONFLICT_POLICY` (operator-side) governs what happens
-//! to local resources that the server didn't include in a Full
-//! snapshot — uniformly across users AND control-source iptables:
-//!
-//! * `keep` (default) — additive merge. Local extras stay. Pre-seed
-//!   resources locally and the control center won't delete them.
-//! * `prune` — authoritative. Local extras are deleted. Equivalent
-//!   to the server having sent `mode: "replace"` on every Full
-//!   snapshot.
-//!
-//! `mode: "replace"` (server-side, per response) always wins: even
-//! with policy=keep, a single response can request a hard alignment.
-//!
-//! ## Cursor + reset
-//!
-//! The server's authoritative cursor is persisted in `server_config`
-//! and sent back as `?since={cursor}` on the next request. Servers
-//! that ignore `since` simply keep returning Full payloads; the
-//! protocol degrades gracefully.
-//!
-//! `reset: true` immediately wipes the persisted cursor before
-//! anything else is applied. Combined with the new `cursor` field in
-//! the same response this lets the server force a clean re-sync —
-//! "drop your state, here is the fresh starting point."
-
-use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+//! Durable managed control processing and correlated outcome delivery.
 
 use anyhow::{anyhow, Context, Result};
 use nsp_core::{
-    config::{ConflictPolicy, ControlConfig},
-    ReconcilerHandle,
+    config::{ControlConfig, ProxyConfig},
+    crypto::DataKey,
+    managed,
 };
 use nsp_db::{
-    AuditRepo, Pool, ServerConfigRepo, SettingsPatch, SettingsPatchOptions, SettingsRepo,
-    SettingsRow, UserRow, UserSource, UsersRepo,
+    managed_control::{ManagedControlRepo, Outcome, OutcomeResult, PendingWork, WorkItem},
+    Pool, SettingsRepo, UserSource, UsersRepo,
 };
-use nsp_netctl::{IptablesManager, ListFilter, RegisterOptions, RuleSpec, Source, StoredRule};
+use nsp_netctl::{IptablesManager, ListFilter, Source};
+use nsp_proxy_driver::ProxyDriver;
 use nsp_ss_driver::SsDriver;
 use nsp_wg_driver::WgDriver;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
-use secrecy::ExposeSecret;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use serde_json::{json, Value};
+use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tokio::task::JoinHandle;
 
+mod events;
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// `server_config` key under which the control-center cursor is stored.
-const CURSOR_KEY: &str = "control_cursor";
-
-/// Audit `actor` for every row the control reconciler touches.
-/// Keeps the audit-log entries distinguishable from `/api/*` admin
-/// activity (which logs the JWT subject) so operators can answer
-/// "did the control center change this, or did I?" at a glance.
-const AUDIT_ACTOR: &str = "control";
-
-/// Best-effort audit-log emission. Failures are logged at `debug`
-/// and swallowed — never fail a reconcile because the audit table
-/// couldn't be written.
-async fn audit(pool: &Pool, action: &str, target: Option<&str>, detail: Option<&str>) {
-    if let Err(err) = AuditRepo::new(pool)
-        .append(AUDIT_ACTOR, action, target, detail)
-        .await
-    {
-        tracing::debug!(%err, action, "control: audit append failed");
-    }
-}
-
-/// Floor for the `/config` and `/status` poll intervals. A
-/// sub-second cadence would hammer the control center; this
-/// guards against accidental zero / one-second misconfigurations.
-/// Operators wanting genuine fast turnaround should set their env
-/// to `MIN_INTERVAL_SECS` or above and accept the floor as the
-/// effective minimum.
 const MIN_INTERVAL_SECS: u64 = 5;
 
-#[must_use]
-fn clamp_interval_secs(secs: u64) -> u64 {
-    secs.max(MIN_INTERVAL_SECS)
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum HostIssue {
+    IptablesUnavailable,
+    SsDisabled,
+    WgDisabled,
+    WgBackendFallback,
 }
 
-// ----------------------------------------------------------------------
-// Issue / status reporting
-// ----------------------------------------------------------------------
+/// Only these fixed identifiers can leave the durable control boundary.
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum OutcomeCode {
+    InvalidUser,
+    InvalidSettings,
+    InvalidFirewall,
+    StorageFailure,
+    SsApplyFailure,
+    ProxyApplyFailure,
+    WgApplyFailure,
+    TunnelReapFailure,
+    RuntimeUnavailable,
+    RuntimeApplyFailure,
+    RuntimeRevertFailure,
+}
 
-/// Severity of an [`Issue`] reported back to the control center.
-#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+/// Validate the envelope independently so a bad user gets its own outcome.
+/// Business values are validated by the contract and their projectors.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct ConfigEnvelope {
+    kind: ConfigKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    users: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    upsert: Option<Vec<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delete: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    settings: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    firewall: Option<Value>,
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
-pub enum Severity {
-    /// Informational. No action needed; surfaced for observability.
-    Info,
-    /// Degraded but functional — some directives may be silently
-    /// dropped (e.g. iptables section ignored on a host without an
-    /// iptables binary).
-    Warn,
-    /// Functional failure — the control center sent something that
-    /// could not be applied, or the server's intent collided with
-    /// local invariants.
-    Error,
-}
-
-/// A structured event the node wants the control center to know
-/// about. Two flavors flow through the same array:
-///
-/// * **Live capability** issues, recomputed every tick. As long as
-///   the underlying gap exists (no iptables binary, kernel WG
-///   module unavailable, …) the issue keeps appearing.
-/// * **Apply-time** issues observed during the previous tick's
-///   reconcile (user-id collisions with a local row, etc.). Carried
-///   forward exactly once and then dropped.
-///
-/// The control center should dedupe by `(code, subject)` if it wants
-/// "first observed at" semantics — every report is a snapshot, not
-/// an event log.
-#[derive(Debug, Clone, Serialize)]
-pub struct Issue {
-    /// Stable machine-readable code. See `docs/control-center.md`
-    /// for the documented set; unknown codes should be treated as
-    /// opaque by the server.
-    pub code: &'static str,
-    pub severity: Severity,
-    /// Optional row id this issue is about (a user id, an iptables
-    /// rule id, …). Absent for whole-host capability issues.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub subject: Option<String>,
-    /// Human-readable detail. Kept short — the control center logs
-    /// these verbatim.
-    pub message: String,
-}
-
-impl Issue {
-    /// Construct a host-wide capability issue (no `subject`).
-    pub fn capability(code: &'static str, severity: Severity, message: impl Into<String>) -> Self {
-        Self {
-            code,
-            severity,
-            subject: None,
-            message: message.into(),
-        }
-    }
-
-    /// Construct an issue tied to a specific row id (user, rule, …).
-    pub fn for_subject(
-        code: &'static str,
-        severity: Severity,
-        subject: impl Into<String>,
-        message: impl Into<String>,
-    ) -> Self {
-        Self {
-            code,
-            severity,
-            subject: Some(subject.into()),
-            message: message.into(),
-        }
-    }
-}
-
-// ----------------------------------------------------------------------
-// External report() API — push an event into the active status loop
-// ----------------------------------------------------------------------
-
-/// Module-level sender installed by [`spawn`] so any code path in
-/// the binary can call [`report`] to push a one-shot event into the
-/// running `/status` loop. Set exactly once per process; subsequent
-/// `spawn` calls re-use it.
-static REPORTER: OnceLock<tokio::sync::mpsc::UnboundedSender<Issue>> = OnceLock::new();
-
-/// Push a one-shot event toward the control center. Returns `true`
-/// when the event was queued, `false` when there is no active
-/// poller (e.g. `NSP_CONTROL=false` or `spawn` hasn't been called
-/// yet) so the caller can decide whether to log/store locally.
-///
-/// Semantics:
-/// * The event is appended to the same `pending_apply_issues` queue
-///   that drains into the next `/status` request.
-/// * The status loop is woken **immediately** so the report leaves
-///   the node within milliseconds rather than waiting for the next
-///   `status_interval_secs` tick.
-/// * Multiple rapid calls are coalesced into one `/status` POST per
-///   wakeup — the loop drains the channel non-blockingly before
-///   firing.
-///
-/// Use cases (the operator picks):
-/// * Detected an anomaly mid-tick (e.g. a peer crossed a traffic
-///   threshold) — push an `Issue::for_subject`.
-/// * Operator-driven event from the local API (e.g. an admin
-///   manually marks a user suspended) — push the event and the
-///   control center sees it on the next status report.
-/// * One-shot diagnostic on demand without changing protocol shape.
-#[must_use]
-// Public API surface for future internal callers (anomaly detectors,
-// API handlers); rustc can't see them yet from a binary crate.
-#[allow(dead_code)]
-pub fn report(issue: Issue) -> bool {
-    match REPORTER.get() {
-        Some(tx) => tx.send(issue).is_ok(),
-        None => false,
-    }
-}
-
-/// Compute the live capability issues — the things that are wrong
-/// (or noteworthy) about this host *right now*, recomputed every
-/// tick. The control center treats these as ongoing state, not
-/// one-shot events.
-pub fn collect_live_issues(
-    iptables: Option<&dyn IptablesManager>,
-    ss: Option<&SsDriver>,
-    wg: Option<&WgDriver>,
-) -> Vec<Issue> {
-    let mut issues = Vec::new();
-
-    if iptables.is_none() {
-        issues.push(Issue::capability(
-            "iptables_unavailable",
-            Severity::Warn,
-            "host has no working iptables binary; snapshot iptables section will be skipped",
-        ));
-    }
-    if ss.is_none() {
-        issues.push(Issue::capability(
-            "ss_disabled",
-            Severity::Info,
-            "shadowsocks driver is not configured on this node",
-        ));
-    }
-    match wg {
-        None => issues.push(Issue::capability(
-            "wg_disabled",
-            Severity::Info,
-            "wireguard driver is not configured on this node",
-        )),
-        Some(d) => {
-            let requested = d.requested_backend_kind();
-            let effective = d.backend_kind();
-            if requested != effective {
-                issues.push(Issue::capability(
-                    "wg_backend_fallback",
-                    Severity::Warn,
-                    format!(
-                        "wireguard backend `{}` requested but `{}` is in effect (preconditions not met for the requested backend)",
-                        requested.label(),
-                        effective.label()
-                    ),
-                ));
-            }
-        }
-    }
-
-    issues
-}
-
-// ----------------------------------------------------------------------
-// Local state report (sync request body)
-// ----------------------------------------------------------------------
-
-/// Self-description sent to the control center on `POST /config`.
-/// Strictly **configuration shape**: cursor, hashes + values that
-/// let the server decide whether to respond with no-op / delta /
-/// full / replace. Runtime/observability data (services, traffic,
-/// issues) lives on `POST /status`.
-#[derive(Debug, Serialize)]
-pub struct LocalState {
-    pub settings: SettingsState,
-    pub users: HashedCount,
-    pub iptables: HashedCount,
-}
-
-#[derive(Debug, Serialize)]
-pub struct SettingsState {
-    /// Current value of each settings field. Cheap to inline because
-    /// the singleton row is tiny, and surfacing it lets the control
-    /// center make decisions without parsing the hash.
-    pub domain: Option<String>,
-    pub wg_subnet: Option<String>,
-    pub ss_listen_port: i64,
-    pub wg_listen_port: i64,
-    /// `sha256(...)` of a canonical encoding of the four fields above.
-    pub hash: String,
-}
-
-#[derive(Debug, Default, Serialize)]
-pub struct HashedCount {
-    pub count: i64,
-    pub hash: String,
-}
-
-/// Compute the per-`/config` self-report. Failures collecting any
-/// single section degrade gracefully: the section reports zero /
-/// empty hash rather than aborting the sync.
-pub async fn collect_state(pool: &Pool, iptables: Option<&dyn IptablesManager>) -> LocalState {
-    let settings = match SettingsRepo::new(pool).get().await {
-        Ok(row) => settings_state_from_row(&row),
-        Err(err) => {
-            tracing::warn!(%err, "control: settings read failed; reporting empty");
-            empty_settings_state()
-        }
-    };
-
-    // The hash + count cover the control slice only. The control
-    // center has no opinion on `local` rows (admin-created), so
-    // including them would make the hash flap whenever an admin
-    // touched a local user — triggering pointless server-side
-    // recomputation.
-    let users = match UsersRepo::new(pool).list(Some(UserSource::Control)).await {
-        Ok(rows) => HashedCount {
-            count: i64::try_from(rows.len()).unwrap_or(i64::MAX),
-            hash: hash_users(&rows),
-        },
-        Err(err) => {
-            tracing::warn!(%err, "control: users list failed; reporting empty");
-            HashedCount {
-                count: 0,
-                hash: hash_users(&[]),
-            }
-        }
-    };
-
-    let iptables = match iptables {
-        Some(mgr) => match mgr
-            .list(ListFilter {
-                source: Some(Source::Control),
-            })
-            .await
-        {
-            Ok(rows) => HashedCount {
-                count: i64::try_from(rows.len()).unwrap_or(i64::MAX),
-                hash: hash_iptables(&rows),
-            },
-            Err(err) => {
-                tracing::warn!(%err, "control: iptables list failed; reporting empty");
-                empty_iptables_hashed_count()
-            }
-        },
-        // No manager available: report a stable "empty set" digest
-        // rather than a literal empty string, so the control center
-        // sees the same shape regardless of host capability.
-        None => empty_iptables_hashed_count(),
-    };
-
-    LocalState {
-        settings,
-        users,
-        iptables,
-    }
-}
-
-// ----------------------------------------------------------------------
-// Status report (sent to POST /status — independent of /config)
-// ----------------------------------------------------------------------
-
-/// Runtime observability snapshot sent on `POST /status`. This is
-/// intentionally separate from the `/config` payload so the two
-/// concerns can move at independent cadences and grow new fields
-/// (traffic, anomalies, task triggers, …) without bloating config
-/// sync requests.
-#[derive(Debug, Serialize)]
-pub struct StatusReport {
-    pub services: ServiceState,
-    pub traffic: TrafficReport,
-}
-
-#[derive(Debug, Default, Serialize)]
-pub struct ServiceState {
-    pub ss_running: bool,
-    pub wg_running: bool,
-    pub ss_users_count: i64,
-    pub wg_peers_count: i64,
-    /// `kernel`, `userspace`, or absent when WG is disabled. Reflects
-    /// the *effective* backend after `auto` resolution.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub wg_backend: Option<String>,
-}
-
-/// Per-protocol traffic samples. Empty buckets are still serialized
-/// so the control center can rely on a stable shape.
-#[derive(Debug, Default, Serialize)]
-pub struct TrafficReport {
-    pub wg: WgTrafficReport,
-}
-
-#[derive(Debug, Default, Serialize)]
-pub struct WgTrafficReport {
-    pub peers: Vec<WgPeerTraffic>,
-}
-
-/// One row per WireGuard peer the driver currently knows about.
-/// Counters are cumulative since the peer's first sample (so the
-/// control center can compute deltas across reports) and survive
-/// driver restarts via the persisted traffic stats.
-#[derive(Debug, Serialize)]
-pub struct WgPeerTraffic {
-    pub peer_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub name: Option<String>,
-    pub rx_bytes: u64,
-    pub tx_bytes: u64,
-    pub total_rx_bytes: u64,
-    pub total_tx_bytes: u64,
-    /// Seconds since the most recent successful handshake on this
-    /// peer; absent when no handshake has been observed since the
-    /// driver came up.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_handshake_age_secs: Option<u64>,
-}
-
-/// Collect the runtime status snapshot. Cheap enough to call every
-/// status tick — counts come from the DB pool, traffic comes from
-/// the WG driver's in-memory peer view (which itself folds in the
-/// persisted samples).
-pub async fn collect_status(
-    pool: &Pool,
-    ss: Option<&SsDriver>,
-    wg: Option<&WgDriver>,
-) -> StatusReport {
-    let ss_running = match ss {
-        Some(d) => d.is_running().await,
-        None => false,
-    };
-    let wg_running = match wg {
-        Some(d) => d.is_running().await,
-        None => false,
-    };
-    let services = ServiceState {
-        ss_running,
-        wg_running,
-        ss_users_count: count_or_zero(pool, "SELECT COUNT(*) FROM users WHERE ss_enabled = 1")
-            .await,
-        wg_peers_count: count_or_zero(pool, "SELECT COUNT(*) FROM wg_peers").await,
-        wg_backend: wg.map(|d| d.backend_kind().label().to_owned()),
-    };
-
-    let wg_peers = match wg {
-        Some(d) => match d.list_peers().await {
-            Ok(views) => views.into_iter().map(WgPeerTraffic::from_view).collect(),
-            Err(err) => {
-                tracing::warn!(%err, "control: list wg peers for status failed");
-                Vec::new()
-            }
-        },
-        None => Vec::new(),
-    };
-
-    StatusReport {
-        services,
-        traffic: TrafficReport {
-            wg: WgTrafficReport { peers: wg_peers },
-        },
-    }
-}
-
-impl WgPeerTraffic {
-    fn from_view(p: nsp_wg_driver::PeerView) -> Self {
-        Self {
-            peer_id: p.id,
-            user_id: p.user_id,
-            name: p.name,
-            rx_bytes: p.rx_bytes,
-            tx_bytes: p.tx_bytes,
-            total_rx_bytes: p.total_rx_bytes,
-            total_tx_bytes: p.total_tx_bytes,
-            last_handshake_age_secs: p.last_handshake_secs,
-        }
-    }
-}
-
-async fn count_or_zero(pool: &Pool, sql: &str) -> i64 {
-    match sqlx::query_as::<_, (i64,)>(sql).fetch_one(pool).await {
-        Ok((n,)) => n,
-        Err(err) => {
-            tracing::debug!(%err, query = sql, "control: count query failed");
-            0
-        }
-    }
-}
-
-fn settings_state_from_row(row: &SettingsRow) -> SettingsState {
-    SettingsState {
-        domain: row.domain.clone(),
-        wg_subnet: row.wg_subnet.clone(),
-        ss_listen_port: row.ss_listen_port,
-        wg_listen_port: row.wg_listen_port,
-        hash: hash_settings(row),
-    }
-}
-
-fn empty_settings_state() -> SettingsState {
-    let mut h = Sha256::new();
-    h.update(b"settings\nempty\n");
-    SettingsState {
-        domain: None,
-        wg_subnet: None,
-        ss_listen_port: 0,
-        wg_listen_port: 0,
-        hash: hex::encode(h.finalize()),
-    }
-}
-
-fn empty_iptables_hashed_count() -> HashedCount {
-    HashedCount {
-        count: 0,
-        hash: hash_iptables(&[]),
-    }
-}
-
-/// Canonical hash of the settings singleton: domain | wg_subnet | ss_port | wg_port.
-fn hash_settings(row: &SettingsRow) -> String {
-    let mut h = Sha256::new();
-    h.update(b"settings\n");
-    write_opt(&mut h, row.domain.as_deref());
-    write_opt(&mut h, row.wg_subnet.as_deref());
-    h.update(format!("{}\n", row.ss_listen_port).as_bytes());
-    h.update(format!("{}\n", row.wg_listen_port).as_bytes());
-    hex::encode(h.finalize())
-}
-
-/// Canonical hash of the user set: id-sorted, `id\nname\nnote\n` per row.
-/// Sorting makes the digest insensitive to insertion order.
-fn hash_users(rows: &[UserRow]) -> String {
-    let mut sorted: Vec<&UserRow> = rows.iter().collect();
-    sorted.sort_by(|a, b| a.id.cmp(&b.id));
-    let mut h = Sha256::new();
-    h.update(b"users\n");
-    for r in sorted {
-        h.update(r.id.as_bytes());
-        h.update(b"\n");
-        h.update(r.name.as_bytes());
-        h.update(b"\n");
-        write_opt(&mut h, r.note.as_deref());
-    }
-    hex::encode(h.finalize())
-}
-
-/// Canonical hash of the control-source iptables rules.
-fn hash_iptables(rows: &[StoredRule]) -> String {
-    let mut sorted: Vec<&StoredRule> = rows.iter().collect();
-    sorted.sort_by(|a, b| {
-        (a.priority, &a.table, &a.chain, &a.spec, &a.comment)
-            .cmp(&(b.priority, &b.table, &b.chain, &b.spec, &b.comment))
-    });
-    let mut h = Sha256::new();
-    h.update(b"iptables\n");
-    for r in sorted {
-        h.update(format!("{}\n", r.priority).as_bytes());
-        h.update(r.table.as_bytes());
-        h.update(b"\n");
-        h.update(r.chain.as_bytes());
-        h.update(b"\n");
-        h.update(normalize_ws(&r.spec).as_bytes());
-        h.update(b"\n");
-        write_opt(&mut h, r.comment.as_deref());
-    }
-    hex::encode(h.finalize())
-}
-
-fn write_opt(h: &mut Sha256, value: Option<&str>) {
-    match value {
-        Some(s) => {
-            h.update(b"S:");
-            h.update(s.as_bytes());
-        }
-        None => h.update(b"N:"),
-    }
-    h.update(b"\n");
-}
-
-/// Snapshot returned by `GET {url}/api/v1/nodes/{node_id}/config`.
-#[derive(Debug, Default, Deserialize)]
-pub struct Snapshot {
-    /// Server-side cursor representing the version this snapshot
-    /// reflects. When present the client persists it and sends it
-    /// back as `?since={cursor}` on the next pull, allowing the
-    /// server to respond with a delta. Servers that don't support
-    /// incremental sync simply omit the field.
-    #[serde(default)]
-    pub cursor: Option<String>,
-    /// When true, nsp wipes the persisted cursor before applying the
-    /// rest of the snapshot. Combined with the `cursor` field this
-    /// lets the server force a clean re-sync: "drop your state, here
-    /// is the fresh starting point."
-    #[serde(default)]
-    pub reset: bool,
-    /// Drives delete-missing semantics for Full snapshots and the
-    /// declarative iptables list:
-    /// * `Merge` (default) — additive; the operator's
-    ///   `ConflictPolicy` decides whether local extras are kept or
-    ///   pruned.
-    /// * `Replace` — authoritative; local resources absent from the
-    ///   snapshot are deleted regardless of operator policy.
-    ///
-    /// Has no effect on Delta payloads.
-    #[serde(default)]
-    pub mode: SnapshotMode,
-    #[serde(default)]
-    pub settings: Option<SnapshotSettings>,
-    /// Users section. Either a full list (legacy / first sync /
-    /// cursor-expired) or an upsert+delete delta. Absent means
-    /// "no user changes".
-    #[serde(default)]
-    pub users: Option<UsersSection>,
-    /// Declarative full set of `Source::Control` iptables rules. When
-    /// present this list IS the desired state for that source: rules
-    /// not in the list are deleted, new rules are inserted, unchanged
-    /// rules are kept. Rules owned by `User` / `WgDriver` are never
-    /// touched. Absent means "leave control-source rules alone".
-    #[serde(default)]
-    pub iptables: Option<Vec<SnapshotRule>>,
-}
-
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-pub enum SnapshotMode {
-    #[default]
-    Merge,
-    Replace,
-}
-
-impl SnapshotMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Merge => "merge",
-            Self::Replace => "replace",
-        }
-    }
-}
-
-/// One iptables rule entry inside a snapshot. Mirrors `RuleSpec` but
-/// kept as its own struct so the wire format isn't tied to the
-/// netctl crate's internal data model.
-#[derive(Debug, Clone, Deserialize)]
-pub struct SnapshotRule {
-    pub table: String,
-    pub chain: String,
-    /// Raw spec after the chain name (e.g. `-p tcp --dport 22 -j ACCEPT`).
-    pub spec: String,
-    #[serde(default)]
-    pub comment: Option<String>,
-    #[serde(default)]
-    pub priority: i32,
-}
-
-/// User payload variant. `serde(untagged)` lets the same `users` JSON
-/// field carry either shape without the server having to negotiate.
-#[derive(Debug, Deserialize)]
-#[serde(untagged)]
-pub enum UsersSection {
-    /// Full snapshot. Returned when no `since` was sent or the server
-    /// has no delta available for that cursor.
-    Full(Vec<SnapshotUser>),
-    /// Incremental delta keyed off the previous cursor.
-    Delta(UserDelta),
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct UserDelta {
-    /// Users to create-or-update. Matched by `id`.
-    #[serde(default)]
-    pub upsert: Vec<SnapshotUser>,
-    /// User ids to delete locally. Unknown ids are silently skipped.
-    #[serde(default)]
-    pub delete: Vec<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-pub struct SnapshotSettings {
-    /// Public domain. Stored verbatim. `Some(None)` (explicit JSON null)
-    /// clears the column; absent leaves it untouched.
-    #[serde(default, deserialize_with = "deserialize_optional_field")]
-    pub domain: Option<Option<String>>,
-    #[serde(default, deserialize_with = "deserialize_optional_field")]
-    pub wg_subnet: Option<Option<String>>,
-    #[serde(default)]
-    pub ss_listen_port: Option<i64>,
-    #[serde(default)]
-    pub wg_listen_port: Option<i64>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct SnapshotUser {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub note: Option<String>,
-}
-
-fn deserialize_optional_field<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: serde::Deserialize<'de>,
-{
-    Ok(Some(Option::<T>::deserialize(deserializer)?))
-}
-
-/// Stats returned by [`reconcile`] so callers can log a single line per tick.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-pub struct ReconcileStats {
-    pub users_created: usize,
-    pub users_updated: usize,
-    pub users_deleted: usize,
-    /// Number of incoming user records that targeted a row owned by
-    /// `UserSource::Local` and were therefore left untouched. Non-zero
-    /// values indicate an `id` collision between a control-center
-    /// directive and an admin-created user — see the protocol doc.
-    pub users_skipped_local: usize,
-    pub iptables_added: usize,
-    pub iptables_removed: usize,
-    pub iptables_kept: usize,
-    pub settings_changed: bool,
-    pub cursor_reset: bool,
-    /// Indicates whether the user payload was applied as a Full or
-    /// Delta. `None` when no `users` section was present.
-    pub mode: Option<ReconcileMode>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ReconcileMode {
+enum ConfigKind {
     Full,
     Delta,
+    Reset,
+    Noop,
 }
 
-impl ReconcileMode {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Full => "full",
-            Self::Delta => "delta",
+impl ConfigEnvelope {
+    fn parse(value: Value) -> Result<Self> {
+        let object = value
+            .as_object()
+            .ok_or_else(|| anyhow!("invalid config envelope"))?;
+        if object.values().any(Value::is_null) {
+            return Err(anyhow!("null config section"));
         }
-    }
-}
-
-impl ReconcileStats {
-    #[must_use]
-    pub fn touched_users(self) -> bool {
-        self.users_created + self.users_updated + self.users_deleted > 0
-    }
-
-    #[must_use]
-    pub fn touched_iptables(self) -> bool {
-        self.iptables_added + self.iptables_removed > 0
-    }
-}
-
-/// Body of `POST {url}/api/v1/nodes/{node_id}/config`. Strictly a
-/// **configuration sync** request — cursor + content hashes — so the
-/// control center can pick the smallest correct response
-/// (no-op / delta / full / replace). Runtime observability lives on
-/// the separate `POST /status` endpoint.
-#[derive(Debug, Serialize)]
-struct SyncRequest<'a> {
-    node_id: &'a str,
-    version: &'static str,
-    /// Cursor the node currently has applied. Absent on the first
-    /// pull or after `reset`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cursor: Option<&'a str>,
-    /// What nsp has installed locally — counts + content hashes of
-    /// the three reconciled sections (settings, users, iptables).
-    state: &'a LocalState,
-}
-
-/// Body of `POST {url}/api/v1/nodes/{node_id}/status`. Periodic
-/// observability snapshot — runtime service state, traffic samples,
-/// last-tick reconcile outcome, and **live capability issues**
-/// (recomputed every tick). One-shot events (apply-time conflicts,
-/// anomaly detector output, etc.) live on the dedicated `/report`
-/// endpoint instead.
-#[derive(Debug, Serialize)]
-struct StatusRequest<'a> {
-    node_id: &'a str,
-    version: &'static str,
-    /// Cursor the node currently has applied — lets the control
-    /// center correlate this status report with a specific config
-    /// version. Absent before the first successful sync.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cursor: Option<&'a str>,
-    /// Runtime view: ss/wg running, peer/user counts, wg backend,
-    /// per-peer traffic samples.
-    report: &'a StatusReport,
-    /// Outcome of the previous `/config` reconcile. Acts as the
-    /// heartbeat signal so a separate heartbeat endpoint isn't
-    /// needed.
-    #[serde(skip_serializing_if = "ApplyReport::is_empty")]
-    last_apply: ApplyReport,
-    /// Live capability gaps recomputed every tick (e.g.
-    /// `iptables_unavailable`, `wg_backend_fallback`). Empty array
-    /// is omitted from the wire.
-    #[serde(skip_serializing_if = "<[Issue]>::is_empty")]
-    issues: &'a [Issue],
-}
-
-/// Body of `POST {url}/api/v1/nodes/{node_id}/report`. Event-driven
-/// channel for one-shot reports the control center should action
-/// in near-real-time: apply-time conflicts, anomaly detections,
-/// task triggers, traffic-threshold alarms, etc.
-///
-/// `/report` is fired whenever events arrive on the in-process
-/// report channel (debounced briefly to coalesce bursts), so a
-/// single endpoint URL handles all event kinds and the control
-/// center pattern-matches on `events[].code`. The shape stays
-/// stable across event kinds; new structured fields can be added
-/// to specific codes additively without breaking older clients.
-#[derive(Debug, Serialize)]
-struct ReportRequest<'a> {
-    node_id: &'a str,
-    version: &'static str,
-    /// Cursor the node currently has applied. Lets the control
-    /// center correlate the event with a specific config version.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    cursor: Option<&'a str>,
-    /// One or more events in this batch. Coalesced bursts share
-    /// a single POST.
-    events: &'a [Issue],
-}
-
-#[derive(Debug, Default, Serialize, Clone)]
-struct ApplyReport {
-    users_created: usize,
-    users_updated: usize,
-    users_deleted: usize,
-    /// Count of incoming user records that targeted a `local`-source
-    /// row and were therefore left untouched. Mirrors
-    /// `ReconcileStats::users_skipped_local`.
-    users_skipped_local: usize,
-    iptables_added: usize,
-    iptables_removed: usize,
-    iptables_kept: usize,
-    settings_changed: bool,
-    cursor_reset: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    mode: Option<&'static str>,
-}
-
-impl ApplyReport {
-    fn is_empty(&self) -> bool {
-        self.users_created == 0
-            && self.users_updated == 0
-            && self.users_deleted == 0
-            && self.users_skipped_local == 0
-            && self.iptables_added == 0
-            && self.iptables_removed == 0
-            && self.iptables_kept == 0
-            && !self.settings_changed
-            && !self.cursor_reset
-            && self.mode.is_none()
-    }
-
-    fn from_stats(stats: ReconcileStats) -> Self {
-        Self {
-            users_created: stats.users_created,
-            users_updated: stats.users_updated,
-            users_deleted: stats.users_deleted,
-            users_skipped_local: stats.users_skipped_local,
-            iptables_added: stats.iptables_added,
-            iptables_removed: stats.iptables_removed,
-            iptables_kept: stats.iptables_kept,
-            settings_changed: stats.settings_changed,
-            cursor_reset: stats.cursor_reset,
-            mode: stats.mode.map(ReconcileMode::as_str),
+        let envelope: Self = serde_json::from_value(value).context("invalid config envelope")?;
+        let has_business = envelope.users.is_some()
+            || envelope.upsert.is_some()
+            || envelope.delete.is_some()
+            || envelope.settings.is_some()
+            || envelope.firewall.is_some();
+        let valid = match envelope.kind {
+            ConfigKind::Full => {
+                envelope.cursor.is_some()
+                    && envelope.users.is_some()
+                    && envelope.settings.is_some()
+                    && envelope.firewall.is_some()
+                    && envelope.upsert.is_none()
+                    && envelope.delete.is_none()
+            }
+            ConfigKind::Delta => {
+                envelope.cursor.is_some() && envelope.users.is_none() && has_business
+            }
+            ConfigKind::Reset => envelope.cursor.is_none() && !has_business,
+            ConfigKind::Noop => !has_business,
+        };
+        if !valid || envelope.cursor.as_ref().is_some_and(String::is_empty) {
+            return Err(anyhow!("invalid config shape"));
         }
+        let mut ids = BTreeSet::new();
+        for user in envelope
+            .users
+            .iter()
+            .chain(envelope.upsert.iter())
+            .flatten()
+        {
+            let id = user
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| anyhow!("missing user identity"))?;
+            if !ids.insert(id.to_owned()) {
+                return Err(anyhow!("duplicate user identity"));
+            }
+        }
+        for id in envelope.delete.iter().flatten() {
+            if id.is_empty() || !ids.insert(id.clone()) {
+                return Err(anyhow!("ambiguous user identity"));
+            }
+        }
+        Ok(envelope)
     }
 }
 
-/// State shared between the `/config` loop (producer of the
-/// last-apply heartbeat) and the `/status` loop (reporter).
-/// Apply-time issues no longer flow through here — they go straight
-/// into the report channel for `/report` to ship.
-#[derive(Default)]
-struct SharedState {
-    last_apply: ApplyReport,
+/// Expanded deletions are sealed with the received response, never recomputed on replay.
+#[derive(Serialize, Deserialize)]
+struct ReceivedConfig {
+    envelope: ConfigEnvelope,
+    removals: Vec<String>,
 }
 
-/// Spawn the poller. Returns `None` when the configuration is incomplete
-/// or invalid; the caller logs and continues without the feature.
-///
-/// Internally the returned task supervises two cooperating loops:
-/// * `/config` loop — paces on `cfg.interval_secs`, POSTs the
-///   self-report and applies the response.
-/// * `/status` loop — paces on `cfg.status_interval_secs`, POSTs
-///   runtime observability (services, traffic, issues, last_apply).
-#[must_use]
-pub fn spawn(
+pub struct ServiceSource {
+    pub config: ProxyConfig,
+    pub quic_pin: Option<String>,
+}
+
+pub struct Projectors {
+    pub key: DataKey,
+    pub users: crate::managed_users::ManagedUsers,
+    pub policy: Arc<crate::managed_policy::ManagedPolicy>,
+    pub proxy: Option<ProxyDriver>,
+}
+
+struct ControlClient {
+    transport: Client,
     pool: Pool,
-    cfg: ControlConfig,
-    reconciler: Option<ReconcilerHandle>,
+    source: ServiceSource,
+    projectors: Projectors,
     iptables: Option<Arc<dyn IptablesManager>>,
     ss: Option<SsDriver>,
     wg: Option<WgDriver>,
-) -> Option<JoinHandle<()>> {
-    if !cfg.enabled {
-        return None;
-    }
-    let client = match build_client(&cfg) {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::warn!(%err, "control: poller disabled");
-            return None;
-        }
-    };
-    let config_interval = Duration::from_secs(clamp_interval_secs(cfg.interval_secs));
-    let status_interval = Duration::from_secs(clamp_interval_secs(cfg.status_interval_secs));
-    tracing::info!(
-        url = client.base_url.as_str(),
-        node_id = client.node_id.as_str(),
-        config_interval_secs = config_interval.as_secs(),
-        status_interval_secs = status_interval.as_secs(),
-        conflict_policy = if cfg.conflict_policy.prunes() {
-            "prune"
-        } else {
-            "keep"
-        },
-        iptables_available = iptables.is_some(),
-        ss_attached = ss.is_some(),
-        wg_attached = wg.is_some(),
-        "control: poller enabled"
-    );
-    // Install (or reuse) the global report channel. We always
-    // create a fresh `(tx, rx)` per spawn so the rx is owned by
-    // this task's status loop; the *first* successful spawn writes
-    // the tx into the static so module-external callers reach this
-    // task. Subsequent spawns (e.g. tests) get their own loop but
-    // the static keeps pointing at the first — that's fine because
-    // production `spawn` is called exactly once.
-    let (report_tx, mut report_rx) = tokio::sync::mpsc::unbounded_channel::<Issue>();
-    let _ = REPORTER.set(report_tx);
-
-    Some(tokio::spawn(async move {
-        let shared: tokio::sync::Mutex<SharedState> =
-            tokio::sync::Mutex::new(SharedState::default());
-
-        let config_fut = async {
-            let mut tick = tokio::time::interval(config_interval);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                run_config_once(
-                    &client,
-                    &pool,
-                    &cfg,
-                    reconciler.as_ref(),
-                    iptables.as_deref(),
-                    ss.as_ref(),
-                    &shared,
-                )
-                .await;
-            }
-        };
-        let status_fut = async {
-            let mut tick = tokio::time::interval(status_interval);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                run_status_once(
-                    &client,
-                    &pool,
-                    iptables.as_deref(),
-                    ss.as_ref(),
-                    wg.as_ref(),
-                    &shared,
-                )
-                .await;
-            }
-        };
-        let report_fut = async {
-            run_report_loop(&client, &pool, &mut report_rx).await;
-        };
-        tokio::join!(config_fut, status_fut, report_fut);
-    }))
 }
 
-/// Coalescing window for the `/report` loop: when the first event
-/// arrives, wait this long while draining the channel before
-/// firing one POST. Tuned so a burst of rapid events (e.g. ten
-/// peers crossing a threshold at the same tick) produces one HTTP
-/// round trip, while a lone event still leaves the node in well
-/// under a second.
-const REPORT_COALESCE_WINDOW: Duration = Duration::from_millis(200);
-
-async fn run_report_loop(
-    client: &Client,
-    pool: &Pool,
-    rx: &mut tokio::sync::mpsc::UnboundedReceiver<Issue>,
-) {
-    while let Some(first) = rx.recv().await {
-        let mut events = vec![first];
-        // Coalesce: collect anything else that arrives within the
-        // window before sending. Bounded by the window so a single
-        // event has predictable latency.
-        let coalesce = tokio::time::sleep(REPORT_COALESCE_WINDOW);
-        tokio::pin!(coalesce);
-        loop {
-            tokio::select! {
-                Some(more) = rx.recv() => events.push(more),
-                () = &mut coalesce => break,
-            }
+impl ControlClient {
+    /// The same construction seam is used by startup and the scripted-center tests.
+    fn new(
+        pool: Pool,
+        source: ServiceSource,
+        identity: crate::enroll::Identity,
+        projectors: Projectors,
+        iptables: Option<Arc<dyn IptablesManager>>,
+        ss: Option<SsDriver>,
+        wg: Option<WgDriver>,
+    ) -> Result<Self> {
+        if !source.config.control.enabled {
+            return Err(anyhow!("control is disabled for an enrolled identity"));
         }
-        // Drain whatever piled up during channel handling.
-        while let Ok(more) = rx.try_recv() {
-            events.push(more);
-        }
+        let transport = build_client(&source.config.control, &identity)?;
+        Ok(Self {
+            transport,
+            pool,
+            source,
+            projectors,
+            iptables,
+            ss,
+            wg,
+        })
+    }
 
-        let cursor = read_cursor(pool).await.ok().flatten();
-        match client.post_report(cursor.as_deref(), &events).await {
-            Ok(()) => {
-                metrics::counter!(
-                    crate::observability::METRIC_CONTROL_REQUESTS,
-                    "endpoint" => "report",
-                    "outcome" => "ok",
-                )
-                .increment(1);
-                // Per-event counter so the control center sees the
-                // distribution of codes the node is reporting.
-                for ev in &events {
-                    metrics::counter!(
-                        crate::observability::METRIC_CONTROL_REPORT_EVENTS,
-                        "code" => ev.code,
-                    )
-                    .increment(1);
+    fn repo(&self) -> ManagedControlRepo<'_> {
+        ManagedControlRepo::new(&self.pool, &self.projectors.key)
+    }
+
+    async fn receive(&self, envelope: ConfigEnvelope) -> Result<()> {
+        match envelope.kind {
+            ConfigKind::Reset => return Ok(self.repo().reset().await?),
+            ConfigKind::Noop => {
+                if envelope.cursor != self.repo().processed_cursor().await?
+                    && envelope.cursor.is_some()
+                {
+                    return Err(anyhow!("noop cursor does not match processed cursor"));
                 }
-                tracing::debug!(count = events.len(), "control: report posted",);
+                return Ok(());
             }
-            Err(err) => {
-                metrics::counter!(
-                    crate::observability::METRIC_CONTROL_REQUESTS,
-                    "endpoint" => "report",
-                    "outcome" => "error",
-                )
-                .increment(1);
-                // Events are point-in-time; we drop them rather than
-                // re-queue forever. The reconcile path will re-emit
-                // server-side conflicts on the next /config tick if
-                // they're still occurring, so persistent issues
-                // aren't silently lost.
-                tracing::warn!(
-                    %err,
-                    count = events.len(),
-                    "control: POST /report failed; events dropped",
-                );
-            }
+            _ => {}
         }
-    }
-}
-
-/// Single iteration of the `/config` loop. POSTs the cursor +
-/// content hashes, reconciles the response, and stores the apply
-/// outcome + any apply-time issues in `shared` for the next status
-/// report to pick up.
-async fn run_config_once(
-    client: &Client,
-    pool: &Pool,
-    cfg: &ControlConfig,
-    reconciler: Option<&ReconcilerHandle>,
-    iptables: Option<&dyn IptablesManager>,
-    ss: Option<&SsDriver>,
-    shared: &tokio::sync::Mutex<SharedState>,
-) {
-    let cursor = match read_cursor(pool).await {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::warn!(%err, "control: read persisted cursor failed");
-            None
-        }
-    };
-
-    let state = collect_state(pool, iptables).await;
-
-    let snap = match client.post_config(cursor.as_deref(), &state).await {
-        Ok(s) => {
-            metrics::counter!(
-                crate::observability::METRIC_CONTROL_REQUESTS,
-                "endpoint" => "config",
-                "outcome" => "ok",
-            )
-            .increment(1);
-            if let Ok(epoch) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-                metrics::gauge!(crate::observability::METRIC_CONTROL_LAST_SYNC_UNIX)
-                    .set(epoch.as_secs() as f64);
-            }
-            s
-        }
-        Err(err) => {
-            metrics::counter!(
-                crate::observability::METRIC_CONTROL_REQUESTS,
-                "endpoint" => "config",
-                "outcome" => "error",
-            )
-            .increment(1);
-            tracing::warn!(%err, "control: POST /config failed");
-            return;
-        }
-    };
-
-    let mut outcome = match reconcile_outcome_with_runtime(
-        pool,
-        &snap,
-        cfg.conflict_policy,
-        iptables,
-        ss,
-    )
-    .await
-    {
-        Ok(o) => o,
-        Err(err) => {
-            tracing::warn!(%err, "control: reconcile failed");
-            return;
-        }
-    };
-    let rec_stats = &mut outcome.stats;
-
-    // `reset` clears the persisted cursor BEFORE we write the fresh
-    // one, so a payload carrying `reset:true` + `cursor:"vN"` overwrites
-    // with the new value. `reset:true` alone (no cursor) leaves the
-    // slot empty so the next pull is unconditional.
-    if snap.reset {
-        if let Err(err) = clear_cursor(pool).await {
-            tracing::warn!(%err, "control: clear cursor failed");
-        } else {
-            rec_stats.cursor_reset = true;
-        }
-    }
-    if let Some(cursor) = snap.cursor.as_deref() {
-        if let Err(err) = write_cursor(pool, cursor).await {
-            tracing::warn!(%err, "control: persist cursor failed");
-        }
-    }
-
-    if rec_stats.touched_users() || rec_stats.touched_iptables() || rec_stats.settings_changed {
-        tracing::info!(
-            mode = rec_stats.mode.map(ReconcileMode::as_str).unwrap_or("none"),
-            snapshot_mode = snap.mode.as_str(),
-            cursor_reset = rec_stats.cursor_reset,
-            created = rec_stats.users_created,
-            updated = rec_stats.users_updated,
-            deleted = rec_stats.users_deleted,
-            skipped_local = rec_stats.users_skipped_local,
-            ipt_added = rec_stats.iptables_added,
-            ipt_removed = rec_stats.iptables_removed,
-            ipt_kept = rec_stats.iptables_kept,
-            settings_changed = rec_stats.settings_changed,
-            issues = outcome.issues.len(),
-            "control: reconcile applied"
-        );
-        if rec_stats.touched_users() || rec_stats.settings_changed {
-            if let Some(r) = reconciler {
-                r.notify();
-            }
-        }
-    } else {
-        tracing::debug!(
-            mode = rec_stats.mode.map(ReconcileMode::as_str).unwrap_or("none"),
-            issues = outcome.issues.len(),
-            "control: snapshot matches local state"
-        );
-    }
-
-    // Heartbeat handoff: the status loop reads the latest apply
-    // outcome from `shared`. Apply-time issues take a different
-    // path — they go straight to the `/report` channel so the
-    // control center sees them within milliseconds rather than
-    // waiting on the next status tick.
-    {
-        let mut shared = shared.lock().await;
-        shared.last_apply = ApplyReport::from_stats(*rec_stats);
-    }
-    if let Some(tx) = REPORTER.get() {
-        for issue in outcome.issues {
-            // Send is infallible while the receiver lives (it does,
-            // because the report task is part of the same spawn).
-            let _ = tx.send(issue);
-        }
-    }
-}
-
-/// Single iteration of the `/status` loop. Computes the runtime
-/// snapshot + live capability issues and POSTs them. No event-style
-/// state — apply-time conflicts and external `report()` calls flow
-/// through the dedicated `/report` endpoint.
-async fn run_status_once(
-    client: &Client,
-    pool: &Pool,
-    iptables: Option<&dyn IptablesManager>,
-    ss: Option<&SsDriver>,
-    wg: Option<&WgDriver>,
-    shared: &tokio::sync::Mutex<SharedState>,
-) {
-    let cursor = match read_cursor(pool).await {
-        Ok(c) => c,
-        Err(err) => {
-            tracing::debug!(%err, "control: status read cursor failed");
-            None
-        }
-    };
-
-    let report = collect_status(pool, ss, wg).await;
-    let last_apply = shared.lock().await.last_apply.clone();
-    let issues = collect_live_issues(iptables, ss, wg);
-
-    match client
-        .post_status(cursor.as_deref(), &report, &last_apply, &issues)
-        .await
-    {
-        Ok(()) => {
-            metrics::counter!(
-                crate::observability::METRIC_CONTROL_REQUESTS,
-                "endpoint" => "status",
-                "outcome" => "ok",
-            )
-            .increment(1);
-            tracing::debug!(
-                wg_peers = report.traffic.wg.peers.len(),
-                live_issues = issues.len(),
-                "control: status posted",
+        let mut removals = envelope.delete.clone().unwrap_or_default();
+        if envelope.kind == ConfigKind::Full {
+            let supplied: BTreeSet<&str> = envelope
+                .users
+                .as_ref()
+                .expect("full users")
+                .iter()
+                .map(|user| user["id"].as_str().expect("validated identity"))
+                .collect();
+            let mut existing: BTreeSet<String> = UsersRepo::new(&self.pool)
+                .list(Some(UserSource::Control))
+                .await?
+                .into_iter()
+                .map(|user| user.id)
+                .collect();
+            let desired: Vec<(String,)> =
+                sqlx::query_as("SELECT user_id FROM managed_desired_users")
+                    .fetch_all(&self.pool)
+                    .await?;
+            existing.extend(desired.into_iter().map(|(id,)| id));
+            existing.extend(
+                self.repo()
+                    .unresolved_failures()
+                    .await?
+                    .into_iter()
+                    .filter_map(|failure| failure.user_id),
+            );
+            removals.extend(
+                existing
+                    .into_iter()
+                    .filter(|id| !supplied.contains(id.as_str())),
             );
         }
-        Err(err) => {
-            metrics::counter!(
-                crate::observability::METRIC_CONTROL_REQUESTS,
-                "endpoint" => "status",
-                "outcome" => "error",
+        let received = ReceivedConfig { envelope, removals };
+        let mut items = Vec::new();
+        if received.envelope.settings.is_some() {
+            items.push(WorkItem::new("settings", None, None));
+        }
+        if received.envelope.firewall.is_some() {
+            items.push(WorkItem::new("firewall", None, None));
+        }
+        for user in received
+            .envelope
+            .users
+            .iter()
+            .chain(received.envelope.upsert.iter())
+            .flatten()
+        {
+            items.push(WorkItem::new("user", user["id"].as_str(), None));
+        }
+        for id in &received.removals {
+            items.push(WorkItem::new("user", Some(id), None));
+        }
+        self.repo()
+            .receive(
+                received.envelope.cursor.as_deref().expect("content cursor"),
+                if received.envelope.kind == ConfigKind::Full {
+                    "full"
+                } else {
+                    "delta"
+                },
+                &serde_json::to_vec(&received)?,
+                &items,
             )
-            .increment(1);
-            tracing::warn!(%err, "control: POST /status failed");
-            // Live issues are recomputed every tick from observable
-            // state, so the next status will surface the same
-            // capability gaps. Nothing to re-queue.
-        }
-    }
-}
-
-/// Bundle returned by [`reconcile_outcome`]: numerical counters and
-/// any structured [`Issue`] events worth surfacing to the control
-/// center on the next tick.
-#[derive(Debug, Default)]
-pub struct ReconcileOutcome {
-    pub stats: ReconcileStats,
-    pub issues: Vec<Issue>,
-}
-
-/// Apply `snapshot` to the database (and to the iptables manager when
-/// supplied). Returns counters describing what changed; equivalent to
-/// `reconcile_outcome(...).await?.stats` and kept as a back-compat
-/// entry point so unit tests stay terse. Tests below are the only
-/// in-tree caller.
-///
-/// `policy` resolves the conflict between local resources and the
-/// server's Full snapshot: `Keep` preserves local extras, `Prune`
-/// deletes them. Server-driven `mode: "replace"` always wins on a
-/// per-response basis. The same policy is applied uniformly to
-/// users AND control-source iptables rules — the operator picks one
-/// stance for "control plane is authoritative" or "control plane is
-/// additive."
-///
-/// `iptables` is `Option` because the host might not have a working
-/// iptables binary at all (the manager is `None` in that case). When
-/// `None`, an `iptables` section in the snapshot is logged and skipped
-/// rather than treated as an error: a node that can't apply rules
-/// shouldn't crash a control-center sync.
-#[cfg(test)]
-pub async fn reconcile(
-    pool: &Pool,
-    snapshot: &Snapshot,
-    policy: ConflictPolicy,
-    iptables: Option<&dyn IptablesManager>,
-) -> Result<ReconcileStats> {
-    reconcile_outcome(pool, snapshot, policy, iptables)
-        .await
-        .map(|o| o.stats)
-}
-
-/// Like [`reconcile`] but additionally surfaces structured issues
-/// observed during apply (id collisions with local rows, refused
-/// deletes, etc.). Used by the polling loop so the next tick's
-/// request body can carry the events back to the control center.
-#[cfg(test)]
-pub async fn reconcile_outcome(
-    pool: &Pool,
-    snapshot: &Snapshot,
-    policy: ConflictPolicy,
-    iptables: Option<&dyn IptablesManager>,
-) -> Result<ReconcileOutcome> {
-    reconcile_outcome_with_runtime(pool, snapshot, policy, iptables, None).await
-}
-
-async fn reconcile_outcome_with_runtime(
-    pool: &Pool,
-    snapshot: &Snapshot,
-    policy: ConflictPolicy,
-    iptables: Option<&dyn IptablesManager>,
-    ss: Option<&SsDriver>,
-) -> Result<ReconcileOutcome> {
-    // Effective prune flag: the operator policy says so, OR the
-    // server demanded `mode: "replace"` for this response.
-    let prune = policy.prunes() || snapshot.mode == SnapshotMode::Replace;
-
-    let mut outcome = ReconcileOutcome::default();
-    if let Some(s) = snapshot.settings.as_ref() {
-        outcome.stats.settings_changed = apply_settings(pool, s, ss).await?;
+            .await?;
+        Ok(())
     }
 
-    match snapshot.users.as_ref() {
-        Some(UsersSection::Full(list)) => {
-            outcome.stats.mode = Some(ReconcileMode::Full);
-            apply_full_users(pool, list, prune, &mut outcome).await?;
-        }
-        Some(UsersSection::Delta(delta)) => {
-            outcome.stats.mode = Some(ReconcileMode::Delta);
-            apply_user_delta(pool, delta, &mut outcome).await?;
-        }
-        None => {}
+    async fn queue_outcome(&self, cursor: &str, item: &WorkItem, outcome: &Outcome) -> Result<()> {
+        let mut value = outcome_value(item, outcome)?;
+        // Reports carry identities and fixed codes, never the received business content.
+        let payload = json!({"cursor": cursor, "outcomes": [value.take()]});
+        self.repo()
+            .enqueue_report(
+                &serde_json::to_vec(&payload)?,
+                chrono::Utc::now().timestamp(),
+            )
+            .await?;
+        Ok(())
     }
 
-    if let Some(rules) = snapshot.iptables.as_ref() {
-        match iptables {
-            Some(mgr) => apply_iptables(pool, mgr, rules, prune, &mut outcome.stats).await?,
-            None => {
-                tracing::warn!(
-                    rules = rules.len(),
-                    "control: snapshot has iptables section but no iptables manager available; skipping"
-                );
-                // Live capability issue is also reported via
-                // collect_live_issues, but emit one here so the
-                // control center can correlate the skip with the
-                // exact tick that dropped its rules.
-                outcome.issues.push(Issue::capability(
-                    "iptables_section_skipped",
-                    Severity::Warn,
-                    format!(
-                        "snapshot included {} iptables rule(s) but no iptables manager is available; skipped",
-                        rules.len()
-                    ),
-                ));
+    async fn apply_work(&self, work: PendingWork) -> Result<()> {
+        let received: ReceivedConfig = serde_json::from_slice(&work.payload)?;
+        // Release removed allocations before policy validation and new assignments.
+        let mut items = work.items;
+        let removals: BTreeSet<&str> = received.removals.iter().map(String::as_str).collect();
+        items.sort_by_key(|item| {
+            if item.section == "user"
+                && item
+                    .user_id
+                    .as_deref()
+                    .is_some_and(|id| removals.contains(id))
+            {
+                0
+            } else if item.section == "settings" {
+                1
+            } else if item.section == "firewall" {
+                2
+            } else {
+                3
             }
+        });
+        for item in items {
+            let outcome = match item.section.as_str() {
+                "settings" | "firewall" => {
+                    let value = if item.section == "settings" {
+                        received.envelope.settings.as_ref()
+                    } else {
+                        received.envelope.firewall.as_ref()
+                    }
+                    .context("missing policy work")?;
+                    self.apply_policy(&item.section, value).await?
+                }
+                "user" => {
+                    let id = item
+                        .user_id
+                        .as_deref()
+                        .context("missing user work identity")?;
+                    let value = received
+                        .envelope
+                        .users
+                        .iter()
+                        .chain(received.envelope.upsert.iter())
+                        .flatten()
+                        .find(|user| user["id"].as_str() == Some(id));
+                    if let Some(value) = value {
+                        match serde_json::from_value::<managed::RichUser>(value.clone()) {
+                            Ok(user) => {
+                                let outcomes = self
+                                    .projectors
+                                    .users
+                                    .reconcile(id, Some(&user), &work.cursor)
+                                    .await;
+                                outcomes
+                                    .iter()
+                                    .find(|outcome| {
+                                        outcome.section == crate::managed_users::Section::User
+                                    })
+                                    .context("missing user outcome")?
+                                    .durable()
+                            }
+                            Err(_) => {
+                                use sha2::{Digest, Sha256};
+                                let digest =
+                                    hex::encode(Sha256::digest(serde_json::to_vec(value)?));
+                                Outcome::new(
+                                    "rejected",
+                                    Some(crate::managed_users::FailureCode::InvalidUser.as_str()),
+                                    Some(&digest),
+                                )
+                            }
+                        }
+                    } else {
+                        let outcomes = self
+                            .projectors
+                            .users
+                            .reconcile(id, None, &work.cursor)
+                            .await;
+                        outcomes
+                            .iter()
+                            .find(|outcome| outcome.section == crate::managed_users::Section::User)
+                            .context("missing removal outcome")?
+                            .durable()
+                    }
+                }
+                _ => return Err(anyhow!("unknown work section")),
+            };
+            self.queue_outcome(&work.cursor, &item, &outcome).await?;
+            let sequence = self.repo().next_outcome_sequence().await?;
+            self.repo()
+                .record_progress(work.id, &item, &outcome, sequence)
+                .await?;
         }
+        self.repo().complete(work.id).await?;
+        Ok(())
     }
 
-    Ok(outcome)
-}
-
-async fn apply_full_users(
-    pool: &Pool,
-    list: &[SnapshotUser],
-    prune: bool,
-    outcome: &mut ReconcileOutcome,
-) -> Result<()> {
-    let users_repo = UsersRepo::new(pool);
-    for incoming in list {
-        validate_user(incoming)?;
-        upsert_user(pool, &users_repo, incoming, outcome).await?;
-    }
-    if prune {
-        let snapshot_ids: std::collections::HashSet<&str> =
-            list.iter().map(|u| u.id.as_str()).collect();
-        // Critical: only scan the control-source slice. Local users
-        // (admin-created via /api/users) are structurally off-limits
-        // — the control center's snapshot can't possibly speak to
-        // them, so absence ≠ "delete me."
-        let control_rows = users_repo.list(Some(UserSource::Control)).await?;
-        for row in control_rows {
-            if !snapshot_ids.contains(row.id.as_str()) && users_repo.delete(&row.id).await? {
-                outcome.stats.users_deleted += 1;
-                audit(
-                    pool,
-                    "control.user.delete",
-                    Some(&row.id),
-                    Some("prune (full snapshot)"),
-                )
-                .await;
-            }
+    async fn apply_policy(&self, section: &str, value: &Value) -> Result<Outcome> {
+        let outcome = match section {
+            "settings" => self.projectors.policy.apply_settings(value).await,
+            "firewall" => self.projectors.policy.apply_firewall(value).await,
+            _ => return Err(anyhow!("unknown policy section")),
+        };
+        if outcome.result != crate::managed_policy::ResultKind::Rejected {
+            self.repo().put_desired_policy(section, value).await?;
         }
-    }
-    Ok(())
-}
-
-/// Declarative reconcile of `Source::Control` rules. Rules in
-/// `desired` are inserted (if missing) or kept (if already present
-/// with matching content). When `prune` is true, existing
-/// control-source rules absent from `desired` are uninstalled —
-/// otherwise they're left in place (additive merge). Other sources
-/// (`User`, `WgDriver`) are never touched regardless of `prune`.
-///
-/// Matching uses `(table, chain, normalize_ws(spec), priority,
-/// comment)` as the content key, so cosmetic ordering changes from
-/// the control center don't churn the kernel.
-async fn apply_iptables(
-    pool: &Pool,
-    mgr: &dyn IptablesManager,
-    desired: &[SnapshotRule],
-    prune: bool,
-    stats: &mut ReconcileStats,
-) -> Result<()> {
-    for r in desired {
-        validate_iptables_rule(r)?;
-    }
-
-    let existing = mgr
-        .list(ListFilter {
-            source: Some(Source::Control),
-        })
-        .await
-        .map_err(|e| anyhow!("control: list iptables: {e}"))?;
-
-    let mut wanted: Vec<RuleKey> = desired.iter().map(RuleKey::from_snapshot).collect();
-    let mut keep_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
-
-    // Pass 1: any existing rule whose content matches a wanted entry
-    // stays put; remove that wanted entry from the queue.
-    for row in &existing {
-        let key = RuleKey::from_stored(row);
-        if let Some(pos) = wanted.iter().position(|w| *w == key) {
-            wanted.swap_remove(pos);
-            keep_ids.insert(row.id.clone());
-            stats.iptables_kept += 1;
+        if section == "settings" && outcome.result == crate::managed_policy::ResultKind::Completed {
+            let descriptor = self.descriptor().await?;
+            let subnet = self.wg.as_ref().map(|wg| async {
+                wg.subnet()
+                    .await
+                    .map(|subnet| subnet.to_string())
+                    .unwrap_or_default()
+            });
+            let subnet = match subnet {
+                Some(subnet) => subnet.await,
+                None => String::new(),
+            };
+            let reserved = descriptor
+                .get("wg_reserved_addresses")
+                .map(|value| serde_json::from_value(value.clone()))
+                .transpose()?
+                .unwrap_or_default();
+            self.projectors.users.set_addresses(subnet, reserved).await;
         }
+        Ok(outcome.durable())
     }
 
-    // Pass 2: uninstall existing rules that didn't match anything,
-    // gated on `prune`. In Keep mode the unmatched leftovers stay so
-    // operator-installed extras (e.g. via a future seeding script)
-    // survive a control-center sync.
-    if prune {
-        let mut removed = 0_usize;
-        for row in &existing {
-            if keep_ids.contains(&row.id) {
+    async fn resume(&self) -> Result<()> {
+        for work in self.repo().incomplete().await? {
+            self.apply_work(work).await?;
+        }
+        Ok(())
+    }
+
+    async fn retry_policies(&self) -> Result<()> {
+        // Reset requires an unconditional pull before retries can acknowledge a cursor.
+        let Some(cursor) = self.repo().processed_cursor().await? else {
+            return Ok(());
+        };
+        for failure in self.repo().unresolved_failures().await? {
+            if failure.result != OutcomeResult::RuntimeFailure
+                || !matches!(failure.section.as_str(), "settings" | "firewall")
+            {
                 continue;
             }
-            mgr.remove_control_rule(&row.id)
-                .await
-                .map_err(|e| anyhow!("control: remove iptables rule {}: {e}", row.id))?;
-            removed += 1;
-            audit(
-                pool,
-                "control.iptables.remove",
-                Some(&row.id),
-                Some(&format!("{} {} {}", row.table, row.chain, row.spec)),
-            )
-            .await;
-        }
-        stats.iptables_removed = removed;
-    }
-
-    // Pass 3: install the leftover wanted entries.
-    if !wanted.is_empty() {
-        let specs: Vec<RuleSpec> = wanted.into_iter().map(RuleKey::into_spec).collect();
-        let added = specs.len();
-        // Audit BEFORE the kernel install so a partial failure
-        // still records that the control center asked for it.
-        for spec in &specs {
-            audit(
-                pool,
-                "control.iptables.add",
-                None,
-                Some(&format!("{} {} {}", spec.table, spec.chain, spec.spec)),
-            )
-            .await;
-        }
-        mgr.register(Source::Control, specs, RegisterOptions { force: true })
-            .await
-            .map_err(|e| anyhow!("control: register iptables rules: {e}"))?;
-        stats.iptables_added = added;
-    }
-
-    Ok(())
-}
-
-fn validate_iptables_rule(r: &SnapshotRule) -> Result<()> {
-    if r.table.trim().is_empty() {
-        return Err(anyhow!("control: iptables rule has empty table"));
-    }
-    if r.chain.trim().is_empty() {
-        return Err(anyhow!("control: iptables rule has empty chain"));
-    }
-    if r.spec.trim().is_empty() {
-        return Err(anyhow!("control: iptables rule has empty spec"));
-    }
-    Ok(())
-}
-
-/// Content key used to dedupe control-source rules between server
-/// snapshots and live state. Equality means "same kernel rule".
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct RuleKey {
-    table: String,
-    chain: String,
-    spec: String,
-    priority: i32,
-    comment: Option<String>,
-}
-
-impl RuleKey {
-    fn from_snapshot(r: &SnapshotRule) -> Self {
-        Self {
-            table: r.table.trim().to_owned(),
-            chain: r.chain.trim().to_owned(),
-            spec: normalize_ws(&r.spec),
-            priority: r.priority,
-            comment: r.comment.as_ref().map(|c| c.trim().to_owned()),
-        }
-    }
-
-    fn from_stored(s: &StoredRule) -> Self {
-        Self {
-            table: s.table.trim().to_owned(),
-            chain: s.chain.trim().to_owned(),
-            spec: normalize_ws(&s.spec),
-            priority: s.priority,
-            comment: s.comment.as_ref().map(|c| c.trim().to_owned()),
-        }
-    }
-
-    fn into_spec(self) -> RuleSpec {
-        RuleSpec {
-            table: self.table,
-            chain: self.chain,
-            spec: self.spec,
-            comment: self.comment,
-            priority: self.priority,
-        }
-    }
-}
-
-/// Collapse runs of whitespace inside a rule spec so `"-p tcp"` and
-/// `"-p  tcp"` hash as the same rule.
-fn normalize_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-async fn apply_user_delta(
-    pool: &Pool,
-    delta: &UserDelta,
-    outcome: &mut ReconcileOutcome,
-) -> Result<()> {
-    let users_repo = UsersRepo::new(pool);
-    for incoming in &delta.upsert {
-        validate_user(incoming)?;
-        upsert_user(pool, &users_repo, incoming, outcome).await?;
-    }
-    for id in &delta.delete {
-        if id.trim().is_empty() {
-            return Err(anyhow!("control: delta delete contains empty id"));
-        }
-        // Refuse to delete a row owned by the local admin — even an
-        // explicit server `delete[]` instruction can't cross the
-        // ownership boundary. Unknown ids are silently ignored.
-        match users_repo.get(id).await? {
-            None => {}
-            Some(row) if row.source == UserSource::Local => {
-                outcome.stats.users_skipped_local += 1;
-                tracing::warn!(
-                    user_id = id.as_str(),
-                    "control: refusing to delete local user via control-center delta"
-                );
-                outcome.issues.push(Issue::for_subject(
-                    "user_delete_refused_local",
-                    Severity::Error,
-                    id.clone(),
-                    "control center asked to delete a `local`-source user; admin-owned rows are off-limits",
-                ));
-            }
-            Some(_) => {
-                let deleted = users_repo.delete(id).await?;
-                if deleted {
-                    outcome.stats.users_deleted += 1;
-                    audit(pool, "control.user.delete", Some(id), Some("delta delete")).await;
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn validate_user(incoming: &SnapshotUser) -> Result<()> {
-    if incoming.id.trim().is_empty() {
-        return Err(anyhow!("control: snapshot user has empty id"));
-    }
-    if incoming.name.trim().is_empty() {
-        return Err(anyhow!(
-            "control: snapshot user `{}` has empty name",
-            incoming.id
-        ));
-    }
-    Ok(())
-}
-
-async fn upsert_user(
-    pool: &Pool,
-    users_repo: &UsersRepo<'_>,
-    incoming: &SnapshotUser,
-    outcome: &mut ReconcileOutcome,
-) -> Result<()> {
-    match users_repo.get(&incoming.id).await? {
-        None => {
-            // New row → tag it as control-owned so subsequent admin
-            // PATCH/DELETE on /api/users/:id correctly refuses.
-            users_repo
-                .create_with_source(
-                    &incoming.id,
-                    &incoming.name,
-                    UserSource::Control,
-                    incoming.note.as_deref(),
-                    None,
-                )
-                .await
-                .with_context(|| format!("create user {}", incoming.id))?;
-            outcome.stats.users_created += 1;
-            audit(
-                pool,
-                "control.user.create",
-                Some(&incoming.id),
-                Some(&format!("name={}", incoming.name)),
-            )
-            .await;
-        }
-        Some(existing) if existing.source == UserSource::Local => {
-            // ID collision against a locally-owned row. Refusing to
-            // adopt or mutate keeps the admin's authority intact —
-            // the control center has to pick a different id.
-            outcome.stats.users_skipped_local += 1;
-            tracing::warn!(
-                user_id = incoming.id.as_str(),
-                "control: refusing to upsert over local user; control center must choose a different id"
-            );
-            outcome.issues.push(Issue::for_subject(
-                "user_id_conflict_local",
-                Severity::Error,
-                incoming.id.clone(),
-                "control-center upsert collided with an existing `local` user; pick a different id",
-            ));
-        }
-        Some(existing) => {
-            let name_changed = existing.name != incoming.name;
-            if name_changed {
-                users_repo.rename(&incoming.id, &incoming.name).await?;
-            }
-            let note_changed = existing.note != incoming.note;
-            if note_changed {
-                users_repo
-                    .update_note(&incoming.id, incoming.note.as_deref())
+            if let Some((value, _)) = self.repo().desired_policy(&failure.section).await? {
+                let item = WorkItem::new(&failure.section, None, None);
+                // Use durable work for retries so interruptions preserve the attempt.
+                let envelope =
+                    json!({"kind":"delta", "cursor":cursor, failure.section.clone():value});
+                let received = ReceivedConfig {
+                    envelope: ConfigEnvelope::parse(envelope)?,
+                    removals: vec![],
+                };
+                self.repo()
+                    .receive(
+                        &cursor,
+                        "delta",
+                        &serde_json::to_vec(&received)?,
+                        std::slice::from_ref(&item),
+                    )
                     .await?;
-            }
-            if name_changed || note_changed {
-                outcome.stats.users_updated += 1;
-                audit(
-                    pool,
-                    "control.user.update",
-                    Some(&incoming.id),
-                    Some(&format!("name={}", incoming.name)),
-                )
-                .await;
+                self.resume().await?;
             }
         }
-    }
-    Ok(())
-}
-
-/// Read the persisted control-center cursor, if any. Empty strings
-/// (left behind by [`clear_cursor`]) are reported as `None`.
-pub async fn read_cursor(pool: &Pool) -> Result<Option<String>> {
-    let bytes = ServerConfigRepo::new(pool).get(CURSOR_KEY).await?;
-    Ok(bytes
-        .and_then(|b| String::from_utf8(b).ok())
-        .filter(|s| !s.trim().is_empty()))
-}
-
-/// Persist the supplied cursor so the next pull can request a delta.
-/// Empty cursors are rejected to avoid replacing a useful cursor with
-/// nothing on a malformed response.
-pub async fn write_cursor(pool: &Pool, cursor: &str) -> Result<()> {
-    let trimmed = cursor.trim();
-    if trimmed.is_empty() {
-        return Err(anyhow!("control: refusing to persist empty cursor"));
-    }
-    ServerConfigRepo::new(pool)
-        .set(CURSOR_KEY, trimmed.as_bytes())
-        .await?;
-    Ok(())
-}
-
-/// Clear the persisted cursor so the next pull goes out unconditional.
-/// Idempotent — clearing an already-empty slot succeeds silently.
-pub async fn clear_cursor(pool: &Pool) -> Result<()> {
-    // `ServerConfigRepo::set` with an empty value is the simplest way
-    // to "forget" the cursor: `read_cursor` treats empty bytes as
-    // "no cursor" because `String::from_utf8(vec![]).ok()` is
-    // `Some("")`, which we then filter out. To be explicit, store an
-    // empty payload and have `read_cursor` reject empty strings.
-    ServerConfigRepo::new(pool).set(CURSOR_KEY, &[]).await?;
-    Ok(())
-}
-
-async fn apply_settings(
-    pool: &Pool,
-    snap: &SnapshotSettings,
-    ss: Option<&SsDriver>,
-) -> Result<bool> {
-    let repo = SettingsRepo::new(pool);
-    let current = repo.get().await?;
-    let mut patch = SettingsPatch::default();
-
-    if let Some(domain) = snap.domain.as_ref() {
-        if &current.domain != domain {
-            patch.domain = Some(domain.clone());
-        }
-    }
-    if let Some(subnet) = snap.wg_subnet.as_ref() {
-        if &current.wg_subnet != subnet {
-            patch.wg_subnet = Some(subnet.clone());
-        }
-    }
-    if let Some(port) = snap.ss_listen_port {
-        if current.ss_listen_port != port {
-            patch.ss_listen_port = Some(port);
-        }
-    }
-    if let Some(port) = snap.wg_listen_port {
-        if current.wg_listen_port != port {
-            patch.wg_listen_port = Some(port);
-        }
+        Ok(())
     }
 
-    if patch.is_empty() {
-        return Ok(false);
-    }
-    let rollback_patch = SettingsPatch {
-        domain: patch.domain.as_ref().map(|_| current.domain.clone()),
-        wg_subnet: patch.wg_subnet.as_ref().map(|_| current.wg_subnet.clone()),
-        ss_listen_port: patch.ss_listen_port.map(|_| current.ss_listen_port),
-        wg_listen_port: patch.wg_listen_port.map(|_| current.wg_listen_port),
-        ..Default::default()
-    };
-    // Capture which fields changed for the audit detail before
-    // patch consumes the values.
-    let mut changed_fields: Vec<&'static str> = Vec::new();
-    if patch.domain.is_some() {
-        changed_fields.push("domain");
-    }
-    if patch.wg_subnet.is_some() {
-        changed_fields.push("wg_subnet");
-    }
-    if patch.ss_listen_port.is_some() {
-        changed_fields.push("ss_listen_port");
-    }
-    if patch.wg_listen_port.is_some() {
-        changed_fields.push("wg_listen_port");
-    }
-    let updated = repo
-        .patch_checked(
-            patch,
-            SettingsPatchOptions {
-                ss_port_range: ss.map(SsDriver::port_range),
-            },
-        )
-        .await?;
-    if let Some(ss) = ss {
-        let port_changed = current.ss_listen_port != updated.ss_listen_port;
-        let domain_changed = current.domain != updated.domain;
-        if port_changed || domain_changed {
-            let port = u16::try_from(updated.ss_listen_port)
-                .context("control: stored ss_listen_port overflow")?;
-            let public_host = match updated.domain.clone() {
-                Some(domain) => Some(domain),
-                None if domain_changed => Some(ss.listen_bind().await.to_string()),
-                None => None,
+    async fn config_loop(
+        &self,
+        interval: Duration,
+        mut notifications: tokio::sync::watch::Receiver<events::Wake>,
+    ) {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut generation = 0;
+        let mut next_fetch = tokio::time::Instant::now();
+        loop {
+            let periodic = tokio::select! {
+                _ = tick.tick() => true,
+                changed = notifications.changed() => {
+                    if changed.is_err() { return; }
+                    false
+                }
             };
-            if let Err(err) = ss.set_listen(None, Some(port), public_host).await {
-                let original = anyhow!(err).context("control: apply SS settings");
-                match repo.patch(rollback_patch).await {
-                    Ok(_) => {
-                        tracing::warn!(
-                            error = %original,
-                            "control: rolled back settings after SS runtime apply failed"
-                        );
-                    }
-                    Err(rollback_err) => {
-                        tracing::error!(
-                            error = %original,
-                            rollback_error = %rollback_err,
-                            "control: failed to roll back settings after SS runtime apply failed"
-                        );
+            let wake = notifications.borrow_and_update().clone();
+            let reconnect = wake.generation != generation;
+            generation = wake.generation;
+            let needed = match self.repo().processed_cursor().await {
+                Ok(cursor) => wake.differs_from(cursor.as_deref()),
+                Err(error) => {
+                    tracing::warn!(%error, "managed cursor read failed");
+                    true
+                }
+            };
+            if !periodic && !reconnect && !needed {
+                continue;
+            }
+            tokio::time::sleep_until(next_fetch).await;
+            // Notifications preceding this fetch are covered by its authoritative response.
+            // Notifications received during the fetch remain unread for the next iteration.
+            generation = {
+                // Hold the watch read guard while clearing: an announcement cannot
+                // be added between clearing pending state and consuming its version.
+                let wake = notifications.borrow_and_update();
+                wake.clear_pending();
+                wake.generation
+            };
+            if let Err(error) = async {
+                self.resume().await?;
+                self.retry_policies().await?;
+                self.pull().await
+            }
+            .await
+            {
+                tracing::warn!(%error, "managed config processing failed");
+            }
+            next_fetch = tokio::time::Instant::now() + events::FETCH_SPACING;
+        }
+    }
+
+    async fn pull(&self) -> Result<()> {
+        self.resume().await?;
+        let cursor = self.repo().processed_cursor().await?;
+        let state = self.hashes().await?;
+        let mut request = json!({"state":state});
+        if let Some(cursor) = cursor {
+            request["cursor"] = cursor.into();
+        }
+        let response = self
+            .transport
+            .http
+            .post(self.transport.config_url())
+            .json(&request)
+            .send()
+            .await?
+            .error_for_status()?;
+        let envelope = ConfigEnvelope::parse(response.json().await?)?;
+        self.receive(envelope).await?;
+        self.resume().await?;
+        Ok(())
+    }
+
+    async fn hashes(&self) -> Result<Value> {
+        let ids: Vec<(String,)> =
+            sqlx::query_as("SELECT user_id FROM managed_desired_users ORDER BY user_id")
+                .fetch_all(&self.pool)
+                .await?;
+        let mut users = Vec::new();
+        for (id,) in ids {
+            if let Some((value, _)) = self.repo().desired_user(&id).await? {
+                users.push(value);
+            }
+        }
+        let settings_hash = match self.repo().desired_policy("settings").await? {
+            Some((_, hash)) => hash,
+            None => {
+                let settings = match SettingsRepo::new(&self.pool)
+                    .effective_managed_policy()
+                    .await?
+                {
+                    Some(policy) => serde_json::to_value(policy)?,
+                    None => initial_settings(&self.source.config),
+                };
+                managed::hash_settings(&settings)?
+            }
+        };
+        let firewall_hash = match self.repo().desired_policy("firewall").await? {
+            Some((_, hash)) => hash,
+            None => {
+                let mut firewall = Vec::new();
+                if let Some(manager) = &self.iptables {
+                    let mappings = nsp_db::IptablesRepo::new(&self.pool)
+                        .managed_rule_ids()
+                        .await?;
+                    for row in manager
+                        .list(ListFilter {
+                            source: Some(Source::Control),
+                        })
+                        .await?
+                    {
+                        let id = mappings
+                            .iter()
+                            .find(|(_, row_id)| row_id == &row.id)
+                            .map(|(id, _)| id)
+                            .context("unmapped managed firewall rule")?;
+                        firewall.push(json!({"id":id,"priority":row.priority,"table":row.table,"chain":row.chain,"spec":row.spec,"comment":row.comment}));
                     }
                 }
-                return Err(original);
+                managed::hash_firewall(&json!(firewall))?
+            }
+        };
+        Ok(
+            json!({"users_hash":managed::hash_users(&json!(users))?,"settings_hash":settings_hash,"firewall_hash":firewall_hash}),
+        )
+    }
+
+    async fn descriptor(&self) -> Result<Value> {
+        crate::descriptor::refresh(
+            &self.pool,
+            &self.source.config,
+            self.ss.as_ref(),
+            self.wg.as_ref(),
+            self.source.quic_pin.as_deref(),
+        )
+        .await
+    }
+
+    async fn status(&self) -> Result<()> {
+        let mut issues = Vec::new();
+        if self.iptables.is_none() {
+            issues.push(HostIssue::IptablesUnavailable);
+        }
+        if self.ss.is_none() {
+            issues.push(HostIssue::SsDisabled);
+        }
+        match &self.wg {
+            None => issues.push(HostIssue::WgDisabled),
+            Some(wg) if wg.requested_backend_kind() != wg.backend_kind() => {
+                issues.push(HostIssue::WgBackendFallback)
+            }
+            Some(_) => {}
+        }
+        let service = self.descriptor().await?;
+        let failures = self
+            .repo()
+            .unresolved_failures()
+            .await?
+            .into_iter()
+            .map(|failure| {
+                let item = WorkItem::new(
+                    &failure.section,
+                    failure.user_id.as_deref(),
+                    failure.rule_id.as_deref(),
+                );
+                let mut value = outcome_value(
+                    &item,
+                    &Outcome {
+                        result: failure.result,
+                        code: failure.code,
+                        content_digest: failure.content_digest,
+                    },
+                )?;
+                value["cursor"] = failure.cursor.into();
+                Ok(value)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let ss_running = match &self.ss {
+            Some(ss) => ss.is_running().await,
+            None => false,
+        };
+        let wg_running = match &self.wg {
+            Some(wg) => wg.is_running().await,
+            None => false,
+        };
+        let proxy_running = match &self.projectors.proxy {
+            Some(proxy) => proxy.is_running().await,
+            None => false,
+        };
+        let policy = SettingsRepo::new(&self.pool)
+            .effective_managed_policy()
+            .await?;
+        let quic_running = policy
+            .as_ref()
+            .map_or(self.source.config.obfuscation.enabled, |policy| {
+                *policy.quic().enabled()
+            })
+            && self.source.quic_pin.is_some();
+        let mut body = json!({"service":service,"runtime":{"ss_running":ss_running,"wg_running":wg_running,"proxy_running":proxy_running,"quic_running":quic_running,"issues":issues,"managed_failures":failures}});
+        if let Some(cursor) = self.repo().processed_cursor().await? {
+            body["cursor"] = cursor.into();
+        }
+        let _: managed::StatusRequest = serde_json::from_value(body.clone())?;
+        let response = self
+            .transport
+            .http
+            .post(self.transport.status_url())
+            .json(&body)
+            .send()
+            .await?
+            .error_for_status()?;
+        if response.status() != reqwest::StatusCode::NO_CONTENT {
+            return Err(anyhow!("status was not accepted"));
+        }
+        Ok(())
+    }
+
+    async fn drain_reports(&self, now: i64) -> Result<()> {
+        for report in self.repo().claim_due_reports(now, 32).await? {
+            let mut payload: Value = serde_json::from_slice(&report.payload)?;
+            for outcome in payload["outcomes"]
+                .as_array_mut()
+                .context("missing durable outcomes")?
+            {
+                if let Some(code) = outcome.get("code") {
+                    let fixed: OutcomeCode = serde_json::from_value(code.clone())
+                        .map_err(|_| anyhow!("unknown durable report code"))?;
+                    outcome["code"] = serde_json::to_value(fixed)?;
+                }
+            }
+            match self
+                .transport
+                .http
+                .post(self.transport.report_url())
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(report.payload.clone())
+                .send()
+                .await
+                .and_then(reqwest::Response::error_for_status)
+            {
+                Ok(response) if response.status() == reqwest::StatusCode::NO_CONTENT => {
+                    self.repo().mark_report_delivered(&report).await?
+                }
+                _ => {
+                    self.repo().reschedule_report(&report, now).await?;
+                }
             }
         }
+        Ok(())
     }
-    audit(
-        pool,
-        "control.settings.patch",
-        None,
-        Some(&format!("fields=[{}]", changed_fields.join(","))),
-    )
-    .await;
-    Ok(true)
 }
 
-// ---------------- HTTP client ----------------
+fn outcome_value(item: &WorkItem, outcome: &Outcome) -> Result<Value> {
+    let result = match outcome.result {
+        OutcomeResult::Completed => "completed",
+        OutcomeResult::Rejected => "rejected",
+        OutcomeResult::RuntimeFailure => "runtime_failure",
+    };
+    let mut value = json!({"section":item.section,"result":result});
+    for (key, field) in [
+        ("user_id", &item.user_id),
+        ("rule_id", &item.rule_id),
+        ("content_digest", &outcome.content_digest),
+    ] {
+        if let Some(field) = field {
+            value[key] = field.clone().into();
+        }
+    }
+    if let Some(code) = &outcome.code {
+        let fixed: OutcomeCode = serde_json::from_value(Value::String(code.clone()))
+            .map_err(|_| anyhow!("unknown durable outcome code"))?;
+        value["code"] = serde_json::to_value(fixed)?;
+    }
+    Ok(value)
+}
 
+fn initial_settings(config: &ProxyConfig) -> Value {
+    json!({"domain":config.http.domain,"wg_subnet":if config.wireguard.subnet.is_empty() { None } else { Some(&config.wireguard.subnet) },
+        "dns":{"enabled":config.dns.enabled,"primary_upstreams":config.dns.primary_upstreams.iter().map(|upstream| json!({"url":upstream.url,"tls_insecure":upstream.tls_insecure})).collect::<Vec<_>>(),"secondary_upstreams":config.dns.secondary_upstreams.iter().map(|upstream| json!({"url":upstream.url,"tls_insecure":upstream.tls_insecure})).collect::<Vec<_>>(),"query_timeout_ms":config.dns.query_timeout_ms},
+        "split_tunnel":{"enabled":config.split_tunnel.enabled,"source":config.split_tunnel.source,"refresh_interval_secs":config.split_tunnel.refresh_interval_secs,"mark_outbound_proxies":config.split_tunnel.mark_outbound_proxies,"mark_cn":config.split_tunnel.mark_cn,"mark_default":config.split_tunnel.mark_default},
+        "quic":{"enabled":config.obfuscation.enabled,"mode":config.obfuscation.mode,"max_conns":config.obfuscation.max_conns,"idle_timeout_secs":config.obfuscation.idle_timeout_secs,"max_streams_per_conn":config.obfuscation.max_streams_per_conn,"hello_rate_per_ip_per_min":config.obfuscation.hello_rate_per_ip_per_min,"hello_rate_global_per_min":config.obfuscation.hello_rate_global_per_min}})
+}
+
+pub fn spawn(
+    pool: Pool,
+    source: ServiceSource,
+    identity: crate::enroll::Identity,
+    projectors: Projectors,
+    iptables: Option<Arc<dyn IptablesManager>>,
+    ss: Option<SsDriver>,
+    wg: Option<WgDriver>,
+) -> Result<JoinHandle<()>> {
+    let config_interval =
+        Duration::from_secs(source.config.control.interval_secs.max(MIN_INTERVAL_SECS));
+    let status_interval = Duration::from_secs(
+        source
+            .config
+            .control
+            .status_interval_secs
+            .max(MIN_INTERVAL_SECS),
+    );
+    let client = ControlClient::new(pool, source, identity, projectors, iptables, ss, wg)?;
+    Ok(tokio::spawn(async move {
+        let (wakes, notifications) = tokio::sync::watch::channel(events::Wake::default());
+        let config_loop = client.config_loop(config_interval, notifications);
+        let events_loop = client.transport.events(wakes);
+        let status_loop = async {
+            let mut tick = tokio::time::interval(status_interval);
+            loop {
+                tick.tick().await;
+                if let Err(error) = client.status().await {
+                    tracing::warn!(%error, "managed status delivery failed");
+                }
+            }
+        };
+        let reports_loop = async {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                tick.tick().await;
+                if let Err(error) = client.drain_reports(chrono::Utc::now().timestamp()).await {
+                    tracing::warn!(%error, "managed report delivery failed");
+                }
+            }
+        };
+        tokio::join!(config_loop, events_loop, status_loop, reports_loop);
+    }))
+}
 struct Client {
     http: reqwest::Client,
+    events_http: reqwest::Client,
     base_url: String,
     node_id: String,
 }
 
-fn build_client(cfg: &ControlConfig) -> Result<Client> {
+fn build_client(cfg: &ControlConfig, identity: &crate::enroll::Identity) -> Result<Client> {
     // reqwest's `rustls-tls-...-no-provider` features expect the caller
     // to have installed a default rustls crypto provider before the
     // client builds its TLS config. `main.rs` does this once at startup
@@ -1867,32 +802,17 @@ fn build_client(cfg: &ControlConfig) -> Result<Client> {
     // `build_client` self-contained for unit tests.
     crate::tls::install_default_crypto_provider();
 
-    let url = cfg
-        .url
-        .as_deref()
-        .ok_or_else(|| anyhow!("control.url is required when control.enabled = true"))?
-        .trim_end_matches('/')
-        .to_owned();
-    if url.is_empty() {
-        return Err(anyhow!("control.url is empty"));
+    let url = crate::enroll::control_url(cfg)?;
+    if url != identity.center_url {
+        return Err(anyhow!(
+            "enrolled center does not match configured control URL"
+        ));
     }
-    let node_id = cfg
-        .node_id
-        .as_deref()
-        .ok_or_else(|| anyhow!("control.node_id is required when control.enabled = true"))?
-        .trim()
-        .to_owned();
-    if node_id.is_empty() {
-        return Err(anyhow!("control.node_id is empty"));
-    }
-    let token = cfg
-        .token
-        .as_ref()
-        .ok_or_else(|| anyhow!("control.token is required when control.enabled = true"))?;
+    let node_id = identity.node_id.clone();
 
     let mut headers = HeaderMap::new();
-    let mut auth = HeaderValue::try_from(format!("Bearer {}", token.expose_secret()))
-        .map_err(|e| anyhow!("control.token contains invalid header bytes: {e}"))?;
+    let mut auth = HeaderValue::try_from(format!("Bearer {}", identity.bearer))
+        .map_err(|_| anyhow!("enrolled bearer contains invalid header bytes"))?;
     auth.set_sensitive(true);
     headers.insert(AUTHORIZATION, auth);
     headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
@@ -1903,13 +823,21 @@ fn build_client(cfg: &ControlConfig) -> Result<Client> {
             .unwrap_or_else(|_| HeaderValue::from_static("nsp/control-poller")),
     );
 
+    let events_http = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
+        .redirect(reqwest::redirect::Policy::none())
+        .default_headers(headers.clone())
+        .build()
+        .context("build event client")?;
     let http = reqwest::Client::builder()
         .timeout(Duration::from_secs(cfg.timeout_secs.max(1)))
+        .redirect(reqwest::redirect::Policy::none())
         .default_headers(headers)
         .build()
         .context("build reqwest client")?;
     Ok(Client {
         http,
+        events_http,
         base_url: url,
         node_id,
     })
@@ -1919,1846 +847,2153 @@ impl Client {
     fn config_url(&self) -> String {
         format!("{}/api/v1/nodes/{}/config", self.base_url, self.node_id)
     }
-
     fn status_url(&self) -> String {
         format!("{}/api/v1/nodes/{}/status", self.base_url, self.node_id)
     }
-
     fn report_url(&self) -> String {
         format!("{}/api/v1/nodes/{}/report", self.base_url, self.node_id)
-    }
-
-    /// Send the node's `/config` self-report and return the server's
-    /// reconciliation directives. Strictly configuration shape — see
-    /// [`SyncRequest`].
-    async fn post_config(&self, cursor: Option<&str>, state: &LocalState) -> Result<Snapshot> {
-        let url = self.config_url();
-        let body = SyncRequest {
-            node_id: &self.node_id,
-            version: VERSION,
-            cursor: cursor.map(str::trim).filter(|s| !s.is_empty()),
-            state,
-        };
-        let resp = self
-            .http
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("POST {url} returned {status}: {body}"));
-        }
-        let snap: Snapshot = resp.json().await.with_context(|| format!("decode {url}"))?;
-        Ok(snap)
-    }
-
-    /// Send the node's `/status` observability report. The server
-    /// is expected to return `2xx` with an empty body — this
-    /// endpoint never carries reconciliation directives.
-    async fn post_status(
-        &self,
-        cursor: Option<&str>,
-        report: &StatusReport,
-        last_apply: &ApplyReport,
-        issues: &[Issue],
-    ) -> Result<()> {
-        let url = self.status_url();
-        let body = StatusRequest {
-            node_id: &self.node_id,
-            version: VERSION,
-            cursor: cursor.map(str::trim).filter(|s| !s.is_empty()),
-            report,
-            last_apply: last_apply.clone(),
-            issues,
-        };
-        let resp = self
-            .http
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("POST {url} returned {status}: {body}"));
-        }
-        // Body intentionally discarded; status responses carry no
-        // directives back to the node.
-        Ok(())
-    }
-
-    /// Send a batch of one-shot events to the dedicated `/report`
-    /// endpoint. The server is expected to return `2xx` with an
-    /// empty body. Used by the report task; never carries any
-    /// reconciliation directives.
-    async fn post_report(&self, cursor: Option<&str>, events: &[Issue]) -> Result<()> {
-        let url = self.report_url();
-        let body = ReportRequest {
-            node_id: &self.node_id,
-            version: VERSION,
-            cursor: cursor.map(str::trim).filter(|s| !s.is_empty()),
-            events,
-        };
-        let resp = self
-            .http
-            .post(&url)
-            .json(&body)
-            .send()
-            .await
-            .with_context(|| format!("POST {url}"))?;
-        let status = resp.status();
-        if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
-            return Err(anyhow!("POST {url} returned {status}: {body}"));
-        }
-        Ok(())
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use nsp_core::{config::PortRange, crypto::MasterKey};
-    use nsp_db::open;
-    use nsp_ss_driver::SsDriverConfig;
-    use std::{
-        net::{IpAddr, Ipv4Addr, TcpListener, UdpSocket},
-        sync::Arc,
-    };
+    #[tokio::test]
+    async fn changed_cursor_survives_processed_duplicate_in_one_chunk() {
+        let f = Fixture::new(vec![]).await;
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), 0);
+        f.client().pull().await.unwrap();
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), 1);
+        let _running = RunningControl(start_control(&f, 60));
+        until(async || !f.center.state.event_clients.lock().unwrap().is_empty()).await;
+        settled_count(&f).await;
 
-    async fn test_pool() -> Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-control-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        open(&dir.join("t.db")).await.expect("open db")
-    }
+        // A real single notification is the positive control for stream delivery.
+        f.center.state.script.lock().unwrap().push(
+            json!({"kind":"delta", "cursor":"already-processed", "upsert":[user("positive-control")]}),
+        );
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"already-processed\"}\n\n",
+        );
+        processed(&f, "already-processed").await;
+        assert!(f
+            .client()
+            .repo()
+            .desired_user("positive-control")
+            .await
+            .unwrap()
+            .is_some());
+        let before = settled_count(&f).await;
 
-    fn test_ss_driver(pool: &Pool, port: u16, port_range: PortRange) -> SsDriver {
-        let cfg = SsDriverConfig::new(
-            IpAddr::V4(Ipv4Addr::LOCALHOST),
-            port,
-            "127.0.0.1".to_owned(),
-            1,
-        )
-        .with_port_range(port_range);
-        SsDriver::new(cfg, pool.clone(), Arc::new(MasterKey::disabled()))
-    }
-
-    fn free_local_port_excluding(excluded: u16) -> u16 {
-        loop {
-            let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve free tcp port");
-            let port = tcp.local_addr().expect("free tcp addr").port();
-            if port == excluded {
-                continue;
+        f.center.state.script.lock().unwrap().push(
+            json!({"kind":"delta", "cursor":"pending-change", "upsert":[user("pending-user")]}),
+        );
+        // The equal announcement must be ignored without erasing the differing wake.
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"pending-change\"}\n\nevent: config_changed\ndata: {\"cursor\":\"already-processed\"}\n\n",
+        );
+        let delivered = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if f.client()
+                    .repo()
+                    .processed_cursor()
+                    .await
+                    .unwrap()
+                    .as_deref()
+                    == Some("pending-change")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
             }
-            let Ok(udp) = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) else {
-                continue;
-            };
-            drop((tcp, udp));
-            return port;
-        }
-    }
-
-    fn occupied_local_port() -> (u16, TcpListener, UdpSocket) {
-        loop {
-            let tcp =
-                TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("reserve occupied tcp port");
-            let port = tcp.local_addr().expect("occupied tcp addr").port();
-            let Ok(udp) = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) else {
-                continue;
-            };
-            return (port, tcp, udp);
-        }
-    }
-
-    fn full_snapshot(users: Vec<SnapshotUser>) -> Snapshot {
-        Snapshot {
-            users: Some(UsersSection::Full(users)),
-            ..Snapshot::default()
-        }
-    }
-
-    fn delta_snapshot(upsert: Vec<SnapshotUser>, delete: Vec<String>) -> Snapshot {
-        Snapshot {
-            users: Some(UsersSection::Delta(UserDelta { upsert, delete })),
-            ..Snapshot::default()
-        }
-    }
-
-    fn user(id: &str, name: &str, note: Option<&str>) -> SnapshotUser {
-        SnapshotUser {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            note: note.map(str::to_owned),
-        }
-    }
-
-    /// Seed a row owned by the control reconciler — what tests use
-    /// to simulate "this user already arrived through a prior sync."
-    /// Plain `UsersRepo::create(...)` defaults to `Local` (admin row)
-    /// and is structurally off-limits to the reconciler.
-    async fn seed_control_user(pool: &Pool, id: &str, name: &str, note: Option<&str>) {
-        UsersRepo::new(pool)
-            .create_with_source(id, name, UserSource::Control, note, None)
-            .await
-            .expect("seed control user");
-    }
-
-    // ---------------- full-mode tests ----------------
-
-    #[tokio::test]
-    async fn full_reconcile_creates_missing_users() {
-        let pool = test_pool().await;
-        let snap = full_snapshot(vec![
-            user("u1", "alice", Some("team A")),
-            user("u2", "bob", None),
-        ]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
-        assert_eq!(stats.mode, Some(ReconcileMode::Full));
-        assert_eq!(stats.users_created, 2);
-        assert_eq!(stats.users_updated, 0);
-        assert_eq!(stats.users_deleted, 0);
-        assert!(!stats.settings_changed);
-
-        let users = UsersRepo::new(&pool).list(None).await.expect("list");
-        assert_eq!(users.len(), 2);
-    }
-
-    #[tokio::test]
-    async fn full_reconcile_updates_renamed_user() {
-        let pool = test_pool().await;
-        seed_control_user(&pool, "u1", "alice", Some("team A")).await;
-
-        let snap = full_snapshot(vec![user("u1", "alice2", Some("team B"))]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
-        assert_eq!(stats.users_updated, 1);
-        assert_eq!(stats.users_created, 0);
-
-        let row = UsersRepo::new(&pool)
-            .get("u1")
-            .await
-            .expect("get")
-            .expect("row");
-        assert_eq!(row.name, "alice2");
-        assert_eq!(row.note.as_deref(), Some("team B"));
-    }
-
-    #[tokio::test]
-    async fn full_reconcile_no_op_when_identical() {
-        let pool = test_pool().await;
-        seed_control_user(&pool, "u1", "alice", Some("note")).await;
-        let snap = full_snapshot(vec![user("u1", "alice", Some("note"))]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, None)
-            .await
-            .expect("reconcile");
-        assert_eq!(stats.users_created, 0);
-        assert_eq!(stats.users_updated, 0);
-        assert_eq!(stats.users_deleted, 0);
-        assert!(!stats.settings_changed);
-        assert_eq!(stats.mode, Some(ReconcileMode::Full));
-    }
-
-    #[tokio::test]
-    async fn full_reconcile_prunes_only_under_prune_policy() {
-        let pool = test_pool().await;
-        seed_control_user(&pool, "u1", "alice", None).await;
-        seed_control_user(&pool, "u2", "bob", None).await;
-
-        let snap = full_snapshot(vec![user("u1", "alice", None)]);
-
-        // Without prune: keep both rows.
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile keep");
-        assert_eq!(stats.users_deleted, 0);
-        assert_eq!(UsersRepo::new(&pool).count().await.unwrap(), 2);
-
-        // With prune: remove the missing row.
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, None)
-            .await
-            .expect("reconcile prune");
-        assert_eq!(stats.users_deleted, 1);
-        assert_eq!(UsersRepo::new(&pool).count().await.unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn full_reconcile_applies_settings() {
-        let pool = test_pool().await;
-        let snap = Snapshot {
-            settings: Some(SnapshotSettings {
-                domain: Some(Some("proxy.example.com".into())),
-                wg_subnet: Some(Some("10.66.66.0/24".into())),
-                ss_listen_port: Some(4500),
-                wg_listen_port: Some(51820),
-            }),
-            ..Snapshot::default()
-        };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
-        assert!(stats.settings_changed);
-        assert_eq!(stats.mode, None);
-
-        let row = SettingsRepo::new(&pool).get().await.expect("settings");
-        assert_eq!(row.domain.as_deref(), Some("proxy.example.com"));
-        assert_eq!(row.wg_subnet.as_deref(), Some("10.66.66.0/24"));
-        assert_eq!(row.ss_listen_port, 4500);
-
-        // Re-applying the same settings is a no-op.
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile2");
-        assert!(!stats.settings_changed);
-    }
-
-    #[tokio::test]
-    async fn control_settings_rejects_ss_listen_port_outside_runtime_range() {
-        let pool = test_pool().await;
-        SettingsRepo::new(&pool)
-            .patch(SettingsPatch {
-                ss_listen_port: Some(5000),
-                ..Default::default()
-            })
-            .await
-            .expect("seed settings");
-        let ss = test_ss_driver(
-            &pool,
-            5000,
-            PortRange {
-                low: 5000,
-                high: 5099,
-            },
+        })
+        .await;
+        let cursor = f.client().repo().processed_cursor().await.unwrap();
+        let after = f.center.state.configs.lock().unwrap().len();
+        assert!(
+            delivered.is_ok(),
+            "a processed duplicate erased the pending change: cursor={cursor:?}, fetches before={before}, after={after}",
         );
-        let snap = Snapshot {
-            settings: Some(SnapshotSettings {
-                ss_listen_port: Some(4433),
-                ..SnapshotSettings::default()
-            }),
-            ..Snapshot::default()
-        };
+        assert!(f
+            .client()
+            .repo()
+            .desired_user("pending-user")
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(after, before + 1);
+    }
 
-        let err =
-            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
-                .await
-                .unwrap_err();
+    #[tokio::test]
+    async fn inflight_change_survives_returned_cursor_duplicate_in_one_chunk() {
+        use std::sync::atomic::Ordering::SeqCst;
 
-        assert!(err
-            .to_string()
-            .contains("shadowsocks port 4433 is outside port_range 5000-5099"));
+        let f = Fixture::new(vec![
+            json!({"kind":"delta", "cursor":"initially-processed", "upsert":[user("initial-control")]}),
+        ])
+        .await;
+        f.client().pull().await.unwrap();
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), 1);
         assert_eq!(
-            SettingsRepo::new(&pool)
-                .get()
+            f.client()
+                .repo()
+                .processed_cursor()
                 .await
-                .expect("settings")
-                .ss_listen_port,
-            5000
+                .unwrap()
+                .as_deref(),
+            Some("initially-processed")
         );
-        assert_eq!(ss.listen_port().await, 5000);
+
+        let client = Arc::new(f.client());
+        let (wakes, notifications) = tokio::sync::watch::channel(events::Wake::default());
+        let mut witness = notifications.clone();
+        let loop_client = client.clone();
+        let _config = RunningControl(tokio::spawn(async move {
+            loop_client
+                .config_loop(Duration::from_secs(60), notifications)
+                .await;
+        }));
+        let stream_client = client.clone();
+        let _stream = RunningControl(tokio::spawn(async move {
+            stream_client.transport.events(wakes).await;
+        }));
+        until(async || !f.center.state.event_clients.lock().unwrap().is_empty()).await;
+        let before = settled_count(&f).await;
+
+        f.center.state.script.lock().unwrap().push(
+            json!({"kind":"delta", "cursor":"fetch-result", "upsert":[user("first-inflight")]}),
+        );
+        f.center.state.hold_config.store(true, SeqCst);
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"fetch-result\"}\n\n",
+        );
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            f.center.state.config_entered.notified(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), before + 1);
+
+        f.center.state.script.lock().unwrap().push(
+            json!({"kind":"delta", "cursor":"during-pending", "upsert":[user("second-inflight")]}),
+        );
+        let consumed = witness.borrow_and_update().announcements;
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"during-pending\"}\n\nevent: config_changed\ndata: {\"cursor\":\"fetch-result\"}\n\n",
+        );
+        // Observe actual stream consumption before releasing the authoritative response.
+        until(async || {
+            witness.has_changed().unwrap()
+                && witness.borrow().announcements.wrapping_sub(consumed) == 2
+        })
+        .await;
+        f.center.state.config_release.notify_one();
+        processed(&f, "fetch-result").await;
+        assert!(f
+            .client()
+            .repo()
+            .desired_user("first-inflight")
+            .await
+            .unwrap()
+            .is_some());
+        let delivered = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if f.client()
+                    .repo()
+                    .processed_cursor()
+                    .await
+                    .unwrap()
+                    .as_deref()
+                    == Some("during-pending")
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        let cursor = f.client().repo().processed_cursor().await.unwrap();
+        let after = f.center.state.configs.lock().unwrap().len();
+        assert!(
+            delivered.is_ok(),
+            "an in-flight pending change was erased by a duplicate: cursor={cursor:?}, fetches before={before}, after={after}",
+        );
+        assert_eq!(after, before + 2);
+        assert!(f
+            .client()
+            .repo()
+            .desired_user("second-inflight")
+            .await
+            .unwrap()
+            .is_some());
     }
-
+    #[test]
+    fn redirect_witness_initializes_tls_without_prior_test_execution() {
+        node_sse_recovery_cross_origin_redirect_forwards_no_bearer();
+    }
     #[tokio::test]
-    async fn control_settings_rejects_ss_listen_port_claimed_by_user_override() {
-        let pool = test_pool().await;
-        SettingsRepo::new(&pool)
-            .patch(SettingsPatch {
-                ss_listen_port: Some(5000),
-                ..Default::default()
-            })
+    async fn control_full_can_transfer_explicit_credential_from_omitted_identity() {
+        let mut previous = user("z-previous");
+        previous["ss"] = json!({"psk":B64.encode([37; 16])});
+        let mut next = user("a-next");
+        next["ss"] = previous["ss"].clone();
+        let f = Fixture::new(vec![
+            full("initial-owner", vec![previous]),
+            full("replacement-owner", vec![next]),
+        ])
+        .await;
+        let client = f.client();
+        client.pull().await.unwrap();
+        assert!(client
+            .repo()
+            .desired_user("z-previous")
             .await
-            .expect("seed settings");
-        UsersRepo::new(&pool)
-            .create("u1", "alice", None, None)
-            .await
-            .expect("create user");
-        let ss_repo = nsp_db::SsRepo::new(&pool);
-        ss_repo
-            .enable_user("u1", b"sealed-psk")
-            .await
-            .expect("enable ss");
-        ss_repo
-            .set_port("u1", Some(4500))
-            .await
-            .expect("set explicit port");
-        let ss = test_ss_driver(
-            &pool,
-            5000,
-            PortRange {
-                low: 4500,
-                high: 5099,
-            },
-        );
-        let snap = Snapshot {
-            settings: Some(SnapshotSettings {
-                ss_listen_port: Some(4500),
-                ..SnapshotSettings::default()
-            }),
-            ..Snapshot::default()
-        };
-
-        let err =
-            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
-                .await
-                .unwrap_err();
-
-        assert!(err
-            .to_string()
-            .contains("ss_listen_port 4500 conflicts with an explicit per-user port override"));
+            .unwrap()
+            .is_some());
+        client.pull().await.unwrap();
         assert_eq!(
-            SettingsRepo::new(&pool)
-                .get()
-                .await
-                .expect("settings")
-                .ss_listen_port,
-            5000
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some("replacement-owner")
         );
-        assert_eq!(ss.listen_port().await, 5000);
-    }
-
-    #[tokio::test]
-    async fn control_settings_applies_ss_runtime_on_settings_only_change() {
-        let pool = test_pool().await;
-        let ss = test_ss_driver(
-            &pool,
-            4433,
-            PortRange {
-                low: 4400,
-                high: 5099,
-            },
-        );
-        let snap = Snapshot {
-            settings: Some(SnapshotSettings {
-                domain: Some(Some("proxy.example.com".into())),
-                ss_listen_port: Some(4500),
-                ..SnapshotSettings::default()
-            }),
-            ..Snapshot::default()
-        };
-
-        let outcome =
-            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
-                .await
-                .expect("reconcile");
-
-        assert!(outcome.stats.settings_changed);
-        assert_eq!(ss.listen_port().await, 4500);
-        assert_eq!(ss.public_host().await, "proxy.example.com");
-    }
-
-    #[tokio::test]
-    async fn control_settings_rolls_db_back_when_ss_runtime_apply_fails() {
-        let pool = test_pool().await;
-        let (blocked_port, blocked_tcp, blocked_udp) = occupied_local_port();
-        let old_port = free_local_port_excluding(blocked_port);
-        let port_range = PortRange {
-            low: old_port.min(blocked_port),
-            high: old_port.max(blocked_port),
-        };
-
-        SettingsRepo::new(&pool)
-            .patch(SettingsPatch {
-                ss_listen_port: Some(i64::from(old_port)),
-                ..Default::default()
-            })
+        assert!(client
+            .repo()
+            .desired_user("z-previous")
             .await
-            .expect("seed settings");
-        let ss = test_ss_driver(&pool, old_port, port_range);
-        ss.start().await.expect("start ss");
+            .unwrap()
+            .is_none());
+        assert!(client.repo().desired_user("a-next").await.unwrap().is_some(), "the valid final full set has one credential owner; an omitted old owner must not cause rejection of the new assignment");
+    }
 
-        let snap = Snapshot {
-            settings: Some(SnapshotSettings {
-                ss_listen_port: Some(i64::from(blocked_port)),
-                ..SnapshotSettings::default()
-            }),
-            ..Snapshot::default()
-        };
-
-        let err =
-            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
-                .await
-                .expect_err("runtime apply should fail");
-
-        assert!(err.to_string().contains("control: apply SS settings"));
+    #[tokio::test]
+    async fn control_empty_full_resolves_failure_for_never_installed_identity() {
+        let mut rejected = user("never-installed");
+        rejected["ss"] = json!({"psk":"invalid-key"});
+        let f = Fixture::new(vec![
+            full("rejected", vec![rejected]),
+            full("removed", vec![]),
+        ])
+        .await;
+        let client = f.client();
+        client.pull().await.unwrap();
+        assert!(UsersRepo::new(&f.pool)
+            .get("never-installed")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(client
+            .repo()
+            .unresolved_failures()
+            .await
+            .unwrap()
+            .iter()
+            .any(|failure| failure.user_id.as_deref() == Some("never-installed")));
+        client.pull().await.unwrap();
         assert_eq!(
-            SettingsRepo::new(&pool)
-                .get()
-                .await
-                .expect("settings")
-                .ss_listen_port,
-            i64::from(old_port)
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some("removed")
         );
-        assert_eq!(ss.listen_port().await, old_port);
+        client.status().await.unwrap();
+        let status = f
+            .center
+            .state
+            .statuses
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert!(status["runtime"]["managed_failures"].as_array().unwrap().iter().all(|failure| failure["user_id"] != "never-installed"), "full replacement removed the rejected assignment, so its failure must be resolved by a completed deletion outcome");
+    }
 
-        drop((blocked_tcp, blocked_udp));
-        let outcome =
-            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
-                .await
-                .expect("retry reconcile");
-        assert!(outcome.stats.settings_changed);
+    #[tokio::test]
+    async fn control_settings_digest_uses_accepted_intent_during_runtime_failure() {
+        let mut settings = crate::managed_policy::tests::settings();
+        settings["quic"]["enabled"] = true.into();
+        let expected = managed::hash_settings(&settings).unwrap();
+        let f = Fixture::new(vec![
+            json!({"kind":"delta", "cursor":"settings-pending", "settings":settings}),
+        ])
+        .await;
+        let client = f.client();
+        client.pull().await.unwrap();
+        assert!(client
+            .repo()
+            .unresolved_failures()
+            .await
+            .unwrap()
+            .iter()
+            .any(|failure| failure.section == "settings"
+                && failure.result == OutcomeResult::RuntimeFailure));
         assert_eq!(
-            SettingsRepo::new(&pool)
-                .get()
+            client
+                .repo()
+                .desired_policy("settings")
                 .await
-                .expect("settings")
-                .ss_listen_port,
-            i64::from(blocked_port)
+                .unwrap()
+                .unwrap()
+                .1,
+            expected
         );
-        assert_eq!(ss.listen_port().await, blocked_port);
-        ss.stop().await.expect("stop ss");
+        client.pull().await.unwrap();
+        let request = f
+            .center
+            .state
+            .configs
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(request["state"]["settings_hash"], expected, "the config digest describes persisted desired policy even while runtime convergence is pending");
     }
 
     #[tokio::test]
-    async fn full_reconcile_clears_domain_with_explicit_null() {
-        let pool = test_pool().await;
-        SettingsRepo::new(&pool)
-            .patch(SettingsPatch {
-                domain: Some(Some("old.example.com".into())),
-                ..Default::default()
-            })
+    async fn control_firewall_digest_uses_accepted_intent_without_available_manager() {
+        let rules = json!([{"id":"accepted-rule", "priority":1, "table":"filter", "chain":"INPUT", "spec":"-p tcp --dport 18080 -j ACCEPT", "comment":null}]);
+        let expected = managed::hash_firewall(&rules).unwrap();
+        let f = Fixture::new(vec![
+            json!({"kind":"delta", "cursor":"firewall-pending", "firewall":rules}),
+        ])
+        .await;
+        let client = f.client();
+        client.pull().await.unwrap();
+        assert!(client
+            .repo()
+            .unresolved_failures()
             .await
-            .expect("seed");
-        let ss = test_ss_driver(
-            &pool,
-            4433,
-            PortRange {
-                low: 4400,
-                high: 5099,
-            },
+            .unwrap()
+            .iter()
+            .any(|failure| failure.section == "firewall"
+                && failure.result == OutcomeResult::RuntimeFailure));
+        assert_eq!(
+            client
+                .repo()
+                .desired_policy("firewall")
+                .await
+                .unwrap()
+                .unwrap()
+                .1,
+            expected
         );
-        ss.set_listen(None, None, Some("old.example.com".into()))
-            .await
-            .expect("seed runtime host");
+        client.pull().await.unwrap();
+        let request = f
+            .center
+            .state
+            .configs
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .clone();
+        assert_eq!(
+            request["state"]["firewall_hash"], expected,
+            "firewall intent survives missing runtime support and must determine the config digest"
+        );
+    }
 
-        let snap = Snapshot {
-            settings: Some(SnapshotSettings {
-                domain: Some(None),
-                ..SnapshotSettings::default()
+    #[tokio::test]
+    async fn control_delivery_redirect_keeps_correlated_outcome_pending() {
+        let f = Fixture::new(vec![]).await;
+        let mut client = f.client();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        client.transport.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = attempts.clone();
+        let response_status = Arc::new(Mutex::new(StatusCode::SERVICE_UNAVAILABLE));
+        let response = response_status.clone();
+        let bodies = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let captured = bodies.clone();
+        let app = Router::new().route(
+            "/api/v1/nodes/node-test/report",
+            post(move |body: axum::body::Bytes| {
+                let observed = observed.clone();
+                let response = response.clone();
+                let captured = captured.clone();
+                async move {
+                    captured.lock().unwrap().push(body.to_vec());
+                    observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    *response.lock().unwrap()
+                }
             }),
-            ..Snapshot::default()
-        };
-        let outcome =
-            reconcile_outcome_with_runtime(&pool, &snap, ConflictPolicy::Keep, None, Some(&ss))
-                .await
-                .expect("reconcile");
-        assert!(outcome.stats.settings_changed);
-        let row = SettingsRepo::new(&pool).get().await.expect("settings");
-        assert!(row.domain.is_none());
-        assert_eq!(ss.public_host().await, "127.0.0.1");
-    }
-
-    #[tokio::test]
-    async fn full_reconcile_rejects_empty_user_id() {
-        let pool = test_pool().await;
-        let snap = full_snapshot(vec![user("  ", "alice", None)]);
-        let err = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .unwrap_err();
-        assert!(format!("{err}").contains("empty id"));
-    }
-
-    // ---------------- delta-mode tests ----------------
-
-    #[tokio::test]
-    async fn delta_upsert_creates_and_updates() {
-        let pool = test_pool().await;
-        seed_control_user(&pool, "u1", "alice", None).await;
-
-        let snap = delta_snapshot(
-            vec![
-                user("u1", "alice2", Some("renamed")),
-                user("u2", "bob", None),
-            ],
-            vec![],
         );
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let now = chrono::Utc::now().timestamp();
+        client.repo().enqueue_report(
+        &serde_json::to_vec_pretty(&json!({"cursor":"delivery", "outcomes":[{"section":"user", "user_id":"alice", "result":"completed"}]})).unwrap(),
+        now,
+    ).await.unwrap();
+        client.drain_reports(now).await.unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let unavailable = client
+            .repo()
+            .claim_due_reports(now + 120, 32)
             .await
-            .expect("reconcile");
-        assert_eq!(stats.mode, Some(ReconcileMode::Delta));
-        assert_eq!(stats.users_created, 1);
-        assert_eq!(stats.users_updated, 1);
-        assert_eq!(stats.users_deleted, 0);
-
-        let alice = UsersRepo::new(&pool).get("u1").await.unwrap().unwrap();
-        assert_eq!(alice.name, "alice2");
-        assert_eq!(alice.note.as_deref(), Some("renamed"));
-        assert!(UsersRepo::new(&pool).get("u2").await.unwrap().is_some());
+            .unwrap();
+        assert_eq!(
+            unavailable.len(),
+            1,
+            "a genuine service failure preserves the queued report"
+        );
+        *response_status.lock().unwrap() = StatusCode::FOUND;
+        client.drain_reports(now + 240).await.unwrap();
+        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 2);
+        let pending = client
+            .repo()
+            .claim_due_reports(now + 360, 32)
+            .await
+            .unwrap();
+        assert_eq!(pending.len(), 1, "a 302 response did not accept the report; its durable payload must remain available for retry");
+        assert_eq!(pending[0].payload, unavailable[0].payload);
+        let mut restarted = f.client();
+        restarted.transport.base_url = client.transport.base_url.clone();
+        *response_status.lock().unwrap() = StatusCode::OK;
+        restarted.drain_reports(now + 480).await.unwrap();
+        assert_eq!(
+            restarted
+                .repo()
+                .claim_due_reports(now + 600, 32)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        *response_status.lock().unwrap() = StatusCode::NO_CONTENT;
+        restarted.drain_reports(now + 720).await.unwrap();
+        assert!(restarted
+            .repo()
+            .claim_due_reports(now + 840, 32)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            bodies.lock().unwrap().as_slice(),
+            &[
+                unavailable[0].payload.clone(),
+                unavailable[0].payload.clone(),
+                unavailable[0].payload.clone(),
+                unavailable[0].payload.clone()
+            ]
+        );
+        server.abort();
     }
 
     #[tokio::test]
-    async fn delta_delete_always_removes_regardless_of_policy() {
-        let pool = test_pool().await;
-        seed_control_user(&pool, "u1", "alice", None).await;
-        seed_control_user(&pool, "u2", "bob", None).await;
-        let users = UsersRepo::new(&pool);
-
-        let snap = delta_snapshot(vec![], vec!["u1".into()]);
-        // policy=Keep on purpose: server-driven deletes still apply.
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
+    async fn control_hashes_preserve_initial_policy_before_accepted_intent() {
+        let f = Fixture::new(vec![]).await;
+        let client = f.client();
+        assert!(client
+            .repo()
+            .desired_policy("settings")
             .await
-            .expect("reconcile");
-        assert_eq!(stats.mode, Some(ReconcileMode::Delta));
-        assert_eq!(stats.users_deleted, 1);
-        assert_eq!(stats.users_created, 0);
-        assert!(users.get("u1").await.unwrap().is_none());
-        assert!(users.get("u2").await.unwrap().is_some());
+            .unwrap()
+            .is_none());
+        assert!(client
+            .repo()
+            .desired_policy("firewall")
+            .await
+            .unwrap()
+            .is_none());
+        let hashes = client.hashes().await.unwrap();
+        assert_eq!(
+            hashes["settings_hash"],
+            managed::hash_settings(&initial_settings(&client.source.config)).unwrap()
+        );
+        assert_eq!(
+            hashes["firewall_hash"],
+            managed::hash_firewall(&json!([])).unwrap()
+        );
     }
 
     #[tokio::test]
-    async fn delta_delete_unknown_id_is_silent() {
-        let pool = test_pool().await;
-        let snap = delta_snapshot(vec![], vec!["never-existed".into()]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
-        assert_eq!(stats.users_deleted, 0);
-        assert_eq!(stats.mode, Some(ReconcileMode::Delta));
+    async fn control_full_resolves_only_omitted_user_failures() {
+        let mut removed = user("removed-rejection");
+        removed["ss"] = json!({"psk":"invalid"});
+        let mut retained = user("retained-rejection");
+        retained["ss"] = json!({"psk":"invalid"});
+        let mut initial = full("failed", vec![removed, retained.clone()]);
+        initial["settings"]["quic"]["enabled"] = true.into();
+        let mut replacement = full("replaced", vec![retained]);
+        replacement["settings"]["quic"]["enabled"] = true.into();
+        let f = Fixture::new(vec![initial, replacement]).await;
+        let client = f.client();
+        client.pull().await.unwrap();
+        client.pull().await.unwrap();
+        let failures = client.repo().unresolved_failures().await.unwrap();
+        assert!(failures
+            .iter()
+            .all(|failure| failure.user_id.as_deref() != Some("removed-rejection")));
+        assert!(failures
+            .iter()
+            .any(|failure| failure.user_id.as_deref() == Some("retained-rejection")));
+        assert!(failures.iter().any(|failure| failure.section == "settings"
+            && failure.result == OutcomeResult::RuntimeFailure));
+        let outcome: (String, String) = sqlx::query_as("SELECT result,cursor FROM managed_outcomes WHERE section='user' AND user_id='removed-rejection'")
+            .fetch_one(&f.pool).await.unwrap();
+        assert_eq!(outcome, ("completed".into(), "replaced".into()));
+        assert_eq!(
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some("replaced")
+        );
     }
 
     #[tokio::test]
-    async fn delta_empty_payload_is_no_op() {
-        let pool = test_pool().await;
-        seed_control_user(&pool, "u1", "alice", None).await;
-        let snap = delta_snapshot(vec![], vec![]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, None)
-            .await
-            .expect("reconcile");
-        assert_eq!(stats.users_created, 0);
-        assert_eq!(stats.users_updated, 0);
-        assert_eq!(stats.users_deleted, 0);
-        assert_eq!(stats.mode, Some(ReconcileMode::Delta));
-        assert_eq!(UsersRepo::new(&pool).count().await.unwrap(), 1);
+    async fn control_status_requires_the_contract_acceptance_response() {
+        let f = Fixture::new(vec![]).await;
+        let mut client = f.client();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        client.transport.base_url = format!("http://{}", listener.local_addr().unwrap());
+        let code = Arc::new(Mutex::new(StatusCode::FOUND));
+        let response = code.clone();
+        let app = Router::new().route(
+            "/api/v1/nodes/node-test/status",
+            post(move || {
+                let response = response.clone();
+                async move { *response.lock().unwrap() }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        for rejected in [
+            StatusCode::FOUND,
+            StatusCode::OK,
+            StatusCode::ACCEPTED,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            *code.lock().unwrap() = rejected;
+            assert!(client.status().await.is_err());
+        }
+        *code.lock().unwrap() = StatusCode::NO_CONTENT;
+        client.status().await.unwrap();
+        server.abort();
     }
 
     #[tokio::test]
-    async fn delta_rejects_empty_delete_id() {
-        let pool = test_pool().await;
-        let snap = delta_snapshot(vec![], vec!["   ".into()]);
-        let err = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
+    async fn control_delta_releases_all_owned_grants_before_reassignment() {
+        let f = Fixture::new(vec![]).await;
+        f.runtime
+            .projector
+            .set_addresses("10.66.66.0/24".into(), vec!["10.66.66.1".parse().unwrap()])
+            .await;
+        let client = f.client();
+        let mut previous = user("z-owner");
+        previous["ss"] = json!({"psk":B64.encode([41;16]),"port":23001,"rate_kbps":0});
+        previous["proxy"] = json!({"username":"transferred-login","password":"synthetic-password"});
+        previous["wg_peers"] = json!([{"id":"transferred-peer","label":"client","public_key":B64.encode([43;32]),"psk":B64.encode([47;32]),"allowed_ip":"10.66.66.3","rate_kbps":0,"tunnel":{"psk":B64.encode([53;32])}}]);
+        client
+            .receive(
+                ConfigEnvelope::parse(
+                    json!({"kind":"delta","cursor":"owned","upsert":[previous.clone()]}),
+                )
+                .unwrap(),
+            )
             .await
-            .unwrap_err();
-        assert!(format!("{err}").contains("empty id"));
+            .unwrap();
+        client.resume().await.unwrap();
+        assert!(client
+            .repo()
+            .desired_user("z-owner")
+            .await
+            .unwrap()
+            .is_some());
+        let mut next = previous;
+        next["id"] = "a-owner".into();
+        next["name"] = "a-owner".into();
+        client.receive(ConfigEnvelope::parse(json!({"kind":"delta","cursor":"transferred","upsert":[next],"delete":["z-owner"]})).unwrap()).await.unwrap();
+        // A fresh client resumes the committed removal and assignment work.
+        f.client().resume().await.unwrap();
+        assert!(client
+            .repo()
+            .desired_user("z-owner")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(client
+            .repo()
+            .desired_user("a-owner")
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some("transferred")
+        );
+        let order: Vec<(String,)> = sqlx::query_as("SELECT user_id FROM managed_outcomes WHERE section='user' AND cursor='transferred' ORDER BY sequence")
+            .fetch_all(&f.pool).await.unwrap();
+        assert_eq!(order, vec![("z-owner".into(),), ("a-owner".into(),)]);
     }
 
-    // ---------------- source boundary (local vs control) ----------------
+    use super::*;
+    use axum::{
+        extract::State,
+        http::{HeaderMap as AxumHeaders, StatusCode},
+        routing::{get, post},
+        Json, Router,
+    };
+    use nsp_core::crypto::MasterKey;
+    use std::sync::Mutex;
 
-    #[tokio::test]
-    async fn full_replace_does_not_delete_local_users() {
-        // mode:replace + policy:Prune is the most aggressive setting
-        // — but `Local` rows are still structurally protected.
-        let pool = test_pool().await;
-        UsersRepo::new(&pool)
-            .create("admin-1", "admin-alice", None, None)
-            .await
-            .expect("seed local");
-        seed_control_user(&pool, "ctl-1", "ctl-bob", None).await;
-        seed_control_user(&pool, "ctl-2", "ctl-carol", None).await;
-
-        let snap = Snapshot {
-            mode: SnapshotMode::Replace,
-            users: Some(UsersSection::Full(vec![user("ctl-1", "ctl-bob", None)])),
-            ..Snapshot::default()
+    #[derive(Default)]
+    struct CenterState {
+        script: Mutex<Vec<Value>>,
+        configs: Mutex<Vec<Value>>,
+        statuses: Mutex<Vec<Value>>,
+        reports: Mutex<Vec<Value>>,
+        reject_report: std::sync::atomic::AtomicBool,
+        reject_section: Mutex<Option<String>>,
+        event_clients: Mutex<
+            Vec<tokio::sync::mpsc::UnboundedSender<Result<axum::body::Bytes, std::io::Error>>>,
+        >,
+        event_status: Mutex<Option<StatusCode>>,
+        event_redirect: Mutex<Option<String>>,
+        connections: std::sync::atomic::AtomicUsize,
+        hold_config: std::sync::atomic::AtomicBool,
+        config_entered: tokio::sync::Notify,
+        config_release: tokio::sync::Notify,
+        active_configs: std::sync::atomic::AtomicUsize,
+        overlapping_configs: std::sync::atomic::AtomicBool,
+        processing_pool: Mutex<Option<Pool>>,
+        fetch_times: Mutex<Vec<tokio::time::Instant>>,
+    }
+    struct Center {
+        state: Arc<CenterState>,
+        url: String,
+        task: JoinHandle<()>,
+    }
+    impl Drop for Center {
+        fn drop(&mut self) {
+            self.task.abort();
+        }
+    }
+    async fn config(
+        State(state): State<Arc<CenterState>>,
+        headers: AxumHeaders,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        assert_eq!(headers["authorization"], "Bearer synthetic-bearer");
+        let _: managed::ConfigRequest = serde_json::from_value(body.clone()).unwrap();
+        state.configs.lock().unwrap().push(body);
+        state
+            .fetch_times
+            .lock()
+            .unwrap()
+            .push(tokio::time::Instant::now());
+        let response = {
+            let mut script = state.script.lock().unwrap();
+            if script.is_empty() {
+                json!({"kind":"noop"})
+            } else {
+                script.remove(0)
+            }
         };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, None)
+        let processing_pool = state.processing_pool.lock().unwrap().clone();
+        if let Some(pool) = processing_pool {
+            let (pending,): (i64,) =
+                sqlx::query_as("SELECT COUNT(*) FROM managed_config_work WHERE completed=0")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            if pending != 0 {
+                state
+                    .overlapping_configs
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        if state
+            .active_configs
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+            != 0
+        {
+            state
+                .overlapping_configs
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        if state
+            .hold_config
+            .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            state.config_entered.notify_one();
+            state.config_release.notified().await;
+        }
+        state
+            .active_configs
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        Json(response)
+    }
+    async fn events(
+        State(state): State<Arc<CenterState>>,
+        headers: AxumHeaders,
+    ) -> axum::response::Response {
+        assert_eq!(headers["authorization"], "Bearer synthetic-bearer");
+        state
+            .connections
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Some(location) = state.event_redirect.lock().unwrap().clone() {
+            return axum::response::Response::builder()
+                .status(302)
+                .header("location", location)
+                .body(axum::body::Body::empty())
+                .unwrap();
+        }
+        if let Some(status) = *state.event_status.lock().unwrap() {
+            return axum::response::Response::builder()
+                .status(status)
+                .body(axum::body::Body::empty())
+                .unwrap();
+        }
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        state.event_clients.lock().unwrap().push(tx);
+        let stream = futures::stream::unfold(rx, |mut rx| async move {
+            rx.recv().await.map(|chunk| (chunk, rx))
+        });
+        axum::response::Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(axum::body::Body::from_stream(stream))
+            .unwrap()
+    }
+
+    async fn status(State(state): State<Arc<CenterState>>, Json(body): Json<Value>) -> StatusCode {
+        let _: managed::StatusRequest = serde_json::from_value(body.clone()).unwrap();
+        state.statuses.lock().unwrap().push(body);
+        StatusCode::NO_CONTENT
+    }
+    async fn report(State(state): State<Arc<CenterState>>, Json(body): Json<Value>) -> StatusCode {
+        let _: managed::ReportRequest = serde_json::from_value(body.clone()).unwrap();
+        state.reports.lock().unwrap().push(body.clone());
+        let selected = state
+            .reject_section
+            .lock()
+            .unwrap()
+            .as_ref()
+            .is_none_or(|section| {
+                body["outcomes"].as_array().unwrap().iter().any(|outcome| {
+                    outcome["section"].as_str() == Some(section) && outcome["result"] != "completed"
+                })
+            });
+        if selected
+            && state
+                .reject_report
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+        {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::NO_CONTENT
+        }
+    }
+    impl Center {
+        async fn new(script: Vec<Value>) -> Self {
+            let state = Arc::new(CenterState {
+                script: Mutex::new(script),
+                ..Default::default()
+            });
+            let app = Router::new()
+                .route("/api/v1/nodes/node-test/events", get(events))
+                .route("/api/v1/nodes/node-test/config", post(config))
+                .route("/api/v1/nodes/node-test/status", post(status))
+                .route("/api/v1/nodes/node-test/report", post(report))
+                .with_state(state.clone());
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let task = tokio::spawn(async move {
+                axum::serve(listener, app).await.unwrap();
+            });
+            Self { state, url, task }
+        }
+    }
+    struct Fixture {
+        _dir: tempfile::TempDir,
+        pool: Pool,
+        master: Arc<MasterKey>,
+        center: Center,
+        runtime: crate::managed_users::ManagedRuntime,
+        policy: Arc<crate::managed_policy::ManagedPolicy>,
+    }
+    impl Fixture {
+        async fn new(script: Vec<Value>) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let pool = nsp_db::open(&dir.path().join("control.sqlite"))
+                .await
+                .unwrap();
+            let master = Arc::new(MasterKey::generate());
+            let center = Center::new(script).await;
+            *center.state.processing_pool.lock().unwrap() = Some(pool.clone());
+            let service = json!({"public_host":"127.0.0.1","capabilities":[]});
+            let runtime = crate::managed_users::start(
+                pool.clone(),
+                master.clone(),
+                None,
+                None,
+                None,
+                &service,
+            )
             .await
-            .expect("reconcile");
-        assert_eq!(stats.users_deleted, 1); // only ctl-2 went away
-        let repo = UsersRepo::new(&pool);
-        assert!(repo.get("admin-1").await.unwrap().is_some()); // local survives
-        assert!(repo.get("ctl-1").await.unwrap().is_some());
-        assert!(repo.get("ctl-2").await.unwrap().is_none());
+            .unwrap();
+            let policy = crate::managed_policy::start(
+                true,
+                pool.clone(),
+                ProxyConfig::default(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &service,
+            )
+            .unwrap()
+            .unwrap()
+            .projector;
+            Self {
+                _dir: dir,
+                pool,
+                master,
+                center,
+                runtime,
+                policy,
+            }
+        }
+        fn client(&self) -> ControlClient {
+            let mut config = ProxyConfig::default();
+            config.http.listen = "127.0.0.1:8443".parse().unwrap();
+            config.control.enabled = true;
+            config.control.allow_insecure_http = true;
+            config.control.url = Some(self.center.url.clone());
+            ControlClient::new(
+                self.pool.clone(),
+                ServiceSource {
+                    config,
+                    quic_pin: None,
+                },
+                crate::enroll::Identity {
+                    node_id: "node-test".into(),
+                    center_url: self.center.url.clone(),
+                    bearer: "synthetic-bearer".into(),
+                },
+                Projectors {
+                    key: self.master.data_key(),
+                    users: self.runtime.projector.clone(),
+                    policy: self.policy.clone(),
+                    proxy: None,
+                },
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        }
+    }
+    fn start_control(f: &Fixture, interval_secs: u64) -> JoinHandle<()> {
+        let mut client = f.client();
+        client.source.config.control.interval_secs = interval_secs;
+        spawn(
+            client.pool,
+            client.source,
+            crate::enroll::Identity {
+                node_id: "node-test".into(),
+                center_url: f.center.url.clone(),
+                bearer: "synthetic-bearer".into(),
+            },
+            client.projectors,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    async fn until(mut predicate: impl AsyncFnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(4), async {
+            while !predicate().await {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("condition was not reached");
+    }
+
+    fn send_frame(f: &Fixture, bytes: &[u8]) {
+        let clients = f.center.state.event_clients.lock().unwrap();
+        let sender = clients
+            .iter()
+            .rev()
+            .find(|sender| !sender.is_closed())
+            .expect("live stream");
+        sender
+            .send(Ok(axum::body::Bytes::copy_from_slice(bytes)))
+            .unwrap();
+    }
+
+    async fn processed(f: &Fixture, cursor: &str) {
+        until(async || {
+            f.client()
+                .repo()
+                .processed_cursor()
+                .await
+                .unwrap()
+                .as_deref()
+                == Some(cursor)
+        })
+        .await;
+    }
+
+    struct RunningControl(JoinHandle<()>);
+    impl Drop for RunningControl {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
     }
 
     #[tokio::test]
-    async fn delta_delete_refuses_local_user() {
-        let pool = test_pool().await;
-        UsersRepo::new(&pool)
-            .create("admin-1", "admin-alice", None, None)
+    async fn node_sse_delivery_fragmented_multiline_wakes_long_periodic_loop() {
+        let f = Fixture::new(vec![]).await;
+        // Calibrate the request counter through one independently invoked real pull.
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), 0);
+        f.client().pull().await.unwrap();
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), 1);
+        let _running = RunningControl(start_control(&f, 60));
+        until(async || f.center.state.configs.lock().unwrap().len() >= 2).await;
+        until(async || !f.center.state.event_clients.lock().unwrap().is_empty()).await;
+        settled_count(&f).await;
+        f.center
+            .state
+            .script
+            .lock()
+            .unwrap()
+            .push(json!({"kind":"delta", "cursor":"fragmented", "upsert":[user("stream-user")]}));
+        until(async || !f.center.state.event_clients.lock().unwrap().is_empty()).await;
+        for chunk in [
+            b": comment\r\neve".as_slice(),
+            b"nt: config_changed\r\ndata: {\r\ndata: \"cursor\":\"fragmented\"}\r\n\r\n",
+        ] {
+            send_frame(&f, chunk);
+        }
+        processed(&f, "fragmented").await;
+        assert!(f
+            .client()
+            .repo()
+            .desired_user("stream-user")
             .await
-            .expect("seed local");
+            .unwrap()
+            .is_some());
+    }
 
-        let snap = delta_snapshot(vec![], vec!["admin-1".into()]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, None)
-            .await
-            .expect("reconcile");
-        assert_eq!(stats.users_deleted, 0);
-        assert_eq!(stats.users_skipped_local, 1);
-        // The local user must still be there.
-        assert!(UsersRepo::new(&pool)
-            .get("admin-1")
+    async fn settled_count(f: &Fixture) -> usize {
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        let count = f.center.state.configs.lock().unwrap().len();
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), count);
+        count
+    }
+
+    #[tokio::test]
+    async fn node_sse_delivery_equal_cursor_bursts_and_inflight_notification() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let f = Fixture::new(vec![]).await;
+        let anchor = tokio::time::Instant::now();
+        let known = anchor + Duration::from_secs(1);
+        assert_eq!(known.duration_since(anchor), Duration::from_secs(1));
+        assert_eq!(known.duration_since(anchor), Duration::from_secs(1));
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), 0);
+        f.client().pull().await.unwrap();
+        assert_eq!(f.center.state.configs.lock().unwrap().len(), 1);
+        let _running = RunningControl(start_control(&f, 60));
+        until(async || !f.center.state.event_clients.lock().unwrap().is_empty()).await;
+        f.center
+            .state
+            .script
+            .lock()
+            .unwrap()
+            .push(json!({"kind":"delta","cursor":"same","upsert":[user("same-user")]}));
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"same\"}\n\n",
+        );
+        processed(&f, "same").await;
+        let baseline = settled_count(&f).await;
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"same\"}\n\n",
+        );
+        assert_eq!(
+            settled_count(&f).await,
+            baseline,
+            "equal processed cursor must not fetch"
+        );
+        f.center
+            .state
+            .script
+            .lock()
+            .unwrap()
+            .push(json!({"kind":"delta","cursor":"burst-19","upsert":[user("burst-user")]}));
+        let burst: String = (0..20)
+            .map(|i| format!("event: config_changed\ndata: {{\"cursor\":\"burst-{i}\"}}\n\n"))
+            .collect();
+        send_frame(&f, burst.as_bytes());
+        processed(&f, "burst-19").await;
+        let after_burst = settled_count(&f).await;
+        assert!(
+            after_burst - baseline <= 2,
+            "a burst must coalesce into at most two pulls"
+        );
+        f.center
+            .state
+            .script
+            .lock()
+            .unwrap()
+            .push(json!({"kind":"delta","cursor":"inflight","upsert":[user("inflight-user")]}));
+        f.center.state.hold_config.store(true, SeqCst);
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"inflight\"}\n\n",
+        );
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            f.center.state.config_entered.notified(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            f.center.state.configs.lock().unwrap().len(),
+            after_burst + 1
+        );
+        f.center.state.script.lock().unwrap().push(
+            json!({"kind":"delta","cursor":"during-fetch","upsert":[user("after-inflight")]}),
+        );
+        send_frame(&f, b"event: config_changed\ndata: {\"cursor\":\"during-fetch\"}\n\nevent: config_changed\ndata: {\"cursor\":\"during-fetch\"}\n\n");
+        // Hold the response open while the stream delivers the notification.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        f.center.state.config_release.notify_one();
+        processed(&f, "during-fetch").await;
+        assert_eq!(
+            settled_count(&f).await,
+            after_burst + 2,
+            "in-flight notification needs exactly one further fetch"
+        );
+        let times = f.center.state.fetch_times.lock().unwrap();
+        for pair in times[baseline..].windows(2) {
+            assert!(pair[1].duration_since(pair[0]) >= Duration::from_millis(250));
+            assert!(pair[1].duration_since(pair[0]) >= Duration::from_millis(250));
+        }
+        assert!(
+            !f.center.state.overlapping_configs.load(SeqCst),
+            "no fetch may overlap another fetch or unfinished application"
+        );
+    }
+
+    #[tokio::test]
+    async fn node_sse_delivery_protocol_error_closes_without_applying_cursor() {
+        use std::sync::atomic::Ordering::SeqCst;
+        for invalid in [
+            b"event: config_changed\ndata: {\"cursor\":\"bad\",\"extra\":1}\n\n".to_vec(),
+            vec![b'x'; 4097],
+        ] {
+            let f = Fixture::new(vec![]).await;
+            let _running = RunningControl(start_control(&f, 60));
+            until(async || !f.center.state.event_clients.lock().unwrap().is_empty()).await;
+            let baseline = settled_count(&f).await;
+            f.center
+                .state
+                .script
+                .lock()
+                .unwrap()
+                .push(json!({"kind":"delta", "cursor":"bad", "upsert":[user("not-announced")]}));
+            *f.center.state.event_status.lock().unwrap() = Some(StatusCode::SERVICE_UNAVAILABLE);
+            send_frame(&f, &invalid);
+            until(async || {
+                f.center
+                    .state
+                    .event_clients
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|sender| sender.is_closed())
+            })
+            .await;
+            assert_eq!(f.client().repo().processed_cursor().await.unwrap(), None);
+            until(async || f.center.state.connections.load(SeqCst) >= 2).await;
+            assert_eq!(
+                settled_count(&f).await,
+                baseline,
+                "a rejected frame must not wake a fetch"
+            );
+            assert_eq!(f.client().repo().processed_cursor().await.unwrap(), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn node_sse_recovery_drop_reconnects_and_fetches_without_announcement() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let f = Fixture::new(vec![
+            json!({"kind":"delta","cursor":"known","upsert":[user("known-user") ]}),
+        ])
+        .await;
+        let _running = RunningControl(start_control(&f, 60));
+        until(async || !f.center.state.event_clients.lock().unwrap().is_empty()).await;
+        processed(&f, "known").await;
+        send_frame(
+            &f,
+            b"event: config_changed\ndata: {\"cursor\":\"known\"}\n\n",
+        );
+        settled_count(&f).await;
+        f.center
+            .state
+            .script
+            .lock()
+            .unwrap()
+            .push(json!({"kind":"delta","cursor":"missed","upsert":[user("missed-user")]}));
+        f.center.state.event_clients.lock().unwrap().clear();
+        processed(&f, "missed").await;
+        assert!(f.center.state.connections.load(SeqCst) >= 2);
+        assert!(f
+            .client()
+            .repo()
+            .desired_user("missed-user")
             .await
             .unwrap()
             .is_some());
     }
 
     #[tokio::test]
-    async fn upsert_id_collision_with_local_user_is_skipped() {
-        let pool = test_pool().await;
-        // Admin pre-created a user with id "shared".
-        UsersRepo::new(&pool)
-            .create("shared", "admin-alice", Some("admin note"), None)
+    async fn node_sse_recovery_periodic_pull_survives_stream_auth_failure() {
+        use std::sync::atomic::Ordering::SeqCst;
+        let f = Fixture::new(vec![]).await;
+        // Persist an enrolled identity and compare every ownership-bearing column.
+        sqlx::query("UPDATE managed_enrollment SET state='enrolled',node_id='node-test',center_url=?,sealed_bearer=? WHERE singleton=1")
+            .bind(&f.center.url).bind(b"synthetic-sealed-identity".as_slice()).execute(&f.pool).await.unwrap();
+        let identity: (String, String, String, Vec<u8>) = sqlx::query_as("SELECT state,node_id,center_url,sealed_bearer FROM managed_enrollment WHERE singleton=1").fetch_one(&f.pool).await.unwrap();
+        assert_eq!(identity.0, "enrolled");
+        *f.center.state.event_status.lock().unwrap() = Some(StatusCode::UNAUTHORIZED);
+        let client = f.client();
+        let (wakes, _) = tokio::sync::watch::channel(events::Wake::default());
+        assert!(client
+            .transport
+            .read_events(&wakes)
             .await
-            .expect("seed local");
-
-        // Control center attempts to "own" the same id with different
-        // attributes via Full snapshot. Must be refused.
-        let snap = full_snapshot(vec![user("shared", "control-bob", Some("control note"))]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
-        assert_eq!(stats.users_created, 0);
-        assert_eq!(stats.users_updated, 0);
-        assert_eq!(stats.users_skipped_local, 1);
-
-        let row = UsersRepo::new(&pool).get("shared").await.unwrap().unwrap();
-        assert_eq!(row.source, UserSource::Local);
-        assert_eq!(row.name, "admin-alice");
-        assert_eq!(row.note.as_deref(), Some("admin note"));
-    }
-
-    #[tokio::test]
-    async fn newly_created_users_carry_control_source_tag() {
-        let pool = test_pool().await;
-        let snap = full_snapshot(vec![user("ctl-1", "alice", None)]);
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
-        assert_eq!(stats.users_created, 1);
-
-        let row = UsersRepo::new(&pool)
-            .get("ctl-1")
+            .unwrap_err()
+            .to_string()
+            .contains("authentication failure"));
+        let _running = RunningControl(start_control(&f, 5));
+        until(async || !f.center.state.configs.lock().unwrap().is_empty()).await;
+        f.center
+            .state
+            .script
+            .lock()
+            .unwrap()
+            .push(json!({"kind":"delta","cursor":"periodic","upsert":[user("periodic-user")]}));
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while client.repo().processed_cursor().await.unwrap().as_deref() != Some("periodic") {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(f.center.state.connections.load(SeqCst) >= 2);
+        let after: (String, String, String, Vec<u8>) = sqlx::query_as("SELECT state,node_id,center_url,sealed_bearer FROM managed_enrollment WHERE singleton=1").fetch_one(&f.pool).await.unwrap();
+        assert_eq!(
+            after, identity,
+            "authentication failure must preserve enrolled ownership and bearer"
+        );
+        assert!(client
+            .repo()
+            .desired_user("periodic-user")
             .await
             .unwrap()
-            .expect("row");
-        assert_eq!(row.source, UserSource::Control);
+            .is_some());
     }
 
     #[tokio::test]
-    async fn reconcile_emits_audit_entries_for_control_mutations() {
-        // Asserts: control-driven creates/updates/deletes show up
-        // in `audit_log` tagged with the "control" actor, so
-        // operators can answer "did the control center change this
-        // user, or did I?" from the same log everyone reads.
-        let pool = test_pool().await;
-        let audit = AuditRepo::new(&pool);
-
-        // 1. create
-        reconcile(
-            &pool,
-            &full_snapshot(vec![user("ctl-a", "alice", None)]),
-            ConflictPolicy::Keep,
-            None,
-        )
-        .await
-        .expect("reconcile create");
-
-        // 2. update (rename)
-        reconcile(
-            &pool,
-            &full_snapshot(vec![user("ctl-a", "alice-2", Some("note"))]),
-            ConflictPolicy::Keep,
-            None,
-        )
-        .await
-        .expect("reconcile update");
-
-        // 3. delete via delta
-        reconcile(
-            &pool,
-            &delta_snapshot(vec![], vec!["ctl-a".into()]),
-            ConflictPolicy::Keep,
-            None,
-        )
-        .await
-        .expect("reconcile delete");
-
-        let entries = audit.list(50).await.expect("audit list");
-        let actions: Vec<&str> = entries.iter().map(|e| e.action.as_str()).collect();
-        assert!(
-            actions.contains(&"control.user.create"),
-            "create entry missing; got {actions:?}"
+    async fn node_sse_recovery_cross_origin_redirect_forwards_no_bearer() {
+        let f = Fixture::new(vec![]).await;
+        let received = Arc::new(Mutex::new(Vec::<AxumHeaders>::new()));
+        let witness = received.clone();
+        let app = Router::new().route(
+            "/target",
+            get(move |headers: AxumHeaders| {
+                let witness = witness.clone();
+                async move {
+                    witness.lock().unwrap().push(headers);
+                    StatusCode::OK
+                }
+            }),
         );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let location = format!("http://{}/target", listener.local_addr().unwrap());
+        let _server = RunningControl(tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap()
+        }));
+        crate::tls::install_default_crypto_provider();
+        // Calibrate the receiving endpoint by making one known unauthenticated request.
+        reqwest::get(&location).await.unwrap();
+        assert_eq!(received.lock().unwrap().len(), 1);
+        assert!(!received.lock().unwrap()[0].contains_key("authorization"));
+        received.lock().unwrap().clear();
+        *f.center.state.event_redirect.lock().unwrap() = Some(location);
+        let (wakes, _) = tokio::sync::watch::channel(events::Wake::default());
+        assert!(f.client().transport.read_events(&wakes).await.is_err());
         assert!(
-            actions.contains(&"control.user.update"),
-            "update entry missing; got {actions:?}"
+            received.lock().unwrap().is_empty(),
+            "redirect target must never receive a request or bearer"
         );
+    }
+
+    fn user(id: &str) -> Value {
+        json!({"id":id,"name":id,"note":null,"expires_at":null,"wg_peers":[]})
+    }
+    fn full(cursor: &str, users: Vec<Value>) -> Value {
+        json!({"kind":"full","cursor":cursor,"users":users,"settings":crate::managed_policy::tests::settings(),"firewall":[]})
+    }
+
+    #[test]
+    fn control_rejects_legacy_wire_response() {
+        let old = json!({"cursor":"old","mode":"merge","users":[]});
         assert!(
-            actions.contains(&"control.user.delete"),
-            "delete entry missing; got {actions:?}"
+            ConfigEnvelope::parse(old).is_err(),
+            "legacy response must be rejected"
         );
-        // Every entry from the reconciler must be tagged as the
-        // control actor — easier on log filters than picking
-        // through detail blobs.
-        for e in &entries {
-            assert_eq!(e.actor, "control", "non-control actor in entry: {e:?}");
-        }
     }
-
-    // ---------------- report() event channel ----------------
-
     #[test]
-    fn report_returns_false_when_no_poller_is_active_yet() {
-        // A fresh process with control disabled means the global
-        // sender was never installed; report() must not panic and
-        // must signal no-op so callers know to log/store locally.
-        // (Note: this test only passes deterministically when run
-        // first / when the OnceLock hasn't been set by another
-        // test in the same process. We accept either outcome and
-        // just assert the call doesn't panic.)
-        let _ = report(Issue::capability(
-            "test_no_poller",
-            Severity::Info,
-            "this should be a no-op when no poller is active",
-        ));
-    }
-
-    #[tokio::test]
-    async fn report_channel_coalesces_burst_into_one_batch() {
-        // Mirror the report task's coalesce loop: when the first
-        // event arrives, collect everything that comes in within
-        // a short window before sending one POST.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Issue>();
-
-        // Three rapid events, simulating an anomaly detector that
-        // saw multiple peers cross a threshold at once.
-        tx.send(Issue::for_subject(
-            "user_high_traffic",
-            Severity::Warn,
-            "01HZ-alice",
-            "1.5 GB rx in last hour",
-        ))
-        .unwrap();
-        tx.send(Issue::for_subject(
-            "user_high_traffic",
-            Severity::Warn,
-            "01HZ-bob",
-            "2.1 GB rx in last hour",
-        ))
-        .unwrap();
-        tx.send(Issue::capability(
-            "node_anomaly",
-            Severity::Error,
-            "disk full at /work/data",
-        ))
-        .unwrap();
-
-        // Replicate the report loop's draining + coalesce window.
-        let first = rx.recv().await.expect("at least one event");
-        let mut events = vec![first];
-        let coalesce = tokio::time::sleep(Duration::from_millis(10));
-        tokio::pin!(coalesce);
-        loop {
-            tokio::select! {
-                Some(more) = rx.recv() => events.push(more),
-                () = &mut coalesce => break,
-            }
-        }
-        while let Ok(more) = rx.try_recv() {
-            events.push(more);
-        }
-
-        assert_eq!(events.len(), 3, "all three events coalesced into one batch");
-        assert_eq!(events[0].code, "user_high_traffic");
-        assert_eq!(events[0].subject.as_deref(), Some("01HZ-alice"));
-        assert_eq!(events[2].code, "node_anomaly");
-        assert!(events[2].subject.is_none());
-    }
-
-    #[tokio::test]
-    async fn report_request_body_carries_events_and_cursor() {
-        let events = vec![
-            Issue::for_subject(
-                "user_high_traffic",
-                Severity::Warn,
-                "01HZ-alice",
-                "1.5 GB rx",
-            ),
-            Issue::capability("node_anomaly", Severity::Error, "disk full"),
-        ];
-        let body = ReportRequest {
-            node_id: "node-1",
-            version: VERSION,
-            cursor: Some("v42"),
-            events: &events,
-        };
-        let json = serde_json::to_value(&body).expect("serialize");
-        assert_eq!(json["node_id"], "node-1");
-        assert_eq!(json["cursor"], "v42");
-        let arr = json["events"].as_array().expect("events array");
-        assert_eq!(arr.len(), 2);
-        assert_eq!(arr[0]["code"], "user_high_traffic");
-        assert_eq!(arr[0]["subject"], "01HZ-alice");
-        assert_eq!(arr[1]["code"], "node_anomaly");
-        assert!(arr[1].get("subject").is_none());
-    }
-
-    // ---------------- issue reporting ----------------
-
-    #[test]
-    fn live_issues_report_iptables_unavailable_when_manager_is_none() {
-        let issues = collect_live_issues(None, None, None);
-        let codes: Vec<&str> = issues.iter().map(|i| i.code).collect();
-        assert!(codes.contains(&"iptables_unavailable"));
-        assert!(codes.contains(&"ss_disabled"));
-        assert!(codes.contains(&"wg_disabled"));
-    }
-
-    #[test]
-    fn live_issues_have_no_subject_for_capability_gaps() {
-        let issues = collect_live_issues(None, None, None);
-        for issue in issues {
-            assert!(issue.subject.is_none(), "capability issues are host-wide");
+    fn control_strict_envelope_rejects_ambiguous_null_and_duplicate_identities() {
+        for value in [
+            json!({"kind":"reset","cursor":"x"}),
+            json!({"kind":"noop","users":[]}),
+            json!({"kind":"delta","cursor":"x"}),
+            json!({"kind":"delta","cursor":"x","settings":null}),
+            json!({"kind":"delta","cursor":"x","upsert":[user("a")],"delete":["a"]}),
+            full("x", vec![user("a"), user("a")]),
+        ] {
+            assert!(ConfigEnvelope::parse(value).is_err());
         }
     }
 
     #[tokio::test]
-    async fn reconcile_outcome_emits_issue_for_local_id_collision() {
-        let pool = test_pool().await;
-        UsersRepo::new(&pool)
-            .create("shared", "admin-alice", None, None)
+    async fn control_receives_before_apply_and_advances_only_after_all_outcomes() {
+        let f = Fixture::new(vec![]).await;
+        let client = f.client();
+        let cursor = "  opaque|\ncafé  ";
+        client
+            .receive(
+                ConfigEnvelope::parse(full(cursor, vec![user("first"), user("last")])).unwrap(),
+            )
             .await
-            .expect("seed local");
-
-        let snap = full_snapshot(vec![user("shared", "control-bob", None)]);
-        let outcome = reconcile_outcome(&pool, &snap, ConflictPolicy::Keep, None)
+            .unwrap();
+        let work = client.repo().incomplete().await.unwrap();
+        assert_eq!(work.len(), 1);
+        assert_eq!(work[0].items.len(), 4);
+        assert!(UsersRepo::new(&f.pool)
+            .get("first")
             .await
-            .expect("reconcile");
-        assert_eq!(outcome.stats.users_skipped_local, 1);
-        let issue = outcome
-            .issues
+            .unwrap()
+            .is_none());
+        assert!(client.repo().processed_cursor().await.unwrap().is_none());
+        assert!(client.repo().complete(work[0].id).await.is_err());
+        client.resume().await.unwrap();
+        assert_eq!(
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some(cursor)
+        );
+        assert!(client.repo().incomplete().await.unwrap().is_empty());
+        assert!(UsersRepo::new(&f.pool).get("last").await.unwrap().is_some());
+        client.pull().await.unwrap();
+        assert_eq!(f.center.state.configs.lock().unwrap()[0]["cursor"], cursor);
+    }
+
+    #[tokio::test]
+    async fn control_restart_resumes_only_incomplete_items_and_outbox_retries() {
+        let f = Fixture::new(vec![]).await;
+        let client = f.client();
+        client.receive(ConfigEnvelope::parse(json!({"kind":"delta","cursor":"restart","upsert":[user("finished"),user("unfinished")]})).unwrap()).await.unwrap();
+        let work = client.repo().incomplete().await.unwrap().remove(0);
+        let sequence = client.repo().next_outcome_sequence().await.unwrap();
+        // A completed item whose runtime row is absent would be recreated if replayed.
+        client
+            .repo()
+            .record_progress(
+                work.id,
+                &WorkItem::new("user", Some("finished"), None),
+                &Outcome::new("completed", None, None),
+                sequence,
+            )
+            .await
+            .unwrap();
+        drop(client);
+        let restarted = f.client();
+        restarted.pull().await.unwrap();
+        assert!(UsersRepo::new(&f.pool)
+            .get("finished")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(UsersRepo::new(&f.pool)
+            .get("unfinished")
+            .await
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            f.center.state.configs.lock().unwrap()[0]["cursor"],
+            "restart"
+        );
+        f.center
+            .state
+            .reject_report
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        let now = chrono::Utc::now().timestamp();
+        restarted.drain_reports(now).await.unwrap();
+        let first = f.center.state.reports.lock().unwrap()[0].clone();
+        drop(restarted);
+        f.client().drain_reports(now + 30).await.unwrap();
+        assert_eq!(
+            *f.center.state.reports.lock().unwrap().last().unwrap(),
+            first
+        );
+        assert!(f
+            .client()
+            .repo()
+            .claim_due_reports(now + 90, 32)
+            .await
+            .unwrap()
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn control_full_delta_failures_status_and_later_correction() {
+        let mut bad = user("bad");
+        bad["ss"] = json!({"psk":"synthetic_invalid"});
+        let f = Fixture::new(vec![
+            full("full", vec![user("before"), bad, user("after")]),
+            json!({"kind":"delta","cursor":"delta","upsert":[user("bad")],"delete":["before"]}),
+            json!({"kind":"reset"}),
+            json!({"kind":"noop"}),
+        ])
+        .await;
+        let client = f.client();
+        client.pull().await.unwrap();
+        assert_eq!(
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some("full")
+        );
+        assert!(UsersRepo::new(&f.pool)
+            .get("after")
+            .await
+            .unwrap()
+            .is_some());
+        client.status().await.unwrap();
+        let statuses = f.center.state.statuses.lock().unwrap().clone();
+        let failures = statuses[0]["runtime"]["managed_failures"]
+            .as_array()
+            .unwrap();
+        assert!(failures
             .iter()
-            .find(|i| i.code == "user_id_conflict_local")
-            .expect("issue present");
-        assert_eq!(issue.severity, Severity::Error);
-        assert_eq!(issue.subject.as_deref(), Some("shared"));
-    }
-
-    #[tokio::test]
-    async fn reconcile_outcome_emits_issue_when_delta_delete_targets_local() {
-        let pool = test_pool().await;
-        UsersRepo::new(&pool)
-            .create("admin-1", "admin-alice", None, None)
+            .any(|failure| failure["user_id"] == "bad" && failure["code"] == "invalid_user"));
+        drop(statuses);
+        client.pull().await.unwrap();
+        assert!(UsersRepo::new(&f.pool)
+            .get("before")
             .await
-            .expect("seed local");
-
-        let snap = delta_snapshot(vec![], vec!["admin-1".into()]);
-        let outcome = reconcile_outcome(&pool, &snap, ConflictPolicy::Prune, None)
-            .await
-            .expect("reconcile");
-        let issue = outcome
-            .issues
-            .iter()
-            .find(|i| i.code == "user_delete_refused_local")
-            .expect("issue present");
-        assert_eq!(issue.subject.as_deref(), Some("admin-1"));
-    }
-
-    #[tokio::test]
-    async fn reconcile_outcome_emits_issue_when_iptables_section_skipped() {
-        // No iptables manager + a non-empty iptables section in the
-        // snapshot ⇒ should both warn-log AND surface the event so
-        // the control center sees that its directives didn't land.
-        let pool = test_pool().await;
-        let snap = Snapshot {
-            iptables: Some(vec![SnapshotRule {
-                table: "filter".into(),
-                chain: "INPUT".into(),
-                spec: "-p tcp --dport 22 -j ACCEPT".into(),
-                comment: None,
-                priority: 0,
-            }]),
-            ..Snapshot::default()
-        };
-        let outcome = reconcile_outcome(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
-        assert!(outcome
-            .issues
-            .iter()
-            .any(|i| i.code == "iptables_section_skipped" && i.severity == Severity::Warn));
-    }
-
-    // ---------------- format compatibility ----------------
-
-    #[test]
-    fn legacy_users_array_parses_as_full() {
-        let json = r#"{
-            "settings": null,
-            "users": [
-                {"id": "u1", "name": "alice"},
-                {"id": "u2", "name": "bob", "note": "x"}
-            ]
-        }"#;
-        let snap: Snapshot = serde_json::from_str(json).expect("parse legacy");
-        assert!(snap.cursor.is_none());
-        match snap.users {
-            Some(UsersSection::Full(list)) => {
-                assert_eq!(list.len(), 2);
-                assert_eq!(list[1].note.as_deref(), Some("x"));
-            }
-            other => panic!("expected Full, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn delta_payload_parses_as_delta() {
-        let json = r#"{
-            "cursor": "abc-123",
-            "users": {
-                "upsert": [{"id": "u1", "name": "alice"}],
-                "delete": ["u2"]
-            }
-        }"#;
-        let snap: Snapshot = serde_json::from_str(json).expect("parse delta");
-        assert_eq!(snap.cursor.as_deref(), Some("abc-123"));
-        match snap.users {
-            Some(UsersSection::Delta(d)) => {
-                assert_eq!(d.upsert.len(), 1);
-                assert_eq!(d.delete, vec!["u2".to_owned()]);
-            }
-            other => panic!("expected Delta, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn missing_users_section_parses_as_none() {
-        let json = r#"{"cursor": "v9"}"#;
-        let snap: Snapshot = serde_json::from_str(json).expect("parse minimal");
-        assert!(snap.users.is_none());
-        assert_eq!(snap.cursor.as_deref(), Some("v9"));
-    }
-
-    // ---------------- cursor persistence ----------------
-
-    #[tokio::test]
-    async fn cursor_round_trips_through_db() {
-        let pool = test_pool().await;
-        assert!(read_cursor(&pool).await.unwrap().is_none());
-        write_cursor(&pool, "v42").await.expect("write");
-        assert_eq!(read_cursor(&pool).await.unwrap().as_deref(), Some("v42"));
-        write_cursor(&pool, "v43").await.expect("overwrite");
-        assert_eq!(read_cursor(&pool).await.unwrap().as_deref(), Some("v43"));
-    }
-
-    #[tokio::test]
-    async fn write_cursor_rejects_empty() {
-        let pool = test_pool().await;
-        assert!(write_cursor(&pool, "").await.is_err());
-        assert!(write_cursor(&pool, "   ").await.is_err());
-        assert!(read_cursor(&pool).await.unwrap().is_none());
-    }
-
-    #[tokio::test]
-    async fn clear_cursor_makes_read_return_none() {
-        let pool = test_pool().await;
-        write_cursor(&pool, "v1").await.expect("write");
-        assert_eq!(read_cursor(&pool).await.unwrap().as_deref(), Some("v1"));
-        clear_cursor(&pool).await.expect("clear");
-        assert!(read_cursor(&pool).await.unwrap().is_none());
-        // Idempotent: clearing an already-empty slot is fine.
-        clear_cursor(&pool).await.expect("clear again");
-    }
-
-    // ---------------- replace mode + reset ----------------
-
-    #[tokio::test]
-    async fn replace_mode_prunes_missing_users_even_under_keep_policy() {
-        let pool = test_pool().await;
-        seed_control_user(&pool, "u1", "alice", None).await;
-        seed_control_user(&pool, "u2", "bob", None).await;
-
-        let snap = Snapshot {
-            mode: SnapshotMode::Replace,
-            users: Some(UsersSection::Full(vec![user("u1", "alice", None)])),
-            ..Snapshot::default()
-        };
-        // policy=Keep on purpose: server's mode:replace should override.
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile");
-        assert_eq!(stats.users_deleted, 1);
-        assert_eq!(UsersRepo::new(&pool).count().await.unwrap(), 1);
-    }
-
-    #[test]
-    fn replace_mode_parses() {
-        let json = r#"{"mode":"replace","users":[]}"#;
-        let snap: Snapshot = serde_json::from_str(json).expect("parse");
-        assert_eq!(snap.mode, SnapshotMode::Replace);
-    }
-
-    #[test]
-    fn reset_field_parses() {
-        let json = r#"{"reset":true,"cursor":"v9"}"#;
-        let snap: Snapshot = serde_json::from_str(json).expect("parse");
-        assert!(snap.reset);
-        assert_eq!(snap.cursor.as_deref(), Some("v9"));
-    }
-
-    // ---------------- iptables ----------------
-
-    use async_trait::async_trait;
-    use nsp_netctl::{NetctlError, ReconcileReport, Result as NetResult};
-    use tokio::sync::Mutex;
-
-    /// Minimal in-memory `IptablesManager` test double. Only the
-    /// methods the control reconciler invokes are implemented.
-    struct FakeIptables {
-        inner: Mutex<Vec<StoredRule>>,
-        next_id: Mutex<u64>,
-    }
-
-    impl FakeIptables {
-        fn new() -> Self {
-            Self {
-                inner: Mutex::new(Vec::new()),
-                next_id: Mutex::new(0),
-            }
-        }
-
-        fn seed(&self, rules: Vec<StoredRule>) {
-            let mut guard = self.inner.try_lock().expect("seed lock");
-            *guard = rules;
-        }
-
-        async fn snapshot(&self) -> Vec<StoredRule> {
-            self.inner.lock().await.clone()
-        }
-    }
-
-    #[async_trait]
-    impl IptablesManager for FakeIptables {
-        async fn register(
-            &self,
-            source: Source,
-            rules: Vec<RuleSpec>,
-            _opts: RegisterOptions,
-        ) -> NetResult<Vec<StoredRule>> {
-            let mut guard = self.inner.lock().await;
-            let mut id_guard = self.next_id.lock().await;
-            let now = chrono::Utc::now().timestamp();
-            let mut out = Vec::with_capacity(rules.len());
-            for spec in rules {
-                *id_guard += 1;
-                let stored = StoredRule {
-                    id: format!("fake-{}", *id_guard),
-                    source,
-                    priority: spec.priority,
-                    table: spec.table,
-                    chain: spec.chain,
-                    spec: spec.spec,
-                    comment: spec.comment,
-                    created_at: now,
-                    updated_at: now,
-                };
-                guard.push(stored.clone());
-                out.push(stored);
-            }
-            Ok(out)
-        }
-
-        async fn remove_by_source(&self, source: Source) -> NetResult<usize> {
-            let mut guard = self.inner.lock().await;
-            let before = guard.len();
-            guard.retain(|r| r.source != source);
-            Ok(before - guard.len())
-        }
-
-        async fn remove_user_rule(&self, id: &str) -> NetResult<()> {
-            self.remove_by_id(id, Source::User).await
-        }
-
-        async fn remove_control_rule(&self, id: &str) -> NetResult<()> {
-            self.remove_by_id(id, Source::Control).await
-        }
-
-        async fn list(&self, filter: ListFilter) -> NetResult<Vec<StoredRule>> {
-            let guard = self.inner.lock().await;
-            let out = match filter.source {
-                Some(s) => guard.iter().filter(|r| r.source == s).cloned().collect(),
-                None => guard.clone(),
-            };
-            Ok(out)
-        }
-
-        async fn verify(&self, _spec: &RuleSpec, _opts: RegisterOptions) -> NetResult<()> {
-            unimplemented!("verify not exercised by control reconciler tests")
-        }
-
-        async fn reconcile(&self) -> NetResult<ReconcileReport> {
-            unimplemented!("reconcile not exercised by control reconciler tests")
-        }
-    }
-
-    impl FakeIptables {
-        async fn remove_by_id(&self, id: &str, expected: Source) -> NetResult<()> {
-            let mut guard = self.inner.lock().await;
-            let pos = guard
+            .unwrap()
+            .is_none());
+        client.status().await.unwrap();
+        assert!(
+            !f.center.state.statuses.lock().unwrap()[1]["runtime"]["managed_failures"]
+                .as_array()
+                .unwrap()
                 .iter()
-                .position(|r| r.id == id)
-                .ok_or_else(|| NetctlError::NotFound(id.to_owned()))?;
-            if guard[pos].source != expected {
-                return Err(NetctlError::Forbidden(format!(
-                    "rule {id} owned by {} cannot be deleted as {}",
-                    guard[pos].source.as_tag(),
-                    expected.as_tag()
-                )));
-            }
-            guard.remove(pos);
+                .any(|failure| failure["user_id"] == "bad")
+        );
+        client.pull().await.unwrap();
+        assert!(client.repo().processed_cursor().await.unwrap().is_none());
+        client.pull().await.unwrap();
+        assert!(f.center.state.configs.lock().unwrap()[3]
+            .get("cursor")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn control_status_preserves_live_quic_before_first_policy() {
+        let f = Fixture::new(vec![]).await;
+        nsp_db::ManagedEnrollmentRepo::new(&f.pool)
+            .transition(
+                nsp_db::ManagedEnrollmentState::None,
+                nsp_db::ManagedEnrollmentState::Pending,
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let mut client = f.client();
+        client.source.config.obfuscation.enabled = true;
+        client.source.quic_pin = Some("ab".repeat(32));
+        let before: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM managed_desired_policy")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        client.status().await.unwrap();
+        let body = f.center.state.statuses.lock().unwrap()[0].clone();
+        assert!(
+            body["service"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("quic")),
+            "status must retain the live gateway before the first policy"
+        );
+        assert_eq!(body["runtime"]["quic_running"], true);
+        assert_eq!(body["service"]["quic_cert_pin"], "ab".repeat(32));
+        let after: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM managed_desired_policy")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(before, after, "status must not write policy state");
+        let mut policy = crate::managed_policy::tests::settings();
+        policy["domain"] = "node.example.invalid".into();
+        let policy: managed::ManagedSettings = serde_json::from_value(policy).unwrap();
+        nsp_db::SettingsRepo::new(&f.pool)
+            .save_effective_managed_policy(
+                &policy,
+                &client.source.config.dns,
+                &client.source.config.split_tunnel,
+            )
+            .await
+            .unwrap();
+        client.status().await.unwrap();
+        let body = f.center.state.statuses.lock().unwrap()[1].clone();
+        assert!(
+            !body["service"]["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("quic")),
+            "a committed disable must refresh the descriptor"
+        );
+        assert_eq!(body["runtime"]["quic_running"], false);
+    }
+
+    #[tokio::test]
+    async fn control_policy_failure_does_not_block_unconditional_pull_after_reset() {
+        let mut snapshot = full("policy-failure", vec![]);
+        snapshot["settings"]["dns"]["enabled"] = true.into();
+        snapshot["settings"]["dns"]["primary_upstreams"] =
+            json!([{"url":"udp://1.1.1.1:53","tls_insecure":false}]);
+        let f = Fixture::new(vec![
+            snapshot,
+            json!({"kind":"reset"}),
+            json!({"kind":"noop"}),
+        ])
+        .await;
+        let client = f.client();
+        client.pull().await.unwrap();
+        assert!(client
+            .repo()
+            .unresolved_failures()
+            .await
+            .unwrap()
+            .iter()
+            .any(|failure| failure.section == "settings"
+                && failure.result == OutcomeResult::RuntimeFailure));
+        client.retry_policies().await.unwrap();
+        client.pull().await.unwrap();
+        assert!(client.repo().processed_cursor().await.unwrap().is_none());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM managed_config_work")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        client
+            .retry_policies()
+            .await
+            .expect("policy retry must allow the unconditional pull after reset");
+        client.pull().await.unwrap();
+        assert!(f
+            .center
+            .state
+            .configs
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .get("cursor")
+            .is_none());
+        assert!(client.repo().processed_cursor().await.unwrap().is_none());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM managed_config_work")
+                .fetch_one(&f.pool)
+                .await
+                .unwrap(),
+            count
+        );
+        assert!(
+            !client
+                .repo()
+                .unresolved_failures()
+                .await
+                .unwrap()
+                .is_empty(),
+            "reset retains convergence failures until corrected"
+        );
+    }
+
+    #[tokio::test]
+    async fn control_fixed_codes_survive_untrusted_credentials_retry_and_restart() {
+        for credential in [
+            "fake_secret_one",
+            "runtime_unavailable",
+            "valid_machine_grammar",
+        ] {
+            let f = Fixture::new(vec![]).await;
+            let client = f.client();
+            let mut bad = user("bad");
+            bad["note"] = credential.into();
+            bad["ss"] = json!({"psk":credential});
+            client
+                .receive(
+                    ConfigEnvelope::parse(json!({"kind":"delta","cursor":"fixed","upsert":[bad]}))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            drop(client);
+            f.client().resume().await.unwrap();
+            f.client().status().await.unwrap();
+            let value = f.center.state.statuses.lock().unwrap()[0].clone();
+            assert_eq!(
+                value["runtime"]["managed_failures"][0]["code"],
+                "invalid_user"
+            );
+            f.center
+                .state
+                .reject_report
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            let now = chrono::Utc::now().timestamp();
+            f.client().drain_reports(now).await.unwrap();
+            f.client().drain_reports(now + 30).await.unwrap();
+            let reports = f.center.state.reports.lock().unwrap();
+            assert_eq!(reports[0], reports[1]);
+            assert_eq!(reports[1]["outcomes"][0]["code"], "invalid_user");
+            assert!(!serde_json::to_string(&reports[1])
+                .unwrap()
+                .contains(credential));
+        }
+    }
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    use nsp_netctl::{DefaultManager, IptablesBackend, LiveRule, NetctlError};
+    use nsp_wg_driver::{
+        backend::{BackendBringUp, BackendPeer, BackendPeerStats, ResolvedBackend, WgBackend},
+        BackendKind, WgConfig,
+    };
+    use std::{
+        net::{IpAddr, Ipv4Addr},
+        sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+    use tokio::sync::RwLock;
+    #[derive(Debug, Default)]
+    struct Backend {
+        peers: RwLock<Vec<BackendPeer>>,
+        failed: AtomicBool,
+        diagnostic: Mutex<String>,
+    }
+    #[async_trait::async_trait]
+    impl WgBackend for Backend {
+        fn kind(&self) -> BackendKind {
+            BackendKind::Userspace
+        }
+        async fn up(&self, params: BackendBringUp) -> nsp_wg_driver::Result<()> {
+            *self.peers.write().await = params.initial_peers;
             Ok(())
         }
-    }
-
-    fn snapshot_rule(table: &str, chain: &str, spec: &str) -> SnapshotRule {
-        SnapshotRule {
-            table: table.to_owned(),
-            chain: chain.to_owned(),
-            spec: spec.to_owned(),
-            comment: None,
-            priority: 0,
+        async fn down(&self) -> nsp_wg_driver::Result<()> {
+            self.peers.write().await.clear();
+            Ok(())
+        }
+        async fn is_running(&self) -> bool {
+            true
+        }
+        async fn add_or_update_peer(&self, peer: BackendPeer) -> nsp_wg_driver::Result<()> {
+            let mut peers = self.peers.write().await;
+            peers.retain(|old| old.public_key != peer.public_key);
+            peers.push(peer);
+            Ok(())
+        }
+        async fn remove_peer(&self, public_key: &[u8; 32]) -> nsp_wg_driver::Result<()> {
+            if self.failed.load(Ordering::SeqCst) {
+                return Err(nsp_wg_driver::WgError::Invalid(
+                    self.diagnostic.lock().unwrap().clone(),
+                ));
+            }
+            self.peers
+                .write()
+                .await
+                .retain(|peer| &peer.public_key != public_key);
+            Ok(())
+        }
+        async fn list_peer_stats(&self) -> nsp_wg_driver::Result<Vec<BackendPeerStats>> {
+            Ok(self
+                .peers
+                .read()
+                .await
+                .iter()
+                .map(|peer| BackendPeerStats {
+                    public_key: peer.public_key,
+                    allowed_ip: Some(peer.allowed_ip),
+                    preshared_key: peer.preshared_key,
+                    rx_bytes: 0,
+                    tx_bytes: 0,
+                    last_handshake: None,
+                })
+                .collect())
+        }
+        fn availability(&self) -> nsp_wg_driver::backend::BackendAvailability {
+            nsp_wg_driver::backend::BackendAvailability::ok()
         }
     }
-
-    #[tokio::test]
-    async fn iptables_inserts_when_empty() {
-        let pool = test_pool().await;
-        let fake = FakeIptables::new();
-        let snap = Snapshot {
-            iptables: Some(vec![
-                snapshot_rule("filter", "INPUT", "-p tcp --dport 22 -j ACCEPT"),
-                snapshot_rule("filter", "INPUT", "-p tcp --dport 443 -j ACCEPT"),
-            ]),
-            ..Snapshot::default()
-        };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, Some(&fake))
-            .await
-            .expect("reconcile");
-        assert_eq!(stats.iptables_added, 2);
-        assert_eq!(stats.iptables_kept, 0);
-        assert_eq!(stats.iptables_removed, 0);
-        let snap_rules = fake.snapshot().await;
-        assert_eq!(snap_rules.len(), 2);
-        assert!(snap_rules.iter().all(|r| r.source == Source::Control));
+    fn wg_config() -> WgConfig {
+        WgConfig {
+            interface: "wg-managed-test".into(),
+            listen_port: 51820,
+            subnet: Some("10.66.66.0/24".parse().unwrap()),
+            endpoint_host: Some("example.test".into()),
+            wan_interface: None,
+            backend: BackendKind::Userspace,
+        }
     }
-
-    #[tokio::test]
-    async fn iptables_keeps_unchanged_and_skips_kernel() {
-        let pool = test_pool().await;
-        let fake = FakeIptables::new();
-        // Pre-seed a rule that matches the snapshot exactly.
-        fake.seed(vec![StoredRule {
-            id: "existing".into(),
-            source: Source::Control,
-            priority: 0,
-            table: "filter".into(),
-            chain: "INPUT".into(),
-            spec: "-p tcp --dport 22 -j ACCEPT".into(),
-            comment: None,
-            created_at: 0,
-            updated_at: 0,
-        }]);
-        let snap = Snapshot {
-            iptables: Some(vec![snapshot_rule(
-                "filter",
-                "INPUT",
-                "-p tcp --dport 22 -j ACCEPT",
-            )]),
-            ..Snapshot::default()
-        };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, Some(&fake))
-            .await
-            .expect("reconcile");
-        assert_eq!(stats.iptables_added, 0);
-        assert_eq!(stats.iptables_kept, 1);
-        assert_eq!(stats.iptables_removed, 0);
-        // Same rule still present, untouched.
-        let live = fake.snapshot().await;
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].id, "existing");
+    fn reserve_port() -> u16 {
+        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
     }
-
+    #[derive(Default)]
+    struct CountingBackend {
+        calls: AtomicUsize,
+        failure: std::sync::Mutex<Option<String>>,
+        rules: std::sync::Mutex<Vec<LiveRule>>,
+    }
+    #[async_trait::async_trait]
+    impl IptablesBackend for CountingBackend {
+        async fn check(&self, _: &str, _: &str, _: &[String]) -> nsp_netctl::Result<bool> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        }
+        async fn append(
+            &self,
+            table: &str,
+            chain: &str,
+            spec: &[String],
+        ) -> nsp_netctl::Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(text) = self.failure.lock().unwrap().take() {
+                return Err(NetctlError::Backend(text));
+            }
+            self.rules.lock().unwrap().push(LiveRule {
+                table: table.into(),
+                chain: chain.into(),
+                spec: spec.join(" "),
+                comment_tag: spec.last().cloned(),
+            });
+            Ok(())
+        }
+        async fn insert(
+            &self,
+            table: &str,
+            chain: &str,
+            position: usize,
+            spec: &[String],
+        ) -> nsp_netctl::Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(text) = self.failure.lock().unwrap().take() {
+                return Err(NetctlError::Backend(text));
+            }
+            let mut rules = self.rules.lock().unwrap();
+            let indices = rules
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.table == table && row.chain == chain)
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            if position == 0 || position > indices.len() + 1 {
+                return Err(nsp_netctl::NetctlError::Invalid(
+                    "invalid rule position".into(),
+                ));
+            }
+            let index = indices.get(position - 1).copied().unwrap_or(rules.len());
+            rules.insert(
+                index,
+                LiveRule {
+                    table: table.into(),
+                    chain: chain.into(),
+                    spec: spec.join(" "),
+                    comment_tag: spec.last().cloned(),
+                },
+            );
+            Ok(())
+        }
+        async fn delete(
+            &self,
+            table: &str,
+            chain: &str,
+            spec: &[String],
+        ) -> nsp_netctl::Result<()> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.rules.lock().unwrap().retain(|row| {
+                row.table != table || row.chain != chain || row.spec != spec.join(" ")
+            });
+            Ok(())
+        }
+        async fn list_all(&self) -> nsp_netctl::Result<Vec<LiveRule>> {
+            Ok(self.rules.lock().unwrap().clone())
+        }
+    }
     #[tokio::test]
-    async fn iptables_under_prune_policy_replaces_changed_rules() {
-        let pool = test_pool().await;
-        let fake = FakeIptables::new();
-        fake.seed(vec![
-            StoredRule {
-                id: "keep-me".into(),
-                source: Source::Control,
-                priority: 0,
-                table: "filter".into(),
-                chain: "INPUT".into(),
-                spec: "-p tcp --dport 22 -j ACCEPT".into(),
-                comment: None,
-                created_at: 0,
-                updated_at: 0,
+    async fn control_full_removes_allocations_before_narrowing_subnet() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("subnet.sqlite"))
+            .await
+            .unwrap();
+        let master = Arc::new(MasterKey::generate());
+        let backend = Arc::new(Backend::default());
+        let wg = WgDriver::with_backend(
+            wg_config(),
+            pool.clone(),
+            master.clone(),
+            backend.clone(),
+            ResolvedBackend {
+                requested: BackendKind::Userspace,
+                effective: BackendKind::Userspace,
             },
-            StoredRule {
-                id: "stale".into(),
-                source: Source::Control,
-                priority: 0,
-                table: "filter".into(),
-                chain: "INPUT".into(),
-                spec: "-p tcp --dport 80 -j ACCEPT".into(),
-                comment: None,
-                created_at: 0,
-                updated_at: 0,
+        );
+        wg.spawn_real().await.unwrap();
+        let mut config = ProxyConfig::default();
+        config.http.listen = "127.0.0.1:8443".parse().unwrap();
+        config.wireguard.enabled = true;
+        config.wireguard.subnet = "10.66.66.0/24".into();
+        config.control.enabled = true;
+        config.control.allow_insecure_http = true;
+        let service = crate::descriptor::build(&config, None, Some(&wg), None)
+            .await
+            .unwrap();
+        let users = crate::managed_users::start(
+            pool.clone(),
+            master.clone(),
+            None,
+            None,
+            Some(wg.clone()),
+            &service,
+        )
+        .await
+        .unwrap();
+        let manager: Arc<dyn IptablesManager> = Arc::new(DefaultManager::new(
+            Arc::new(CountingBackend::default()),
+            pool.clone(),
+        ));
+        let policy = crate::managed_policy::start(
+            true,
+            pool.clone(),
+            config.clone(),
+            None,
+            None,
+            Some(wg.clone()),
+            None,
+            None,
+            Some(manager.clone()),
+            &service,
+        )
+        .unwrap()
+        .unwrap();
+        let mut old = user("old-allocation");
+        old["wg_peers"] = json!([{"id":"old-peer","label":"outside narrowed subnet","public_key":B64.encode([19;32]),"psk":B64.encode([23;32]),"allowed_ip":"10.66.66.200","rate_kbps":0}]);
+        let mut next = user("new-allocation");
+        next["wg_peers"] = json!([{"id":"new-peer","label":"inside narrowed subnet","public_key":B64.encode([29;32]),"psk":B64.encode([31;32]),"allowed_ip":"10.66.66.3","rate_kbps":0}]);
+        let mut initial = full("wide", vec![old]);
+        initial["settings"]["wg_subnet"] = "10.66.66.0/24".into();
+        let mut narrowed = full("narrowed", vec![next]);
+        narrowed["settings"]["wg_subnet"] = "10.66.66.0/29".into();
+        let mut rejected = full("removed-with-rejected-settings", vec![]);
+        rejected["settings"]["wg_subnet"] = "invalid-subnet".into();
+        let center = Center::new(vec![initial, narrowed, rejected]).await;
+        config.control.url = Some(center.url.clone());
+        let client = ControlClient::new(
+            pool.clone(),
+            ServiceSource {
+                config,
+                quic_pin: None,
             },
-        ]);
-        let snap = Snapshot {
-            iptables: Some(vec![
-                snapshot_rule("filter", "INPUT", "-p tcp --dport 22 -j ACCEPT"),
-                snapshot_rule("filter", "INPUT", "-p tcp --dport 443 -j ACCEPT"),
-            ]),
-            ..Snapshot::default()
-        };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, Some(&fake))
-            .await
-            .expect("reconcile");
-        assert_eq!(stats.iptables_kept, 1);
-        assert_eq!(stats.iptables_removed, 1); // stale ":80" gone
-        assert_eq!(stats.iptables_added, 1); // ":443" added
-        let live = fake.snapshot().await;
-        let specs: Vec<&str> = live.iter().map(|r| r.spec.as_str()).collect();
-        assert!(specs.contains(&"-p tcp --dport 22 -j ACCEPT"));
-        assert!(specs.contains(&"-p tcp --dport 443 -j ACCEPT"));
-        assert!(!specs.contains(&"-p tcp --dport 80 -j ACCEPT"));
-    }
-
-    #[tokio::test]
-    async fn iptables_under_keep_policy_keeps_local_extras() {
-        // Same fixtures as the prune test above, but with policy=Keep
-        // the stale ":80" rule must survive.
-        let pool = test_pool().await;
-        let fake = FakeIptables::new();
-        fake.seed(vec![StoredRule {
-            id: "extra".into(),
-            source: Source::Control,
-            priority: 0,
-            table: "filter".into(),
-            chain: "INPUT".into(),
-            spec: "-p tcp --dport 80 -j ACCEPT".into(),
-            comment: None,
-            created_at: 0,
-            updated_at: 0,
-        }]);
-        let snap = Snapshot {
-            iptables: Some(vec![snapshot_rule(
-                "filter",
-                "INPUT",
-                "-p tcp --dport 22 -j ACCEPT",
-            )]),
-            ..Snapshot::default()
-        };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, Some(&fake))
-            .await
-            .expect("reconcile");
-        assert_eq!(stats.iptables_added, 1);
-        assert_eq!(stats.iptables_removed, 0); // pre-existing :80 stays
-        let live = fake.snapshot().await;
-        let specs: Vec<&str> = live.iter().map(|r| r.spec.as_str()).collect();
-        assert!(specs.contains(&"-p tcp --dport 22 -j ACCEPT"));
-        assert!(specs.contains(&"-p tcp --dport 80 -j ACCEPT"));
-    }
-
-    #[tokio::test]
-    async fn iptables_replace_mode_overrides_keep_policy() {
-        // Server requests `mode: "replace"` even though operator
-        // policy is Keep — the server's per-response demand wins.
-        let pool = test_pool().await;
-        let fake = FakeIptables::new();
-        fake.seed(vec![StoredRule {
-            id: "extra".into(),
-            source: Source::Control,
-            priority: 0,
-            table: "filter".into(),
-            chain: "INPUT".into(),
-            spec: "-p tcp --dport 80 -j ACCEPT".into(),
-            comment: None,
-            created_at: 0,
-            updated_at: 0,
-        }]);
-        let snap = Snapshot {
-            mode: SnapshotMode::Replace,
-            iptables: Some(vec![snapshot_rule(
-                "filter",
-                "INPUT",
-                "-p tcp --dport 22 -j ACCEPT",
-            )]),
-            ..Snapshot::default()
-        };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, Some(&fake))
-            .await
-            .expect("reconcile");
-        assert_eq!(stats.iptables_added, 1);
-        assert_eq!(stats.iptables_removed, 1); // :80 evicted by mode=replace
-        let live = fake.snapshot().await;
-        assert_eq!(live.len(), 1);
-        assert_eq!(live[0].spec, "-p tcp --dport 22 -j ACCEPT");
-    }
-
-    #[tokio::test]
-    async fn iptables_empty_list_under_prune_clears_only_control_source() {
-        let pool = test_pool().await;
-        let fake = FakeIptables::new();
-        fake.seed(vec![
-            StoredRule {
-                id: "ctl".into(),
-                source: Source::Control,
-                priority: 0,
-                table: "filter".into(),
-                chain: "INPUT".into(),
-                spec: "-p tcp --dport 22 -j ACCEPT".into(),
-                comment: None,
-                created_at: 0,
-                updated_at: 0,
+            crate::enroll::Identity {
+                node_id: "node-test".into(),
+                center_url: center.url.clone(),
+                bearer: "synthetic-bearer".into(),
             },
-            StoredRule {
-                id: "wg".into(),
-                source: Source::WgDriver,
-                priority: 0,
-                table: "nat".into(),
-                chain: "POSTROUTING".into(),
-                spec: "-s 10.66.66.0/24 -j MASQUERADE".into(),
-                comment: None,
-                created_at: 0,
-                updated_at: 0,
+            Projectors {
+                key: master.data_key(),
+                users: users.projector.clone(),
+                policy: policy.projector.clone(),
+                proxy: None,
             },
-        ]);
-        let snap = Snapshot {
-            iptables: Some(vec![]),
-            ..Snapshot::default()
-        };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, Some(&fake))
+            Some(manager),
+            None,
+            Some(wg.clone()),
+        )
+        .unwrap();
+        client.pull().await.unwrap();
+        assert!(client
+            .repo()
+            .desired_user("old-allocation")
             .await
-            .expect("reconcile");
-        assert_eq!(stats.iptables_removed, 1);
-        let live = fake.snapshot().await;
-        assert_eq!(live.len(), 1);
-        // wg-driver rule untouched.
-        assert_eq!(live[0].source, Source::WgDriver);
-    }
-
-    #[tokio::test]
-    async fn iptables_section_absent_leaves_state_alone() {
-        let pool = test_pool().await;
-        let fake = FakeIptables::new();
-        fake.seed(vec![StoredRule {
-            id: "ctl".into(),
-            source: Source::Control,
-            priority: 0,
-            table: "filter".into(),
-            chain: "INPUT".into(),
-            spec: "-p tcp --dport 22 -j ACCEPT".into(),
-            comment: None,
-            created_at: 0,
-            updated_at: 0,
-        }]);
-        let snap = Snapshot::default();
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, Some(&fake))
+            .unwrap()
+            .is_some());
+        assert_eq!(backend.peers.read().await.len(), 1);
+        assert_eq!(wg.subnet().await.unwrap().to_string(), "10.66.66.0/24");
+        client.pull().await.unwrap();
+        assert_eq!(
+            wg.subnet().await.unwrap().to_string(),
+            "10.66.66.0/29",
+            "full replacement must release omitted allocations before settings validation"
+        );
+        assert!(client
+            .repo()
+            .desired_user("old-allocation")
             .await
-            .expect("reconcile");
-        assert_eq!(stats.iptables_added, 0);
-        assert_eq!(stats.iptables_removed, 0);
-        assert_eq!(stats.iptables_kept, 0);
-        let live = fake.snapshot().await;
-        assert_eq!(live.len(), 1);
-    }
-
-    #[tokio::test]
-    async fn iptables_rejects_blank_fields() {
-        let pool = test_pool().await;
-        let fake = FakeIptables::new();
-        let snap = Snapshot {
-            iptables: Some(vec![snapshot_rule("filter", "INPUT", "  ")]),
-            ..Snapshot::default()
-        };
-        let err = reconcile(&pool, &snap, ConflictPolicy::Keep, Some(&fake))
+            .unwrap()
+            .is_none());
+        assert!(client
+            .repo()
+            .desired_user("new-allocation")
             .await
-            .unwrap_err();
-        assert!(format!("{err}").contains("empty spec"));
-    }
-
-    #[tokio::test]
-    async fn iptables_section_without_manager_is_warned_not_failed() {
-        let pool = test_pool().await;
-        let snap = Snapshot {
-            iptables: Some(vec![snapshot_rule(
-                "filter",
-                "INPUT",
-                "-p tcp --dport 22 -j ACCEPT",
-            )]),
-            ..Snapshot::default()
-        };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Keep, None)
-            .await
-            .expect("reconcile should not fail");
-        // Counters stay zero — nothing was applied.
-        assert_eq!(stats.iptables_added, 0);
-        assert_eq!(stats.iptables_removed, 0);
-        assert_eq!(stats.iptables_kept, 0);
-    }
-
-    #[test]
-    fn iptables_section_parses() {
-        let json = r#"{
-            "iptables": [
-                {"table":"filter","chain":"INPUT","spec":"-j ACCEPT"},
-                {"table":"nat","chain":"POSTROUTING","spec":"-j MASQUERADE","comment":"wg","priority":10}
+            .unwrap()
+            .is_some());
+        assert_eq!(backend.peers.read().await[0].public_key, [29; 32]);
+        let outcomes: Vec<(String, String, String)> = sqlx::query_as("SELECT section,user_id,result FROM managed_outcomes WHERE cursor='narrowed' AND (section IN ('settings','firewall') OR section='user') ORDER BY sequence")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(
+            outcomes
+                .iter()
+                .map(|row| (row.0.as_str(), row.1.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("user", "old-allocation"),
+                ("settings", ""),
+                ("firewall", ""),
+                ("user", "new-allocation")
             ]
-        }"#;
-        let snap: Snapshot = serde_json::from_str(json).expect("parse");
-        let rules = snap.iptables.expect("iptables present");
-        assert_eq!(rules.len(), 2);
-        assert_eq!(rules[1].comment.as_deref(), Some("wg"));
-        assert_eq!(rules[1].priority, 10);
-    }
-
-    // ---------------- HTTP client ----------------
-
-    #[test]
-    fn build_client_requires_url_token_node_id() {
-        let mut cfg = ControlConfig {
-            enabled: true,
-            ..ControlConfig::default()
-        };
-        assert!(build_client(&cfg).is_err()); // missing url
-
-        cfg.url = Some("https://control.test".into());
-        assert!(build_client(&cfg).is_err()); // missing node_id
-
-        cfg.node_id = Some("node-1".into());
-        assert!(build_client(&cfg).is_err()); // missing token
-
-        cfg.token = Some(secrecy::SecretString::from("t".to_owned()));
-        let client = build_client(&cfg).expect("client");
-        assert!(client.config_url().ends_with("/api/v1/nodes/node-1/config"));
-    }
-
-    // ---------------- LocalState + hashing ----------------
-
-    #[tokio::test]
-    async fn local_state_for_empty_db_is_stable() {
-        let pool = test_pool().await;
-        let s1 = collect_state(&pool, None).await;
-        let s2 = collect_state(&pool, None).await;
-        assert_eq!(s1.users.count, 0);
-        assert_eq!(s1.iptables.count, 0);
-        // Same DB content ⇒ identical hashes across calls.
-        assert_eq!(s1.settings.hash, s2.settings.hash);
-        assert_eq!(s1.users.hash, s2.users.hash);
-        assert_eq!(s1.iptables.hash, s2.iptables.hash);
-        // Hashes are non-empty hex strings.
-        assert_eq!(s1.settings.hash.len(), 64);
-        assert_eq!(s1.users.hash.len(), 64);
-        assert_eq!(s1.iptables.hash.len(), 64);
+        );
+        assert!(
+            outcomes.iter().all(|row| row.2 == "completed"),
+            "{outcomes:?}"
+        );
+        assert_eq!(
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some("narrowed")
+        );
+        client.pull().await.unwrap();
+        assert!(client
+            .repo()
+            .desired_user("new-allocation")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(backend.peers.read().await.is_empty());
+        assert_eq!(wg.subnet().await.unwrap().to_string(), "10.66.66.0/29");
+        let outcomes: Vec<(String,String,String)> = sqlx::query_as("SELECT section,user_id,result FROM managed_outcomes WHERE cursor='removed-with-rejected-settings' AND section IN ('user','settings','firewall') ORDER BY sequence")
+            .fetch_all(&pool).await.unwrap();
+        assert_eq!(
+            outcomes,
+            vec![
+                ("user".into(), "new-allocation".into(), "completed".into()),
+                ("settings".into(), "".into(), "rejected".into()),
+                ("firewall".into(), "".into(), "completed".into())
+            ]
+        );
+        assert_eq!(
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some("removed-with-rejected-settings")
+        );
+        wg.stop().await.unwrap();
     }
 
     #[tokio::test]
-    async fn local_state_users_hash_is_order_independent() {
-        // The state hash covers only the control slice. Seed control
-        // rows in opposite orders into two pools and assert the
-        // digest matches.
-        let pool_a = test_pool().await;
-        let pool_b = test_pool().await;
-        seed_control_user(&pool_a, "u1", "alice", None).await;
-        seed_control_user(&pool_a, "u2", "bob", None).await;
-        seed_control_user(&pool_b, "u2", "bob", None).await;
-        seed_control_user(&pool_b, "u1", "alice", None).await;
-        let a = collect_state(&pool_a, None).await;
-        let b = collect_state(&pool_b, None).await;
-        assert_eq!(a.users.hash, b.users.hash);
-        assert_eq!(a.users.count, 2);
-    }
-
-    #[tokio::test]
-    async fn local_state_users_hash_excludes_local_admin_rows() {
-        // A local user appearing/disappearing must not perturb the
-        // hash that the control center compares against — the server
-        // has no opinion on local rows.
-        let pool = test_pool().await;
-        let baseline = collect_state(&pool, None).await;
-        UsersRepo::new(&pool)
-            .create("admin-user", "admin-alice", None, None)
+    async fn control_production_construction_projects_real_drivers_and_fixed_diagnostics() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("production.sqlite"))
             .await
             .unwrap();
-        let after_local = collect_state(&pool, None).await;
-        assert_eq!(baseline.users.hash, after_local.users.hash);
-        assert_eq!(after_local.users.count, 0); // control slice is still empty
-    }
-
-    #[tokio::test]
-    async fn local_state_users_hash_changes_when_control_note_changes() {
-        let pool = test_pool().await;
-        seed_control_user(&pool, "u1", "alice", None).await;
-        let before = collect_state(&pool, None).await;
-        UsersRepo::new(&pool)
-            .update_note("u1", Some("changed"))
-            .await
-            .unwrap();
-        let after = collect_state(&pool, None).await;
-        assert_ne!(before.users.hash, after.users.hash);
-    }
-
-    #[tokio::test]
-    async fn local_state_settings_hash_changes_when_domain_changes() {
-        let pool = test_pool().await;
-        let s1 = collect_state(&pool, None).await;
-        SettingsRepo::new(&pool)
-            .patch(SettingsPatch {
-                domain: Some(Some("a.example".into())),
-                ..Default::default()
-            })
-            .await
-            .unwrap();
-        let s2 = collect_state(&pool, None).await;
-        assert_ne!(s1.settings.hash, s2.settings.hash);
-        assert_eq!(s2.settings.domain.as_deref(), Some("a.example"));
-    }
-
-    #[tokio::test]
-    async fn local_state_iptables_hash_ignores_whitespace_and_order() {
-        let pool = test_pool().await;
-        let fake_a = FakeIptables::new();
-        let fake_b = FakeIptables::new();
-        // a in canonical form
-        fake_a.seed(vec![
-            StoredRule {
-                id: "1".into(),
-                source: Source::Control,
-                priority: 0,
-                table: "filter".into(),
-                chain: "INPUT".into(),
-                spec: "-p tcp --dport 22 -j ACCEPT".into(),
-                comment: None,
-                created_at: 0,
-                updated_at: 0,
-            },
-            StoredRule {
-                id: "2".into(),
-                source: Source::Control,
-                priority: 5,
-                table: "nat".into(),
-                chain: "POSTROUTING".into(),
-                spec: "-j MASQUERADE".into(),
-                comment: Some("c".into()),
-                created_at: 0,
-                updated_at: 0,
-            },
-        ]);
-        // b: reversed order + extra whitespace inside spec
-        fake_b.seed(vec![
-            StoredRule {
-                id: "x".into(),
-                source: Source::Control,
-                priority: 5,
-                table: "nat".into(),
-                chain: "POSTROUTING".into(),
-                spec: "-j   MASQUERADE".into(),
-                comment: Some("c".into()),
-                created_at: 0,
-                updated_at: 0,
-            },
-            StoredRule {
-                id: "y".into(),
-                source: Source::Control,
-                priority: 0,
-                table: "filter".into(),
-                chain: "INPUT".into(),
-                spec: "-p tcp  --dport 22 -j ACCEPT".into(),
-                comment: None,
-                created_at: 0,
-                updated_at: 0,
-            },
-        ]);
-        let a = collect_state(&pool, Some(&fake_a)).await;
-        let b = collect_state(&pool, Some(&fake_b)).await;
-        assert_eq!(a.iptables.count, 2);
-        assert_eq!(b.iptables.count, 2);
-        assert_eq!(a.iptables.hash, b.iptables.hash);
-    }
-
-    #[tokio::test]
-    async fn sync_request_body_includes_state_and_cursor() {
-        let pool = test_pool().await;
-        // Control-source row: the count/hash report it.
-        seed_control_user(&pool, "u1", "alice", None).await;
-        // A local row the config report should NOT include.
-        UsersRepo::new(&pool)
-            .create("admin", "admin", None, None)
-            .await
-            .unwrap();
-        let state = collect_state(&pool, None).await;
-        let body = SyncRequest {
-            node_id: "node-1",
-            version: VERSION,
-            cursor: Some("v42"),
-            state: &state,
-        };
-        let json = serde_json::to_value(&body).expect("serialize");
-        assert_eq!(json["node_id"], "node-1");
-        assert_eq!(json["version"], VERSION);
-        assert_eq!(json["cursor"], "v42");
-        assert_eq!(json["state"]["users"]["count"], 1);
-        assert!(json["state"]["users"]["hash"].as_str().is_some());
-        // /config payload is intentionally minimal — no services,
-        // last_apply, or issues. Those live on /status.
-        assert!(json["state"].get("services").is_none());
-        assert!(json.get("last_apply").is_none());
-        assert!(json.get("issues").is_none());
-    }
-
-    #[tokio::test]
-    async fn status_request_body_includes_services_traffic_and_apply() {
-        let pool = test_pool().await;
-        let report = collect_status(&pool, None, None).await;
-        let body = StatusRequest {
-            node_id: "n",
-            version: VERSION,
-            cursor: Some("v42"),
-            report: &report,
-            last_apply: ApplyReport {
-                users_created: 1,
-                mode: Some("full"),
-                ..ApplyReport::default()
-            },
-            issues: &[],
-        };
-        let json = serde_json::to_value(&body).expect("serialize");
-        assert_eq!(json["cursor"], "v42");
-        // Services block lives on /status now.
-        assert_eq!(json["report"]["services"]["ss_running"], false);
-        assert_eq!(json["report"]["services"]["wg_running"], false);
-        // Traffic block always present (even empty).
-        assert!(json["report"]["traffic"]["wg"]["peers"].is_array());
-        // last_apply present because non-empty.
-        assert_eq!(json["last_apply"]["users_created"], 1);
-        assert_eq!(json["last_apply"]["mode"], "full");
-        // Empty issues ⇒ field omitted.
-        assert!(json.get("issues").is_none());
-    }
-
-    #[tokio::test]
-    async fn status_request_body_includes_issues_when_non_empty() {
-        let pool = test_pool().await;
-        let report = collect_status(&pool, None, None).await;
-        let issues = vec![
-            Issue::capability(
-                "iptables_unavailable",
-                Severity::Warn,
-                "host has no iptables",
+        let master = Arc::new(MasterKey::generate());
+        let center = Center::new(vec![]).await;
+        let port = reserve_port();
+        let ss = SsDriver::new(
+            nsp_ss_driver::SsDriverConfig::new(
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                port,
+                "127.0.0.1".into(),
+                1,
             ),
-            Issue::for_subject(
-                "user_id_conflict_local",
-                Severity::Error,
-                "shared",
-                "control upsert collided with a local user",
-            ),
-        ];
-        let body = StatusRequest {
-            node_id: "n",
-            version: VERSION,
-            cursor: None,
-            report: &report,
-            last_apply: ApplyReport::default(),
-            issues: &issues,
-        };
-        let json = serde_json::to_value(&body).expect("serialize");
-        let issues_json = json["issues"].as_array().expect("issues array");
-        assert_eq!(issues_json.len(), 2);
-        assert_eq!(issues_json[0]["code"], "iptables_unavailable");
-        assert_eq!(issues_json[0]["severity"], "warn");
-        assert!(issues_json[0].get("subject").is_none());
-        assert_eq!(issues_json[1]["code"], "user_id_conflict_local");
-        assert_eq!(issues_json[1]["severity"], "error");
-        assert_eq!(issues_json[1]["subject"], "shared");
-    }
-
-    #[tokio::test]
-    async fn collect_status_reports_services_when_drivers_absent() {
-        let pool = test_pool().await;
-        let report = collect_status(&pool, None, None).await;
-        assert!(!report.services.ss_running);
-        assert!(!report.services.wg_running);
-        assert_eq!(report.services.ss_users_count, 0);
-        assert_eq!(report.services.wg_peers_count, 0);
-        assert!(report.services.wg_backend.is_none());
-        assert!(report.traffic.wg.peers.is_empty());
-    }
-
-    // ---------------- misc safety ----------------
-
-    #[test]
-    fn interval_floor_clamps_sub_minimum_values() {
-        assert_eq!(clamp_interval_secs(0), MIN_INTERVAL_SECS);
-        assert_eq!(clamp_interval_secs(1), MIN_INTERVAL_SECS);
-        assert_eq!(
-            clamp_interval_secs(MIN_INTERVAL_SECS - 1),
-            MIN_INTERVAL_SECS
+            pool.clone(),
+            master.clone(),
         );
-        assert_eq!(clamp_interval_secs(MIN_INTERVAL_SECS), MIN_INTERVAL_SECS);
-        assert_eq!(
-            clamp_interval_secs(MIN_INTERVAL_SECS + 1),
-            MIN_INTERVAL_SECS + 1
+        let mut proxy_config = nsp_proxy_driver::ProxyDriverConfig::new(
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            0,
+            "127.0.0.1".into(),
+            1,
         );
-        assert_eq!(clamp_interval_secs(3600), 3600);
-    }
-
-    #[tokio::test]
-    async fn replace_mode_combined_with_prune_policy_is_idempotent_prune() {
-        // Both layers say "prune"; the outcome must still be a
-        // single prune (no double-deletes, no errors). The local
-        // user is still off-limits because the source-boundary is
-        // structural and unaffected by the policy/mode knobs.
-        let pool = test_pool().await;
-        UsersRepo::new(&pool)
-            .create("admin-1", "admin-alice", None, None)
+        proxy_config.allow_loopback_destinations = true;
+        let proxy = ProxyDriver::new(proxy_config, pool.clone(), master.clone());
+        let backend = Arc::new(Backend::default());
+        let wg = WgDriver::with_backend(
+            wg_config(),
+            pool.clone(),
+            master.clone(),
+            backend.clone(),
+            ResolvedBackend {
+                requested: BackendKind::Userspace,
+                effective: BackendKind::Userspace,
+            },
+        );
+        wg.spawn_real().await.unwrap();
+        ss.start().await.unwrap();
+        proxy.start().await.unwrap();
+        let mut cfg = ProxyConfig::default();
+        cfg.http.listen = "127.0.0.1:8443".parse().unwrap();
+        cfg.http.domain = Some("127.0.0.1".into());
+        cfg.shadowsocks.enabled = true;
+        cfg.shadowsocks.port = port;
+        cfg.wireguard.enabled = true;
+        cfg.wireguard.subnet = "10.66.66.0/24".into();
+        cfg.proxy.enabled = true;
+        cfg.control.enabled = true;
+        cfg.control.allow_insecure_http = true;
+        cfg.control.url = Some(center.url.clone());
+        let service = crate::descriptor::build(&cfg, Some(&ss), Some(&wg), None)
             .await
-            .expect("seed local");
-        seed_control_user(&pool, "ctl-1", "ctl-bob", None).await;
-        seed_control_user(&pool, "ctl-2", "ctl-carol", None).await;
-
-        let snap = Snapshot {
-            mode: SnapshotMode::Replace,
-            users: Some(UsersSection::Full(vec![user("ctl-1", "ctl-bob", None)])),
-            ..Snapshot::default()
+            .unwrap();
+        let users = crate::managed_users::start(
+            pool.clone(),
+            master.clone(),
+            Some(ss.clone()),
+            Some(proxy.clone()),
+            Some(wg.clone()),
+            &service,
+        )
+        .await
+        .unwrap();
+        let firewall_backend = Arc::new(CountingBackend::default());
+        let manager: Arc<dyn IptablesManager> =
+            Arc::new(DefaultManager::new(firewall_backend.clone(), pool.clone()));
+        let dns = dns_driver::DnsDriver::spawn(&cfg.dns, None).await.unwrap();
+        let split = Arc::new(nsp_split_driver::SplitDriver::new(
+            cfg.split_tunnel.clone(),
+            manager.clone(),
+            pool.clone(),
+            None,
+        ));
+        let policy = crate::managed_policy::start(
+            true,
+            pool.clone(),
+            cfg.clone(),
+            Some(dns.clone()),
+            Some(split.clone()),
+            Some(wg.clone()),
+            Some(ss.clone()),
+            Some(proxy.clone()),
+            Some(manager.clone()),
+            &service,
+        )
+        .unwrap()
+        .unwrap();
+        let construct = || {
+            ControlClient::new(
+                pool.clone(),
+                ServiceSource {
+                    config: cfg.clone(),
+                    quic_pin: None,
+                },
+                crate::enroll::Identity {
+                    node_id: "node-test".into(),
+                    center_url: center.url.clone(),
+                    bearer: "synthetic-bearer".into(),
+                },
+                Projectors {
+                    key: master.data_key(),
+                    users: users.projector.clone(),
+                    policy: policy.projector.clone(),
+                    proxy: Some(proxy.clone()),
+                },
+                Some(manager.clone()),
+                Some(ss.clone()),
+                Some(wg.clone()),
+            )
+            .unwrap()
         };
-        let stats = reconcile(&pool, &snap, ConflictPolicy::Prune, None)
+        let mut settings = crate::managed_policy::tests::settings();
+        settings["domain"] = "127.0.0.1".into();
+        settings["wg_subnet"] = "10.66.66.0/24".into();
+        settings["dns"]["query_timeout_ms"] = 1234.into();
+        settings["split_tunnel"]["mark_cn"] = 512.into();
+        let rules = json!([{"id":"center-rule","priority":10,"table":"filter","chain":"INPUT","spec":"-p tcp --dport 18080 -j ACCEPT","comment":null}]);
+        for (index, diagnostic) in ["synthetic_password", "invalid_firewall", "ss_apply_failure"]
+            .iter()
+            .enumerate()
+        {
+            let mut rich = user("live");
+            rich["ss"] = json!({"psk":B64.encode([17+index as u8;16])});
+            rich["proxy"] = json!({"username":"live","password":diagnostic});
+            rich["wg_peers"] = json!([{"id":"live-peer","label":diagnostic,"public_key":B64.encode([19;32]),"psk":B64.encode([23;32]),"allowed_ip":"10.66.66.3","rate_kbps":0}]);
+            let mut changed = rules.clone();
+            changed[0]["spec"] = format!("-p tcp --dport {} -j ACCEPT", 18080 + index).into();
+            *firewall_backend.failure.lock().unwrap() = Some(diagnostic.to_string());
+            center.state.script.lock().unwrap().push(json!({"kind":"full","cursor":format!("production-{index}"),"users":[rich],"settings":settings,"firewall":changed}));
+            let client = construct();
+            client.pull().await.unwrap();
+            assert_eq!(dns.effective_config().await.query_timeout_ms, Some(1234));
+            assert_eq!(split.status_snapshot().config.mark_cn, 512);
+            let (target, echo_task) = echo().await;
+            let mut ss_connection = ss.connect_acceptance_client("live", target).await.unwrap();
+            ss_connection.write_all(b"projected").await.unwrap();
+            let mut bytes = [0; 9];
+            tokio::time::timeout(Duration::from_secs(2), ss_connection.read_exact(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&bytes, b"projected");
+            let mut proxy_connection = socks(proxy.socks5_port().await, "live", diagnostic, target)
+                .await
+                .unwrap();
+            proxy_connection.write_all(b"projected").await.unwrap();
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                proxy_connection.read_exact(&mut bytes),
+            )
             .await
-            .expect("reconcile");
-        assert_eq!(
-            stats.users_deleted, 1,
-            "only ctl-2 evicted, not the local row"
-        );
-
-        let repo = UsersRepo::new(&pool);
-        assert!(repo.get("admin-1").await.unwrap().is_some());
-        assert!(repo.get("ctl-1").await.unwrap().is_some());
-        assert!(repo.get("ctl-2").await.unwrap().is_none());
+            .unwrap()
+            .unwrap();
+            assert_eq!(&bytes, b"projected");
+            echo_task.abort();
+            assert_eq!(
+                backend.peers.read().await[0].allowed_ip.to_string(),
+                "10.66.66.3"
+            );
+            client.status().await.unwrap();
+            let status = center
+                .state
+                .statuses
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .clone();
+            assert_eq!(
+                status["runtime"]["managed_failures"][0]["code"],
+                "runtime_apply_failure"
+            );
+            *center.state.reject_section.lock().unwrap() = Some("firewall".into());
+            center.state.reject_report.store(true, Ordering::SeqCst);
+            let now = chrono::Utc::now().timestamp();
+            client.drain_reports(now).await.unwrap();
+            drop(client);
+            construct().drain_reports(now + 30).await.unwrap();
+            let reports = center.state.reports.lock().unwrap().clone();
+            let failed = reports
+                .iter()
+                .filter(|report| {
+                    report["outcomes"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|outcome| {
+                            outcome["section"] == "firewall"
+                                && outcome["code"] == "runtime_apply_failure"
+                        })
+                })
+                .collect::<Vec<_>>();
+            let current = failed
+                .iter()
+                .filter(|report| report["cursor"] == format!("production-{index}"))
+                .collect::<Vec<_>>();
+            assert_eq!(current.len(), 2);
+            assert_eq!(current[0], current[1]);
+            for report in failed {
+                assert!(!serde_json::to_string(report).unwrap().contains(diagnostic));
+            }
+            drop(reports);
+            construct().retry_policies().await.unwrap();
+            assert!(construct()
+                .repo()
+                .unresolved_failures()
+                .await
+                .unwrap()
+                .is_empty());
+            assert_eq!(
+                manager
+                    .list(ListFilter {
+                        source: Some(Source::Control)
+                    })
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+            assert_eq!(
+                pool.connect_options().get_filename(),
+                dir.path().join("production.sqlite")
+            );
+        }
+        ss.stop().await.unwrap();
+        proxy.stop().await.unwrap();
+        wg.stop().await.unwrap();
     }
-
-    #[test]
-    fn build_client_strips_trailing_slash() {
-        let cfg = ControlConfig {
-            enabled: true,
-            url: Some("https://control.test/".into()),
-            node_id: Some("n".into()),
-            token: Some(secrecy::SecretString::from("t".to_owned())),
-            ..ControlConfig::default()
+    use std::net::SocketAddr;
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::{TcpListener, TcpStream},
+    };
+    async fn echo() -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut bytes = [0; 128];
+                    loop {
+                        let n = stream.read(&mut bytes).await.unwrap_or(0);
+                        if n == 0 || stream.write_all(&bytes[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, task)
+    }
+    async fn socks(
+        port: u16,
+        user: &str,
+        password: &str,
+        target: SocketAddr,
+    ) -> std::io::Result<TcpStream> {
+        let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, port)).await?;
+        stream.write_all(&[5, 1, 2]).await?;
+        let mut head = [0; 2];
+        stream.read_exact(&mut head).await?;
+        let mut auth = vec![1, user.len() as u8];
+        auth.extend_from_slice(user.as_bytes());
+        auth.push(password.len() as u8);
+        auth.extend_from_slice(password.as_bytes());
+        stream.write_all(&auth).await?;
+        stream.read_exact(&mut head).await?;
+        if head != [1, 0] {
+            return Err(std::io::Error::other("auth rejected"));
+        }
+        let IpAddr::V4(ip) = target.ip() else {
+            panic!("IPv4 echo")
         };
-        let client = build_client(&cfg).expect("client");
-        assert_eq!(
-            client.config_url(),
-            "https://control.test/api/v1/nodes/n/config"
-        );
+        let mut req = vec![5, 1, 0, 1];
+        req.extend_from_slice(&ip.octets());
+        req.extend_from_slice(&target.port().to_be_bytes());
+        stream.write_all(&req).await?;
+        let mut response = [0; 10];
+        stream.read_exact(&mut response).await?;
+        if response[1] != 0 {
+            return Err(std::io::Error::other("connect rejected"));
+        }
+        Ok(stream)
     }
 }

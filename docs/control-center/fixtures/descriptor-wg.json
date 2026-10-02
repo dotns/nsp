@@ -1,0 +1,20 @@
+{
+  "message": "registration_request",
+  "valid": true,
+  "body": {
+    "service": {
+      "public_host": "node.example.invalid",
+      "wg_port": 51820,
+      "wg_public_key": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
+      "wg_reserved_addresses": [
+        "10.255.1.1"
+      ],
+      "capabilities": [
+        "wg"
+      ]
+    }
+  },
+  "headers": {
+    "X-NSP-Bootstrap-Token": "FAKE-BOOTSTRAP-DO-NOT-USE"
+  }
+}

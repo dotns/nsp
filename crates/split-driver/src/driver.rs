@@ -428,6 +428,39 @@ impl SplitDriver {
     }
 
     pub async fn apply_settings(self: &Arc<Self>, cfg: SplitTunnelConfig) -> Result<()> {
+        self.apply_settings_with_persistence(cfg, SettingsApply::SaveInitialized)
+            .await
+    }
+
+    /// Apply a managed policy while its effective settings are committed by the caller.
+    pub async fn apply_managed_settings(self: &Arc<Self>, cfg: SplitTunnelConfig) -> Result<()> {
+        cfg.validate().map_err(SplitError::InvalidConfig)?;
+        {
+            let _guard = self.apply_lock.lock().await;
+            if self.wg_interface_snapshot().is_none()
+                && !self.cfg_snapshot().enabled
+                && !cfg.enabled
+            {
+                IpSetBackedMarker::configure(
+                    &self.marker_state,
+                    cfg.mark_cn,
+                    cfg.mark_default,
+                    false,
+                    cfg.mark_outbound_proxies,
+                );
+                self.replace_cfg(cfg);
+                return Ok(());
+            }
+        }
+        self.apply_settings_with_persistence(cfg, SettingsApply::None)
+            .await
+    }
+
+    async fn apply_settings_with_persistence(
+        self: &Arc<Self>,
+        cfg: SplitTunnelConfig,
+        persistence: SettingsApply,
+    ) -> Result<()> {
         cfg.validate().map_err(SplitError::InvalidConfig)?;
 
         let apply_result = {
@@ -437,11 +470,7 @@ impl SplitDriver {
             let was_enabled = prior.enabled;
             let wg_interface = self.wg_interface_snapshot();
             let apply_result = self
-                .apply_config_locked(
-                    &cfg,
-                    wg_interface.as_deref(),
-                    SettingsApply::SaveInitialized,
-                )
+                .apply_config_locked(&cfg, wg_interface.as_deref(), persistence)
                 .await;
             if apply_result.is_ok() {
                 self.reconcile_refresh_task_after_apply(&cfg, interval_changed, was_enabled)
@@ -1148,7 +1177,10 @@ fn parse_proc_net_route_ipv4(value: &str) -> Option<Ipv4Addr> {
 
 async fn destroy_ipset_if_present(mgr: &dyn ipset::IpSetManager, name: &str) -> Result<()> {
     match mgr.destroy(name).await {
-        Ok(()) | Err(ipset::IpSetError::NotFound { .. }) => Ok(()),
+        // With no executable there are no split sets to remove. Creation still fails.
+        Ok(()) | Err(ipset::IpSetError::NotFound { .. } | ipset::IpSetError::NotInstalled) => {
+            Ok(())
+        }
         Err(err) => Err(err.into()),
     }
 }
@@ -1450,6 +1482,120 @@ fn epoch_seconds() -> i64 {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(target_os = "linux")]
+    mod executable_writer_lifetime {
+        use std::{
+            future::Future,
+            io::{Read, Write},
+            os::unix::{fs::PermissionsExt, process::CommandExt},
+            task::Poll,
+        };
+
+        use crate::ipset::{IpSetError, IpSetManager, ShellIpSetManager, PRIMARY_SET_NAME};
+
+        #[tokio::test]
+        #[allow(unsafe_code)]
+        async fn disabled_cleanup_waits_for_a_short_lived_inherited_ipset_writer() {
+            let directory = tempfile::tempdir().unwrap();
+            let executable = directory.path().join("ipset");
+            let marker = directory.path().join("executed");
+            let set = directory.path().join(PRIMARY_SET_NAME);
+            let script = format!(
+                "#!/bin/sh\nprintf 'owned-ipset-script\\n' >> '{}'\n/bin/rm -f -- '{}/'\"$2\"\n",
+                marker.display(),
+                directory.path().display()
+            );
+            std::fs::write(&executable, &script).unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let manager = ShellIpSetManager::with_test_path(directory.path().to_owned());
+
+            // Control: the real cleanup path executes this exact script and removes the set.
+            std::fs::write(&set, "existing set").unwrap();
+            super::destroy_ipset_if_present(&manager, PRIMARY_SET_NAME)
+                .await
+                .unwrap();
+            assert!(!set.exists());
+            assert_eq!(
+                std::fs::read_to_string(&marker).unwrap(),
+                "owned-ipset-script\n"
+            );
+            assert_eq!(std::fs::read_to_string(&executable).unwrap(), script);
+
+            // Controls distinguish unrelated exec failures from an inherited writer.
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(matches!(
+                manager.destroy(PRIMARY_SET_NAME).await,
+                Err(IpSetError::Io(error)) if error.kind() == std::io::ErrorKind::PermissionDenied
+            ));
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let parked = directory.path().join("parked");
+            std::fs::rename(&executable, &parked).unwrap();
+            assert!(matches!(
+                manager.destroy(PRIMARY_SET_NAME).await,
+                Err(IpSetError::NotInstalled)
+            ));
+            std::fs::rename(&parked, &executable).unwrap();
+            std::fs::write(&marker, "").unwrap();
+            std::fs::write(&set, "existing set").unwrap();
+
+            let mut writer = std::fs::File::create(&executable).unwrap();
+            let (mut parent, mut child) = std::os::unix::net::UnixStream::pair().unwrap();
+            parent
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            child
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let fork = std::thread::spawn(move || {
+                let mut command = std::process::Command::new("/bin/true");
+                // SAFETY: the child only exchanges fixed bytes over an existing socket before exec.
+                unsafe {
+                    command.pre_exec(move || {
+                        child.write_all(&[1])?;
+                        child.read_exact(&mut [0])?;
+                        Ok(())
+                    });
+                }
+                command.status()
+            });
+            parent.read_exact(&mut [0]).unwrap();
+            writer.write_all(script.as_bytes()).unwrap();
+            writer
+                .set_permissions(std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            drop(writer);
+            let excluded = std::process::Command::new(&executable)
+                .arg("destroy")
+                .arg(PRIMARY_SET_NAME)
+                .output();
+
+            let mut cleanup = Box::pin(super::destroy_ipset_if_present(&manager, PRIMARY_SET_NAME));
+            let first = std::future::poll_fn(|cx| Poll::Ready(cleanup.as_mut().poll(cx))).await;
+            // Release and reap the child before any assertion on the tested failure.
+            parent.write_all(&[1]).unwrap();
+            assert!(fork.join().unwrap().unwrap().success());
+            assert_eq!(excluded.unwrap_err().raw_os_error(), Some(26));
+            let result = match first {
+                Poll::Ready(result) => result,
+                Poll::Pending => cleanup.await,
+            };
+            eprintln!("transient inherited writer: cleanup={result:?}");
+
+            // The same artifact executes once the inherited descriptor closes.
+            super::destroy_ipset_if_present(&manager, PRIMARY_SET_NAME)
+                .await
+                .unwrap();
+            assert!(!set.exists());
+            assert!(std::fs::read_to_string(&marker)
+                .unwrap()
+                .contains("owned-ipset-script\n"));
+            assert_eq!(std::fs::read_to_string(&executable).unwrap(), script);
+            assert!(
+                result.is_ok(),
+                "disabled cleanup must survive the inherited-writer interval: {result:?}"
+            );
+        }
+    }
     use super::*;
 
     use std::{
@@ -1464,8 +1610,6 @@ mod tests {
     use async_trait::async_trait;
     use ipnetwork::Ipv4Network;
     use nsp_netctl::{ListFilter, NetctlError, Result as NetctlResult, RuleSpec, StoredRule};
-
-    static DB_SEQ: AtomicU64 = AtomicU64::new(0);
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum IpSetCall {
@@ -1548,6 +1692,7 @@ mod tests {
 
     #[derive(Default)]
     struct MockPolicyManager {
+        route_reader: Option<policy::ShellPolicyManager>,
         calls: StdMutex<Vec<PolicyCall>>,
         rules: StdMutex<Vec<DesiredRule>>,
         routes: StdMutex<Vec<DesiredRoute>>,
@@ -1623,6 +1768,9 @@ mod tests {
         async fn list_nsp_routes(
             &self,
         ) -> std::result::Result<Vec<DesiredRoute>, policy::PolicyError> {
+            if let Some(reader) = &self.route_reader {
+                return policy::PolicyManager::list_nsp_routes(reader).await;
+            }
             Ok(self.routes.lock().unwrap().clone())
         }
     }
@@ -1786,6 +1934,7 @@ mod tests {
         iptables: Arc<MockIptablesManager>,
         source: Arc<MockSourceFetcher>,
         rollback_trace: Arc<StdMutex<Vec<&'static str>>>,
+        _dir: tempfile::TempDir,
     }
 
     async fn test_driver(mut cfg: SplitTunnelConfig, cidrs: Vec<Ipv4Network>) -> DriverParts {
@@ -1808,6 +1957,7 @@ mod tests {
             delay_ms: AtomicU64::new(0),
         });
         let rollback_trace = Arc::new(StdMutex::new(Vec::new()));
+        let (dir, db) = test_db().await;
         let driver = Arc::new(SplitDriver {
             cfg: RwLock::new(cfg),
             ipset_mgr: ipset.clone(),
@@ -1816,7 +1966,7 @@ mod tests {
             source: source.clone(),
             marker,
             marker_state,
-            db: test_db().await,
+            db,
             apply_lock: Arc::new(Mutex::new(())),
             refresh_task: Mutex::new(None),
             refresh_task_period: RwLock::new(None),
@@ -1832,6 +1982,7 @@ mod tests {
             rollback_trace: Some(rollback_trace.clone()),
         });
         DriverParts {
+            _dir: dir,
             driver,
             ipset,
             policy,
@@ -1841,19 +1992,10 @@ mod tests {
         }
     }
 
-    async fn test_db() -> nsp_db::Pool {
-        let seq = DB_SEQ.fetch_add(1, Ordering::SeqCst);
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-split-driver-test-{}-{seq}-{nanos}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        nsp_db::open(&dir.join("test.db")).await.unwrap()
+    async fn test_db() -> (tempfile::TempDir, nsp_db::Pool) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = nsp_db::open(&dir.path().join("test.db")).await.unwrap();
+        (dir, db)
     }
 
     fn snapshot(cidrs: Vec<Ipv4Network>) -> SourceSnapshot {
@@ -1946,6 +2088,240 @@ mod tests {
         .await;
         parts.driver.start("wg0").await.unwrap();
         parts
+    }
+
+    fn install_isolated_ipset_path(parts: &mut DriverParts) {
+        Arc::get_mut(&mut parts.driver).unwrap().ipset_mgr = Arc::new(
+            ipset::ShellIpSetManager::with_test_path(parts._dir.path().to_owned()),
+        );
+    }
+
+    #[tokio::test]
+    async fn absent_ipset_enabled_managed_policy_still_fails() {
+        let mut parts = test_driver(SplitTunnelConfig::default(), vec![]).await;
+        install_isolated_ipset_path(&mut parts);
+        parts.driver.start("wg0").await.unwrap();
+        let mut next = parts.driver.cfg_snapshot();
+        next.enabled = true;
+        let error = parts.driver.apply_managed_settings(next).await.unwrap_err();
+        assert!(matches!(
+            error,
+            SplitError::IpSet(ipset::IpSetError::NotInstalled)
+        ));
+        assert!(!parts.driver.cfg_snapshot().enabled);
+    }
+
+    #[tokio::test]
+    async fn absent_ipset_disabled_managed_policy_applies() {
+        let mut parts = test_driver(SplitTunnelConfig::default(), vec![]).await;
+        install_isolated_ipset_path(&mut parts);
+        parts.driver.start("wg0").await.unwrap();
+        let mut next = parts.driver.cfg_snapshot();
+        next.mark_cn = 0x200;
+        next.mark_default = 0x201;
+        parts.driver.apply_managed_settings(next).await.unwrap();
+        let config = parts.driver.cfg_snapshot();
+        assert!(!config.enabled);
+        assert_eq!((config.mark_cn, config.mark_default), (0x200, 0x201));
+    }
+
+    #[tokio::test]
+    async fn absent_ipset_disabled_policy_compensation_completes() {
+        let mut parts = test_driver(SplitTunnelConfig::default(), vec![]).await;
+        let prior = parts.driver.capture_applied_snapshot().await.unwrap();
+        let marker = prior.marker.clone();
+        install_isolated_ipset_path(&mut parts);
+        IpSetBackedMarker::configure(&parts.driver.marker_state, 0x200, 0x201, false, false);
+        let mut transaction = ReloadTransaction {
+            driver: parts.driver.clone(),
+            rollback: vec![ReloadRollback::Runtime(prior)],
+            armed: 1,
+            committed: false,
+            pending_cfg: None,
+        };
+        transaction.rollback_now().await.unwrap();
+        assert_eq!(
+            IpSetBackedMarker::snapshot(&parts.driver.marker_state),
+            marker
+        );
+        assert_eq!(rollback_trace(&parts), ["runtime"]);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disabled_ipset_cleanup_preserves_command_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut parts = test_driver(SplitTunnelConfig::default(), vec![]).await;
+        let bin = parts._dir.path().join("ipset");
+        std::fs::write(
+            &bin,
+            "#!/bin/sh\nprintf 'permission denied\\n' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        install_isolated_ipset_path(&mut parts);
+        parts.driver.start("wg0").await.unwrap();
+        let result = parts
+            .driver
+            .apply_managed_settings(parts.driver.cfg_snapshot())
+            .await;
+        assert!(
+            matches!(result, Err(SplitError::IpSet(ipset::IpSetError::Command(detail))) if detail.contains("permission denied"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn disabled_ipset_cleanup_removes_existing_primary_and_temporary_sets() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut parts = test_driver(SplitTunnelConfig::default(), vec![]).await;
+        let directory = parts._dir.path();
+        let primary = directory.join(ipset::PRIMARY_SET_NAME);
+        let temporary = directory.join(format!(
+            "{}{}",
+            ipset::PRIMARY_SET_NAME,
+            ipset::TEMP_SET_SUFFIX
+        ));
+        std::fs::write(&primary, "existing set").unwrap();
+        std::fs::write(&temporary, "existing set").unwrap();
+        let bin = directory.join("ipset");
+        std::fs::write(
+            &bin,
+            format!(
+                r#"#!/bin/sh
+case "$1" in
+  destroy) /bin/rm -- '{}/'"$2" ;;
+  *) printf 'unexpected command\n' >&2; exit 9 ;;
+esac
+"#,
+                directory.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        install_isolated_ipset_path(&mut parts);
+        parts.driver.start("wg0").await.unwrap();
+        parts
+            .driver
+            .apply_managed_settings(parts.driver.cfg_snapshot())
+            .await
+            .unwrap();
+        assert!(!primary.exists());
+        assert!(!temporary.exists());
+    }
+
+    #[cfg(unix)]
+    fn install_cold_route_reader(parts: &mut DriverParts) {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = parts._dir.path().join("ip");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/sh
+case "$*" in
+  "-j route show table all") printf '[]' ;;
+  "-j route show table nsp_cn"|"-j route show table nsp_default")
+    printf '[]\n'
+    printf 'Error: ipv4: FIB table does not exist.\nDump terminated\n' >&2
+    exit 2 ;;
+  *) printf 'unexpected command\n' >&2; exit 9 ;;
+esac
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        parts.policy = Arc::new(MockPolicyManager {
+            route_reader: Some(policy::ShellPolicyManager::with_test_binary(
+                bin.to_string_lossy().into_owned(),
+            )),
+            ..MockPolicyManager::default()
+        });
+        Arc::get_mut(&mut parts.driver).unwrap().policy_mgr = parts.policy.clone();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_route_tables_allow_disabled_managed_policy_apply() {
+        let mut parts = test_driver(SplitTunnelConfig::default(), vec![]).await;
+        install_cold_route_reader(&mut parts);
+        parts.driver.start("wg0").await.unwrap();
+        let mut next = parts.driver.cfg_snapshot();
+        next.mark_cn = 0x200;
+        next.mark_default = 0x201;
+        parts
+            .driver
+            .apply_managed_settings(next.clone())
+            .await
+            .unwrap();
+        let applied = parts.driver.cfg_snapshot();
+        assert!(!applied.enabled);
+        assert_eq!(
+            (applied.mark_cn, applied.mark_default),
+            (next.mark_cn, next.mark_default)
+        );
+        assert!(parts.policy.rules.lock().unwrap().is_empty());
+        assert!(parts.policy.routes.lock().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn cold_route_tables_allow_disabled_policy_compensation() {
+        let mut parts = test_driver(SplitTunnelConfig::default(), vec![]).await;
+        let prior = parts.driver.capture_applied_snapshot().await.unwrap();
+        let expected_marker = prior.marker.clone();
+        install_cold_route_reader(&mut parts);
+        IpSetBackedMarker::configure(&parts.driver.marker_state, 0x200, 0x201, false, false);
+        let mut transaction = ReloadTransaction {
+            driver: parts.driver.clone(),
+            rollback: vec![ReloadRollback::Runtime(prior)],
+            armed: 1,
+            committed: false,
+            pending_cfg: None,
+        };
+        transaction.rollback_now().await.unwrap();
+        assert_eq!(
+            IpSetBackedMarker::snapshot(&parts.driver.marker_state),
+            expected_marker
+        );
+        assert_eq!(rollback_trace(&parts), ["runtime"]);
+    }
+
+    #[tokio::test]
+    async fn managed_settings_apply_enabled_split_routing_keeps_settings_staged() {
+        let parts = started_parts().await;
+        let prior = load_settings_from_db(&parts.driver.db).await.unwrap();
+        let mut next = parts.driver.status_snapshot().config;
+        next.mark_cn = 0x200;
+        next.mark_default = 0x201;
+        sqlx::query("CREATE TRIGGER reject_split_mirror BEFORE UPDATE ON split_tunnel_settings BEGIN SELECT RAISE(ABORT, 'settings must remain staged'); END")
+            .execute(&parts.driver.db).await.unwrap();
+        parts.driver.apply_managed_settings(next).await.unwrap();
+        assert_eq!(parts.driver.status_snapshot().config.mark_cn, 0x200);
+        let marker = parts.driver.marker_handle();
+        assert_eq!(marker.mark_for("1.2.3.4".parse().unwrap()), Some(0x200));
+        assert_eq!(marker.mark_for("8.8.8.8".parse().unwrap()), Some(0x201));
+        assert!(parts.policy.calls().contains(&PolicyCall::AddRule(0x200)));
+        assert_eq!(
+            load_settings_from_db(&parts.driver.db)
+                .await
+                .unwrap()
+                .mark_cn,
+            prior.mark_cn
+        );
+        sqlx::query("DROP TRIGGER reject_split_mirror")
+            .execute(&parts.driver.db)
+            .await
+            .unwrap();
+        parts
+            .driver
+            .apply_managed_settings(prior.clone())
+            .await
+            .unwrap();
+        assert_eq!(parts.driver.status_snapshot().config.mark_cn, prior.mark_cn);
+        assert_eq!(
+            marker.mark_for("1.2.3.4".parse().unwrap()),
+            Some(prior.mark_cn)
+        );
+        parts.driver.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -2612,7 +2988,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_uses_db_persisted_enabled_when_present_overriding_toml_disabled() {
-        let db = test_db().await;
+        let (_dir, db) = test_db().await;
         let toml = SplitTunnelConfig {
             enabled: false,
             interface_cn: "toml-cn".to_owned(),
@@ -2644,7 +3020,7 @@ mod tests {
 
     #[tokio::test]
     async fn startup_falls_back_to_toml_when_no_db_row() {
-        let db = test_db().await;
+        let (_dir, db) = test_db().await;
         let toml = SplitTunnelConfig {
             enabled: true,
             interface_cn: "toml-cn".to_owned(),
@@ -2668,7 +3044,7 @@ mod tests {
 
     #[tokio::test]
     async fn save_settings_to_db_marks_row_initialized() {
-        let db = test_db().await;
+        let (_dir, db) = test_db().await;
         save_settings_to_db(&db, &SplitTunnelConfig::default())
             .await
             .unwrap();

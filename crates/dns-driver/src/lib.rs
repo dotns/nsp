@@ -24,12 +24,14 @@ use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
 use crate::forwarder::UpstreamSet;
-use crate::server::{ServerListener, UpstreamSlot};
+pub use crate::server::ListenerAddresses;
+use crate::server::{ServerListener, SpawnedListener, UpstreamSlot};
 
 /// One bind's worth of state: the two listener tasks plus the hot-swap
 /// slot they share. Aborting the handles tears the listener down.
 struct Listener {
     bind: SocketAddr,
+    addresses: ListenerAddresses,
     upstreams: UpstreamSlot,
     udp_handle: JoinHandle<()>,
     tcp_handle: JoinHandle<()>,
@@ -43,7 +45,7 @@ impl Listener {
 }
 
 type ListenerSpawnFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<(JoinHandle<()>, JoinHandle<()>), DnsError>> + Send + 'a>>;
+    Pin<Box<dyn Future<Output = Result<SpawnedListener, DnsError>> + Send + 'a>>;
 
 trait ListenerSpawner: Send + Sync + std::fmt::Debug {
     fn spawn(&self, listener: ServerListener) -> ListenerSpawnFuture<'_>;
@@ -109,9 +111,6 @@ impl std::fmt::Debug for DnsDriver {
 /// - [`DnsError::UnsupportedScheme`] when an upstream URL uses a scheme
 ///   the driver does not support (e.g. `doh://`).
 pub fn validate(cfg: &DnsConfig) -> Result<(), DnsError> {
-    if cfg.port == Some(0) {
-        return Err(DnsError::InvalidUrl("dns: port must be 1..=65535".into()));
-    }
     if !cfg.enabled {
         return Ok(());
     }
@@ -156,6 +155,21 @@ pub fn validate(cfg: &DnsConfig) -> Result<(), DnsError> {
 }
 
 impl DnsDriver {
+    /// Actual UDP and TCP endpoints, retained across upstream-only changes.
+    pub async fn listener_addresses(&self) -> Vec<ListenerAddresses> {
+        self.inner
+            .lock()
+            .await
+            .listeners
+            .iter()
+            .map(|listener| listener.addresses)
+            .collect()
+    }
+
+    /// Snapshot the effective policy for managed application and compensation.
+    pub async fn effective_config(&self) -> DnsConfig {
+        self.inner.lock().await.config.clone()
+    }
     /// Spawn the forwarder per `config`.
     ///
     /// Returns an `Arc<Self>` with no listeners when `config.enabled = false`;
@@ -309,7 +323,7 @@ impl DnsDriver {
                     group: slot.clone(),
                 };
                 match self.listener_spawner.spawn(listener).await {
-                    Ok((udp_handle, tcp_handle)) => {
+                    Ok(spawned) => {
                         tracing::info!(
                             target: "dns_driver",
                             bind = %spec.bind,
@@ -317,9 +331,10 @@ impl DnsDriver {
                         );
                         fresh.push(Listener {
                             bind: spec.bind,
+                            addresses: spawned.addresses,
                             upstreams: slot,
-                            udp_handle,
-                            tcp_handle,
+                            udp_handle: spawned.udp_handle,
+                            tcp_handle: spawned.tcp_handle,
                         });
                     }
                     Err(e) => {
@@ -592,15 +607,28 @@ mod tests {
         port
     }
 
-    async fn pool() -> nsp_db::Pool {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .expect("system time")
-            .as_nanos();
-        let dir =
-            std::env::temp_dir().join(format!("dns-driver-wg-{}-{nanos}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        nsp_db::open(&dir.join("test.db")).await.expect("open db")
+    async fn pool() -> (tempfile::TempDir, nsp_db::Pool) {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
+    }
+
+    #[test]
+    fn test_database_directories_are_unique_and_removed() {
+        let mut directories = HashSet::new();
+        let mut guards = Vec::new();
+        for _ in 0..1024 {
+            let dir = tempfile::tempdir().unwrap();
+            assert!(
+                directories.insert(dir.path().to_owned()),
+                "database directory reused"
+            );
+            guards.push(dir);
+        }
+        drop(guards);
+        assert!(directories.iter().all(|path| !path.exists()));
     }
 
     #[derive(Debug)]
@@ -675,14 +703,22 @@ mod tests {
                 }
                 let udp = tokio::spawn(std::future::pending::<()>());
                 let tcp = tokio::spawn(std::future::pending::<()>());
-                Ok((udp, tcp))
+                Ok(SpawnedListener {
+                    addresses: ListenerAddresses {
+                        udp: listener.bind,
+                        tcp: listener.bind,
+                    },
+                    udp_handle: udp,
+                    tcp_handle: tcp,
+                })
             })
         }
     }
 
     async fn wg_with_address_applying_backend(
         available: Arc<TokioMutex<HashSet<Ipv4Addr>>>,
-    ) -> WgDriver {
+    ) -> (tempfile::TempDir, WgDriver) {
+        let (dir, pool) = pool().await;
         let backend = Arc::new(AddressApplyingBackend { available });
         let driver = WgDriver::with_backend(
             WgConfig {
@@ -693,7 +729,7 @@ mod tests {
                 wan_interface: None,
                 backend: BackendKind::Kernel,
             },
-            pool().await,
+            pool,
             Arc::new(MasterKey::generate()),
             backend as Arc<dyn WgBackend>,
             ResolvedBackend {
@@ -702,7 +738,7 @@ mod tests {
             },
         );
         driver.spawn_real().await.expect("start wg");
-        driver
+        (dir, driver)
     }
 
     #[tokio::test]
@@ -814,7 +850,7 @@ mod tests {
     #[tokio::test]
     async fn wg_derived_secondary_bind_is_reserved_before_listener_spawn() {
         let available = Arc::new(TokioMutex::new(HashSet::new()));
-        let wg = wg_with_address_applying_backend(available.clone()).await;
+        let (_dir, wg) = wg_with_address_applying_backend(available.clone()).await;
         let spawner = Arc::new(AvailabilityCheckingSpawner {
             available: available.clone(),
             fail_after_available: false,
@@ -851,7 +887,7 @@ mod tests {
     #[tokio::test]
     async fn wg_secondary_reservation_is_retained_when_later_listener_bind_fails() {
         let available = Arc::new(TokioMutex::new(HashSet::new()));
-        let wg = wg_with_address_applying_backend(available.clone()).await;
+        let (_dir, wg) = wg_with_address_applying_backend(available.clone()).await;
         let spawner = Arc::new(AvailabilityCheckingSpawner {
             available: available.clone(),
             fail_after_available: true,
@@ -899,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn validate_rejects_port_zero() {
+    fn validate_accepts_independent_port_zero_listeners() {
         let mut cfg = DnsConfig {
             enabled: true,
             primary_upstreams: vec![upstream("udp://1.1.1.1:53")],
@@ -907,10 +943,7 @@ mod tests {
         };
 
         cfg.port = Some(0);
-        match validate(&cfg) {
-            Err(DnsError::InvalidUrl(msg)) => assert_eq!(msg, "dns: port must be 1..=65535"),
-            other => panic!("expected InvalidUrl, got {other:?}"),
-        }
+        validate(&cfg).expect("port zero lets each transport select its own bound address");
 
         cfg.port = None;
         validate(&cfg).expect("None defaults to port 53");

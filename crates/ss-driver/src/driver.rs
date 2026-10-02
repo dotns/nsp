@@ -302,11 +302,11 @@ struct Inner {
     tc_manager: Option<TcManagerHandle>,
     method: CipherKind,
     debounce: Duration,
+    lifecycle: Mutex<()>,
     state: RwLock<RunState>,
     // `start` / `stop` rebuild this channel pair, so the slot holds the
     // current sender alongside the receiver that `spawn_apply_loop` takes.
     apply_ch: RwLock<ApplyChannel>,
-    user_mutation_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     metrics: Metrics,
     availability_cache: RwLock<Option<(Instant, Availability)>>,
     reconcile_notify: RwLock<Option<Arc<Notify>>>,
@@ -363,7 +363,7 @@ struct AppliedSlotState {
     disable_udp_for_marker: bool,
     rate_kbps: u32,
     server_psk: [u8; PSK_LEN],
-    /// Sorted by `(name, psk)` so equality compares two stable
+    /// Sorted by `(identity, psk)` so equality compares two stable
     /// representations of the same set without depending on DB row
     /// order.
     users: Vec<(String, [u8; PSK_LEN])>,
@@ -406,6 +406,7 @@ impl SlotDesired {
 }
 
 struct ServerSlot {
+    managed_sessions: Arc<ManagedSsSessions>,
     port: u16,
     task: JoinHandle<std::io::Result<()>>,
     cancel: CancellationToken,
@@ -419,6 +420,13 @@ struct ServerSlot {
 #[derive(Clone)]
 struct SlotFlowStat {
     parts: Vec<Arc<FlowStat>>,
+    udp: Option<Arc<std::sync::Mutex<UdpFlowStat>>>,
+}
+
+struct UdpFlowStat {
+    current: Arc<FlowStat>,
+    retired_rx: u64,
+    retired_tx: u64,
 }
 
 impl SlotFlowStat {
@@ -426,21 +434,31 @@ impl SlotFlowStat {
     fn single(flow_stat: Arc<FlowStat>) -> Self {
         Self {
             parts: vec![flow_stat],
+            udp: None,
         }
     }
 
     fn rx(&self) -> u64 {
-        self.parts.iter().map(|flow| flow.rx()).sum()
+        self.parts.iter().map(|flow| flow.rx()).sum::<u64>()
+            + self.udp.as_ref().map_or(0, |flow| {
+                let flow = flow.lock().expect("UDP flow lock poisoned");
+                flow.retired_rx + flow.current.rx()
+            })
     }
 
     fn tx(&self) -> u64 {
-        self.parts.iter().map(|flow| flow.tx()).sum()
+        self.parts.iter().map(|flow| flow.tx()).sum::<u64>()
+            + self.udp.as_ref().map_or(0, |flow| {
+                let flow = flow.lock().expect("UDP flow lock poisoned");
+                flow.retired_tx + flow.current.tx()
+            })
     }
 }
 
 struct RunState {
     server_psk: Option<[u8; PSK_LEN]>,
     slots: HashMap<u16, ServerSlot>,
+    retired_sessions: Vec<std::sync::Weak<ManagedSsSessions>>,
     class_ids: SsClassIdAllocator,
     apply_task: Option<JoinHandle<()>>,
     traffic_task: Option<JoinHandle<()>>,
@@ -460,6 +478,7 @@ impl Default for RunState {
         Self {
             server_psk: None,
             slots: HashMap::new(),
+            retired_sessions: Vec::new(),
             class_ids: SsClassIdAllocator::default(),
             apply_task: None,
             traffic_task: None,
@@ -567,9 +586,9 @@ impl SsDriver {
             tc_manager: config.tc_manager,
             method: config.method,
             debounce: config.debounce,
+            lifecycle: Mutex::new(()),
             state: RwLock::new(RunState::default()),
             apply_ch: RwLock::new(ApplyChannel::fresh()),
-            user_mutation_locks: Mutex::new(HashMap::new()),
             metrics: Metrics::default(),
             availability_cache: RwLock::new(None),
             reconcile_notify: RwLock::new(None),
@@ -756,6 +775,128 @@ impl SsDriver {
         self.apply_all_blocking().await
     }
 
+    /// Remove managed access and await the authenticated user's TCP sessions.
+    pub async fn revoke_managed_sessions(&self, user_id: &str) -> Result<(), SsError> {
+        let mut state = self.inner.state.write().await;
+        state
+            .retired_sessions
+            .retain(|sessions| sessions.strong_count() > 0);
+        for sessions in state
+            .retired_sessions
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+        {
+            let keys: Vec<_> = sessions
+                .users
+                .lock()
+                .await
+                .iter()
+                .filter(|(_, sessions)| sessions.user.name() == user_id)
+                .map(|(key, _)| key.clone())
+                .collect();
+            for key in keys {
+                sessions.cancel_user(&key).await;
+            }
+        }
+        for slot in state.slots.values_mut() {
+            if !slot.users.iter().any(|user| user.user_id == user_id) {
+                continue;
+            }
+            let keys: Vec<_> = slot
+                .applied
+                .users
+                .iter()
+                .filter(|(identity, _)| identity == user_id)
+                .map(|(_, key)| key.to_vec())
+                .collect();
+            if keys.is_empty() {
+                return Err(SsError::Apply("live user has no authentication key".into()));
+            }
+            for key in keys {
+                slot.managed_sessions.cancel_user(&key).await;
+            }
+            slot.managed_sessions.restart_udp().await?;
+            slot.users.retain(|user| user.user_id != user_id);
+            slot.applied
+                .users
+                .retain(|(identity, _)| identity != user_id);
+        }
+        let active_users = refresh_run_state_after_diff(&mut state, false);
+        emit_active_user_gauges(&state, std::iter::empty());
+        drop(state);
+        self.inner
+            .metrics
+            .active_users
+            .store(active_users, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Real encrypted client used by cross-protocol acceptance tests in debug builds.
+    #[cfg(debug_assertions)]
+    pub async fn connect_acceptance_client(
+        &self,
+        user_id: &str,
+        target: SocketAddr,
+    ) -> io::Result<
+        shadowsocks_service::shadowsocks::relay::tcprelay::ProxyClientStream<
+            shadowsocks_service::shadowsocks::net::TcpStream,
+        >,
+    > {
+        let material = self
+            .user_client_material(user_id)
+            .await
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        Self::connect_acceptance_client_url(&material.url, target).await
+    }
+
+    /// Connect with captured client credentials to verify revocation over the real protocol.
+    #[cfg(debug_assertions)]
+    pub async fn connect_acceptance_client_url(
+        url: &str,
+        target: SocketAddr,
+    ) -> io::Result<
+        shadowsocks_service::shadowsocks::relay::tcprelay::ProxyClientStream<
+            shadowsocks_service::shadowsocks::net::TcpStream,
+        >,
+    > {
+        use shadowsocks_service::shadowsocks::{
+            config::ServerType, context::Context, relay::tcprelay::ProxyClientStream,
+        };
+        let config =
+            ServerConfig::from_url(url).map_err(|error| io::Error::other(error.to_string()))?;
+        ProxyClientStream::connect(Context::new_shared(ServerType::Local), &config, target).await
+    }
+
+    /// Create fresh protocol session data for a new encrypted UDP acceptance client.
+    #[cfg(debug_assertions)]
+    pub fn acceptance_udp_control(
+    ) -> shadowsocks_service::shadowsocks::relay::udprelay::options::UdpSocketControlData {
+        let mut control =
+            shadowsocks_service::shadowsocks::relay::udprelay::options::UdpSocketControlData::default();
+        control.client_session_id = OsRng.next_u64();
+        control.packet_id = 1;
+        control
+    }
+
+    /// Connect a real UDP client with captured credentials for revocation acceptance tests.
+    #[cfg(debug_assertions)]
+    pub async fn connect_acceptance_udp_client_url(
+        url: &str,
+    ) -> io::Result<
+        shadowsocks_service::shadowsocks::relay::udprelay::ProxySocket<
+            shadowsocks_service::shadowsocks::net::UdpSocket,
+        >,
+    > {
+        use shadowsocks_service::shadowsocks::{
+            config::ServerType, context::Context, relay::udprelay::ProxySocket,
+        };
+        let config =
+            ServerConfig::from_url(url).map_err(|error| io::Error::other(error.to_string()))?;
+        ProxySocket::connect(Context::new_shared(ServerType::Local), &config)
+            .await
+            .map_err(Into::into)
+    }
+
     /// Acquire the same per-user mutation lock used by enable, disable,
     /// remove, and rotate operations.
     pub async fn lock_user_mutation(&self, user_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
@@ -770,6 +911,8 @@ impl SsDriver {
     ///
     /// Idempotent against repeated enables: the credential row is upserted.
     pub async fn enable_user(&self, user_id: &str) -> Result<SsClientMaterial, SsError> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         let mutation_lock = self.user_mutation_lock(user_id).await;
         let _mutation_guard = mutation_lock.lock().await;
 
@@ -826,6 +969,7 @@ impl SsDriver {
     /// Safe to re-call after a prior `stop()` — the apply channel is
     /// rebuilt as part of `stop`.
     pub async fn start(&self) -> Result<(), SsError> {
+        let _lifecycle = self.inner.lifecycle.lock().await;
         if self.is_running().await {
             return Ok(());
         }
@@ -886,6 +1030,8 @@ impl SsDriver {
         name: &str,
         note: Option<&str>,
     ) -> Result<SsClientMaterial, SsError> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         validate_name(name)?;
         let mut psk = [0u8; PSK_LEN];
         OsRng.fill_bytes(&mut psk);
@@ -934,6 +1080,8 @@ impl SsDriver {
     }
 
     pub async fn rotate_user(&self, id: &str) -> Result<SsClientMaterial, SsError> {
+        #[cfg(debug_assertions)]
+        nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         let mutation_lock = self.user_mutation_lock(id).await;
         let _mutation_guard = mutation_lock.lock().await;
 
@@ -1100,18 +1248,39 @@ impl SsDriver {
     /// Cancel the running server task and drop the apply loop. Idempotent:
     /// repeated calls on an already-stopped driver are a no-op.
     pub async fn stop(&self) -> Result<(), SsError> {
-        let (slots, apply_task, traffic_task, marker_watch_task) = {
+        let _lifecycle = self.inner.lifecycle.lock().await;
+        let (slots, sessions, apply_task, traffic_task, marker_watch_task) = {
             let mut s = self.inner.state.write().await;
             s.running = false;
+            // Prevent a queued apply from installing another listener during teardown.
+            if let Some(task) = s.apply_task.as_ref() {
+                task.abort();
+            }
             s.active_users = 0;
             s.last_rx = 0;
             s.last_tx = 0;
+            let retired: Vec<_> = s
+                .slots
+                .values()
+                .map(|slot| Arc::downgrade(&slot.managed_sessions))
+                .collect();
+            s.retired_sessions.extend(retired);
+            let sessions = s
+                .retired_sessions
+                .iter()
+                .filter_map(std::sync::Weak::upgrade)
+                .collect::<Vec<_>>();
+            // Listener replacement preserves streams; stopping cancels every generation.
+            for generation in &sessions {
+                generation.cancel.cancel();
+            }
             // Drop the applied fingerprint so a subsequent `start()`
             // does a real swap (the server task is gone — no
             // short-circuit possible) regardless of whether the
             // desired state happens to match.
             (
                 s.slots.drain().map(|(_, slot)| slot).collect::<Vec<_>>(),
+                sessions,
                 s.apply_task.take(),
                 s.traffic_task.take(),
                 s.marker_watch_task.take(),
@@ -1123,6 +1292,11 @@ impl SsDriver {
         }
         for slot in slots {
             let _ = slot.task.await;
+        }
+        // Joining listeners first prevents new task registrations after the barrier.
+        for generation in sessions {
+            generation.tasks.close();
+            generation.tasks.wait().await;
         }
         if let Some(t) = apply_task {
             t.abort();
@@ -1331,11 +1505,7 @@ impl SsDriver {
     }
 
     async fn user_mutation_lock(&self, user_id: &str) -> Arc<Mutex<()>> {
-        let mut locks = self.inner.user_mutation_locks.lock().await;
-        locks
-            .entry(user_id.to_owned())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone()
+        nsp_db::UsersRepo::new(&self.inner.db).mutation_mutex(Some(user_id))
     }
 }
 
@@ -1356,10 +1526,9 @@ async fn do_swap_with_previous_listen(
     previous_listen: Option<Listen>,
 ) -> Result<(), SsError> {
     let started = Instant::now();
-    let server_psk = {
-        let s = inner.state.read().await;
-        s.server_psk.ok_or(SsError::NotRunning)?
-    };
+    // Serialize the storage snapshot with live removal so a stale snapshot cannot restore access.
+    let mut state = inner.state.write().await;
+    let server_psk = state.server_psk.ok_or(SsError::NotRunning)?;
     let dk = inner.master_key.data_key();
     let repo = SsRepo::new(&inner.db);
     let rows = repo.list_with_ports().await?;
@@ -1372,7 +1541,9 @@ async fn do_swap_with_previous_listen(
         .map(|users| users.len() as u64)
         .sum::<u64>();
 
-    let mut state = inner.state.write().await;
+    state
+        .retired_sessions
+        .retain(|sessions| sessions.strong_count() > 0);
     let current_ports: BTreeSet<u16> = state.slots.keys().copied().collect();
     let desired_ports: BTreeSet<u16> = desired.keys().copied().collect();
     let mut changed = false;
@@ -1435,6 +1606,9 @@ async fn do_swap_with_previous_listen(
         let Some(slot) = state.slots.remove(&port) else {
             continue;
         };
+        state
+            .retired_sessions
+            .push(Arc::downgrade(&slot.managed_sessions));
         shutdown_slot(slot, "remove").await;
         changed = true;
         reset_traffic = true;
@@ -1449,11 +1623,15 @@ async fn do_swap_with_previous_listen(
         let desired_slot = desired.get(&port).expect("desired port exists");
         let desired_applied = desired_slot.applied();
         if let Some(slot) = state.slots.get_mut(&port) {
-            if slot.applied == desired_applied {
+            if slot.applied == desired_applied && !slot.managed_sessions.cancel.is_cancelled() {
+                slot.users = desired_active_users.get(&port).cloned().unwrap_or_default();
                 continue;
             }
-            if slot.applied.same_runtime_except_rate(&desired_applied) {
+            if slot.applied.same_runtime_except_rate(&desired_applied)
+                && !slot.managed_sessions.cancel.is_cancelled()
+            {
                 slot.applied.rate_kbps = desired_applied.rate_kbps;
+                slot.users = desired_active_users.get(&port).cloned().unwrap_or_default();
                 continue;
             }
         }
@@ -1461,7 +1639,11 @@ async fn do_swap_with_previous_listen(
         let Some(prev) = state.slots.remove(&port) else {
             continue;
         };
+        state
+            .retired_sessions
+            .push(Arc::downgrade(&prev.managed_sessions));
         let ServerSlot {
+            managed_sessions: _,
             port,
             task,
             cancel,
@@ -1629,7 +1811,7 @@ fn build_desired_slots(
         if !slot.users.is_empty() {
             slot.rate_kbps = merge_shared_slot_rate(slot.rate_kbps, rate_kbps);
         }
-        slot.users.push((name.clone(), psk));
+        slot.users.push((id.clone(), psk));
         active_users.entry(port).or_default().push(ActiveUser {
             user_id: id,
             user_name: Arc::from(name.as_str()),
@@ -1986,6 +2168,7 @@ async fn spawn_slot(
     )?;
     let spawned = Box::pin(spawn_server_from_config(config, marker, limiter)).await?;
     Ok(ServerSlot {
+        managed_sessions: spawned.managed_sessions,
         port: desired.port,
         task: spawned.task,
         cancel: spawned.cancel,
@@ -2007,6 +2190,7 @@ fn slot_in_process_limiter(shaper: &ShaperBackend, desired: &SlotDesired) -> Opt
 
 async fn shutdown_slot(slot: ServerSlot, reason: &'static str) {
     let ServerSlot {
+        managed_sessions: _,
         port,
         task,
         cancel,
@@ -2045,6 +2229,7 @@ async fn await_slot_task(port: u16, task: JoinHandle<std::io::Result<()>>, reaso
 }
 
 struct SpawnedServer {
+    managed_sessions: Arc<ManagedSsSessions>,
     flow_stat: SlotFlowStat,
     task: JoinHandle<std::io::Result<()>>,
     cancel: CancellationToken,
@@ -2057,6 +2242,7 @@ async fn spawn_server_from_config(
     limiter: Option<PortLimiter>,
 ) -> Result<SpawnedServer, SsError> {
     let (flow_stat, server) = build_single_server_with_retry(config, marker, limiter).await?;
+    let managed_sessions = server.managed_sessions.clone();
     let cancel = CancellationToken::new();
     let child = cancel.clone();
     let task = tokio::spawn(async move {
@@ -2066,6 +2252,7 @@ async fn spawn_server_from_config(
         }
     });
     Ok(SpawnedServer {
+        managed_sessions,
         flow_stat,
         task,
         cancel,
@@ -2105,8 +2292,87 @@ async fn run_rated_server_futures(
     }
 }
 
+#[derive(Default)]
+struct ManagedSsSessions {
+    managed_authentication: bool,
+    cancel: CancellationToken,
+    tasks: tokio_util::task::TaskTracker,
+    users: Mutex<HashMap<Vec<u8>, Arc<ManagedSsUserSessions>>>,
+    udp_updates: Mutex<Option<mpsc::Sender<UdpUpdate>>>,
+}
+
+struct ManagedSsUserSessions {
+    user: ServerUser,
+    cancel: CancellationToken,
+    tasks: tokio_util::task::TaskTracker,
+}
+
+impl ManagedSsSessions {
+    fn from_config(config: &ServerConfig) -> Self {
+        let users = config
+            .user_manager()
+            .map(|manager| {
+                manager
+                    .users_iter()
+                    .map(|user| {
+                        (
+                            user.key().to_vec(),
+                            Arc::new(ManagedSsUserSessions {
+                                user: user.clone(),
+                                cancel: CancellationToken::new(),
+                                tasks: tokio_util::task::TaskTracker::new(),
+                            }),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            managed_authentication: config.user_manager().is_some(),
+            users: Mutex::new(users),
+            ..Self::default()
+        }
+    }
+
+    async fn cancel_user(&self, key: &[u8]) {
+        let sessions = self.users.lock().await.remove(key);
+        if let Some(sessions) = sessions {
+            sessions.cancel.cancel();
+            sessions.tasks.close();
+            sessions.tasks.wait().await;
+        }
+    }
+
+    async fn restart_udp(&self) -> Result<(), SsError> {
+        let updates = self.udp_updates.lock().await.clone();
+        if let Some(updates) = updates {
+            let manager = self.user_manager().await;
+            let (done, result) = oneshot::channel();
+            updates
+                .send(UdpUpdate { manager, done })
+                .await
+                .map_err(|_| SsError::Apply("UDP update channel closed".into()))?;
+            result
+                .await
+                .map_err(|_| SsError::Apply("UDP update acknowledgement dropped".into()))?
+                .map_err(SsError::Apply)?;
+        }
+        Ok(())
+    }
+
+    async fn user_manager(&self) -> Arc<ServerUserManager> {
+        let users = self.users.lock().await;
+        let mut manager = ServerUserManager::new();
+        for sessions in users.values() {
+            manager.add_user(sessions.user.clone());
+        }
+        Arc::new(manager)
+    }
+}
+
 #[cfg_attr(test, allow(dead_code))]
 struct MarkedServer {
+    managed_sessions: Arc<ManagedSsSessions>,
     tcp: Option<Box<MarkedTcpServer>>,
     udp: Option<Box<MarkedUdpServer>>,
 }
@@ -2132,6 +2398,7 @@ impl MarkedServer {
 
 #[cfg_attr(test, allow(dead_code))]
 struct MarkedTcpServer {
+    managed_sessions: Arc<ManagedSsSessions>,
     context: Arc<ServiceContext>,
     svr_cfg: ServerConfig,
     listener: ProxyListener,
@@ -2147,10 +2414,12 @@ impl MarkedTcpServer {
         accept_opts: AcceptOpts,
         marker: Arc<dyn SplitMarker>,
         limiter: Option<PortLimiter>,
+        managed_sessions: Arc<ManagedSsSessions>,
     ) -> io::Result<Self> {
         let listener =
             ProxyListener::bind_with_opts(context.context(), &svr_cfg, accept_opts).await?;
         Ok(Self {
+            managed_sessions,
             context,
             svr_cfg,
             listener,
@@ -2170,13 +2439,7 @@ impl MarkedTcpServer {
         loop {
             let flow_stat = self.context.flow_stat();
             let limiter = self.limiter.clone();
-            let (local_stream, peer_addr) = match self
-                .listener
-                .accept_map(move |s| {
-                    MonProxyStream::from_stream(RatedStream::new(s, limiter.clone()), flow_stat)
-                })
-                .await
-            {
+            let (local_stream, peer_addr) = match self.listener.get_ref().accept().await {
                 Ok(s) => s,
                 Err(err) => {
                     tracing::warn!(target: "nsp::ss", %err, "ss tcp accept failed");
@@ -2184,6 +2447,19 @@ impl MarkedTcpServer {
                     continue;
                 }
             };
+            let local_stream =
+                MonProxyStream::from_stream(RatedStream::new(local_stream, limiter), flow_stat);
+            let local_stream = ProxyServerStream::from_stream_with_user_manager(
+                self.context.context(),
+                local_stream,
+                self.svr_cfg.method(),
+                self.svr_cfg.key(),
+                if self.managed_sessions.managed_authentication {
+                    Some(self.managed_sessions.user_manager().await)
+                } else {
+                    None
+                },
+            );
 
             if self.context.check_client_blocked(&peer_addr) {
                 tracing::warn!(
@@ -2201,10 +2477,17 @@ impl MarkedTcpServer {
                 stream: local_stream,
                 timeout: self.svr_cfg.timeout(),
                 marker: self.marker.clone(),
+                managed_sessions: self.managed_sessions.clone(),
             };
 
-            tokio::spawn(async move {
-                if let Err(err) = client.serve().await {
+            let sessions = self.managed_sessions.clone();
+            self.managed_sessions.tasks.spawn(async move {
+                let result = tokio::select! {
+                    biased;
+                    _ = sessions.cancel.cancelled() => Ok(()),
+                    result = client.serve() => result,
+                };
+                if let Err(err) = result {
                     tracing::debug!(target: "nsp::ss", %err, "ss tcp stream aborted");
                 }
             });
@@ -2212,16 +2495,71 @@ impl MarkedTcpServer {
     }
 }
 
+struct UdpUpdate {
+    manager: Arc<ServerUserManager>,
+    done: oneshot::Sender<Result<(), String>>,
+}
+
 struct MarkedUdpServer {
     upstream: shadowsocks_service::server::Server,
     proxy: MarkedUdpProxy,
+    config: ServerConfig,
+    accept_opts: AcceptOpts,
+    updates: mpsc::Receiver<UdpUpdate>,
+    flow: Arc<std::sync::Mutex<UdpFlowStat>>,
 }
 
 impl MarkedUdpServer {
-    async fn run(self) -> io::Result<()> {
-        tokio::select! {
-            res = self.upstream.run() => res,
-            res = self.proxy.run() => res,
+    async fn run(mut self) -> io::Result<()> {
+        let mut upstream = Box::pin(self.upstream.run());
+        let mut stop = CancellationToken::new();
+        let mut proxy = Box::pin(self.proxy.run_until(stop.clone()));
+        loop {
+            tokio::select! {
+                result = upstream.as_mut() => return result,
+                result = proxy.as_mut() => return result.map(|_| ()),
+                update = self.updates.recv() => {
+                    let Some(update) = update else { return Ok(()) };
+                    let mut config = self.config.clone();
+                    config.set_user_manager((*update.manager).clone());
+                    let mut builder = ServerBuilder::new(config);
+                    builder.set_accept_opts(self.accept_opts.clone());
+                    let flow = builder.flow_stat();
+                    let server = match builder.build().await {
+                        Ok(server) => server,
+                        Err(error) => {
+                            let _ = update.done.send(Err(error.to_string()));
+                            continue;
+                        }
+                    };
+                    let addr = server.udp_server()
+                        .ok_or_else(|| io::Error::other("UDP upstream missing"))?.local_addr()?;
+                    stop.cancel();
+                    let mut recovered = proxy.await?;
+                    // Await every forwarding task before acknowledging removal.
+                    let mut failure = None;
+                    for (_, mut entry) in recovered.associations.drain() {
+                        entry.assoc.handle.abort();
+                        if let Err(error) = (&mut entry.assoc.handle).await {
+                            if !error.is_cancelled() {
+                                failure = Some(error.to_string());
+                            }
+                        }
+                    }
+                    drop(upstream);
+                    {
+                        let mut previous = self.flow.lock().expect("UDP flow lock poisoned");
+                        previous.retired_rx += previous.current.rx();
+                        previous.retired_tx += previous.current.tx();
+                        previous.current = flow;
+                    }
+                    recovered.upstream_addr = addr;
+                    upstream = Box::pin(server.run());
+                    stop = CancellationToken::new();
+                    proxy = Box::pin(recovered.run_until(stop.clone()));
+                    let _ = update.done.send(failure.map_or(Ok(()), Err));
+                }
+            }
         }
     }
 }
@@ -2231,6 +2569,7 @@ struct MarkedUdpProxy {
     upstream_addr: SocketAddr,
     limiter: Option<PortLimiter>,
     associations: HashMap<SocketAddr, MarkedUdpProxyAssociationEntry>,
+    tasks: tokio_util::task::TaskTracker,
 }
 
 impl MarkedUdpProxy {
@@ -2239,6 +2578,7 @@ impl MarkedUdpProxy {
         upstream_addr: SocketAddr,
         accept_opts: AcceptOpts,
         limiter: Option<PortLimiter>,
+        tasks: tokio_util::task::TaskTracker,
     ) -> io::Result<Self> {
         let listener = Arc::new(SsUdpSocket::listen_with_opts(&listen_addr, accept_opts).await?);
         tracing::info!(
@@ -2252,14 +2592,22 @@ impl MarkedUdpProxy {
             upstream_addr,
             limiter,
             associations: HashMap::new(),
+            tasks,
         })
     }
 
-    async fn run(mut self) -> io::Result<()> {
+    #[cfg(test)]
+    async fn run(self) -> io::Result<()> {
+        self.run_until(CancellationToken::new()).await.map(|_| ())
+    }
+
+    async fn run_until(mut self, stop: CancellationToken) -> io::Result<Self> {
         let mut cleanup_timer = tokio::time::interval(SS_UDP_ASSOCIATION_TTL);
         let mut buffer = vec![0u8; MAXIMUM_UDP_PAYLOAD_SIZE];
         loop {
             tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(self),
                 _ = cleanup_timer.tick() => {
                     let now = Instant::now();
                     self.associations.retain(|_, entry| {
@@ -2287,6 +2635,7 @@ impl MarkedUdpProxy {
                 self.upstream_addr,
                 self.listener.clone(),
                 self.limiter.clone(),
+                &self.tasks,
             )
             .await
             {
@@ -2375,11 +2724,12 @@ impl MarkedUdpProxyAssociation {
         upstream_addr: SocketAddr,
         listener: Arc<SsUdpSocket>,
         limiter: Option<PortLimiter>,
+        tasks: &tokio_util::task::TaskTracker,
     ) -> io::Result<Self> {
         let socket = tokio::net::UdpSocket::bind(loopback_any(upstream_addr)).await?;
         socket.connect(upstream_addr).await?;
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(UDP_PROXY_SEND_CHANNEL_SIZE);
-        let handle = tokio::spawn(async move {
+        let handle = tasks.spawn(async move {
             let mut buffer = vec![0u8; MAXIMUM_UDP_PAYLOAD_SIZE];
             loop {
                 tokio::select! {
@@ -2440,6 +2790,7 @@ struct MarkedTcpServerClient {
     method: CipherKind,
     peer_addr: SocketAddr,
     stream: ProxyServerStream<MonProxyStream<RatedStream<TokioTcpStream>>>,
+    managed_sessions: Arc<ManagedSsSessions>,
     timeout: Option<Duration>,
     marker: Arc<dyn SplitMarker>,
 }
@@ -2490,6 +2841,32 @@ impl MarkedTcpServerClient {
             }
         };
 
+        if !self.managed_sessions.managed_authentication {
+            return self.relay(target_addr).await;
+        }
+        let key = self
+            .stream
+            .user_key()
+            .ok_or_else(|| io::Error::other("missing authenticated user key"))?;
+        let (sessions, registration) = {
+            let users = self.managed_sessions.users.lock().await;
+            let sessions = users
+                .get(key)
+                .cloned()
+                .ok_or_else(|| io::Error::other("authenticated user access removed"))?;
+            let registration = sessions.tasks.token();
+            (sessions, registration)
+        };
+        let result = tokio::select! {
+            biased;
+            _ = sessions.cancel.cancelled() => Ok(()),
+            result = self.relay(target_addr) => result,
+        };
+        drop(registration);
+        result
+    }
+
+    async fn relay(mut self, target_addr: Address) -> io::Result<()> {
         if self.context.check_outbound_blocked(&target_addr).await {
             tracing::warn!(
                 target: "nsp::ss",
@@ -2656,6 +3033,7 @@ async fn build_single_server_with_marker(
     let flow_stat = context.flow_stat();
     let mode = svr_cfg.mode();
     let disable_udp_for_marker = marker.may_mark_outbound();
+    let managed_sessions = Arc::new(ManagedSsSessions::from_config(&svr_cfg));
 
     let tcp = if mode.enable_tcp() {
         Some(Box::new(
@@ -2665,6 +3043,7 @@ async fn build_single_server_with_marker(
                 accept_opts.clone(),
                 marker.clone(),
                 limiter.clone(),
+                managed_sessions.clone(),
             )
             .await?,
         ))
@@ -2672,7 +3051,8 @@ async fn build_single_server_with_marker(
         None
     };
 
-    let mut parts = vec![flow_stat];
+    let parts = vec![flow_stat];
+    let mut udp_flow = None;
     let udp = if mode.enable_udp() && disable_udp_for_marker {
         tracing::info!(
             target: "nsp::ss",
@@ -2684,7 +3064,7 @@ async fn build_single_server_with_marker(
         let mut udp_svr_cfg = svr_cfg.clone();
         udp_svr_cfg.set_mode(Mode::UdpOnly);
         udp_svr_cfg.set_addr(loopback_any(public_addr));
-        let mut builder = ServerBuilder::new(udp_svr_cfg);
+        let mut builder = ServerBuilder::new(udp_svr_cfg.clone());
         builder.set_accept_opts(accept_opts.clone());
         let udp_flow_stat = builder.flow_stat();
         let upstream = builder.build().await?;
@@ -2692,14 +3072,45 @@ async fn build_single_server_with_marker(
             .udp_server()
             .ok_or_else(|| io::Error::other("ss udp upstream missing"))?
             .local_addr()?;
-        let proxy = MarkedUdpProxy::bind(public_addr, upstream_addr, accept_opts, limiter).await?;
-        parts.push(udp_flow_stat);
-        Some(Box::new(MarkedUdpServer { upstream, proxy }))
+        let proxy = MarkedUdpProxy::bind(
+            public_addr,
+            upstream_addr,
+            accept_opts.clone(),
+            limiter,
+            managed_sessions.tasks.clone(),
+        )
+        .await?;
+        let flow = Arc::new(std::sync::Mutex::new(UdpFlowStat {
+            current: udp_flow_stat,
+            retired_rx: 0,
+            retired_tx: 0,
+        }));
+        udp_flow = Some(flow.clone());
+        let (updates, receiver) = mpsc::channel(1);
+        *managed_sessions.udp_updates.lock().await = Some(updates);
+        Some(Box::new(MarkedUdpServer {
+            upstream,
+            proxy,
+            config: udp_svr_cfg,
+            accept_opts,
+            updates: receiver,
+            flow,
+        }))
     } else {
         None
     };
 
-    Ok((SlotFlowStat { parts }, MarkedServer { tcp, udp }))
+    Ok((
+        SlotFlowStat {
+            parts,
+            udp: udp_flow,
+        },
+        MarkedServer {
+            managed_sessions,
+            tcp,
+            udp,
+        },
+    ))
 }
 
 /// Bind retry shell over the marked single-server builder. Only retries
@@ -2847,13 +3258,11 @@ fn build_service_config(
     let password = B64.encode(server_psk);
     let mut sc = ServerConfig::new(addr, password, method)
         .map_err(|e| SsError::Config(format!("server config: {e}")))?;
-    if !users.is_empty() {
-        let mut mgr = ServerUserManager::new();
-        for (name, psk) in users {
-            mgr.add_user(ServerUser::new(name, psk.to_vec()));
-        }
-        sc.set_user_manager(mgr);
+    let mut mgr = ServerUserManager::new();
+    for (name, psk) in users {
+        mgr.add_user(ServerUser::new(name, psk.to_vec()));
     }
+    sc.set_user_manager(mgr);
     let inst = ServerInstanceConfig::with_server_config(sc);
     let mut cfg = SsServiceConfig::new(ConfigType::Server);
     cfg.server.push(inst);
@@ -3233,6 +3642,7 @@ mod tests {
             Ok(())
         });
         Ok(SpawnedServer {
+            managed_sessions: Arc::new(ManagedSsSessions::from_config(&inst.config)),
             flow_stat: SlotFlowStat::single(Arc::new(FlowStat::new())),
             task,
             cancel,
@@ -3327,6 +3737,7 @@ mod tests {
             upstream_addr,
             limiter: None,
             associations: HashMap::new(),
+            tasks: tokio_util::task::TaskTracker::new(),
         };
         proxy.associations.insert(
             closed_peer_addr,
@@ -3391,6 +3802,7 @@ mod tests {
             upstream_addr,
             limiter: None,
             associations: HashMap::new(),
+            tasks: tokio_util::task::TaskTracker::new(),
         };
 
         for i in 0..(MAX_UDP_PROXY_ASSOCIATIONS + 8) {
@@ -4215,10 +4627,8 @@ mod tests {
         assert_eq!(tc_manager.applies(), initial_applies);
         let state = driver.inner.state.read().await;
         let slot = state.slots.get(&4523).expect("previous slot remains");
-        assert_eq!(
-            slot.applied.users,
-            vec![("alice".to_owned(), [1u8; PSK_LEN])]
-        );
+        assert_eq!(slot.applied.users, vec![("u1".to_owned(), [1u8; PSK_LEN])]);
+        assert_eq!(slot.users[0].user_name.as_ref(), "alice");
         drop(state);
         driver.stop().await.expect("stop");
     }
@@ -4711,10 +5121,8 @@ mod tests {
         let state = driver.inner.state.read().await;
         let slot = state.slots.get(&4500).expect("restored slot");
         assert_eq!(slot.users[0].user_id, "u1");
-        assert_eq!(
-            slot.applied.users,
-            vec![("alice".to_owned(), [1u8; PSK_LEN])]
-        );
+        assert_eq!(slot.applied.users, vec![("u1".to_owned(), [1u8; PSK_LEN])]);
+        assert_eq!(slot.users[0].user_name.as_ref(), "alice");
         drop(state);
         driver.stop().await.expect("stop");
     }
@@ -4786,7 +5194,8 @@ mod tests {
             assert_eq!(slot.users.len(), 1);
             assert_eq!(slot.users[0].user_id, "u1");
             assert_eq!(slot.applied.users.len(), 1);
-            assert_eq!(slot.applied.users[0].0, "alice");
+            assert_eq!(slot.applied.users[0].0, "u1");
+            assert_eq!(slot.users[0].user_name.as_ref(), "alice");
             assert_eq!(state.active_users, 1);
         }
         let reloads = driver.inner.metrics.reload_count.load(Ordering::Relaxed);
@@ -4799,6 +5208,44 @@ mod tests {
             "unchanged desired state must not reload"
         );
         driver.stop().await.expect("stop");
+    }
+
+    #[tokio::test]
+    async fn do_swap_refreshes_display_names_for_unchanged_and_rate_only_runtime() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let (driver, _dir) = test_driver(4433).await;
+        create_ss_user(&driver, "u1", "alice", 1, Some(4434)).await;
+        do_swap(&driver.inner).await.unwrap();
+        let initial_spawns = spawn_call_count(4434);
+        for (name, rate) in [("alicia", 0), ("ally", 50)] {
+            nsp_db::UsersRepo::new(&driver.inner.db)
+                .rename("u1", name)
+                .await
+                .unwrap();
+            SsRepo::new(&driver.inner.db)
+                .set_rate("u1", rate)
+                .await
+                .unwrap();
+            do_swap(&driver.inner).await.unwrap();
+            let state = driver.inner.state.read().await;
+            let slot = state.slots.get(&4434).unwrap();
+            assert_eq!(slot.applied.users, vec![("u1".into(), [1; PSK_LEN])]);
+            assert_eq!(slot.users[0].user_name.as_ref(), name);
+            assert_eq!(slot.applied.rate_kbps, rate);
+            drop(state);
+            assert_eq!(spawn_call_count(4434), initial_spawns);
+            let snapshot = driver.slots_snapshot().await;
+            assert_eq!(
+                snapshot
+                    .iter()
+                    .find(|slot| slot.port == 4434)
+                    .unwrap()
+                    .users,
+                [name]
+            );
+        }
+        driver.stop().await.unwrap();
     }
 
     #[tokio::test]
@@ -4818,7 +5265,8 @@ mod tests {
             let slot = state.slots.get(&4433).expect("default slot");
             assert_eq!(slot.users.len(), 1);
             assert_eq!(slot.users[0].user_id, "u1");
-            assert_eq!(slot.applied.users[0].0, "alice");
+            assert_eq!(slot.applied.users[0].0, "u1");
+            assert_eq!(slot.users[0].user_name.as_ref(), "alice");
             assert_eq!(state.active_users, 1);
         }
         driver.stop().await.expect("stop");
@@ -4847,7 +5295,16 @@ mod tests {
                 .iter()
                 .map(|(name, _)| name.as_str())
                 .collect::<Vec<_>>();
-            assert_eq!(names, vec!["alice", "bob"]);
+            assert_eq!(names, vec!["u1", "u2"]);
+            assert_eq!(
+                slot.users
+                    .iter()
+                    .map(|user| user.user_name.as_ref())
+                    .collect::<Vec<_>>(),
+                vec!["alice", "bob"]
+            );
+            assert_eq!(slot.applied.users[0].1, [1; PSK_LEN]);
+            assert_eq!(slot.applied.users[1].1, [2; PSK_LEN]);
             assert_eq!(state.active_users, 2);
             assert_eq!(state.last_rx, 0);
             assert_eq!(state.last_tx, 0);
@@ -4877,6 +5334,193 @@ mod tests {
             .unwrap();
 
         assert_eq!(marker.called.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn authenticated_user_registration_and_udp_revocation_preserve_other_tcp_sessions() {
+        use shadowsocks_service::shadowsocks::{
+            config::ServerType,
+            context::Context,
+            relay::{tcprelay::ProxyClientStream, udprelay::ProxySocket},
+        };
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let method = "2022-blake3-aes-128-gcm".parse().unwrap();
+        let root = [1; PSK_LEN];
+        let alice_key = [2; PSK_LEN];
+        let bob_key = [3; PSK_LEN];
+        let cfg = build_service_config(
+            "127.0.0.1".parse().unwrap(),
+            0,
+            method,
+            &root,
+            vec![("alice".into(), alice_key), ("bob".into(), bob_key)],
+        )
+        .unwrap();
+        let (_, server) = build_single_server_with_marker(cfg, Arc::new(NoopMarker), None)
+            .await
+            .unwrap();
+        let tcp_addr = server.tcp.as_ref().unwrap().listener.local_addr().unwrap();
+        let udp_addr = server
+            .udp
+            .as_ref()
+            .unwrap()
+            .proxy
+            .listener
+            .local_addr()
+            .unwrap();
+        let sessions = server.managed_sessions.clone();
+        let alice_sessions = sessions
+            .users
+            .lock()
+            .await
+            .get(alice_key.as_slice())
+            .unwrap()
+            .clone();
+        let bob_sessions = sessions
+            .users
+            .lock()
+            .await
+            .get(bob_key.as_slice())
+            .unwrap()
+            .clone();
+        let server_task = tokio::spawn(server.run());
+        let echo = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = echo.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = echo.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (mut read, mut write) = stream.split();
+                    let _ = tokio::io::copy(&mut read, &mut write).await;
+                });
+            }
+        });
+        let client_config = |addr, key: &[u8]| {
+            ServerConfig::new(
+                addr,
+                format!("{}:{}", B64.encode(root), B64.encode(key)),
+                method,
+            )
+            .unwrap()
+        };
+        let mut alice = ProxyClientStream::connect(
+            Context::new_shared(ServerType::Local),
+            &client_config(tcp_addr, &alice_key),
+            target,
+        )
+        .await
+        .unwrap();
+        let mut bob = ProxyClientStream::connect(
+            Context::new_shared(ServerType::Local),
+            &client_config(tcp_addr, &bob_key),
+            target,
+        )
+        .await
+        .unwrap();
+        for stream in [&mut alice, &mut bob] {
+            stream.write_all(b"before").await.unwrap();
+            let mut bytes = [0; 6];
+            tokio::time::timeout(Duration::from_secs(2), stream.read_exact(&mut bytes))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&bytes, b"before");
+        }
+        assert_eq!(alice_sessions.tasks.len(), 1);
+        assert_eq!(bob_sessions.tasks.len(), 1);
+        assert_eq!(alice_sessions.user.key(), alice_key);
+        assert_eq!(bob_sessions.user.key(), bob_key);
+        let echo_udp = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let udp_target = Address::SocketAddress(echo_udp.local_addr().unwrap());
+        let udp_echo_task = tokio::spawn(async move {
+            let mut bytes = [0; 128];
+            loop {
+                let (n, peer) = echo_udp.recv_from(&mut bytes).await.unwrap();
+                echo_udp.send_to(&bytes[..n], peer).await.unwrap();
+            }
+        });
+        let udp = ProxySocket::connect(
+            Context::new_shared(ServerType::Local),
+            &client_config(udp_addr, &alice_key),
+        )
+        .await
+        .unwrap();
+        let mut control = SsDriver::acceptance_udp_control();
+        udp.send_with_ctrl(&udp_target, &control, b"before")
+            .await
+            .unwrap();
+        let mut bytes = [0; 128];
+        let (n, _, _) = tokio::time::timeout(Duration::from_secs(2), udp.recv(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes[..n], b"before");
+        let bob_udp = ProxySocket::connect(
+            Context::new_shared(ServerType::Local),
+            &client_config(udp_addr, &bob_key),
+        )
+        .await
+        .unwrap();
+        let mut bob_control = SsDriver::acceptance_udp_control();
+        bob_udp
+            .send_with_ctrl(&udp_target, &bob_control, b"before")
+            .await
+            .unwrap();
+        let (n, _, _) = tokio::time::timeout(Duration::from_secs(2), bob_udp.recv(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes[..n], b"before");
+        sessions.cancel_user(&alice_key).await;
+        sessions.restart_udp().await.unwrap();
+        assert!(alice_sessions.tasks.is_empty());
+        assert_eq!(bob_sessions.tasks.len(), 1);
+        assert!(matches!(
+            tokio::time::timeout(Duration::from_secs(2), alice.read(&mut bytes))
+                .await
+                .unwrap(),
+            Ok(0) | Err(_)
+        ));
+        bob.write_all(b"after!").await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), bob.read_exact(&mut bytes[..6]))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&bytes[..6], b"after!");
+        control.packet_id += 1;
+        udp.send_with_ctrl(&udp_target, &control, b"revoked")
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), udp.recv(&mut bytes))
+                .await
+                .is_err()
+        );
+        bob_control.packet_id += 1;
+        bob_udp
+            .send_with_ctrl(&udp_target, &bob_control, b"after!")
+            .await
+            .unwrap();
+        let (n, _, _) = tokio::time::timeout(Duration::from_secs(2), bob_udp.recv(&mut bytes))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            &bytes[..n],
+            b"after!",
+            "UDP service must remain usable for the retained user"
+        );
+        server_task.abort();
+        let _ = server_task.await;
+        assert!(
+            sessions.restart_udp().await.is_err(),
+            "lost UDP runtime must fail removal"
+        );
+        sessions.cancel.cancel();
+        sessions.tasks.close();
+        sessions.tasks.wait().await;
+        echo_task.abort();
+        udp_echo_task.abort();
     }
 
     #[tokio::test]
@@ -4942,6 +5586,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.server.len(), 1);
+        let manager = cfg.server[0]
+            .config
+            .user_manager()
+            .expect("empty user manager");
+        assert_eq!(manager.users_iter().count(), 0);
     }
 
     #[test]

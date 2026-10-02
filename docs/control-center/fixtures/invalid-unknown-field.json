@@ -1,0 +1,101 @@
+{
+  "message": "config_response",
+  "valid": false,
+  "body": {
+    "kind": "full",
+    "cursor": "opaque",
+    "users": [
+      {
+        "id": "u-2",
+        "name": "Second",
+        "note": null,
+        "expires_at": null,
+        "wg_peers": []
+      },
+      {
+        "id": "u-1",
+        "name": "Zoë|\ncafé",
+        "note": "note|line\ncafé",
+        "expires_at": 1893456000,
+        "ss": {
+          "psk": "RkFLRUZBS0VGQUtFRkFLRQ==",
+          "port": 20001,
+          "rate_kbps": 100
+        },
+        "proxy": {
+          "username": "fake-user",
+          "password": "FAKE-PASSWORD-DO-NOT-USE"
+        },
+        "wg_peers": [
+          {
+            "id": "p-2",
+            "label": "phone",
+            "public_key": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
+            "psk": null,
+            "allowed_ip": "10.255.1.8",
+            "rate_kbps": 0
+          },
+          {
+            "id": "p-1",
+            "label": "café|A",
+            "public_key": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
+            "psk": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
+            "allowed_ip": "10.255.1.7",
+            "rate_kbps": 200,
+            "tunnel": {
+              "psk": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U="
+            }
+          }
+        ]
+      }
+    ],
+    "settings": {
+      "domain": "node.example.invalid",
+      "wg_subnet": "10.255.1.0/24",
+      "dns": {
+        "enabled": true,
+        "primary_upstreams": [
+          {
+            "url": "https://dns.example.invalid/query",
+            "tls_insecure": false
+          }
+        ],
+        "secondary_upstreams": [
+          {
+            "url": "tls://secondary.example.invalid",
+            "tls_insecure": true
+          }
+        ],
+        "query_timeout_ms": 5000
+      },
+      "split_tunnel": {
+        "enabled": true,
+        "source": "file:///etc/nsp/cn-routes.txt",
+        "refresh_interval_secs": 3600,
+        "mark_cn": 256,
+        "mark_default": 257,
+        "mark_outbound_proxies": true
+      },
+      "quic": {
+        "enabled": true,
+        "mode": "auto",
+        "max_conns": 1024,
+        "idle_timeout_secs": 60,
+        "max_streams_per_conn": 4,
+        "hello_rate_per_ip_per_min": 30,
+        "hello_rate_global_per_min": 600
+      }
+    },
+    "firewall": [
+      {
+        "id": "r-1",
+        "priority": 10,
+        "table": "filter",
+        "chain": "FORWARD",
+        "spec": "-s 10.255.1.7 -j ACCEPT",
+        "comment": null
+      }
+    ],
+    "stranger": 1
+  }
+}

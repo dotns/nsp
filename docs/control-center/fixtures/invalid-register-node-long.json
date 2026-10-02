@@ -1,0 +1,8 @@
+{
+  "message": "registration_response",
+  "valid": false,
+  "body": {
+    "node_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "bearer": "FAKE-BEARER-DO-NOT-USE"
+  }
+}

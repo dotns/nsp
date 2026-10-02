@@ -1322,7 +1322,13 @@ async fn get_wg_tunnel_profile_qr(
 }
 
 fn ensure_obfuscation_enabled(state: &AppState) -> Result<(), ApiError> {
-    if !state.obfuscation.enabled {
+    if !state
+        .obfuscation
+        .policy
+        .read()
+        .expect("obfuscation policy lock poisoned")
+        .enabled
+    {
         return Err(ApiError::Unavailable(
             "wireguard QUIC obfuscation disabled".into(),
         ));
@@ -1368,13 +1374,21 @@ async fn tunnel_profile(
     psk: Option<String>,
 ) -> Result<WgTunnelProfile, ApiError> {
     let tunnel_status = d.tunnel_status().await;
-    let host = tunnel_status
-        .obfuscation_endpoint_host
-        .unwrap_or_else(|| state.obfuscation.listen.ip().to_string());
-    let endpoint = format!("{host}:{}", state.obfuscation.listen.port());
-    let local = format!("127.0.0.1:{}", state.obfuscation.upstream.port());
+    let (host, endpoint, local, mode) = {
+        let policy = state
+            .obfuscation
+            .policy
+            .read()
+            .expect("obfuscation policy lock poisoned");
+        let host = tunnel_status
+            .obfuscation_endpoint_host
+            .unwrap_or_else(|| policy.listen.ip().to_string());
+        let endpoint = format!("{host}:{}", policy.listen.port());
+        let local = format!("127.0.0.1:{}", policy.upstream.port());
+        (host, endpoint, local, policy.mode)
+    };
     let server_public_key = d.status_view().await?.server_public_key;
-    let mode = match state.obfuscation.mode {
+    let mode = match mode {
         nsp_core::config::ObfuscationMode::Auto => "auto",
         nsp_core::config::ObfuscationMode::Datagram => "datagram",
         nsp_core::config::ObfuscationMode::Stream => "stream",
@@ -1634,22 +1648,23 @@ mod tests {
         }
     }
 
-    async fn pool() -> nsp_db::Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-wg-rate-api-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        nsp_db::open(&dir.join("test.db")).await.expect("open db")
+    async fn pool() -> (tempfile::TempDir, nsp_db::Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-wg-rate-api-test-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
-    async fn test_state() -> Arc<AppState> {
+    async fn test_state() -> (tempfile::TempDir, Arc<AppState>) {
         test_state_with_cap(5).await
     }
 
-    async fn test_state_with_cap(max_peers_per_user: u32) -> Arc<AppState> {
-        let db = pool().await;
+    async fn test_state_with_cap(max_peers_per_user: u32) -> (tempfile::TempDir, Arc<AppState>) {
+        let (dir, db) = pool().await;
         let master_key = master_key();
         let wg = WgDriver::new_with_max_peers_per_user(
             wg_config(),
@@ -1659,13 +1674,16 @@ mod tests {
             None,
         );
         wg.prepare().await.expect("prepare wg");
-        Arc::new(AppState::new(db, master_key, 60, "test").with_wg(wg))
+        (
+            dir,
+            Arc::new(AppState::new(db, master_key, 60, "test").with_wg(wg)),
+        )
     }
 
-    async fn test_state_with_obfuscation(enabled: bool) -> Arc<AppState> {
+    async fn test_state_with_obfuscation(enabled: bool) -> (tempfile::TempDir, Arc<AppState>) {
         const TEST_SELF_SIGNED_PIN: &str =
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
-        let db = pool().await;
+        let (dir, db) = pool().await;
         let master_key = master_key();
         let wg = WgDriver::new(wg_config(), db.clone(), master_key.clone(), None);
         wg.prepare().await.expect("prepare wg");
@@ -1673,16 +1691,21 @@ mod tests {
             wg.set_tunnel_cert_metadata("self-signed", Some(TEST_SELF_SIGNED_PIN.to_owned()))
                 .await;
         }
-        Arc::new(
-            AppState::new(db, master_key, 60, "test")
-                .with_wg(wg)
-                .with_obfuscation(crate::state::ObfuscationApiState {
-                    enabled,
-                    listen: "0.0.0.0:443".parse().expect("listen"),
-                    upstream: "127.0.0.1:51820".parse().expect("upstream"),
-                    mode: nsp_core::config::ObfuscationMode::Auto,
-                    cert_source: "self-signed",
-                }),
+        (
+            dir,
+            Arc::new(
+                AppState::new(db, master_key, 60, "test")
+                    .with_wg(wg)
+                    .with_obfuscation(crate::state::ObfuscationApiState {
+                        policy: std::sync::Arc::new(std::sync::RwLock::new(
+                            nsp_core::config::ObfuscationConfig {
+                                enabled,
+                                ..Default::default()
+                            },
+                        )),
+                        cert_source: "self-signed",
+                    }),
+            ),
         )
     }
 
@@ -1768,7 +1791,7 @@ mod tests {
 
     #[tokio::test]
     async fn create_wg_peers_enforces_cap_without_extra_row() {
-        let state = test_state_with_cap(2).await;
+        let (_dir, state) = test_state_with_cap(2).await;
         seed_user(&state, "u1", "alice").await;
 
         add_wg_peer_for_test(state.clone(), "u1", Some("phone")).await;
@@ -1789,7 +1812,7 @@ mod tests {
 
     #[tokio::test]
     async fn enable_wg_rejects_label_on_legacy_endpoint() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         seed_user(&state, "u1", "alice").await;
 
         let err = enable_wg(
@@ -1821,7 +1844,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_wg_peers_returns_creation_order() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         seed_user(&state, "u1", "alice").await;
 
         let first = add_wg_peer_for_test(state.clone(), "u1", Some("phone")).await;
@@ -1838,7 +1861,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_wg_peer_returns_404_for_cross_user_peer() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         seed_user(&state, "u1", "alice").await;
         seed_user(&state, "u2", "bob").await;
         let peer = add_wg_peer_for_test(state.clone(), "u2", None).await;
@@ -1852,7 +1875,7 @@ mod tests {
 
     #[tokio::test]
     async fn wg_tunnel_enable_rotate_disable_roundtrip() {
-        let state = test_state_with_obfuscation(true).await;
+        let (_dir, state) = test_state_with_obfuscation(true).await;
         seed_user(&state, "u1", "alice").await;
         let peer = add_wg_peer_for_test(state.clone(), "u1", None).await;
 
@@ -1899,7 +1922,7 @@ mod tests {
 
     #[tokio::test]
     async fn wg_tunnel_cross_user_peer_returns_404() {
-        let state = test_state_with_obfuscation(true).await;
+        let (_dir, state) = test_state_with_obfuscation(true).await;
         seed_user(&state, "u1", "alice").await;
         seed_user(&state, "u2", "bob").await;
         let peer = add_wg_peer_for_test(state.clone(), "u2", None).await;
@@ -1912,7 +1935,7 @@ mod tests {
 
     #[tokio::test]
     async fn wg_tunnel_mutation_returns_503_when_obfuscation_disabled() {
-        let state = test_state_with_obfuscation(false).await;
+        let (_dir, state) = test_state_with_obfuscation(false).await;
         seed_user(&state, "u1", "alice").await;
         let peer = add_wg_peer_for_test(state.clone(), "u1", None).await;
 
@@ -1927,7 +1950,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_wg_peer_updates_user_enabled_only_for_last_peer() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         seed_user(&state, "u1", "alice").await;
         let first = add_wg_peer_for_test(state.clone(), "u1", Some("phone")).await;
         let second = add_wg_peer_for_test(state.clone(), "u1", Some("laptop")).await;
@@ -1963,7 +1986,7 @@ mod tests {
 
     #[tokio::test]
     async fn rotate_wg_requires_peer_id_when_user_has_multiple_peers() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         seed_user(&state, "u1", "alice").await;
         add_wg_peer_for_test(state.clone(), "u1", None).await;
         add_wg_peer_for_test(state.clone(), "u1", None).await;
@@ -1979,7 +2002,7 @@ mod tests {
 
     #[tokio::test]
     async fn patch_wg_peer_label_sets_and_clears_label() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         seed_user(&state, "u1", "alice").await;
         let peer = add_wg_peer_for_test(state.clone(), "u1", None).await;
 
@@ -2023,7 +2046,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_wg_peer_rate_updates_only_target_peer() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         seed_user(&state, "u1", "alice").await;
         let first = add_wg_peer_for_test(state.clone(), "u1", None).await;
         let second = add_wg_peer_for_test(state.clone(), "u1", None).await;
@@ -2052,7 +2075,7 @@ mod tests {
 
     #[tokio::test]
     async fn wg_traffic_sums_peers_and_uses_latest_handshake() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         seed_user(&state, "u1", "alice").await;
         let first = add_wg_peer_for_test(state.clone(), "u1", None).await;
         let second = add_wg_peer_for_test(state.clone(), "u1", None).await;
@@ -2088,7 +2111,7 @@ mod tests {
 
     #[tokio::test]
     async fn put_user_rate_persists_and_returns_204() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         seed_peer(&state).await;
 
         assert_eq!(
@@ -2108,7 +2131,7 @@ mod tests {
 
     #[tokio::test]
     async fn enable_wg_is_idempotent_under_concurrent_first_enables() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         seed_user(&state, "u1", "alice").await;
 
         let barrier = Arc::new(tokio::sync::Barrier::new(4));
@@ -2157,7 +2180,7 @@ mod tests {
 
     #[tokio::test]
     async fn enable_wg_response_includes_existing_rate() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         seed_peer(&state).await;
         WgRepo::new(&state.db)
             .set_rate("peer-u1", 768)
@@ -2175,7 +2198,7 @@ mod tests {
 
     #[tokio::test]
     async fn rotate_wg_response_includes_existing_rate() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         seed_peer(&state).await;
         WgRepo::new(&state.db)
             .set_rate("peer-u1", 512)
@@ -2199,7 +2222,7 @@ mod tests {
     #[tokio::test]
     async fn put_user_wg_rate_rolls_back_db_when_runtime_apply_aborts() {
         let _hook_guard = wg_rate_sync_hook_lock().lock().await;
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         seed_peer(&state).await;
         let repo = WgRepo::new(&state.db);
         repo.set_rate("peer-u1", 256)
@@ -2229,7 +2252,8 @@ mod tests {
 
     #[tokio::test]
     async fn put_user_rate_rejects_over_1_000_000() {
-        let err = put_rate(test_state().await, "u1", 1_000_001)
+        let (_dir, state) = test_state().await;
+        let err = put_rate(state, "u1", 1_000_001)
             .await
             .expect_err("rate must reject");
         assert_eq!(err.into_response().status(), StatusCode::BAD_REQUEST);
@@ -2237,7 +2261,8 @@ mod tests {
 
     #[tokio::test]
     async fn put_user_rate_returns_404_when_user_missing() {
-        let err = put_rate(test_state().await, "missing", 768)
+        let (_dir, state) = test_state().await;
+        let err = put_rate(state, "missing", 768)
             .await
             .expect_err("missing user");
         assert_eq!(err.into_response().status(), StatusCode::NOT_FOUND);
@@ -2245,7 +2270,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_user_rate_returns_zero_when_no_row() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         let Json(body) = get_wg_rate(State(state), Path("u1".to_owned()))
             .await
             .expect("get rate");
@@ -2254,7 +2279,7 @@ mod tests {
 
     #[tokio::test]
     async fn get_user_rate_round_trip() {
-        let state = test_state().await;
+        let (_dir, state) = test_state().await;
         seed_peer(&state).await;
         assert_eq!(
             put_rate(state.clone(), "u1", 2048).await.expect("put rate"),

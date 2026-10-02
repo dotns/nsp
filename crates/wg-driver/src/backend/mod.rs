@@ -178,6 +178,14 @@ pub trait WgBackend: Send + Sync + std::fmt::Debug {
         )))
     }
 
+    /// Remove a secondary address previously added to the live interface.
+    async fn remove_secondary_address(&self, addr: Ipv4Addr, _prefix: u8) -> Result<()> {
+        Err(crate::error::WgError::Unsupported(format!(
+            "{} WireGuard backend cannot remove secondary address {addr}",
+            self.kind().label()
+        )))
+    }
+
     /// Snapshot of every live peer's traffic counters. Backends
     /// return an empty list when no peer is installed.
     async fn list_peer_stats(&self) -> Result<Vec<BackendPeerStats>>;

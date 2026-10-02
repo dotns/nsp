@@ -2,9 +2,15 @@
 //!
 //! The manager owns the persistent `tc_rules` desired state and reconciles it
 //! against kernel filters/classes through a small backend trait. Production
-//! uses `tc`; tests use an in-memory backend and never spawn external tools.
+//! uses `tc`; tests cover in-memory state and isolated command boundaries.
 
-use std::{collections::HashSet, net::Ipv4Addr, path::Path, process::Stdio, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    net::Ipv4Addr,
+    path::Path,
+    process::Stdio,
+    sync::Arc,
+};
 
 use async_trait::async_trait;
 use nsp_db::{
@@ -25,7 +31,6 @@ const TC_FILTER_KIND_U32: &str = "u32";
 const TC_FILTER_PROTOCOL_IP: &str = "ip";
 const TC_FILTER_UDP_PRIO_OFFSET: u16 = 1;
 const TC_INGRESS_REDIRECT_PRIO: u16 = 1;
-const TC_INGRESS_REDIRECT_HANDLE: u32 = 1;
 
 const SS_RANGES: OwnerRanges = OwnerRanges {
     class_min: 0x1000,
@@ -203,6 +208,13 @@ impl TcRuleIdentity {
     }
 }
 
+/// Kernel selector handles are allocated independently of persisted class identities.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LiveTcRule {
+    identity: TcRuleIdentity,
+    handle: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StoredTcRule {
     identity: TcRuleIdentity,
@@ -249,10 +261,11 @@ fn ingress_redirect_for_rule(rule: &StoredTcRule) -> Option<IngressRedirect> {
 #[async_trait]
 trait TcKernel: Send + Sync {
     async fn ensure_device(&self, setup: &TcDeviceSetup) -> Result<()>;
-    async fn ensure(&self, rule: &StoredTcRule) -> Result<()>;
+    async fn ensure(&self, rule: &StoredTcRule, handle: Option<u32>) -> Result<()>;
     async fn ensure_dev_root(&self, dev: &str) -> Result<bool>;
-    async fn delete(&self, identity: &TcRuleIdentity) -> Result<()>;
-    async fn list(&self) -> Result<Vec<TcRuleIdentity>>;
+    async fn delete(&self, live: &LiveTcRule) -> Result<()>;
+    async fn delete_class(&self, identity: &TcRuleIdentity) -> Result<()>;
+    async fn list(&self) -> Result<Vec<LiveTcRule>>;
     async fn list_ingress_redirects(&self) -> Result<Vec<IngressRedirect>>;
     async fn delete_ingress_redirect(&self, redirect: &IngressRedirect) -> Result<()>;
 }
@@ -281,6 +294,31 @@ impl ShellTcManager {
         TcRulesRepo::new(&self.pool)
     }
 
+    async fn delete_rules(&self, stale: &[LiveTcRule], remaining: &[StoredTcRule]) -> Result<()> {
+        for live in stale {
+            self.kernel.delete(live).await?;
+        }
+        let mut deleted_classes = HashSet::new();
+        for live in stale {
+            let identity = &live.identity;
+            let class_id = identity.class_id()?;
+            let retained = remaining.iter().any(|rule| {
+                rule.identity.class_dev == identity.class_dev
+                    && rule.identity.parent == identity.parent
+                    && rule.class_id == class_id
+            });
+            let class_key = (
+                identity.class_dev.clone(),
+                identity.parent.clone(),
+                class_id,
+            );
+            if !retained && deleted_classes.insert(class_key) {
+                self.kernel.delete_class(identity).await?;
+            }
+        }
+        Ok(())
+    }
+
     async fn persisted_rules(&self, owner: Option<TcOwner>) -> Result<Vec<StoredTcRule>> {
         let owner_tag = owner.map(TcOwner::as_tag);
         self.repo()
@@ -299,8 +337,17 @@ impl ShellTcManager {
                 self.kernel.ensure_device(&setup).await?;
             }
         }
+        let handles = self
+            .kernel
+            .list()
+            .await?
+            .into_iter()
+            .map(|live| (live.identity, live.handle))
+            .collect::<HashMap<_, _>>();
         for rule in rules {
-            self.kernel.ensure(rule).await?;
+            self.kernel
+                .ensure(rule, handles.get(&rule.identity).copied())
+                .await?;
         }
         Ok(())
     }
@@ -362,6 +409,10 @@ impl TcManager for ShellTcManager {
 
     #[tracing::instrument(skip(self, desired), fields(owner = owner.as_tag(), n = desired.len()))]
     async fn apply(&self, owner: TcOwner, desired: Vec<DesiredClass>) -> Result<()> {
+        let desired_rules = desired
+            .iter()
+            .map(|rule| desired_to_stored(owner, rule))
+            .collect::<Result<Vec<_>>>()?;
         let inserts = desired
             .into_iter()
             .map(|desired| desired_to_insert(owner, desired))
@@ -371,28 +422,27 @@ impl TcManager for ShellTcManager {
         let _guard = self.apply_lock.lock().await;
         let previous_rules = self.persisted_rules(Some(owner)).await?;
         let ingress_cleanup_candidates = ingress_redirects_from_rules(&previous_rules);
-        let rows = self.repo().replace_owner(owner.as_tag(), inserts).await?;
-        let desired_rules = rows
-            .into_iter()
-            .map(row_to_stored)
-            .collect::<Result<Vec<_>>>()?;
         let desired_identities: HashSet<TcRuleIdentity> = desired_rules
             .iter()
             .map(|rule| rule.identity.clone())
             .collect();
 
         let live = self.kernel.list().await?;
-        for stale in live
-            .iter()
-            .filter(|identity| identity.owner == owner && !desired_identities.contains(*identity))
-        {
-            self.kernel.delete(stale).await?;
-        }
+        let stale = live
+            .into_iter()
+            .filter(|live| {
+                live.identity.owner == owner && !desired_identities.contains(&live.identity)
+            })
+            .collect::<Vec<_>>();
+        self.delete_rules(&stale, &desired_rules).await?;
 
         self.ensure_rules(&desired_rules).await?;
-        let remaining_rules = self.persisted_rules(None).await?;
+        let mut remaining_rules = self.persisted_rules(None).await?;
+        remaining_rules.retain(|rule| rule.identity.owner != owner);
+        remaining_rules.extend(desired_rules);
         self.cleanup_ingress_redirects(ingress_cleanup_candidates, &remaining_rules)
             .await?;
+        self.repo().replace_owner(owner.as_tag(), inserts).await?;
 
         Ok(())
     }
@@ -411,7 +461,8 @@ impl TcManager for ShellTcManager {
         let persisted_identities: HashSet<TcRuleIdentity> =
             persisted.iter().map(|rule| rule.identity.clone()).collect();
         let live = self.kernel.list().await?;
-        let live_identities: HashSet<TcRuleIdentity> = live.iter().cloned().collect();
+        let live_identities: HashSet<TcRuleIdentity> =
+            live.iter().map(|live| live.identity.clone()).collect();
         let missing_rules = persisted
             .iter()
             .filter(|rule| !live_identities.contains(&rule.identity))
@@ -426,13 +477,12 @@ impl TcManager for ShellTcManager {
         self.ensure_rules(&missing_rules).await?;
         report.reinserted += missing_rules.len();
 
-        for identity in &live {
-            if persisted_identities.contains(identity) {
-                continue;
-            }
-            self.kernel.delete(identity).await?;
-            report.pruned += 1;
-        }
+        let stale = live
+            .into_iter()
+            .filter(|live| !persisted_identities.contains(&live.identity))
+            .collect::<Vec<_>>();
+        self.delete_rules(&stale, &persisted).await?;
+        report.pruned += stale.len();
         let live_redirects = self.kernel.list_ingress_redirects().await?;
         self.cleanup_ingress_redirects(live_redirects, &persisted)
             .await?;
@@ -446,13 +496,20 @@ impl TcManager for ShellTcManager {
         let previous_rules = self.persisted_rules(Some(owner)).await?;
         let ingress_cleanup_candidates = ingress_redirects_from_rules(&previous_rules);
         let live = self.kernel.list().await?;
-        for identity in live.iter().filter(|identity| identity.owner == owner) {
-            self.kernel.delete(identity).await?;
-        }
-        self.repo().delete_owner(owner.as_tag()).await?;
-        let remaining_rules = self.persisted_rules(None).await?;
-        self.cleanup_ingress_redirects(ingress_cleanup_candidates, &remaining_rules)
+        let stale = live
+            .into_iter()
+            .filter(|live| live.identity.owner == owner)
+            .collect::<Vec<_>>();
+        let remaining = self
+            .persisted_rules(None)
+            .await?
+            .into_iter()
+            .filter(|rule| rule.identity.owner != owner)
+            .collect::<Vec<_>>();
+        self.delete_rules(&stale, &remaining).await?;
+        self.cleanup_ingress_redirects(ingress_cleanup_candidates, &remaining)
             .await?;
+        self.repo().delete_owner(owner.as_tag()).await?;
         Ok(())
     }
 }
@@ -511,6 +568,22 @@ impl KernelCommand {
 }
 
 impl ShellTcKernel {
+    async fn filter_json(&self, dev: &str, parent: &str) -> Result<String> {
+        let output = Command::new(&self.bin)
+            .args(["-j", "filter", "show", "dev", dev, "parent", parent])
+            .stdin(Stdio::null())
+            .output()
+            .await
+            .map_err(|error| NetctlError::Backend(format!("spawn {}: {error}", self.bin)))?;
+        if !output.status.success() {
+            return Err(NetctlError::Rejected(
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            ));
+        }
+        String::from_utf8(output.stdout)
+            .map_err(|error| NetctlError::Backend(format!("decode tc inventory: {error}")))
+    }
+
     fn new() -> Self {
         Self {
             bin: "tc".to_owned(),
@@ -622,14 +695,26 @@ impl ShellTcKernel {
 #[async_trait]
 impl TcKernel for ShellTcKernel {
     async fn ensure_device(&self, setup: &TcDeviceSetup) -> Result<()> {
-        for command in device_setup_command_plan(setup)? {
+        for mut command in device_setup_command_plan(setup)? {
+            if command.args.first().map(String::as_str) == Some("filter") {
+                let real_dev = setup.redirect_from.as_deref().expect("redirect command");
+                let live = self.filter_json(real_dev, TC_INGRESS_PARENT).await?;
+                let handles = parse_tc_ingress_redirect_handles(real_dev, &live)?;
+                let existing = handles
+                    .iter()
+                    .find(|(redirect, _)| redirect.ifb_dev == setup.class_dev);
+                use_kernel_handle(&mut command, existing.map(|(_, handle)| *handle));
+            }
             self.run_command(&command).await?;
         }
         Ok(())
     }
 
-    async fn ensure(&self, rule: &StoredTcRule) -> Result<()> {
-        for command in ensure_command_plan(rule)? {
+    async fn ensure(&self, rule: &StoredTcRule, handle: Option<u32>) -> Result<()> {
+        for mut command in ensure_command_plan(rule)? {
+            if command.args.first().map(String::as_str) == Some("filter") {
+                use_kernel_handle(&mut command, handle);
+            }
             self.run_command(&command).await?;
         }
         Ok(())
@@ -767,7 +852,8 @@ impl TcKernel for ShellTcKernel {
         Ok(true)
     }
 
-    async fn delete(&self, identity: &TcRuleIdentity) -> Result<()> {
+    async fn delete(&self, live: &LiveTcRule) -> Result<()> {
+        let identity = &live.identity;
         self.run_delete(vec![
             "filter".to_owned(),
             "del".to_owned(),
@@ -780,11 +866,13 @@ impl TcKernel for ShellTcKernel {
             "prio".to_owned(),
             identity.filter_prio.to_string(),
             "handle".to_owned(),
-            format!("0x{:x}", identity.filter_handle),
+            format!("0x{:x}", live.handle),
             identity.filter_kind.clone(),
         ])
-        .await?;
+        .await
+    }
 
+    async fn delete_class(&self, identity: &TcRuleIdentity) -> Result<()> {
         self.run_delete(vec![
             "class".to_owned(),
             "del".to_owned(),
@@ -798,36 +886,13 @@ impl TcKernel for ShellTcKernel {
         .await
     }
 
-    async fn list(&self) -> Result<Vec<TcRuleIdentity>> {
+    async fn list(&self) -> Result<Vec<LiveTcRule>> {
         let mut out = Vec::new();
         let mut dirs = tokio::fs::read_dir(Path::new("/sys/class/net")).await?;
         while let Some(entry) = dirs.next_entry().await? {
             let dev = entry.file_name().to_string_lossy().to_string();
-            let args = vec![
-                "-j".to_owned(),
-                "filter".to_owned(),
-                "show".to_owned(),
-                "dev".to_owned(),
-                dev.clone(),
-                "parent".to_owned(),
-                TC_PARENT_ROOT.to_owned(),
-            ];
-            let output = Command::new(&self.bin)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .await
-                .map_err(|e| NetctlError::Backend(format!("spawn {}: {e}", self.bin)))?;
-            if !output.status.success() {
-                continue;
-            }
-            out.extend(parse_tc_filter_json(
-                &dev,
-                TC_PARENT_ROOT,
-                &String::from_utf8_lossy(&output.stdout),
-            ));
+            let live = self.filter_json(&dev, TC_PARENT_ROOT).await?;
+            out.extend(parse_tc_filter_json(&dev, TC_PARENT_ROOT, &live)?);
         }
         Ok(out)
     }
@@ -837,60 +902,38 @@ impl TcKernel for ShellTcKernel {
         let mut dirs = tokio::fs::read_dir(Path::new("/sys/class/net")).await?;
         while let Some(entry) = dirs.next_entry().await? {
             let dev = entry.file_name().to_string_lossy().to_string();
-            let args = vec![
-                "-j".to_owned(),
-                "filter".to_owned(),
-                "show".to_owned(),
-                "dev".to_owned(),
-                dev.clone(),
-                "parent".to_owned(),
-                TC_INGRESS_PARENT.to_owned(),
-            ];
-            let output = Command::new(&self.bin)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .output()
-                .await
-                .map_err(|e| NetctlError::Backend(format!("spawn {}: {e}", self.bin)))?;
-            if !output.status.success() {
-                continue;
-            }
-            out.extend(parse_tc_ingress_redirect_json(
-                &dev,
-                &String::from_utf8_lossy(&output.stdout),
-            ));
+            let live = self.filter_json(&dev, TC_INGRESS_PARENT).await?;
+            out.extend(parse_tc_ingress_redirect_json(&dev, &live)?);
         }
         Ok(out)
     }
 
     async fn delete_ingress_redirect(&self, redirect: &IngressRedirect) -> Result<()> {
-        self.run_delete(vec![
-            "filter".to_owned(),
-            "del".to_owned(),
-            "dev".to_owned(),
-            redirect.real_dev.clone(),
-            "parent".to_owned(),
-            TC_INGRESS_PARENT.to_owned(),
-            "protocol".to_owned(),
-            TC_FILTER_PROTOCOL_IP.to_owned(),
-            "prio".to_owned(),
-            TC_INGRESS_REDIRECT_PRIO.to_string(),
-            "handle".to_owned(),
-            format!("0x{TC_INGRESS_REDIRECT_HANDLE:x}"),
-            TC_FILTER_KIND_U32.to_owned(),
-        ])
-        .await?;
-
-        self.run_delete(vec![
-            "qdisc".to_owned(),
-            "del".to_owned(),
-            "dev".to_owned(),
-            redirect.real_dev.clone(),
-            "ingress".to_owned(),
-        ])
-        .await
+        let live = self
+            .filter_json(&redirect.real_dev, TC_INGRESS_PARENT)
+            .await?;
+        for (_, handle) in parse_tc_ingress_redirect_handles(&redirect.real_dev, &live)?
+            .into_iter()
+            .filter(|(candidate, _)| candidate == redirect)
+        {
+            self.run_delete(vec![
+                "filter".to_owned(),
+                "del".to_owned(),
+                "dev".to_owned(),
+                redirect.real_dev.clone(),
+                "parent".to_owned(),
+                TC_INGRESS_PARENT.to_owned(),
+                "protocol".to_owned(),
+                TC_FILTER_PROTOCOL_IP.to_owned(),
+                "prio".to_owned(),
+                TC_INGRESS_REDIRECT_PRIO.to_string(),
+                "handle".to_owned(),
+                format!("0x{handle:x}"),
+                TC_FILTER_KIND_U32.to_owned(),
+            ])
+            .await?;
+        }
+        Ok(())
     }
 }
 
@@ -950,8 +993,6 @@ fn device_setup_command_plan(setup: &TcDeviceSetup) -> Result<Vec<KernelCommand>
             TC_FILTER_PROTOCOL_IP.to_owned(),
             "prio".to_owned(),
             TC_INGRESS_REDIRECT_PRIO.to_string(),
-            "handle".to_owned(),
-            format!("0x{TC_INGRESS_REDIRECT_HANDLE:x}"),
             TC_FILTER_KIND_U32.to_owned(),
             "match".to_owned(),
             "u32".to_owned(),
@@ -1001,8 +1042,6 @@ fn ensure_command_plan(rule: &StoredTcRule) -> Result<Vec<KernelCommand>> {
         rule.identity.filter_protocol.clone(),
         "prio".to_owned(),
         rule.identity.filter_prio.to_string(),
-        "handle".to_owned(),
-        format!("0x{:x}", rule.identity.filter_handle),
         rule.identity.filter_kind.clone(),
     ];
     filter_args.extend(
@@ -1014,6 +1053,37 @@ fn ensure_command_plan(rule: &StoredTcRule) -> Result<Vec<KernelCommand>> {
     commands.push(KernelCommand::tc(filter_args));
 
     Ok(commands)
+}
+
+fn use_kernel_handle(command: &mut KernelCommand, handle: Option<u32>) {
+    if let Some(handle) = handle {
+        let kind = command
+            .args
+            .iter()
+            .position(|arg| arg == TC_FILTER_KIND_U32)
+            .expect("u32 filter command");
+        command
+            .args
+            .splice(kind..kind, ["handle".to_owned(), format!("0x{handle:x}")]);
+    }
+}
+
+fn desired_to_stored(owner: TcOwner, desired: &DesiredClass) -> Result<StoredTcRule> {
+    Ok(StoredTcRule {
+        identity: TcRuleIdentity {
+            owner,
+            class_dev: desired.class_dev.clone(),
+            parent: TC_PARENT_ROOT.into(),
+            filter_kind: TC_FILTER_KIND_U32.into(),
+            filter_protocol: desired.filter.filter_protocol().into(),
+            filter_prio: filter_prio_for(owner, &desired.filter)?,
+            filter_handle: handle_for_class(owner, desired.class_id)?,
+        },
+        redirect_from: desired.redirect_from.clone(),
+        class_id: desired.class_id,
+        rate_kbps: desired.rate_kbps,
+        filter: desired.filter.clone(),
+    })
 }
 
 fn desired_to_insert(owner: TcOwner, desired: DesiredClass) -> Result<TcRuleInsert> {
@@ -1173,15 +1243,15 @@ fn class_id_for_handle(owner: TcOwner, handle: u32) -> Result<u32> {
     Ok(ranges.class_min + (handle - ranges.handle_min))
 }
 
-fn owner_from_filter(filter_prio: u16, filter_handle: u32) -> Option<TcOwner> {
+fn owner_for_class(filter_prio: u16, class_id: u32) -> Option<TcOwner> {
     [TcOwner::SsDriver, TcOwner::WgDriver]
         .into_iter()
         .find(|owner| {
             let ranges = owner.ranges();
             let udp_prio = ranges.filter_prio.saturating_add(TC_FILTER_UDP_PRIO_OFFSET);
             (filter_prio == ranges.filter_prio || filter_prio == udp_prio)
-                && filter_handle >= ranges.handle_min
-                && filter_handle <= ranges.handle_max
+                && class_id >= ranges.class_min
+                && class_id <= ranges.class_max
         })
 }
 
@@ -1279,15 +1349,121 @@ fn is_existing_object(stderr: &str) -> bool {
         || lower.contains("exclusivity flag on")
 }
 
-fn parse_tc_filter_json(dev: &str, parent: &str, text: &str) -> Vec<TcRuleIdentity> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return Vec::new();
-    };
-    let Some(items) = value.as_array() else {
-        return Vec::new();
-    };
+fn invalid_inventory(message: &str) -> NetctlError {
+    NetctlError::Backend(format!("invalid tc inventory: {message}"))
+}
 
-    items
+fn inventory_handle(item: &serde_json::Value) -> Option<u32> {
+    item.get("handle")
+        .or_else(|| item.pointer("/options/handle"))
+        .or_else(|| item.pointer("/options/fh"))
+        .and_then(parse_u32_value)
+}
+
+fn validate_mirred_actions(value: &serde_json::Value) -> Result<()> {
+    match value {
+        serde_json::Value::Object(map) => {
+            if map.get("kind").and_then(serde_json::Value::as_str) == Some("mirred") {
+                for field in ["mirred_action", "direction", "to_dev"] {
+                    if map.get(field).and_then(serde_json::Value::as_str).is_none() {
+                        return Err(invalid_inventory("invalid mirred action"));
+                    }
+                }
+            }
+            for value in map.values() {
+                validate_mirred_actions(value)?;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                validate_mirred_actions(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_tc_inventory(text: &str) -> Result<Vec<serde_json::Value>> {
+    let items = serde_json::from_str::<Vec<serde_json::Value>>(text)
+        .map_err(|error| NetctlError::Backend(format!("decode tc inventory: {error}")))?;
+    for item in &items {
+        let map = item
+            .as_object()
+            .ok_or_else(|| invalid_inventory("filter must be an object"))?;
+        for field in ["kind", "protocol"] {
+            if map.get(field).and_then(serde_json::Value::as_str).is_none() {
+                return Err(invalid_inventory("missing filter kind or protocol"));
+            }
+        }
+        let priority = item.get("prio").or_else(|| item.get("pref"));
+        if priority.and_then(parse_u16_value).is_none() {
+            return Err(invalid_inventory("invalid filter priority"));
+        }
+        for field in ["prio", "pref"] {
+            if map
+                .get(field)
+                .is_some_and(|value| parse_u16_value(value).is_none())
+            {
+                return Err(invalid_inventory("invalid filter priority"));
+            }
+        }
+        if map.get("parent").is_some_and(|value| !value.is_string()) {
+            return Err(invalid_inventory("invalid filter parent"));
+        }
+        if map.get("options").is_some_and(|value| !value.is_object()) {
+            return Err(invalid_inventory("filter options must be an object"));
+        }
+        if item.get("kind").and_then(serde_json::Value::as_str) != Some(TC_FILTER_KIND_U32) {
+            continue;
+        }
+        for value in [
+            item.get("handle"),
+            item.pointer("/options/handle"),
+            item.pointer("/options/fh"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if parse_u32_value(value).is_none() {
+                return Err(invalid_inventory("invalid u32 handle"));
+            }
+        }
+        if let Some(flowid) = item.pointer("/options/flowid") {
+            let (major, minor) = flowid
+                .as_str()
+                .and_then(|text| text.split_once(':'))
+                .ok_or_else(|| invalid_inventory("invalid flowid"))?;
+            if u16::from_str_radix(major, 16).is_err()
+                || u16::from_str_radix(minor, 16).is_err()
+                || inventory_handle(item).is_none()
+            {
+                return Err(invalid_inventory(
+                    "invalid flowid or missing selector handle",
+                ));
+            }
+        }
+        if let Some(actions) = item.pointer("/options/actions") {
+            let actions = actions
+                .as_array()
+                .ok_or_else(|| invalid_inventory("actions must be an array"))?;
+            for action in actions {
+                if action
+                    .get("kind")
+                    .and_then(serde_json::Value::as_str)
+                    .is_none()
+                {
+                    return Err(invalid_inventory("invalid filter action"));
+                }
+            }
+        }
+        validate_mirred_actions(item)?;
+    }
+    Ok(items)
+}
+
+fn parse_tc_filter_json(dev: &str, parent: &str, text: &str) -> Result<Vec<LiveTcRule>> {
+    Ok(parse_tc_inventory(text)?
         .iter()
         .filter_map(|item| {
             let filter_kind = item.get("kind")?.as_str()?.to_owned();
@@ -1299,69 +1475,72 @@ fn parse_tc_filter_json(dev: &str, parent: &str, text: &str) -> Vec<TcRuleIdenti
                 .get("prio")
                 .or_else(|| item.get("pref"))
                 .and_then(parse_u16_value)?;
-            let filter_handle = item
-                .get("handle")
-                .or_else(|| item.pointer("/options/handle"))
-                .or_else(|| item.pointer("/options/fh"))
-                .and_then(parse_u32_value)?;
-            let owner = owner_from_filter(filter_prio, filter_handle)?;
-            Some(TcRuleIdentity {
-                owner,
-                class_dev: dev.to_owned(),
-                parent: parent.to_owned(),
-                filter_kind,
-                filter_protocol,
-                filter_prio,
-                filter_handle,
+            let filter_handle = inventory_handle(item)?;
+            let flowid = item.pointer("/options/flowid")?.as_str()?;
+            let (major, minor) = flowid.split_once(':')?;
+            if major != "1" {
+                return None;
+            }
+            let class_id = u32::from_str_radix(minor, 16).ok()?;
+            let owner = owner_for_class(filter_prio, class_id)?;
+            let logical_handle = handle_for_class(owner, class_id).ok()?;
+            Some(LiveTcRule {
+                handle: filter_handle,
+                identity: TcRuleIdentity {
+                    owner,
+                    class_dev: dev.to_owned(),
+                    parent: parent.to_owned(),
+                    filter_kind,
+                    filter_protocol,
+                    filter_prio,
+                    filter_handle: logical_handle,
+                },
             })
         })
-        .collect()
+        .collect())
 }
 
-fn parse_tc_ingress_redirect_json(real_dev: &str, text: &str) -> Vec<IngressRedirect> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return Vec::new();
-    };
-    let Some(items) = value.as_array() else {
-        return Vec::new();
-    };
+fn parse_tc_ingress_redirect_json(real_dev: &str, text: &str) -> Result<Vec<IngressRedirect>> {
+    Ok(parse_tc_ingress_redirect_handles(real_dev, text)?
+        .into_iter()
+        .map(|(redirect, _)| redirect)
+        .collect())
+}
 
-    items
-        .iter()
-        .filter_map(|item| {
-            let filter_kind = item.get("kind")?.as_str()?;
-            if filter_kind != TC_FILTER_KIND_U32 {
-                return None;
-            }
-            let filter_protocol = item.get("protocol")?.as_str()?;
-            if filter_protocol != TC_FILTER_PROTOCOL_IP {
-                return None;
-            }
-            let filter_prio = item
+fn parse_tc_ingress_redirect_handles(
+    real_dev: &str,
+    text: &str,
+) -> Result<Vec<(IngressRedirect, u32)>> {
+    let mut out = Vec::new();
+    for item in parse_tc_inventory(text)? {
+        if item.get("kind").and_then(serde_json::Value::as_str) != Some(TC_FILTER_KIND_U32)
+            || item.get("protocol").and_then(serde_json::Value::as_str)
+                != Some(TC_FILTER_PROTOCOL_IP)
+            || item
                 .get("prio")
                 .or_else(|| item.get("pref"))
-                .and_then(parse_u16_value)?;
-            if filter_prio != TC_INGRESS_REDIRECT_PRIO {
-                return None;
-            }
-            let filter_handle = item
-                .get("handle")
-                .or_else(|| item.pointer("/options/handle"))
-                .or_else(|| item.pointer("/options/fh"))
-                .and_then(parse_u32_value)?;
-            if filter_handle != TC_INGRESS_REDIRECT_HANDLE {
-                return None;
-            }
-            let ifb_dev = find_mirred_redirect_dev(item)?;
-            if !ifb_dev.starts_with("nsp-ifb-") {
-                return None;
-            }
-            Some(IngressRedirect {
+                .and_then(parse_u16_value)
+                != Some(TC_INGRESS_REDIRECT_PRIO)
+        {
+            continue;
+        }
+        let Some(ifb_dev) = find_mirred_redirect_dev(&item) else {
+            continue;
+        };
+        if !ifb_dev.starts_with("nsp-ifb-") {
+            continue;
+        }
+        let handle =
+            inventory_handle(&item).ok_or_else(|| invalid_inventory("missing redirect handle"))?;
+        out.push((
+            IngressRedirect {
                 real_dev: real_dev.to_owned(),
                 ifb_dev,
-            })
-        })
-        .collect()
+            },
+            handle,
+        ));
+    }
+    Ok(out)
 }
 
 fn find_mirred_redirect_dev(value: &serde_json::Value) -> Option<String> {
@@ -1372,7 +1551,12 @@ fn find_mirred_redirect_dev(value: &serde_json::Value) -> Option<String> {
                 .and_then(serde_json::Value::as_str)
                 .is_some_and(|kind| kind == "mirred");
             if is_mirred {
-                if let Some(dev) = map.get("dev").and_then(serde_json::Value::as_str) {
+                if map.get("mirred_action").and_then(serde_json::Value::as_str) != Some("redirect")
+                    || map.get("direction").and_then(serde_json::Value::as_str) != Some("egress")
+                {
+                    return None;
+                }
+                if let Some(dev) = map.get("to_dev").and_then(serde_json::Value::as_str) {
                     return Some(dev.to_owned());
                 }
             }
@@ -1401,17 +1585,28 @@ fn parse_u32_value(value: &serde_json::Value) -> Option<u32> {
 }
 
 fn parse_handleish_string(value: &str) -> Option<u32> {
-    let value = value.trim().trim_start_matches("0x");
-    let token: String = value
-        .chars()
-        .take_while(|ch| ch.is_ascii_hexdigit())
-        .collect();
-    if token.is_empty() {
-        return None;
+    if value.contains(':') {
+        let parts = value.trim().split(':').collect::<Vec<_>>();
+        if parts.len() > 3 {
+            return None;
+        }
+        let component = |index: usize| {
+            let part = parts.get(index).copied().unwrap_or("");
+            if part.is_empty() {
+                Some(0)
+            } else {
+                u32::from_str_radix(part, 16).ok()
+            }
+        };
+        let table = component(0)?;
+        let bucket = component(1)?;
+        let node = component(2)?;
+        if table > 0xfff || bucket > 0xff || node > 0xfff {
+            return None;
+        }
+        return Some((table << 20) | (bucket << 12) | node);
     }
-    u32::from_str_radix(&token, 16)
-        .ok()
-        .or_else(|| token.parse().ok())
+    u32::from_str_radix(value.trim().trim_start_matches("0x"), 16).ok()
 }
 
 #[cfg(test)]
@@ -1422,6 +1617,268 @@ mod tests {
 
     use super::*;
     use std::collections::HashMap;
+
+    mod readable_kernel_state {
+        use super::*;
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        #[tokio::test]
+        async fn shaping_removal_rejects_unreadable_state_and_retains_recovery_intent() {
+            let dir = tempfile::tempdir().unwrap();
+            let mut observations = Vec::new();
+
+            for (case, body) in [
+                (
+                    "permission-denied",
+                    Some("#!/bin/bash\nprintf 'RTNETLINK answers: Operation not permitted\\n' >&2\nexit 13\n"),
+                ),
+                (
+                    "invalid-json",
+                    Some("#!/bin/bash\nprintf 'invalid kernel state\\n'\nexit 0\n"),
+                ),
+                ("missing-binary", None),
+            ] {
+                let bin_dir = dir.path().join(case);
+                fs::create_dir(&bin_dir).unwrap();
+                if let Some(body) = body {
+                    let executable = bin_dir.join("tc");
+                    fs::write(&executable, body).unwrap();
+                    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+                    let control = std::process::Command::new(&executable)
+                        .args(["-j", "filter", "show", "dev", "lo", "parent", "1:"])
+                        .output()
+                        .unwrap();
+                    if case == "permission-denied" {
+                        assert_eq!(control.status.code(), Some(13));
+                        assert!(String::from_utf8_lossy(&control.stderr).contains("Operation not permitted"));
+                    } else {
+                        assert!(control.status.success());
+                        assert!(serde_json::from_slice::<serde_json::Value>(&control.stdout).is_err());
+                    }
+                }
+                let pool = nsp_db::open(&dir.path().join(format!("{case}.db")))
+                    .await
+                    .unwrap();
+                let repo = TcRulesRepo::new(&pool);
+                let id = "ss-driver-lo-1_-10-1153-u32-ip";
+                repo.replace_owner(
+                    "ss-driver",
+                    vec![TcRuleInsert {
+                        id: id.into(),
+                        owner: "ss-driver".into(),
+                        class_dev: "lo".into(),
+                        redirect_from: None,
+                        parent: "1:".into(),
+                        direction: "egress".into(),
+                        class_id: 0x1153,
+                        rate_kbps: 256,
+                        filter_kind: "u32".into(),
+                        filter_protocol: "ip".into(),
+                        filter_prio: 16,
+                        filter_handle: 0x1153,
+                        filter_spec: r#"{"type":"tcp_src_port","value":4435}"#.into(),
+                        comment_tag: format!("nsp:ss-driver:{id}"),
+                    }],
+                )
+                .await
+                .unwrap();
+                assert_eq!(repo.list(Some("ss-driver")).await.unwrap().len(), 1);
+                let manager = ShellTcManager::with_kernel(pool.clone(), Arc::new(ShellTcKernel {
+                    bin: bin_dir.join("tc").to_string_lossy().into_owned(),
+                    ip_bin: "ip".into(),
+                }));
+                let outcome = manager.remove_owner(TcOwner::SsDriver).await;
+                let retained = repo.list(Some("ss-driver")).await.unwrap().len();
+                eprintln!("{case}: outcome={outcome:?}, retained={retained}");
+                observations.push((case, outcome.is_err(), retained));
+                pool.close().await;
+            }
+
+            assert_eq!(
+                observations,
+                vec![
+                    ("permission-denied", true, 1),
+                    ("invalid-json", true, 1),
+                    ("missing-binary", true, 1),
+                ],
+                "unreadable kernel state must fail removal and preserve its recovery intent"
+            );
+        }
+    }
+
+    fn inspection_kernel(body: &str) -> (tempfile::TempDir, ShellTcKernel) {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let tc = dir.path().join("tc");
+        fs::write(&tc, format!("#!/bin/bash\n{body}\n")).unwrap();
+        fs::set_permissions(&tc, fs::Permissions::from_mode(0o700)).unwrap();
+        let ip = dir.path().join("ip");
+        fs::write(&ip, "#!/bin/bash\nexit 0\n").unwrap();
+        fs::set_permissions(&ip, fs::Permissions::from_mode(0o700)).unwrap();
+        let kernel = ShellTcKernel {
+            bin: tc.to_string_lossy().into_owned(),
+            ip_bin: ip.to_string_lossy().into_owned(),
+        };
+        (dir, kernel)
+    }
+
+    #[test]
+    fn inventories_reject_invalid_shape_without_partial_results() {
+        assert_eq!(parse_u16_value(&serde_json::json!("bad")), Some(0x0bad));
+        for invalid in [
+            "not-json",
+            "{}",
+            "null",
+            "[null]",
+            "[{}]",
+            r#"[{"kind":"u32","protocol":"ip","pref":"invalid-priority"}]"#,
+            r#"[{"kind":"u32","protocol":"ip","pref":16,"options":null}]"#,
+            r#"[{"kind":"u32","protocol":"ip","pref":16,"options":{"fh":"invalid"}}]"#,
+            r#"[{"kind":"u32","protocol":"ip","pref":16,"options":{"flowid":"1:1153"}}]"#,
+            r#"[{"kind":"u32","protocol":"ip","pref":16,"options":{"fh":"800::1","flowid":false}}]"#,
+            r#"[{"kind":"u32","protocol":"ip","pref":1,"options":{"actions":{}}}]"#,
+            r#"[{"kind":"u32","protocol":"ip","pref":1,"options":{"actions":[null]}}]"#,
+            r#"[{"kind":"u32","protocol":"ip","pref":1,"options":{"actions":[{"kind":"mirred","direction":"egress","mirred_action":"redirect"}]}}]"#,
+            r#"[{"kind":"u32","protocol":"ip","pref":16,"options":{"fh":"800::1","flowid":"1:1153"}},null]"#,
+        ] {
+            assert!(
+                parse_tc_filter_json("lo", "1:", invalid).is_err(),
+                "{invalid}"
+            );
+            assert!(
+                parse_tc_ingress_redirect_json("lo", invalid).is_err(),
+                "{invalid}"
+            );
+        }
+        for readable in [
+            "[]",
+            r#"[{"kind":"u32","protocol":"ip","pref":16},{"kind":"u32","protocol":"ip","pref":16,"options":{"fh":"800:","ht_divisor":1}}]"#,
+            r#"[{"kind":"matchall","protocol":"all","pref":50,"options":{}}]"#,
+        ] {
+            assert!(parse_tc_filter_json("lo", "1:", readable)
+                .unwrap()
+                .is_empty());
+            assert!(parse_tc_ingress_redirect_json("lo", readable)
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn both_inventory_readers_reject_failed_or_invalid_output() {
+        for body in [
+            "printf 'Operation not permitted\\n' >&2; exit 13",
+            "printf 'not-json\\n'; exit 0",
+            "printf '{}\\n'; exit 0",
+            "printf '[null]\\n'; exit 0",
+            "printf '\\377'; exit 0",
+        ] {
+            let (_dir, kernel) = inspection_kernel(body);
+            assert!(kernel.list().await.is_err(), "{body}");
+            assert!(kernel.list_ingress_redirects().await.is_err(), "{body}");
+        }
+        let (_dir, kernel) = inspection_kernel("printf '[]\\n'; exit 0");
+        assert!(kernel.list().await.unwrap().is_empty());
+        assert!(kernel.list_ingress_redirects().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn ingress_consumers_propagate_invalid_inventory() {
+        for output in ["not-json", "{}", "[null]"] {
+            let body = format!("if [ \"$1\" = -j ]; then printf '%s\\n' '{output}'; fi\nexit 0");
+            let (_dir, kernel) = inspection_kernel(&body);
+            let redirect = IngressRedirect {
+                real_dev: "lo".into(),
+                ifb_dev: "nsp-ifb-lo".into(),
+            };
+            let setup = TcDeviceSetup {
+                class_dev: redirect.ifb_dev.clone(),
+                redirect_from: Some(redirect.real_dev.clone()),
+            };
+            assert!(kernel.ensure_device(&setup).await.is_err());
+            assert!(kernel.delete_ingress_redirect(&redirect).await.is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn removal_and_empty_apply_commit_only_after_complete_teardown() {
+        let shape = r#"[{"kind":"u32","protocol":"ip","pref":16,"options":{"fh":"800::800","flowid":"1:1153"}}]"#;
+        let redirect = r#"[{"kind":"u32","protocol":"ip","pref":1,"options":{"fh":"800::800","actions":[{"kind":"mirred","mirred_action":"redirect","direction":"egress","to_dev":"nsp-ifb-lo"}]}}]"#;
+        let denied = "printf 'Operation not permitted\\n' >&2; exit 13";
+        for operation in ["remove", "empty-apply"] {
+            for case in [
+                "ingress-denied",
+                "ingress-json",
+                "ingress-shape",
+                "ingress-delete",
+                "shaping-delete",
+                "class-delete",
+                "readable-empty",
+            ] {
+                let root_json = if matches!(case, "shaping-delete" | "class-delete") {
+                    shape
+                } else {
+                    "[]"
+                };
+                let ingress_read = match case {
+                    "ingress-denied" => denied.to_owned(),
+                    "ingress-json" => "printf 'not-json\\n'; exit 0".to_owned(),
+                    "ingress-shape" => "printf '{}\\n'; exit 0".to_owned(),
+                    "ingress-delete" => format!("printf '%s\\n' '{redirect}'; exit 0"),
+                    _ => "printf '[]\\n'; exit 0".to_owned(),
+                };
+                let teardown = match case {
+                    "ingress-delete" | "shaping-delete" => denied.to_owned(),
+                    "class-delete" => format!("if [ \"$1\" = class ]; then {denied}; fi; exit 0"),
+                    _ => "exit 0".to_owned(),
+                };
+                let body = format!("if [ \"$1\" = -j ]; then\n case \"$*\" in\n *'parent ffff:'*) {ingress_read} ;;\n *'dev lo parent 1:'*) printf '%s\\n' '{root_json}'; exit 0 ;;\n *) printf '[]\\n'; exit 0 ;;\n esac\nfi\n{teardown}");
+                let (_dir, kernel) = inspection_kernel(&body);
+                let (_database, pool) = pool().await;
+                let ingress = case.starts_with("ingress");
+                let desired = DesiredClass {
+                    class_dev: if ingress { "nsp-ifb-lo" } else { "lo" }.into(),
+                    redirect_from: ingress.then(|| "lo".into()),
+                    direction: if ingress {
+                        Direction::Ingress
+                    } else {
+                        Direction::Egress
+                    },
+                    class_id: 0x1153,
+                    rate_kbps: 256,
+                    filter: if ingress {
+                        FilterSpec::TcpDstPort(4435)
+                    } else {
+                        FilterSpec::TcpSrcPort(4435)
+                    },
+                };
+                let repo = TcRulesRepo::new(&pool);
+                repo.replace_owner(
+                    "ss-driver",
+                    vec![desired_to_insert(TcOwner::SsDriver, desired).unwrap()],
+                )
+                .await
+                .unwrap();
+                assert_eq!(repo.list(Some("ss-driver")).await.unwrap().len(), 1);
+                let manager = ShellTcManager::with_kernel(pool.clone(), Arc::new(kernel));
+                let result = if operation == "remove" {
+                    manager.remove_owner(TcOwner::SsDriver).await
+                } else {
+                    manager.apply(TcOwner::SsDriver, Vec::new()).await
+                };
+                let retained = repo.list(Some("ss-driver")).await.unwrap();
+                if case == "readable-empty" {
+                    assert!(result.is_ok(), "{operation}/{case}: {result:?}");
+                    assert!(retained.is_empty());
+                } else {
+                    assert!(result.is_err(), "{operation}/{case}: {result:?}");
+                    assert_eq!(retained.len(), 1, "{operation}/{case}");
+                    assert_eq!(retained[0].rate_kbps, 256);
+                }
+                pool.close().await;
+            }
+        }
+    }
 
     #[derive(Default)]
     struct MockTcKernel {
@@ -1435,6 +1892,7 @@ mod tests {
         device_setups: Vec<TcDeviceSetup>,
         ensured: Vec<TcRuleIdentity>,
         deleted: Vec<TcRuleIdentity>,
+        deleted_classes: Vec<TcRuleIdentity>,
         deleted_ingress_redirects: Vec<IngressRedirect>,
         dev_root_available: HashMap<String, bool>,
         dev_root_probes: Vec<String>,
@@ -1473,6 +1931,7 @@ mod tests {
             let mut state = self.state.lock().await;
             state.ensured.clear();
             state.deleted.clear();
+            state.deleted_classes.clear();
             state.device_setups.clear();
             state.deleted_ingress_redirects.clear();
         }
@@ -1500,7 +1959,7 @@ mod tests {
             Ok(())
         }
 
-        async fn ensure(&self, rule: &StoredTcRule) -> Result<()> {
+        async fn ensure(&self, rule: &StoredTcRule, _handle: Option<u32>) -> Result<()> {
             let mut state = self.state.lock().await;
             state.ensured.push(rule.identity.clone());
             state.live.insert(rule.identity.clone());
@@ -1513,15 +1972,36 @@ mod tests {
             Ok(state.dev_root_available.get(dev).copied().unwrap_or(true))
         }
 
-        async fn delete(&self, identity: &TcRuleIdentity) -> Result<()> {
+        async fn delete(&self, live: &LiveTcRule) -> Result<()> {
+            let identity = &live.identity;
             let mut state = self.state.lock().await;
             state.deleted.push(identity.clone());
             state.live.remove(identity);
             Ok(())
         }
 
-        async fn list(&self) -> Result<Vec<TcRuleIdentity>> {
-            Ok(self.state.lock().await.live.iter().cloned().collect())
+        async fn delete_class(&self, identity: &TcRuleIdentity) -> Result<()> {
+            self.state
+                .lock()
+                .await
+                .deleted_classes
+                .push(identity.clone());
+            Ok(())
+        }
+
+        async fn list(&self) -> Result<Vec<LiveTcRule>> {
+            Ok(self
+                .state
+                .lock()
+                .await
+                .live
+                .iter()
+                .cloned()
+                .map(|identity| LiveTcRule {
+                    handle: identity.filter_handle,
+                    identity,
+                })
+                .collect())
         }
 
         async fn list_ingress_redirects(&self) -> Result<Vec<IngressRedirect>> {
@@ -1543,14 +2023,15 @@ mod tests {
         }
     }
 
-    async fn pool() -> Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-netctl-tc-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        nsp_db::open(&dir.join("t.db")).await.expect("open db")
+    async fn pool() -> (tempfile::TempDir, Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-netctl-tc-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = nsp_db::open(&dir.path().join("t.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
     fn manager(pool: Pool, kernel: Arc<MockTcKernel>) -> ShellTcManager {
@@ -1639,6 +2120,105 @@ mod tests {
     }
 
     #[test]
+    fn kernel_u32_handles_preserve_owned_class_identity() {
+        let live = parse_tc_filter_json(
+            "eth0",
+            "1:",
+            r#"[{"kind":"u32","protocol":"ip","pref":16,"options":{"fh":"800::153","flowid":"1:1153"}},
+                {"kind":"u32","protocol":"ip","pref":17,"options":{"fh":"801::153","flowid":"1:1153"}}]"#,
+        ).unwrap();
+        assert_eq!(
+            live.len(),
+            2,
+            "both kernel filters must retain their owned identity"
+        );
+        assert_eq!(live[0].identity.class_id().unwrap(), 0x1153);
+        assert_eq!(live[0].handle, 0x80000153);
+        assert_eq!(live[1].identity.class_id().unwrap(), 0x1153);
+        assert_eq!(live[1].handle, 0x80100153);
+        let rule = StoredTcRule {
+            identity: live[0].identity.clone(),
+            redirect_from: None,
+            class_id: 0x1153,
+            rate_kbps: 256,
+            filter: FilterSpec::TcpSrcPort(4435),
+        };
+        let mut command = ensure_command_plan(&rule).unwrap().pop().unwrap();
+        assert!(!command.args.iter().any(|arg| arg == "handle"));
+        use_kernel_handle(&mut command, Some(live[0].handle));
+        assert!(contains_arg_sequence(
+            &command.args,
+            &["handle", "0x80000153"]
+        ));
+        assert!(contains_arg_sequence(&command.args, &["flowid", "1:1153"]));
+    }
+
+    #[test]
+    fn kernel_u32_redirect_handle_preserves_ingress_ownership() {
+        let live = parse_tc_ingress_redirect_json(
+            "eth0",
+            r#"[{"kind":"u32","protocol":"ip","pref":1,"options":{"fh":"800::1","actions":[{"kind":"mirred","mirred_action":"redirect","direction":"egress","to_dev":"nsp-ifb-eth0"}]}}]"#,
+        ).unwrap();
+        assert_eq!(live, vec![eth0_redirect()]);
+        let handles = parse_tc_ingress_redirect_handles(
+            "eth0",
+            r#"[{"kind":"u32","protocol":"ip","pref":1,"options":{"fh":"800::1","actions":[{"kind":"mirred","mirred_action":"redirect","direction":"egress","to_dev":"nsp-ifb-eth0"}]}}]"#,
+        ).unwrap();
+        let setup = TcDeviceSetup {
+            class_dev: "nsp-ifb-eth0".into(),
+            redirect_from: Some("eth0".into()),
+        };
+        let mut command = device_setup_command_plan(&setup).unwrap().pop().unwrap();
+        assert!(!command.args.iter().any(|arg| arg == "handle"));
+        use_kernel_handle(&mut command, Some(handles[0].1));
+        assert!(contains_arg_sequence(
+            &command.args,
+            &["handle", "0x80000001"]
+        ));
+    }
+
+    #[test]
+    fn kernel_redirect_uses_reported_target_device() {
+        let live = parse_tc_ingress_redirect_handles(
+            "eth0",
+            r#"[{"protocol":"ip","pref":1,"kind":"u32","chain":0,"options":{"fh":"800::800","actions":[{"kind":"mirred","mirred_action":"redirect","direction":"egress","to_dev":"nsp-ifb-eth0","control_action":{"type":"stolen"}}]}}]"#,
+        ).unwrap();
+        assert_eq!(live, vec![(eth0_redirect(), 0x80000800)]);
+        for action in [
+            r#"{"kind":"mirred","mirred_action":"mirror","direction":"egress","to_dev":"nsp-ifb-eth0"}"#,
+            r#"{"kind":"mirred","mirred_action":"redirect","direction":"ingress","to_dev":"nsp-ifb-eth0"}"#,
+            r#"{"kind":"mirred","mirred_action":"redirect","direction":"egress","to_dev":"other-ifb"}"#,
+        ] {
+            let json = format!(
+                r#"[{{"protocol":"ip","pref":1,"kind":"u32","options":{{"fh":"800::800","actions":[{action}]}}}}]"#
+            );
+            assert!(parse_tc_ingress_redirect_handles("eth0", &json)
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn removing_udp_filter_keeps_the_class_used_by_tcp() {
+        let (_dir, pool) = pool().await;
+        let kernel = Arc::new(MockTcKernel::default());
+        let manager = manager(pool, kernel.clone());
+        let tcp = desired(0x1000, FilterSpec::TcpSrcPort(4435));
+        let udp = desired(0x1000, FilterSpec::UdpSrcPort(4435));
+        manager
+            .apply(TcOwner::SsDriver, vec![tcp.clone(), udp])
+            .await
+            .unwrap();
+        kernel.clear_calls().await;
+        manager.apply(TcOwner::SsDriver, vec![tcp]).await.unwrap();
+        assert_eq!(kernel.deleted().await.len(), 1);
+        assert!(
+            kernel.state.lock().await.deleted_classes.is_empty(),
+            "a retained filter still owns this class"
+        );
+    }
+
+    #[test]
     fn ensure_creates_ifb_device_and_mirred_redirect_for_ingress_class() {
         let rule = StoredTcRule {
             identity: identity(TcOwner::SsDriver, "nsp-ifb-eth0", 0x1000),
@@ -1698,8 +2278,6 @@ mod tests {
                     TC_FILTER_PROTOCOL_IP.to_owned(),
                     "prio".to_owned(),
                     TC_INGRESS_REDIRECT_PRIO.to_string(),
-                    "handle".to_owned(),
-                    format!("0x{TC_INGRESS_REDIRECT_HANDLE:x}"),
                     TC_FILTER_KIND_U32.to_owned(),
                     "match".to_owned(),
                     "u32".to_owned(),
@@ -1790,7 +2368,7 @@ mod tests {
 
     #[tokio::test]
     async fn ensure_dev_root_returns_false_when_tc_unavailable() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         kernel.set_dev_root_available("eth0", false).await;
         let mgr = manager(pool, kernel);
@@ -1800,7 +2378,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_persists_full_desired_set_for_owner() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool.clone(), kernel);
 
@@ -1846,7 +2424,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_runs_device_setup_once_for_multiple_classes_on_same_device() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool, kernel.clone());
 
@@ -1873,7 +2451,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_accepts_tcp_and_udp_filters_sharing_one_class_id() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool.clone(), kernel.clone());
 
@@ -1914,7 +2492,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_runs_ifb_setup_once_for_multiple_ingress_classes_on_same_pair() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool, kernel.clone());
 
@@ -1940,7 +2518,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_rejects_class_id_outside_owner_range() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool.clone(), kernel.clone());
 
@@ -1967,7 +2545,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_deletes_kernel_row_with_no_db_row() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool, kernel.clone());
         kernel
@@ -1982,7 +2560,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_installs_db_row_missing_from_kernel() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool, kernel.clone());
 
@@ -2002,7 +2580,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_prunes_owner_after_desired_set_becomes_empty() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool.clone(), kernel.clone());
 
@@ -2047,7 +2625,7 @@ mod tests {
 
     #[tokio::test]
     async fn apply_accepts_exact_owner_capacity_and_rejects_one_past_range() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool.clone(), kernel.clone());
         let ranges = ShellTcManager::owner_ranges(TcOwner::SsDriver);
@@ -2099,7 +2677,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_owner_drops_db_rows_only_for_that_owner() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool.clone(), kernel.clone());
 
@@ -2145,7 +2723,7 @@ mod tests {
 
     #[tokio::test]
     async fn clearing_last_ingress_classes_removes_real_dev_redirect() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool, kernel.clone());
 
@@ -2171,7 +2749,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_owner_cleans_ingress_redirect_when_ifb_becomes_empty() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let kernel = Arc::new(MockTcKernel::default());
         let mgr = manager(pool, kernel.clone());
 

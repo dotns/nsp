@@ -1,478 +1,198 @@
 // PHASE: 14-control-center; OWNER: control-center-suite; QUARANTINED: false; SINCE: pre-2026-05-22
-// Phase 13 — Reverse-API control center end-to-end.
-//
-// **Conditional**: this file self-skips when the runner brought up
-// the default compose stack (no control overlay, no mock). Run via
-// the runner with `E2E_MODE=control` (both policies) or one of
-// `E2E_MODE=control-keep` / `E2E_MODE=control-prune` for a single
-// policy. The runner exports MOCK_CONTROL_BASE +
-// NSP_CONTROL_CONFLICT_POLICY into the tester env so each scenario
-// knows which policy nsp booted with and tunes its assertions
-// accordingly.
-//
-// nsp is launched with NSP_CONTROL=true pointing at the
-// `mock-control` container. The mock returns whatever snapshot the
-// test programs into `/__test__/snapshot`, and records every
-// reverse-API request the node makes (`/__test__/captures`).
-//
-// Scenarios:
-//   1. baseline: /config + /status are being polled.
-//   2. Full snapshot creates users tagged source=control.
-//   3. Local API refuses to mutate control-source users (403).
-//   4. /config delta — `users.delete` removes the row.
-//   5. Source boundary — control upsert collides with a local
-//      user → local user untouched, /report event observed.
-//   6. /status payload shape: services + traffic + cursor.
-//   7. /config request body carries content hashes.
-//   8. iptables full snapshot install.
-//   9. iptables: keep-vs-prune semantics gated on
-//      NSP_CONTROL_CONFLICT_POLICY.
-//  10. mode=replace prune (server-driven, applies in either policy).
-
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-
-import type { Client } from "./lib/client.ts";
+import { beforeAll, describe, expect, test } from "bun:test";
 import { bootstrapClient, uniqueSuffix } from "./lib/setup.ts";
-import type { AuditEntry, IptablesRule, User } from "./lib/types.ts";
-import { waitUntil } from "./lib/wait.ts";
+import { dockerStop, dockerStart, dockerExec, sqliteAgainstNspDb } from "./lib/docker.ts";
+import { waitForApi, waitUntil } from "./lib/wait.ts";
+import { captures, center, descriptor, managedSettings, publish, richUser } from "./lib/managed-center.ts";
+import { runValue } from "./lib/run-scope.ts";
+import { assertSettledEventWindow } from "./lib/managed-event-window.ts";
+import { stageResumeSql } from "./lib/managed-recovery.ts";
+import type { Client } from "./lib/client.ts";
+import type { User } from "./lib/types.ts";
 
-const MOCK_BASE = process.env["MOCK_CONTROL_BASE"] ?? "";
-const NODE_ID = process.env["MOCK_CONTROL_NODE_ID"] ?? "node-e2e";
-const POLICY =
-  (process.env["NSP_CONTROL_CONFLICT_POLICY"] as "keep" | "prune") ?? "keep";
-const TICK_MS = Number(process.env["NSP_CONTROL_INTERVAL_SECS"] ?? "2") * 1000;
-// Two full ticks + slack: enough for one /config + one /status round-trip
-// without flaking on a slow CI runner.
-const CONVERGE_BUDGET_MS = TICK_MS * 5 + 2_000;
-
-// The runner only injects MOCK_CONTROL_BASE for the control modes.
-// When it's missing this file is being executed under the default
-// (no-control) compose, so skip the whole suite — `describe.skipIf`
-// keeps the JUnit report clean instead of flooding it with red.
-const CONTROL_ACTIVE = MOCK_BASE !== "";
-
-interface Captures {
-  config: Array<{ at: number; node_id: string; body: unknown }>;
-  status: Array<{ at: number; node_id: string; body: unknown }>;
-  report: Array<{ at: number; node_id: string; body: unknown }>;
-}
-
-async function setSnapshot(snapshot: unknown): Promise<void> {
-  const r = await fetch(`${MOCK_BASE}/__test__/snapshot`, {
-    method: "PUT",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(snapshot),
-  });
-  if (!r.ok) throw new Error(`set snapshot failed: ${r.status}`);
-}
-
-async function clearSnapshot(): Promise<void> {
-  const r = await fetch(`${MOCK_BASE}/__test__/snapshot`, { method: "DELETE" });
-  if (!r.ok) throw new Error(`clear snapshot failed: ${r.status}`);
-}
-
-async function getCaptures(): Promise<Captures> {
-  const r = await fetch(`${MOCK_BASE}/__test__/captures`);
-  if (!r.ok) throw new Error(`read captures failed: ${r.status}`);
-  return (await r.json()) as Captures;
-}
-
-async function clearCaptures(): Promise<void> {
-  const r = await fetch(`${MOCK_BASE}/__test__/captures`, { method: "DELETE" });
-  if (!r.ok) throw new Error(`clear captures failed: ${r.status}`);
-}
-
-async function findUserById(client: Client, id: string): Promise<User | null> {
-  const users = await client.ok<User[]>("GET", "/api/users");
-  return users.find((u) => u.id === id) ?? null;
-}
-
+const managed = process.env["E2E_CONTROL_MODE"] === "managed";
 let client: Client;
-let suffix: string;
-let controlUserA: string;
-let controlUserB: string;
-let localCollisionId = "";
+beforeAll(async () => { client = await bootstrapClient(); });
 
-beforeAll(async () => {
-  if (!CONTROL_ACTIVE) return;
-  client = await bootstrapClient();
-  suffix = uniqueSuffix();
-  // Each control-source user gets a stable id (the server picks it
-  // in production, but here the test IS the server).
-  controlUserA = `ctl-a-${suffix}`;
-  controlUserB = `ctl-b-${suffix}`;
-  await clearSnapshot();
-  await clearCaptures();
+if (managed) describe("managed control processing", () => {
+  test("enrollment descriptor and local ownership", async () => {
+    const service = await descriptor();
+    expect(service.wg_public_key).toBeTruthy();
+    expect(service.ss_identity_key).toBeTruthy();
+    expect(service.capabilities).toContain("wg");
+    const response = await client.status<{ code: string }>("POST", "/api/users", { name: "refused" });
+    expect(response.status).toBe(409);
+    expect(response.body.code).toBe("managed_by_center");
+  });
+
+  test("an event delivers a desired change well before the periodic interval", async () => {
+    const intervalMs = Number(runValue("NSP_CONTROL_INTERVAL_SECS")) * 1000;
+    expect(intervalMs).toBeGreaterThanOrEqual(30_000);
+    const elapsed = (start: number, end: number) => end - start;
+    // Independently known timestamps calibrate the duration calculation.
+    expect(elapsed(100, 1100)).toBe(1000);
+    // Keep the history from prior scenarios, but establish this node's current timer lifecycle.
+    await center("events", "PUT", { reject: 503, drop: true, stall: true });
+    try {
+      await center("snapshot", "PUT", { kind: "noop" });
+      await dockerStop();
+      const beforeStart = (await captures()).config.length;
+      const restartRequestedAt = performance.now();
+      await dockerStart();
+      await waitForApi(runValue("NSP_BASE"), 30_000);
+      client = await bootstrapClient();
+      const configured = await dockerExec(["printenv", "NSP_CONTROL_INTERVAL_SECS"]);
+      expect(Number(configured.stdout.trim()) * 1000).toBe(intervalMs);
+      await waitUntil(10_000, async () => (await captures()).config.length > beforeStart, { label: "current lifecycle initial pull" });
+      await center("events", "PUT", { reject: 0 });
+      const connected = await waitUntil(10_000, async () => {
+        const stream = await center("events");
+        return stream.connections === 1 ? stream : false;
+      }, { label: "current lifecycle event stream" });
+      const marker = `settled-stream-${uniqueSuffix()}`;
+      await center("snapshot", "PUT", { kind: "delta", cursor: marker, delete: [] });
+      await center("events", "PUT", { stall: false, emit: marker });
+      await waitUntil(10_000, async () => (await captures()).status.some((capture) => capture.body.cursor === marker), { label: "startup and reconnect processing acknowledged" });
+      expect((await sqliteAgainstNspDb("SELECT COUNT(*) FROM managed_config_work WHERE completed=0;")).stdout.trim()).toBe("0");
+      const configCount = (await captures()).config.length;
+      const window = { restartRequestedAt, intervalMs, streamGeneration: connected.generation, configCount };
+      const observe = async () => {
+        const stream = await center("events");
+        const current = await captures();
+        return { now: performance.now(), streamGeneration: stream.generation, activeStreams: stream.connections, configCount: current.config.length };
+      };
+      assertSettledEventWindow(window, await observe(), 5000);
+      await Bun.sleep(300);
+      assertSettledEventWindow(window, await observe(), 5000);
+      const cursor = `stream-${uniqueSuffix()}`;
+      const id = `stream-user-${uniqueSuffix()}`;
+      expect((await client.status("GET", `/api/users/${id}`)).status).toBe(404);
+      assertSettledEventWindow(window, await observe(), 5000);
+      await center("events", "PUT", { stall: true });
+      const started = performance.now();
+      await center("snapshot", "PUT", { kind: "delta", cursor, upsert: [richUser(id)] });
+      // Publishing without a notification is a negative control: the existing node
+      // must remain idle with the user absent throughout the verified timer window.
+      await Bun.sleep(300);
+      expect((await client.status("GET", `/api/users/${id}`)).status).toBe(404);
+      assertSettledEventWindow(window, await observe(), 5000);
+      await center("events", "PUT", { stall: false, emit: cursor });
+      await waitUntil(5000, async () => (await client.status("GET", `/api/users/${id}`)).status === 200, { label: "stream-delivered user" });
+      const first = elapsed(started, performance.now());
+      expect((await client.ok<User>("GET", `/api/users/${id}`)).source).toBe("control");
+      const second = elapsed(started, performance.now());
+      expect(first).toBeLessThan(intervalMs / 4);
+      expect(second).toBeLessThan(intervalMs / 4);
+      // Exactly one fetch began from the acknowledged state, on the same settled stream,
+      // before even the earliest possible next periodic deadline.
+      const delivered = (await captures()).config.slice(configCount);
+      expect(delivered).toHaveLength(1);
+      expect(delivered[0]!.body.cursor).toBe(marker);
+      const completed = await observe();
+      assertSettledEventWindow({ ...window, configCount: configCount + 1 }, completed, 0);
+      console.info("managed event delivery observation", { intervalMs, restartRequestedAt, earliestPeriodicDeadline: restartRequestedAt + intervalMs, streamGeneration: connected.generation, configCount, completed, deliveryReadingsMs: [first, second] });
+    } finally {
+      await center("events", "PUT", { reject: 0, stall: false });
+    }
+  }, 90_000);
+
+  test("periodic pull delivers while the event stream rejects authentication and retains ownership", async () => {
+    const cursor = `periodic-${uniqueSuffix()}`;
+    const id = `periodic-user-${uniqueSuffix()}`;
+    const enrollmentCount = (await captures()).register.length;
+    await center("events", "PUT", { reject: 401, drop: true });
+    try {
+      expect((await center("events")).connections).toBe(0);
+      await center("snapshot", "PUT", { kind: "delta", cursor, upsert: [richUser(id)] });
+      await waitUntil(45_000, async () => (await client.status("GET", `/api/users/${id}`)).status === 200, { label: "periodic delivery without stream" });
+      expect((await center("events")).connections).toBe(0);
+      expect((await captures()).register.length).toBe(enrollmentCount);
+      expect((await client.ok<User>("GET", `/api/users/${id}`)).source).toBe("control");
+      const write = await client.status<{ code: string }>("POST", "/api/users", { name: "still-refused" });
+      expect(write.status).toBe(409);
+      expect(write.body.code).toBe("managed_by_center");
+    } finally {
+      await center("events", "PUT", { reject: 0 });
+      await waitUntil(35_000, async () => (await center("events")).connections > 0, { label: "event stream recovery after rejection" });
+    }
+  }, 90_000);
+
+  test("full then delta processes valid users despite rejection and clears corrected failures", async () => {
+    const service = await descriptor();
+    const cursor = `  full|\ncafé-${uniqueSuffix()}  `;
+    const bad = richUser("center-invalid");
+    bad.wg_peers = [{ id: "outside", label: "outside", public_key: Buffer.alloc(32, 19).toString("base64"), psk: null, allowed_ip: runValue("E2E_TESTER_IP"), rate_kbps: 0 }];
+    await publish({ kind: "full", cursor, users: [richUser("center-before"), bad, richUser("center-after")], settings: managedSettings(service), firewall: [] });
+    const seen = await captures();
+    const status = seen.status.findLast((capture) => capture.body.cursor === cursor)!;
+    expect(status.body.runtime.managed_failures).toContainEqual(expect.objectContaining({ section: "user", user_id: bad.id, code: "invalid_user", cursor }));
+    const after = await client.ok<User>("GET", "/api/users/center-after");
+    expect(after.source).toBe("control");
+    await waitUntil(30_000, async () => (await captures()).report.filter((capture) => capture.body.cursor === cursor).flatMap((capture) => capture.body.outcomes).some((outcome: any) => outcome.user_id === "center-after" && outcome.result === "completed"), { label: "valid user outcome after rejected user" });
+    await publish({ kind: "delta", cursor: "delta-corrected", upsert: [richUser(bad.id)], delete: ["center-before"] });
+    const corrected = (await captures()).status.findLast((capture) => capture.body.cursor === "delta-corrected")!;
+    expect(corrected.body.runtime.managed_failures.some((failure: any) => failure.user_id === bad.id)).toBe(false);
+    expect((await client.status("GET", "/api/users/center-before")).status).toBe(404);
+  });
+
+  test("report transport retries the same correlated payload after rejection", async () => {
+    const before = (await captures()).report.length;
+    await center("transport", "PUT", { reject_reports: 1, reject_report_cursor: "retry-report" });
+    await publish({ kind: "delta", cursor: "retry-report", upsert: [richUser("redelivery")] });
+    const repeated = await waitUntil(45_000, async () => {
+      const reports = (await captures()).report.slice(before).filter((capture) => capture.body.cursor === "retry-report");
+      const first = reports[0];
+      return first && reports.filter((capture) => JSON.stringify(capture.body) === JSON.stringify(first.body)).length >= 2 ? reports : false;
+    }, { label: "durable report redelivery" });
+    expect(repeated[0]!.body.cursor).toBe("retry-report");
+    expect(repeated[0]!.response_status).toBe(503);
+    expect(repeated.find((capture) => capture.response_status === 204 && JSON.stringify(capture.body) === JSON.stringify(repeated[0]!.body))).toBeTruthy();
+  });
+
+  test("restart resumes incomplete receipt and does not reprocess completed work", async () => {
+    await center("snapshot", "PUT", { kind: "noop" });
+    await dockerStop();
+    const sealedBefore = await sqliteAgainstNspDb("SELECT id FROM managed_config_work WHERE completed=1 ORDER BY id;");
+    const ids = sealedBefore.stdout.trim().split("\n").map(Number);
+    expect(ids.length).toBeGreaterThan(0);
+    expect(ids.every((id) => Number.isSafeInteger(id) && id > 0)).toBe(true);
+    const completedIds = ids.join(",");
+    const completedItemsSql = `SELECT work_id,section,user_id,rule_id,attempted,result FROM managed_work_items WHERE work_id IN (${completedIds}) ORDER BY work_id,section,user_id,rule_id;`;
+    const completedItemsBefore = await sqliteAgainstNspDb(completedItemsSql);
+    const source = await sqliteAgainstNspDb("SELECT w.id FROM managed_config_work w JOIN managed_work_items i ON i.work_id=w.id WHERE w.kind='full' AND w.completed=1 AND i.section='user' AND i.user_id='center-after' ORDER BY w.id LIMIT 1;");
+    const sourceId = Number(source.stdout.trim());
+    expect(Number.isSafeInteger(sourceId) && sourceId > 0).toBe(true);
+    const resumedCursor = await sqliteAgainstNspDb(`SELECT hex(cursor) FROM managed_config_work WHERE id=${sourceId};`);
+    const cursor = Buffer.from(resumedCursor.stdout.trim(), "hex").toString("utf8");
+    await sqliteAgainstNspDb(stageResumeSql(sourceId, "center-after"));
+    const configBefore = (await captures()).config.length;
+    await dockerStart();
+    await waitForApi(runValue("NSP_BASE"), 30_000);
+    client = await bootstrapClient();
+    await waitUntil(20_000, async () => (await captures()).config.slice(configBefore).find((capture) => capture.body.cursor === cursor), { label: "processed cursor after restart" });
+    await waitUntil(20_000, async () => (await client.status("GET", "/api/users/center-after")).status === 200, { label: "unfinished item resumed" });
+    const pending = await sqliteAgainstNspDb("SELECT COUNT(*) FROM managed_config_work WHERE completed=0;");
+    expect(pending.stdout.trim()).toBe("0");
+    const sealedAfter = await sqliteAgainstNspDb(`SELECT id FROM managed_config_work WHERE completed=1 AND id IN (${completedIds}) ORDER BY id;`);
+    expect(sealedAfter.stdout).toBe(sealedBefore.stdout);
+    expect((await sqliteAgainstNspDb(completedItemsSql)).stdout).toBe(completedItemsBefore.stdout);
+    expect((await client.status("GET", "/api/users/center-before")).status).toBe(404);
+    expect((await captures()).register).toHaveLength(1);
+  });
+
+  test("reset removes the cursor and the next noop leaves it absent", async () => {
+    const before = (await captures()).config.length;
+    await center("snapshot", "PUT", { kind: "reset" });
+    await waitUntil(40_000, async () => (await captures()).config.slice(before).some((capture) => !("cursor" in capture.body)), { label: "unconditional pull after reset" });
+    const count = await sqliteAgainstNspDb("SELECT COUNT(*) FROM managed_config_work WHERE completed=0;");
+    expect(count.stdout.trim()).toBe("0");
+  });
 });
 
-afterAll(async () => {
-  if (!CONTROL_ACTIVE || !client) return;
-  // Best-effort cleanup. Local collision row is admin-deletable;
-  // control-source rows we leave to the compose teardown (the API
-  // would 403 those by design).
-  await clearSnapshot();
-  await clearCaptures();
-  if (localCollisionId) {
-    await client.status("DELETE", `/api/users/${localCollisionId}`);
-  }
-});
-
-// Skip the entire phase when the runner brought up the default
-// (no-control) compose. `bun test` reports it as `(skipped)` rather
-// than red, so a default `bun run e2e` exits 0 even though the file
-// exists.
-describe.skipIf(!CONTROL_ACTIVE)(
-  `phase 14 — reverse-API control center [policy=${POLICY}]`,
-  () => {
-  test("baseline: /config + /status are being polled", async () => {
-    // The poller fires every 2s. Within a few seconds the mock
-    // should have seen at least one POST to each endpoint.
-    await waitUntil(
-      CONVERGE_BUDGET_MS,
-      async () => {
-        const c = await getCaptures();
-        return (
-          c.config.length > 0 && c.status.length > 0
-            ? c
-            : false
-        );
-      },
-      { label: "mock sees /config + /status from nsp" },
-    );
-    const caps = await getCaptures();
-    // Sanity: requests are tagged with the configured node_id.
-    expect(caps.config[0]?.node_id).toBe(NODE_ID);
-    expect(caps.status[0]?.node_id).toBe(NODE_ID);
-  });
-
-  test("Full snapshot creates users tagged source=control", async () => {
-    await clearCaptures();
-    await setSnapshot({
-      cursor: "v1",
-      users: [
-        { id: controlUserA, name: `ctl-alice-${suffix}`, note: "from control" },
-        { id: controlUserB, name: `ctl-bob-${suffix}` },
-      ],
-    });
-
-    const alice = await waitUntil(
-      CONVERGE_BUDGET_MS,
-      async () => findUserById(client, controlUserA),
-      { label: "control user A appears locally" },
-    );
-    expect(alice.name).toBe(`ctl-alice-${suffix}`);
-    expect(alice.note).toBe("from control");
-    expect(alice.source).toBe("control");
-
-    const bob = await findUserById(client, controlUserB);
-    expect(bob?.source).toBe("control");
-  });
-
-  test("audit log records the control reconcile (actor=control)", async () => {
-    // control.rs emits best-effort audit rows (actor "control") on
-    // every reconcile mutation. The full-snapshot test above created
-    // two control-source users, so by now the log must carry at
-    // least one control-actor entry. This is the only flow in the
-    // suite that produces audit rows — the admin API does not write
-    // audit (documented gap), so phase 02 only shape-checks.
-    const entry = await waitUntil(
-      CONVERGE_BUDGET_MS,
-      async () => {
-        const log = await client.ok<AuditEntry[]>(
-          "GET",
-          "/api/audit?limit=50",
-        );
-        return log.find((e) => e.actor === "control") ?? null;
-      },
-      { label: "audit log carries a control-actor entry" },
-    );
-    expect(entry.actor).toBe("control");
-    expect(typeof entry.action).toBe("string");
-    expect(entry.action.length).toBeGreaterThan(0);
-  });
-
-  test("local API refuses to mutate control-source users", async () => {
-    const patch = await client.status(
-      "PATCH",
-      `/api/users/${controlUserA}`,
-      { name: "hacked" },
-    );
-    expect(patch.status).toBe(403);
-
-    const del = await client.status("DELETE", `/api/users/${controlUserA}`);
-    expect(del.status).toBe(403);
-  });
-
-  test("Delta removes a control-source user", async () => {
-    await setSnapshot({
-      cursor: "v2",
-      users: { upsert: [], delete: [controlUserB] },
-    });
-    await waitUntil(
-      CONVERGE_BUDGET_MS,
-      async () => (await findUserById(client, controlUserB)) === null,
-      { label: "control user B removed via delta" },
-    );
-    // A is still present (delta only mentioned B).
-    expect(await findUserById(client, controlUserA)).not.toBeNull();
-  });
-
-  test("source boundary: snapshot id collision with a local user is refused", async () => {
-    // Admin pre-creates a row with a known id by way of /api/users
-    // (server picks the id) — then the server-side test mock issues
-    // an upsert reusing that id. Since the server can't know the
-    // admin-side id, we instead create the local row and then
-    // script the snapshot to upsert ITS id directly.
-    const local = await client.ok<User>("POST", "/api/users", {
-      name: `local-collide-${suffix}`,
-    });
-    const realLocalId = local.id;
-    localCollisionId = realLocalId; // afterAll deletes via API
-    expect(local.source).toBe("local");
-
-    // Reset the in-memory id so afterAll deletes it via the server-
-    // generated id rather than the placeholder.
-    // Replace shape: control upserts the same id with different name.
-    await clearCaptures();
-    await setSnapshot({
-      cursor: "v3",
-      users: [
-        // Re-include the existing control user so it isn't pruned.
-        { id: controlUserA, name: `ctl-alice-${suffix}`, note: "from control" },
-        { id: realLocalId, name: `hijacked-${suffix}` },
-      ],
-    });
-
-    // The /report endpoint should observe the conflict event.
-    const events = await waitUntil(
-      CONVERGE_BUDGET_MS,
-      async () => {
-        const caps = await getCaptures();
-        const found = caps.report.flatMap((r) => {
-          const body = r.body as { events?: Array<{ code: string; subject?: string }> };
-          return body.events ?? [];
-        });
-        const hit = found.find(
-          (e) => e.code === "user_id_conflict_local" && e.subject === realLocalId,
-        );
-        return hit ? found : false;
-      },
-      { label: "/report sees user_id_conflict_local for the collision" },
-    );
-    expect(events.length).toBeGreaterThan(0);
-
-    // Local row still has its original name + source.
-    const after = await findUserById(client, realLocalId);
-    expect(after?.name).toBe(`local-collide-${suffix}`);
-    expect(after?.source).toBe("local");
-
-  });
-
-  test("/status payload carries services + traffic + cursor", async () => {
-    await clearCaptures();
-    // Wait for at least one fresh /status post.
-    const caps = await waitUntil(
-      CONVERGE_BUDGET_MS,
-      async () => {
-        const c = await getCaptures();
-        return c.status.length > 0 ? c : false;
-      },
-      { label: "fresh /status post" },
-    );
-    const last = caps.status[caps.status.length - 1]!;
-    const body = last.body as {
-      cursor?: string;
-      report?: {
-        services?: { ss_running?: boolean; wg_running?: boolean };
-        traffic?: { wg?: { peers?: unknown[] } };
-      };
-    };
-    expect(typeof body.cursor === "string" || body.cursor === undefined).toBe(true);
-    expect(body.report?.services?.wg_running).toBeDefined();
-    expect(body.report?.services?.ss_running).toBeDefined();
-    // Traffic block always present, even when empty.
-    expect(Array.isArray(body.report?.traffic?.wg?.peers)).toBe(true);
-  });
-
-  test("/config request body carries content hashes for all sections", async () => {
-    // The node's request body must include sha256 hashes for the
-    // three reconcile sections (settings, users, iptables) so the
-    // server can compare against its own state and decide what to
-    // send back.
-    await clearCaptures();
-    await waitUntil(
-      CONVERGE_BUDGET_MS,
-      async () => {
-        const c = await getCaptures();
-        return c.config.length > 0 ? c : false;
-      },
-      { label: "fresh /config post" },
-    );
-    const caps = await getCaptures();
-    const last = caps.config[caps.config.length - 1]!;
-    const body = last.body as {
-      state?: {
-        settings?: { hash?: string };
-        users?: { count?: number; hash?: string };
-        iptables?: { count?: number; hash?: string };
-      };
-    };
-    expect(body.state?.settings?.hash).toMatch(/^[0-9a-f]{64}$/);
-    expect(body.state?.users?.hash).toMatch(/^[0-9a-f]{64}$/);
-    expect(body.state?.iptables?.hash).toMatch(/^[0-9a-f]{64}$/);
-  });
-
-  test("iptables snapshot installs control-source rule", async () => {
-    await setSnapshot({
-      cursor: "v4",
-      users: [
-        { id: controlUserA, name: `ctl-alice-${suffix}`, note: "from control" },
-      ],
-      iptables: [
-        {
-          table: "filter",
-          chain: "INPUT",
-          spec: `-p tcp --dport 12345 -j ACCEPT`,
-          comment: `e2e-${suffix}`,
-        },
-      ],
-    });
-
-    const installed = await waitUntil(
-      CONVERGE_BUDGET_MS,
-      async () => {
-        const rules = await client.ok<IptablesRule[]>(
-          "GET",
-          "/api/iptables",
-        );
-        const hit = rules.find(
-          (r) =>
-            r.source === "control" &&
-            r.spec.includes("--dport 12345"),
-        );
-        return hit ?? false;
-      },
-      { label: "control-source iptables rule installed" },
-    );
-    expect(installed.source).toBe("control");
-    expect(installed.table).toBe("filter");
-    expect(installed.chain).toBe("INPUT");
-  });
-
-  // Policy-tagged scenario: with policy=keep, an empty iptables
-  // list leaves pre-existing control-source rules in place. With
-  // policy=prune, the same payload evicts them.
-  test(`iptables empty list under policy=${POLICY} ${POLICY === "keep" ? "keeps" : "evicts"} existing rules`, async () => {
-    await setSnapshot({
-      cursor: "v5",
-      users: [
-        { id: controlUserA, name: `ctl-alice-${suffix}`, note: "from control" },
-      ],
-      iptables: [],
-    });
-
-    if (POLICY === "keep") {
-      await Bun.sleep(TICK_MS * 3);
-      const rules = await client.ok<IptablesRule[]>("GET", "/api/iptables");
-      const hit = rules.find(
-        (r) => r.source === "control" && r.spec.includes("--dport 12345"),
-      );
-      expect(hit).toBeDefined();
-    } else {
-      await waitUntil(
-        CONVERGE_BUDGET_MS,
-        async () => {
-          const rules = await client.ok<IptablesRule[]>(
-            "GET",
-            "/api/iptables",
-          );
-          return !rules.some(
-            (r) => r.source === "control" && r.spec.includes("--dport 12345"),
-          );
-        },
-        { label: "policy=prune evicts the control-source rule" },
-      );
-    }
-  });
-
-  // Policy-tagged scenario for users: with policy=prune, a Full
-  // snapshot that omits a previously-known control-source user
-  // deletes it. With policy=keep, the user survives.
-  //
-  // Pre-condition: controlUserA was created in test 2 and survived
-  // through here. We feed a Full snapshot that lists ONLY a fresh
-  // user (no controlUserA mention), then check whether
-  // controlUserA was pruned.
-  test(`Full snapshot that omits a known user under policy=${POLICY} ${POLICY === "prune" ? "prunes" : "keeps"} it`, async () => {
-    const fresh = `ctl-fresh-${suffix}`;
-    await setSnapshot({
-      cursor: "v7",
-      users: [{ id: fresh, name: `ctl-fresh-${suffix}` }],
-    });
-
-    // Wait for the fresh user to land — proves the snapshot was
-    // applied, regardless of the prune outcome.
-    await waitUntil(
-      CONVERGE_BUDGET_MS,
-      async () => (await findUserById(client, fresh)) !== null,
-      { label: "fresh user appears (proves snapshot applied)" },
-    );
-
-    if (POLICY === "prune") {
-      await waitUntil(
-        CONVERGE_BUDGET_MS,
-        async () => (await findUserById(client, controlUserA)) === null,
-        { label: "policy=prune removes the previously-known user" },
-      );
-    } else {
-      // policy=keep — controlUserA should still be there.
-      await Bun.sleep(TICK_MS * 2);
-      expect(await findUserById(client, controlUserA)).not.toBeNull();
-    }
-  });
-
-  // Server-driven `mode: "replace"` always overrides the operator
-  // policy, so this test is policy-independent. Covers both runs.
-  test("mode=replace prunes control-source rules absent from snapshot (policy-independent)", async () => {
-    // Re-install a rule first (the previous prune-mode test may
-    // have evicted it).
-    await setSnapshot({
-      cursor: "v8-seed",
-      iptables: [
-        {
-          table: "filter",
-          chain: "INPUT",
-          spec: `-p tcp --dport 12345 -j ACCEPT`,
-          comment: `e2e-${suffix}`,
-        },
-      ],
-    });
-    await waitUntil(
-      CONVERGE_BUDGET_MS,
-      async () => {
-        const rules = await client.ok<IptablesRule[]>("GET", "/api/iptables");
-        return rules.some(
-          (r) => r.source === "control" && r.spec.includes("--dport 12345"),
-        );
-      },
-      { label: "control rule re-installed before replace test" },
-    );
-
-    await setSnapshot({
-      cursor: "v8",
-      mode: "replace",
-      users: [], // empty list under mode:replace → all control users go
-      iptables: [], // same for control-source rules
-    });
-    await waitUntil(
-      CONVERGE_BUDGET_MS,
-      async () => {
-        const rules = await client.ok<IptablesRule[]>("GET", "/api/iptables");
-        return !rules.some(
-          (r) => r.source === "control" && r.spec.includes("--dport 12345"),
-        );
-      },
-      { label: "mode=replace evicts control-source rule regardless of policy" },
-    );
+if (!managed) describe("standalone behavior", () => {
+  test("a never-enrolled node accepts local business writes", async () => {
+    const user = await client.ok<User>("POST", "/api/users", { name: `standalone-${uniqueSuffix()}` });
+    expect(user.source).toBe("local");
+    await client.ok("DELETE", `/api/users/${user.id}`);
   });
 });
