@@ -1,0 +1,15 @@
+{
+  "message": "config_request",
+  "valid": true,
+  "body": {
+    "cursor": "opaque|\ncafé",
+    "state": {
+      "users_hash": "97327060ca50fe2eac9c1d0effe31553394437433ffd6a5caea5b7d64aaf02d5",
+      "settings_hash": "45edf44c595cf220d342f64ca66bd3cb6a3e891f5cf3a2595fd91cbfc288c6f4",
+      "firewall_hash": "bb411c151eca67b1bcd0d8eb989f346fa5d1f9bd85998075ed6f174a862544cf"
+    }
+  },
+  "headers": {
+    "Authorization": "Bearer FAKE-BEARER-DO-NOT-USE"
+  }
+}

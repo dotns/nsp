@@ -4,8 +4,7 @@ use std::{net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
 use common::{
-    dial_with_psk, identity, psk, reserve_udp_addr, resolver, shutdown, spawn_server, test_tls,
-    TestResult,
+    dial_with_psk, identity, psk, resolver, shutdown, spawn_server, test_tls, TestResult,
 };
 use nsp_quic_tun::proto::ALPN_NSPWG;
 use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
@@ -13,14 +12,18 @@ use tokio::{net::UdpSocket, sync::mpsc, time::timeout};
 #[tokio::test]
 async fn reconnect_with_same_psk_swaps_bridge_and_preserves_udp_source() -> TestResult<()> {
     let tls = test_tls(vec![ALPN_NSPWG.to_vec()])?;
-    let server_addr = reserve_udp_addr()?;
+    let server_addr = "127.0.0.1:0".parse()?;
     let (upstream_addr, mut source_rx, echo_cancel, echo_task) = spawn_echo_upstream().await?;
     let server = spawn_server(
         server_addr,
         upstream_addr,
         tls.0,
         resolver(vec![(psk(7), identity(7))]),
-    );
+    )
+    .await?;
+    let server_addr = server
+        .local_addr()
+        .ok_or("listener not bound after readiness")?;
 
     let first = dial_with_psk(server_addr, tls.1.clone(), psk(7)).await?;
     first.1.send_datagram(Bytes::from_static(b"one"))?;

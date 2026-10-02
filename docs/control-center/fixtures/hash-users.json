@@ -1,0 +1,50 @@
+{
+  "message": "hash_users",
+  "valid": true,
+  "body": [
+    {
+      "id": "u-2",
+      "name": "Second",
+      "note": null,
+      "expires_at": null,
+      "wg_peers": []
+    },
+    {
+      "id": "u-1",
+      "name": "Zoë|\ncafé",
+      "note": "note|line\ncafé",
+      "expires_at": 1893456000,
+      "ss": {
+        "psk": "RkFLRUZBS0VGQUtFRkFLRQ==",
+        "port": 20001,
+        "rate_kbps": 100
+      },
+      "proxy": {
+        "username": "fake-user",
+        "password": "FAKE-PASSWORD-DO-NOT-USE"
+      },
+      "wg_peers": [
+        {
+          "id": "p-2",
+          "label": "phone",
+          "public_key": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
+          "psk": null,
+          "allowed_ip": "10.255.1.8",
+          "rate_kbps": 0
+        },
+        {
+          "id": "p-1",
+          "label": "café|A",
+          "public_key": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
+          "psk": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U=",
+          "allowed_ip": "10.255.1.7",
+          "rate_kbps": 200,
+          "tunnel": {
+            "psk": "RkFLRUZBS0VGQUtFRkFLRUZBS0VGQUtFRkFLRUZBS0U="
+          }
+        }
+      ]
+    }
+  ],
+  "expected_digest": "97327060ca50fe2eac9c1d0effe31553394437433ffd6a5caea5b7d64aaf02d5"
+}

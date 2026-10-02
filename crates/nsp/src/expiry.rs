@@ -1,12 +1,8 @@
 //! Periodic user-expiry reconciler.
 //!
-//! Each tick scans `users.expires_at` for rows whose deadline has
-//! elapsed, clears every protocol enable flag, deletes WG/proxy
-//! credential rows in the same per-chunk transaction, and appends one
-//! `user.expired` audit row per changed user. The expiry path never
-//! talks to protocol drivers directly. WireGuard live-peer removal and
-//! IPAM release are owned by the WG driver's reconciler after the
-//! sweep sends a single notification.
+//! Managed expiry uses the same guarded projection as desired-user changes and
+//! confirms live revocation without changing desired intent. Standalone expiry
+//! clears grants in chunks and notifies the existing protocol reconcilers.
 
 use std::time::Duration;
 
@@ -50,6 +46,11 @@ pub fn spawn(
 /// re-picks up any remaining due users.
 pub async fn run_once(pool: &Pool, reconciler: Option<&ReconcilerHandle>) -> nsp_db::Result<usize> {
     let now = chrono::Utc::now().timestamp();
+    let managed = if crate::managed_users::is_registered(pool) {
+        crate::managed_users::expire_due(pool, now).await
+    } else {
+        Ok(0)
+    };
     let users = UsersRepo::new(pool);
     let mut chunk_index: usize = 0;
     let mut committed_with_work: usize = 0;
@@ -89,7 +90,7 @@ pub async fn run_once(pool: &Pool, reconciler: Option<&ReconcilerHandle>) -> nsp
             r.notify();
         }
     }
-    let total = result?;
+    let total = result? + managed?;
     if total > 0 {
         tracing::info!(count = total, "expiry: soft-disabled users");
     }
@@ -101,19 +102,20 @@ mod tests {
     use super::*;
     use nsp_db::{AuditRepo, UsersRepo};
 
-    async fn pool() -> Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-expiry-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        nsp_db::open(&dir.join("t.db")).await.expect("open")
+    async fn pool() -> (tempfile::TempDir, Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-expiry-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = nsp_db::open(&dir.path().join("t.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
     #[tokio::test]
     async fn run_once_soft_disables_expired_user() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         users
             .create("u1", "alice", None, Some(0))
@@ -149,7 +151,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_once_skips_future_and_clear_rows() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         // Future expiry → must remain enabled.
         let future = chrono::Utc::now().timestamp() + 3_600;
@@ -179,7 +181,7 @@ mod tests {
 
     #[tokio::test]
     async fn run_once_idempotent_when_flags_already_clear() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         users.create("u2", "bob", None, Some(0)).await.unwrap();
         // No flags set, so even though the row is past its deadline
@@ -199,7 +201,7 @@ mod tests {
         // still attached (the pre-NSP-005 USR-001 leftover state)
         // must produce both an audit row and a fully-cleaned DB
         // state on the next tick.
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let users = UsersRepo::new(&pool);
         users
             .create("u-orphan", "orphan", None, Some(0))

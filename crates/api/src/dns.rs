@@ -133,14 +133,17 @@ mod tests {
     use tokio::net::{TcpListener, UdpSocket};
     use tower::ServiceExt as _;
 
-    async fn pool() -> nsp_db::Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-api-dns-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        nsp_db::open(&dir.join("test.db")).await.expect("open db")
+    static DNS_LISTENER_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    async fn pool() -> (tempfile::TempDir, nsp_db::Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-api-dns-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
     fn master_key() -> Arc<MasterKey> {
@@ -164,10 +167,74 @@ mod tests {
     }
 
     async fn pick_port() -> u16 {
-        let s = UdpSocket::bind("127.0.0.1:0").await.unwrap();
-        let port = s.local_addr().unwrap().port();
-        drop(s);
-        port
+        for _ in 0..32 {
+            let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+                .await
+                .expect("bind ephemeral UDP port");
+            let port = socket.local_addr().expect("UDP address").port();
+            drop(socket);
+            if let Some(port) = pick_port_candidate(port).await {
+                return port;
+            }
+        }
+        panic!("could not find a free UDP and TCP port");
+    }
+
+    async fn pick_port_candidate(port: u16) -> Option<u16> {
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).await.ok()?;
+        let tcp = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await.ok()?;
+        drop((udp, tcp));
+        Some(port)
+    }
+
+    async fn put_dns_with_port_retry(
+        state: Arc<AppState>,
+        token: &str,
+        cfg: &mut DnsConfig,
+    ) -> axum::response::Response {
+        for attempt in 0..10 {
+            cfg.port = Some(pick_port().await);
+            let body = serde_json::to_string(cfg).expect("serialize dns config");
+            let req = Request::builder()
+                .method(Method::PUT)
+                .uri("/api/dns")
+                .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body))
+                .expect("request");
+            let resp = crate::router(state.clone())
+                .oneshot(req)
+                .await
+                .expect("response");
+            if resp.status() == StatusCode::OK {
+                return resp;
+            }
+            let status = resp.status();
+            let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+                .await
+                .expect("error body");
+            let detail = serde_json::from_slice::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|value| value["detail"].as_str().map(str::to_owned))
+                .unwrap_or_default();
+            if status == StatusCode::INTERNAL_SERVER_ERROR
+                && detail.starts_with("io: Address already in use")
+                && attempt < 9
+            {
+                continue;
+            }
+            panic!("DNS PUT failed with {status}: {detail}");
+        }
+        unreachable!("bounded retry returns or panics");
+    }
+
+    #[tokio::test]
+    async fn pick_port_rejects_tcp_only_occupied_port() {
+        let blocker = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("bind TCP blocker");
+        let port = blocker.local_addr().expect("blocker address").port();
+        assert_eq!(pick_port_candidate(port).await, None);
     }
 
     #[derive(Debug)]
@@ -281,7 +348,7 @@ mod tests {
     /// missing wiring.
     #[tokio::test]
     async fn put_dns_503_when_driver_unwired() {
-        let db = pool().await;
+        let (_dir, db) = pool().await;
         let state = Arc::new(AppState::new(db.clone(), master_key(), 60, "test"));
         let token = token(&state);
 
@@ -321,7 +388,8 @@ mod tests {
     /// sees the rejected configuration.
     #[tokio::test]
     async fn put_dns_rollback_when_apply_fails() {
-        let db = pool().await;
+        let _listener_guard = DNS_LISTENER_LOCK.lock().await;
+        let (_dir, db) = pool().await;
         let driver = DnsDriver::spawn(&DnsConfig::default(), None)
             .await
             .expect("spawn empty driver");
@@ -404,7 +472,8 @@ mod tests {
 
     #[tokio::test]
     async fn failed_wg_secondary_add_rolls_back_and_does_not_restore_on_restart() {
-        let db = pool().await;
+        let _listener_guard = DNS_LISTENER_LOCK.lock().await;
+        let (_dir, db) = pool().await;
         let key = master_key();
         let (wg, backend) = wg_with_secondary_recording_backend(db.clone(), key.clone()).await;
         wg.spawn_real().await.expect("start wg");
@@ -471,7 +540,8 @@ mod tests {
 
     #[tokio::test]
     async fn put_dns_success_marks_initialized() {
-        let db = pool().await;
+        let _listener_guard = DNS_LISTENER_LOCK.lock().await;
+        let (_dir, db) = pool().await;
         let driver = DnsDriver::spawn(&DnsConfig::default(), None)
             .await
             .expect("spawn empty driver");
@@ -479,26 +549,15 @@ mod tests {
             Arc::new(AppState::new(db.clone(), master_key(), 60, "test").with_dns_driver(driver));
         let token = token(&state);
 
-        let port = pick_port().await;
-        let cfg = DnsConfig {
+        let mut cfg = DnsConfig {
             enabled: true,
-            port: Some(port),
+            port: None,
             primary_bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             secondary_bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             primary_upstreams: vec![upstream("udp://1.1.1.1:53")],
             ..DnsConfig::default()
         };
-        let body = serde_json::to_string(&cfg).expect("serialize cfg");
-
-        let req = Request::builder()
-            .method(Method::PUT)
-            .uri("/api/dns")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body))
-            .expect("request");
-
-        let resp = crate::router(state).oneshot(req).await.expect("response");
+        let resp = put_dns_with_port_retry(state, &token, &mut cfg).await;
         assert_eq!(resp.status(), StatusCode::OK);
 
         let after = nsp_db::dns::load_dns_settings_with_state(&db)
@@ -513,47 +572,72 @@ mod tests {
 
     #[tokio::test]
     async fn same_secondary_bind_reserves_when_secondary_group_becomes_active() {
-        let db = pool().await;
+        let _listener_guard = DNS_LISTENER_LOCK.lock().await;
+        let (_dir, db) = pool().await;
         let (wg, backend) = wg_with_secondary_recording_backend(db, master_key()).await;
         wg.spawn_real().await.expect("start wg");
-        let port = pick_port().await;
         let primary_bind = Ipv4Addr::LOCALHOST;
         let secondary_bind = Ipv4Addr::new(127, 0, 0, 2);
 
-        let primary_only = DnsConfig {
+        let mut primary_only = DnsConfig {
             enabled: true,
-            port: Some(port),
+            port: None,
             primary_bind: Some(IpAddr::V4(primary_bind)),
             secondary_bind: Some(IpAddr::V4(secondary_bind)),
             primary_upstreams: vec![upstream("udp://1.1.1.1:53")],
             secondary_upstreams: Vec::new(),
             ..DnsConfig::default()
         };
-        let driver = DnsDriver::spawn(&primary_only, Some(&wg))
-            .await
-            .expect("spawn primary-only dns");
-        assert_eq!(wg.current_dns_secondary().await, None);
-        assert!(backend.secondary_addresses().await.is_empty());
+        let mut initial_state_checked = false;
+        let mut bound = None;
+        for attempt in 0..10 {
+            primary_only.port = Some(pick_port().await);
+            let driver = match DnsDriver::spawn(&primary_only, Some(&wg)).await {
+                Ok(driver) => driver,
+                Err(dns_driver::DnsError::Io(err))
+                    if err.kind() == std::io::ErrorKind::AddrInUse && attempt < 9 =>
+                {
+                    continue;
+                }
+                Err(err) => panic!("spawn primary-only dns: {err}"),
+            };
+            if !initial_state_checked {
+                assert_eq!(wg.current_dns_secondary().await, None);
+                assert!(backend.secondary_addresses().await.is_empty());
+                initial_state_checked = true;
+            }
 
-        let mut with_secondary = primary_only.clone();
-        with_secondary.secondary_upstreams = vec![upstream("udp://9.9.9.9:53")];
-        driver
-            .apply(&with_secondary)
-            .await
-            .expect("enable secondary group");
+            let mut with_secondary = primary_only.clone();
+            with_secondary.secondary_upstreams = vec![upstream("udp://9.9.9.9:53")];
+            match driver.apply(&with_secondary).await {
+                Ok(()) => {
+                    bound = Some(driver);
+                    break;
+                }
+                Err(dns_driver::DnsError::Io(err))
+                    if err.kind() == std::io::ErrorKind::AddrInUse && attempt < 9 =>
+                {
+                    driver.abort().await;
+                }
+                Err(err) => panic!("enable secondary group: {err}"),
+            }
+        }
+        let driver = bound.expect("bind DNS listeners within ten port choices");
 
         assert_eq!(wg.current_dns_secondary().await, Some(secondary_bind));
-        assert_eq!(
-            backend.secondary_addresses().await,
-            vec![(secondary_bind, 8)]
-        );
+        let addresses = backend.secondary_addresses().await;
+        assert!(!addresses.is_empty());
+        assert!(addresses
+            .iter()
+            .all(|address| *address == (secondary_bind, 8)));
 
         driver.abort().await;
     }
 
     #[tokio::test]
     async fn put_dns_with_omitted_secondary_bind_reserves_wg_derived_address() {
-        let db = pool().await;
+        let _listener_guard = DNS_LISTENER_LOCK.lock().await;
+        let (_dir, db) = pool().await;
         let key = master_key();
         let (wg, backend) = wg_with_secondary_recording_backend(db.clone(), key.clone()).await;
         wg.spawn_real().await.expect("start wg");
@@ -564,33 +648,25 @@ mod tests {
         let state =
             Arc::new(AppState::new(db.clone(), key, 60, "test").with_dns_driver(dns_driver));
         let token = token(&state);
-        let cfg = DnsConfig {
+        let mut cfg = DnsConfig {
             enabled: true,
-            port: Some(pick_port().await),
+            port: None,
             primary_bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             secondary_bind: None,
             primary_upstreams: vec![upstream("udp://1.1.1.1:53")],
             secondary_upstreams: vec![upstream("udp://9.9.9.9:53")],
             ..DnsConfig::default()
         };
-        let body = serde_json::to_string(&cfg).expect("serialize cfg");
-        let req = Request::builder()
-            .method(Method::PUT)
-            .uri("/api/dns")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body))
-            .expect("request");
-
-        let resp = crate::router(state).oneshot(req).await.expect("response");
+        let resp = put_dns_with_port_retry(state, &token, &mut cfg).await;
         assert_eq!(resp.status(), StatusCode::OK);
 
         let derived_secondary = Ipv4Addr::new(127, 0, 0, 2);
         assert_eq!(wg.current_dns_secondary().await, Some(derived_secondary));
-        assert_eq!(
-            backend.secondary_addresses().await,
-            vec![(derived_secondary, 8)]
-        );
+        let addresses = backend.secondary_addresses().await;
+        assert!(!addresses.is_empty());
+        assert!(addresses
+            .iter()
+            .all(|address| *address == (derived_secondary, 8)));
 
         let after = nsp_db::dns::load_dns_settings_with_state(&db)
             .await
@@ -604,7 +680,8 @@ mod tests {
 
     #[tokio::test]
     async fn stopped_wg_dns_reapply_retains_secondary_for_restart() {
-        let db = pool().await;
+        let _listener_guard = DNS_LISTENER_LOCK.lock().await;
+        let (_dir, db) = pool().await;
         let key = master_key();
         let (wg, backend) = wg_with_secondary_recording_backend(db.clone(), key.clone()).await;
         wg.spawn_real().await.expect("start wg");
@@ -617,36 +694,26 @@ mod tests {
         );
         let token = token(&state);
         let secondary_bind = Ipv4Addr::new(127, 0, 0, 2);
-        let cfg = DnsConfig {
+        let mut cfg = DnsConfig {
             enabled: true,
-            port: Some(pick_port().await),
+            port: None,
             primary_bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             secondary_bind: Some(IpAddr::V4(secondary_bind)),
             primary_upstreams: vec![upstream("udp://1.1.1.1:53")],
             secondary_upstreams: vec![upstream("udp://9.9.9.9:53")],
             ..DnsConfig::default()
         };
-        let body = serde_json::to_string(&cfg).expect("serialize cfg");
-
-        let req = Request::builder()
-            .method(Method::PUT)
-            .uri("/api/dns")
-            .header(header::AUTHORIZATION, format!("Bearer {token}"))
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Body::from(body.clone()))
-            .expect("request");
-        let resp = crate::router(state.clone())
-            .oneshot(req)
-            .await
-            .expect("response");
+        let resp = put_dns_with_port_retry(state.clone(), &token, &mut cfg).await;
         assert_eq!(resp.status(), StatusCode::OK);
-        assert_eq!(
-            backend.secondary_addresses().await,
-            vec![(secondary_bind, 8)]
-        );
+        let initial_addresses = backend.secondary_addresses().await;
+        assert!(!initial_addresses.is_empty());
+        assert!(initial_addresses
+            .iter()
+            .all(|address| *address == (secondary_bind, 8)));
 
         wg.stop().await.expect("stop wg");
         backend.set_fail_secondary_add(true);
+        let body = serde_json::to_string(&cfg).expect("serialize cfg");
         let req = Request::builder()
             .method(Method::PUT)
             .uri("/api/dns")
@@ -660,10 +727,7 @@ mod tests {
             StatusCode::OK,
             "unchanged DNS reapply must not fail solely because WG is stopped"
         );
-        assert_eq!(
-            backend.secondary_addresses().await,
-            vec![(secondary_bind, 8)]
-        );
+        assert_eq!(backend.secondary_addresses().await, initial_addresses);
 
         let after = nsp_db::dns::load_dns_settings_with_state(&db)
             .await
@@ -678,17 +742,17 @@ mod tests {
         wg.spawn_real()
             .await
             .expect("restart must restore deferred secondary");
-        assert_eq!(
-            backend.secondary_addresses().await,
-            vec![(secondary_bind, 8), (secondary_bind, 8)]
-        );
+        let mut expected_addresses = initial_addresses;
+        expected_addresses.push((secondary_bind, 8));
+        assert_eq!(backend.secondary_addresses().await, expected_addresses);
 
         dns_driver.abort().await;
     }
 
     #[tokio::test]
     async fn stopped_unsupported_wg_secondary_add_rolls_back_without_poisoning_restart() {
-        let db = pool().await;
+        let _listener_guard = DNS_LISTENER_LOCK.lock().await;
+        let (_dir, db) = pool().await;
         let key = master_key();
         let (wg, backend) = wg_with_secondary_recording_backend(db.clone(), key.clone()).await;
         backend.set_supports_secondary_add(false);

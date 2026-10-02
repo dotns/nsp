@@ -9,6 +9,8 @@ use async_trait::async_trait;
 use ipnetwork::Ipv4Network;
 use tokio::{io::AsyncWriteExt, process::Command};
 
+use crate::policy::spawn_with_retry;
+
 /// Stable name of the production ipset that policy-routing mangle rules match against.
 pub const PRIMARY_SET_NAME: &str = "nsp_cn";
 
@@ -113,6 +115,8 @@ pub async fn rebuild_atomic<M: IpSetManager + ?Sized>(
 #[derive(Debug, Clone)]
 pub struct ShellIpSetManager {
     bin: String,
+    #[cfg(test)]
+    search_path: Option<std::path::PathBuf>,
 }
 
 impl ShellIpSetManager {
@@ -124,7 +128,19 @@ impl ShellIpSetManager {
         } else {
             "ipset".to_owned()
         };
-        Self { bin }
+        Self {
+            bin,
+            #[cfg(test)]
+            search_path: None,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_path(path: std::path::PathBuf) -> Self {
+        Self {
+            bin: "ipset".to_owned(),
+            search_path: Some(path),
+        }
     }
 
     async fn output(&self, args: &[String]) -> Result<Output, IpSetError> {
@@ -135,14 +151,20 @@ impl ShellIpSetManager {
             "running ipset command"
         );
 
-        Command::new(&self.bin)
+        let mut command = Command::new(&self.bin);
+        #[cfg(test)]
+        if let Some(path) = &self.search_path {
+            command.env("PATH", path);
+        }
+        command
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
+            .stderr(Stdio::piped());
+        let child = spawn_with_retry(&mut command)
             .await
-            .map_err(map_spawn_error)
+            .map_err(map_spawn_error)?;
+        child.wait_with_output().await.map_err(map_spawn_error)
     }
 
     async fn set_type(&self, name: &str) -> Result<Option<String>, IpSetError> {
@@ -218,12 +240,18 @@ impl IpSetManager for ShellIpSetManager {
             "running ipset restore batch"
         );
 
-        let mut child = Command::new(&self.bin)
+        let mut command = Command::new(&self.bin);
+        #[cfg(test)]
+        if let Some(path) = &self.search_path {
+            command.env("PATH", path);
+        }
+        command
             .args(&args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        let mut child = spawn_with_retry(&mut command)
+            .await
             .map_err(map_spawn_error)?;
 
         let mut stdin = child.stdin.take().ok_or_else(|| {

@@ -1,0 +1,19 @@
+{
+  "message": "report_request",
+  "valid": true,
+  "body": {
+    "cursor": "opaque|\ncafé",
+    "outcomes": [
+      {
+        "section": "firewall",
+        "result": "rejected",
+        "content_digest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "code": "invalid_policy",
+        "rule_id": "rule-1"
+      }
+    ]
+  },
+  "headers": {
+    "Authorization": "Bearer FAKE-BEARER-DO-NOT-USE"
+  }
+}

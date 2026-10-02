@@ -1,4 +1,5 @@
 // PHASE: 00b-startup-gates; OWNER: ops-risk-no-mk; QUARANTINED: false; SINCE: 2026-05-22
+import { runValue } from "./lib/run-scope.ts";
 import { describe, expect, test } from "bun:test";
 import { Client } from "./lib/client.ts";
 import { NSP_CONTAINER } from "./lib/docker.ts";
@@ -10,7 +11,7 @@ const ACTIVE = process.env["E2E_MODE"] === "no-mk";
 const DEV_JWT_KEY = "nsp/dev/jwt-key/no-master/v1!!!!";
 const RUN_ARGS = [
   "docker", "run", "-d", "--name", NSP_CONTAINER, "--hostname", "nsp",
-  "--label", "nsp.e2e=true", "--network", "nsp-e2e-net", "--network-alias", "nsp",
+  "--label", runValue("E2E_LABEL"), "--network", runValue("E2E_NETWORK"), "--ip", runValue("E2E_NSP_IP"), "--network-alias", "nsp",
   "--cap-add", "NET_ADMIN", "--sysctl", "net.ipv4.ip_forward=1",
   "-e", "NSP_ALLOW_INSECURE_NO_MASTER_KEY=true", "-e", "NSP_TLS=false",
   "-e", "NSP_LISTEN=0.0.0.0:8443", "-e", "NSP_DB=/work/data/proxy.db",
@@ -34,7 +35,7 @@ async function logs(): Promise<string> {
 
 async function runInsecureNoMasterContainer(): Promise<void> {
   await sh(["docker", "rm", "-f", NSP_CONTAINER], { failOk: true });
-  await sh([...RUN_ARGS, "-e", `NSP_ADMIN_PASSWORD=${env.adminPassword}`, "nsp:e2e"]);
+  await sh([...RUN_ARGS, "-e", `NSP_ADMIN_PASSWORD=${env.adminPassword}`, runValue("E2E_NSP_IMAGE")]);
 }
 
 describe.skipIf(!ACTIVE)("phase 00b - missing master-key startup gates", () => {

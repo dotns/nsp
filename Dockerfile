@@ -2,12 +2,10 @@
 
 # --- Rust build (musl static) ---
 FROM rust:1.96.0-alpine AS build
-RUN apk add --no-cache musl-dev pkgconfig perl make bash sqlite-static
+RUN apk add --no-cache musl-dev pkgconfig perl make cmake bash sqlite-static
 WORKDIR /src
 
-# Use full source tree (simple layout; cargo-chef adds complexity that is not
-# worth it while crate count is small). Docker's layer cache still gives us
-# incremental dep rebuilds keyed off Cargo.toml / Cargo.lock.
+# Use full source tree and keep Cargo dependencies in BuildKit caches.
 COPY Cargo.toml Cargo.lock ./
 COPY rust-toolchain.toml ./
 COPY .cargo ./.cargo
@@ -16,13 +14,19 @@ COPY migrations ./migrations
 COPY ui/dist ./ui/dist
 
 ENV RUSTFLAGS="-C target-feature=+crt-static"
-RUN rustup target add x86_64-unknown-linux-musl \
- && cargo build --release --target x86_64-unknown-linux-musl -p nsp \
+RUN --mount=type=cache,id=nsp-e2e-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=nsp-e2e-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=nsp-e2e-target,target=/src/target-cache,sharing=locked \
+    rustup target add x86_64-unknown-linux-musl \
+ && CARGO_TARGET_DIR=/src/target-cache cargo clean --workspace --release --target x86_64-unknown-linux-musl \
+ && CARGO_TARGET_DIR=/src/target-cache cargo build --release --target x86_64-unknown-linux-musl -p nsp \
+ && mkdir -p target/x86_64-unknown-linux-musl/release \
+ && cp /src/target-cache/x86_64-unknown-linux-musl/release/nsp target/x86_64-unknown-linux-musl/release/nsp \
  && strip target/x86_64-unknown-linux-musl/release/nsp
 
 # --- Final image ---
 FROM alpine:3.20
-RUN apk add --no-cache iproute2 iptables ca-certificates tini wireguard-tools \
+RUN apk add --no-cache iproute2 iptables ipset ca-certificates tini wireguard-tools \
  && addgroup -S nsp && adduser -S -G nsp -H -D nsp \
  && mkdir -p /work/data /etc/nsp \
  && chown -R nsp:nsp /work

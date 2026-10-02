@@ -1,0 +1,9 @@
+{
+  "message": "config_response",
+  "valid": false,
+  "body": {
+    "kind": "delta",
+    "cursor": "duplicate-delete-check",
+    "delete": ["u-2", "u-2"]
+  }
+}

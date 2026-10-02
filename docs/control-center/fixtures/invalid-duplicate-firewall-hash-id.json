@@ -1,0 +1,22 @@
+{
+  "message": "hash_firewall",
+  "valid": false,
+  "body": [
+    {
+      "id": "r-1",
+      "priority": 10,
+      "table": "filter",
+      "chain": "FORWARD",
+      "spec": "-s 10.255.1.7 -j ACCEPT",
+      "comment": null
+    },
+    {
+      "id": "r-1",
+      "priority": 10,
+      "table": "filter",
+      "chain": "FORWARD",
+      "spec": "-s 10.255.1.7 -j ACCEPT",
+      "comment": null
+    }
+  ]
+}

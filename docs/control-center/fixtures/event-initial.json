@@ -1,0 +1,11 @@
+{
+  "message": "event",
+  "valid": true,
+  "body": {
+    "cursor": "opaque|\ncafé"
+  },
+  "frame": "event: config_changed\ndata: {\"cursor\":\"opaque|\\ncafé\"}\n\n",
+  "headers": {
+    "Authorization": "Bearer FAKE-BEARER-DO-NOT-USE"
+  }
+}

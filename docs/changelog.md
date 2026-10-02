@@ -1,5 +1,275 @@
 # Changelog
 
+## 2026-10-01 23:38 [completed]
+
+The end-to-end runner removes its four exact image tags after container cleanup
+on completion, exceptions and signals, and sweeps stale tags before building.
+Intermediate mode cleanup retains images for subsequent modes. Removal uses no
+force flag; images still in use are retained and reported. `NO_BUILD=1` retains
+all image tags, and BuildKit caches and other scopes remain untouched. Ownership
+tests and the complete Rust and UI checks passed. See
+[Remove run-owned end-to-end image tags](task/20261001-2317-e2e-image-cleanup.md).
+
+## 2026-10-01 22:56 [completed]
+
+Dedicated Shadowsocks shaping uses complete observed kernel selector handles
+when settings are reapplied, preserving rates, accounting and shared classes.
+Failed inspection or teardown retains persisted recovery intent. DNS listeners
+publish their independently bound UDP and TCP addresses for real forwarding
+checks. WireGuard peers receive the full installation idle interval; lazy
+validation failures remain eligible for lookup, and rejected replacement peers
+are removed from the live backend. Native checks and two complete managed
+traffic suites passed with the original failure controls preserved. See
+[Idempotent SS shaping](task/20261001-1813-idempotent-ss-shaping.md).
+
+## 2026-10-01 10:45 [completed]
+
+Published QUIC listener addresses clear when the gateway future returns, unwinds
+or is aborted. A lifetime guard preserves existing binding, readiness and policy
+publication behavior. Real cancellation, abort, address reclamation and unwind
+checks passed, alongside repeated listener and reconnect tests. See
+[QUIC listener publication lifetime](task/20261001-1009-quic-listener-publication-lifetime.md).
+
+## 2026-10-01 10:02 [completed]
+
+Authenticated bounded event notifications prompt managed configuration pulls
+through the serialized periodic processing loop. Distinct pending announcements
+survive duplicate cursors and in-flight responses. Fetch spacing, reconnect
+convergence, periodic outage recovery and enrolled write ownership are preserved.
+Stream redirects refuse credential forwarding, and delivery and recovery tests
+retain independent controls. See
+[Managed event delivery](task/20261001-0131-managed-event-delivery.md).
+
+## 2026-10-01 09:17 [completed]
+
+QUIC fixtures use live bound addresses and retain socket ownership across server
+restarts. Policy re-enablement binds the configured address while ownership
+controls retain the original socket. Policy and ipset command spawning share
+five retries spaced ten milliseconds for transient executable-writer exclusion,
+preserving started-command handling and fixed-address startup errors. Real
+ownership, protocol traffic and executable-writer regression checks passed. See
+[Test fixture ownership](task/20261001-0455-test-fixture-ownership.md).
+
+## 2026-10-01 00:36 [completed]
+
+Managed control stores envelopes before runtime projection, resumes incomplete
+work, queues correlated outcomes and reports, and advances cursors after
+processing. User removals precede policy changes and user upserts. Policy
+snapshots validate complete JSON documents and consumed field domains while
+preserving live rule masks and next-hop families for reconciliation. Isolated
+managed traffic and standalone inventories passed within their recorded coverage;
+skipped behavior remains outside accepted coverage. See
+[20260930-0943-managed-control-processing](task/20260930-0943-managed-control-processing.md).
+
+The installation guard still rejects an unspecified default destination with an
+IPv6 gateway. Current default producers and split/WireGuard data paths use IPv4;
+gateway-based family inference remains follow-up work.
+
+## 2026-09-30 16:13 [completed]
+
+The runtime image now includes ipset for enabled split tunnels. The bootstrap
+suite checks the executable in the running node image; the rebuilt image passed
+the check without changing the default-mode skip count. See
+[20260930-1613-runtime-ipset](task/20260930-1613-runtime-ipset.md).
+
+## 2026-09-30 07:23 [completed]
+
+Shadowsocks listeners require an authenticated user key even when no users
+remain. Managed credentials must be unique across the node and cannot equal
+the server identity key. Revocation closes the removed user's TCP sessions
+while preserving other users' established TCP streams. Shared UDP associations
+reset and retained users resume with their existing credentials. Stopping the
+data plane now waits for current and retired relay tasks to close. See
+[20260930-0723-shadowsocks-access-isolation](task/20260930-0723-shadowsocks-access-isolation.md).
+
+## 2026-09-30 04:24 [completed]
+
+The managed policy projector applies settings to running DNS, split tunnel,
+WireGuard and QUIC drivers and persists one effective policy for restart.
+Invalid addresses and host-owned fields are rejected before runtime changes.
+Firewall rules reconcile by stable identity and priority while preserving unchanged rules
+and driver-owned baselines. Failed persistence restores prior runtime state,
+including WireGuard secondary address ownership. See
+[20260930-0424-managed-policy-projection](task/20260930-0424-managed-policy-projection.md).
+
+## 2026-09-30 04:23 [completed]
+
+Managed Shadowsocks revocation tracks authenticated TCP sessions per user,
+including sessions on retired listeners, and rejects late handshakes after
+key removal. Listener metadata keeps stable user identities while refreshing
+display names. See
+[20260930-0423-shadowsocks-user-session-cancellation](task/20260930-0423-shadowsocks-user-session-cancellation.md).
+
+## 2026-09-30 02:23 [completed]
+
+Docker end-to-end runs now use distinct Compose projects, containers, images,
+volumes, bridges, addresses, and cleanup labels derived from their checkout.
+Two default suites ran concurrently from separate checkouts without resource
+collisions. See
+[20260930-0223-isolate-docker-e2e-resources](task/20260930-0223-isolate-docker-e2e-resources.md).
+
+## 2026-09-30 00:32 [completed]
+
+Managed users now apply supplied credentials, peers, addresses, and rates in
+one guarded transaction and confirm live removal through the protocol drivers.
+Expired grants remain unusable across replay and restart; pending removals are
+retried without reprocessing unchanged failures. Enrolled startup registers
+the runtime and preserves standalone behavior on unenrolled nodes. See
+[20260930-0032-managed-user-projection](task/20260930-0032-managed-user-projection.md).
+
+## 2026-09-30 00:03 [completed]
+
+The enrollment control-path and DNS reservation regression tests now live in
+their respective test modules. Their names and assertions are unchanged, and
+the separate included source files have been removed. See
+[20260930-0003-inline-enrollment-tests](task/20260930-0003-inline-enrollment-tests.md).
+
+## 2026-09-29 21:51 [completed]
+
+Center-assigned node identifiers now use a path-safe ASCII grammar in the
+managed contract. Registration responses reject dot segments, path separators,
+spaces, empty identifiers, and values over 64 characters. Other managed
+identifiers retain their existing rules. See
+[20260929-2151-path-safe-node-identifiers](task/20260929-2151-path-safe-node-identifiers.md).
+
+## 2026-09-29 20:34 [completed]
+
+Managed status and report machine codes now use a checked first-byte read.
+Empty, malformed, and non-string values receive a consistent path-bearing
+validation error. Short-string tests cover all three code fields while valid
+unknown identifiers remain accepted. See
+[20260929-2034-reject-empty-machine-codes](task/20260929-2034-reject-empty-machine-codes.md).
+
+## 2026-09-29 20:00 [completed]
+
+API, database, network control, proxy, Shadowsocks, and managed control tests
+now retain temporary directory owners until their files are no longer needed.
+The affected test directories are removed at test completion, including on
+panic. Existing test behavior and production code remain unchanged. See
+[20260929-2000-clean-test-temporary-directories](task/20260929-2000-clean-test-temporary-directories.md).
+
+## 2026-09-29 16:50 [completed]
+
+The remaining DNS driver and node server test databases now receive distinct
+paths for each call. A process-wide sequence isolates DNS driver tests, and
+fresh UUIDs isolate the node server tests. Production behavior is unchanged.
+See [20260929-1650-unique-test-database-paths](task/20260929-1650-unique-test-database-paths.md).
+
+## 2026-09-29 16:28 [completed]
+
+Managed control work, desired state, outcomes, and report retries now have
+durable storage. Cursor advancement waits for a contiguous sequence of
+completed work and preserves the reset boundary; report claims use a durable
+generation to prevent stale delivery or rescheduling. Secret content is sealed
+before storage. See
+[20260929-1628-managed-control-state](task/20260929-1628-managed-control-state.md).
+
+## 2026-09-29 16:28 [completed]
+
+Managed Shadowsocks user and service identity keys now use canonical base64 of
+16 bytes, matching the node cipher. WireGuard and tunnel keys remain 32 bytes.
+Contract vectors and the desired-user storage test cover the revised key size.
+See [20260929-1628-shadowsocks-managed-keys](task/20260929-1628-shadowsocks-managed-keys.md).
+
+## 2026-09-29 16:21 [completed]
+
+The node UI now shows managed ownership and disables business editing across
+users, services, firewall, DNS, split tunnel, and product settings. Read access,
+logout, and password maintenance remain available. A stale write rejected by
+the server displays the ownership message and refreshes deployment mode.
+See [20260929-1621-managed-node-ui](task/20260929-1621-managed-node-ui.md).
+
+## 2026-09-29 16:09 [completed]
+
+Empty nodes can enroll with a per-node bootstrap token and retain a sealed
+identity and bearer across restarts. Enrollment rejects local business state,
+keeps failed registration attempts pending, and requires an active master key.
+The node sends its current service descriptor and uses the assigned identity
+for authenticated control requests. See
+[20260929-1609-managed-node-enrollment](task/20260929-1609-managed-node-enrollment.md).
+
+## 2026-09-29 13:23 [completed]
+
+The end-to-end image build now caches Cargo downloads and dependency output
+across source changes while rebuilding the workspace binary for each image.
+Three image builds verified a temporary source marker appeared only in the
+changed binary and that subsequent release compiles reused cached dependencies.
+See [20260929-1323-cache-e2e-cargo-build](task/20260929-1323-cache-e2e-cargo-build.md).
+
+## 2026-09-29 13:01 [completed]
+
+Core managed-control types now validate message shapes and content during
+deserialization. Canonical hashes match the golden fixtures, secret values
+are redacted in debug output, and event data is bounded by the serialized
+frame size. Wire address parsing accepts valid IPv4 and IPv6 syntax; runtime
+address policy is applied when users and settings are processed. See
+[20260929-1301-managed-contract-core](task/20260929-1301-managed-contract-core.md).
+
+## 2026-09-29 11:45 [completed]
+
+DNS API tests now serialize real listener setup, check candidate ports for
+both UDP and TCP availability, and retry reported bind conflicts during
+successful startup. A TCP-only occupancy test and 50 consecutive DNS test
+runs verify the change. See
+[20260929-1145-stabilize-dns-listener-tests](task/20260929-1145-stabilize-dns-listener-tests.md).
+
+## 2026-09-29 11:14 [completed]
+
+Status now carries the current unresolved managed failure set with outcome
+identities, safe codes, and the cursor of each failure. Node-sent machine codes
+share a bounded grammar, while producers select fixed identifiers that cannot
+contain credentials or diagnostic text. Contract fixtures cover failure
+identities and code boundaries. See
+[20260929-1114-managed-status-failures](task/20260929-1114-managed-status-failures.md).
+
+## 2026-09-29 10:31 [completed]
+
+The local API now uses durable enrollment state to reject business writes
+while enrollment is pending or complete. An ownership lock serializes writes
+with enrollment; host settings and password maintenance remain available.
+The route matrix covers mounted API methods and standalone settings behavior.
+See [20260929-1031-managed-local-api-ownership](task/20260929-1031-managed-local-api-ownership.md).
+
+## 2026-09-29 09:09 [completed]
+
+The backup end-to-end test now selects the newest hourly snapshot when it
+waits for a rewrite and restores the selected file. Focused tests cover a
+UTC hour change and the older retention fixture. See
+[20260929-0909-select-newest-backup-snapshot](task/20260929-0909-select-newest-backup-snapshot.md).
+
+## 2026-09-29 08:30 [completed]
+
+Database unit tests now create separate directories with a process ID and
+version 7 UUID. The shared helper no longer removes a directory that another
+test may use. A concurrent regression test checks that each database has its
+own path and applied migrations. See
+[20260929-0830-unique-test-database-directories](task/20260929-0830-unique-test-database-directories.md).
+
+## 2026-09-29 08:01 [completed]
+
+The managed control contract now represents DNS and split tunnel policy,
+service-specific descriptors, report identities, and registration behavior.
+Golden vectors check nullable values, numeric limits, duplicate identities,
+and semantic digests. See
+[20260929-0801-managed-contract-policy-shapes](task/20260929-0801-managed-contract-policy-shapes.md).
+
+## 2026-09-29 06:48 [completed]
+
+The QUIC gateway now applies validated policy changes while running. Updates
+change new connection limits, Hello accounting, and the listener state while
+preserving active tunnels for limits-only changes. The API reads the effective
+policy, and startup publishes the QUIC certificate pin for later enablement.
+See [20260929-0648-runtime-quic-policy](task/20260929-0648-runtime-quic-policy.md).
+
+## 2026-09-29 06:45 [completed]
+
+The managed control protocol now defines enrollment, node authentication,
+configuration messages, semantic hashes, outcome reports, event delivery,
+and local API mutation classes. Golden fixtures and an independent validator
+check signed hash encoding, all mounted routes, duplicate identities, invalid
+payloads, and the documented field tables. See
+[20260929-0645-managed-control-contract](task/20260929-0645-managed-control-contract.md).
+
 ## 2026-09-29 05:14 [completed]
 
 The docker end-to-end suite no longer installs packages at test time. The

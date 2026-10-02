@@ -21,11 +21,10 @@ services:
       # Outbound poller stays on so phase 20 can verify it.
       NSP_CONTROL: "true"
       NSP_CONTROL_URL: http://mock-control:9090
-      NSP_CONTROL_NODE_ID: node-e2e
-      NSP_CONTROL_TOKEN: ${MOCK_CONTROL_TOKEN:-e2e-control-secret}
+      NSP_CONTROL_BOOTSTRAP_TOKEN: ${NSP_CONTROL_BOOTSTRAP_TOKEN:?issue a bootstrap token}
+      NSP_CONTROL_ALLOW_INSECURE_HTTP: "true"
       NSP_CONTROL_INTERVAL_SECS: "2"
       NSP_CONTROL_STATUS_INTERVAL_SECS: "2"
-      NSP_CONTROL_CONFLICT_POLICY: keep
     healthcheck:
       disable: true
     depends_on:
@@ -36,16 +35,15 @@ services:
     build:
       context: ./mock-control
       dockerfile: Dockerfile
-    image: nsp-e2e-mock-control:latest
-    container_name: nsp-e2e-mock-control
+    image: ${E2E_MOCK_IMAGE:?}
+    container_name: ${E2E_MOCK_CONTAINER:?}
     hostname: mock-control
     labels:
-      nsp.e2e: "true"
+      nsp.e2e: "${E2E_RUN_ID:?}"
     networks:
       e2e:
         aliases: [mock-control]
     environment:
-      MOCK_CONTROL_TOKEN: ${MOCK_CONTROL_TOKEN:-e2e-control-secret}
       PORT: "9090"
     expose:
       - "9090"
@@ -61,7 +59,6 @@ services:
       E2E_API_MODE: disabled
       MOCK_CONTROL_BASE: http://mock-control:9090
       MOCK_CONTROL_NODE_ID: node-e2e
-      MOCK_CONTROL_TOKEN: ${MOCK_CONTROL_TOKEN:-e2e-control-secret}
     depends_on:
       nsp:
         condition: service_started

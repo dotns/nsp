@@ -42,13 +42,10 @@ async fn api_psk_drives_companion_roundtrip_and_metrics() -> TestResult<()> {
     let metrics_handle = recorder.handle();
     let _local_recorder = metrics::set_default_local_recorder(&recorder);
 
-    let dir = std::env::temp_dir().join(format!(
-        "nsp-api-wg-quic-e2e-{}-{}",
-        std::process::id(),
-        uuid::Uuid::now_v7()
-    ));
-    std::fs::create_dir_all(&dir)?;
-    let db = nsp_db::open(&dir.join("test.db")).await?;
+    let dir = tempfile::Builder::new()
+        .prefix("nsp-api-wg-quic-e2e-")
+        .tempdir()?;
+    let db = nsp_db::open(&dir.path().join("test.db")).await?;
     let master_key = master_key();
     let (tls_quic, pin) = test_tls()?;
     let echo = spawn_echo_upstream().await?;
@@ -69,10 +66,14 @@ async fn api_psk_drives_companion_roundtrip_and_metrics() -> TestResult<()> {
         AppState::new(db.clone(), master_key.clone(), 60, "test")
             .with_wg(wg)
             .with_obfuscation(ObfuscationApiState {
-                enabled: true,
-                listen: gateway_addr,
-                upstream: echo.addr,
-                mode: nsp_core::config::ObfuscationMode::Auto,
+                policy: Arc::new(std::sync::RwLock::new(
+                    nsp_core::config::ObfuscationConfig {
+                        enabled: true,
+                        listen: gateway_addr,
+                        upstream: echo.addr,
+                        ..Default::default()
+                    },
+                )),
                 cert_source: "self-signed",
             }),
     );
@@ -86,6 +87,39 @@ async fn api_psk_drives_companion_roundtrip_and_metrics() -> TestResult<()> {
     )
     .await?;
     let token = token(&state.jwt_key);
+    let status = send_json(
+        state.clone(),
+        Method::GET,
+        "/api/wg/quic/status",
+        &token,
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(status["enabled"], true);
+    assert_eq!(status["mode"], "auto");
+    assert_eq!(status["max_conns"], 1024);
+    {
+        let mut policy = state.obfuscation.policy.write().expect("policy lock");
+        policy.mode = nsp_core::config::ObfuscationMode::Stream;
+        policy.max_conns = 7;
+    }
+    let status = send_json(
+        state.clone(),
+        Method::GET,
+        "/api/wg/quic/status",
+        &token,
+        None,
+        StatusCode::OK,
+    )
+    .await?;
+    assert_eq!(status["mode"], "stream");
+    assert_eq!(status["max_conns"], 7);
+    {
+        let mut policy = state.obfuscation.policy.write().expect("policy lock");
+        policy.mode = nsp_core::config::ObfuscationMode::Auto;
+        policy.max_conns = 1024;
+    }
     let user = send_json(
         state.clone(),
         Method::POST,
@@ -115,6 +149,7 @@ async fn api_psk_drives_companion_roundtrip_and_metrics() -> TestResult<()> {
         StatusCode::CREATED,
     )
     .await?;
+    assert_eq!(tunnel["profile"]["pin"], hex_lower(&pin));
     let psk = decode_psk(tunnel["psk"].as_str().expect("psk"))?;
 
     let client_cancel = CancellationToken::new();

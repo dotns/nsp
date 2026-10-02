@@ -93,6 +93,44 @@ mod tests {
             Ok(())
         }
 
+        async fn insert(
+            &self,
+            table: &str,
+            chain: &str,
+            position: usize,
+            spec: &[String],
+        ) -> Result<()> {
+            let mut state = self.state.lock().await;
+            if let Some(reason) = state.fail_next_append.take() {
+                return Err(NetctlError::Rejected(reason));
+            }
+            let indices = state
+                .rules
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.table == table && row.chain == chain)
+                .map(|(index, _)| index)
+                .collect::<Vec<_>>();
+            if position == 0 || position > indices.len() + 1 {
+                return Err(NetctlError::Invalid("invalid rule position".into()));
+            }
+            let index = indices
+                .get(position - 1)
+                .copied()
+                .unwrap_or(state.rules.len());
+            let joined = spec.join(" ");
+            state.rules.insert(
+                index,
+                LiveRule {
+                    table: table.into(),
+                    chain: chain.into(),
+                    comment_tag: extract_tag(&joined),
+                    spec: joined,
+                },
+            );
+            Ok(())
+        }
+
         async fn delete(&self, table: &str, chain: &str, spec: &[String]) -> Result<()> {
             let mut state = self.state.lock().await;
             let joined = spec.join(" ");
@@ -126,14 +164,15 @@ mod tests {
         None
     }
 
-    async fn pool() -> nsp_db::Pool {
-        let dir = std::env::temp_dir().join(format!(
-            "nsp-netctl-test-{}-{}",
-            std::process::id(),
-            uuid::Uuid::now_v7()
-        ));
-        std::fs::create_dir_all(&dir).expect("temp dir");
-        nsp_db::open(&dir.join("t.db")).await.expect("open db")
+    async fn pool() -> (tempfile::TempDir, nsp_db::Pool) {
+        let dir = tempfile::Builder::new()
+            .prefix("nsp-netctl-test-")
+            .tempdir()
+            .expect("temp dir");
+        let pool = nsp_db::open(&dir.path().join("t.db"))
+            .await
+            .expect("open db");
+        (dir, pool)
     }
 
     fn wg_spec() -> RuleSpec {
@@ -146,7 +185,7 @@ mod tests {
 
     #[tokio::test]
     async fn register_persists_and_installs_rule() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend.clone(), pool);
 
@@ -171,7 +210,7 @@ mod tests {
 
     #[tokio::test]
     async fn list_filter_by_source_round_trip() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend, pool);
 
@@ -211,7 +250,7 @@ mod tests {
 
     #[tokio::test]
     async fn remove_by_source_uninstalls_and_deletes() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend.clone(), pool);
 
@@ -229,7 +268,7 @@ mod tests {
 
     #[tokio::test]
     async fn delete_non_user_rule_is_forbidden() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend, pool);
 
@@ -243,7 +282,7 @@ mod tests {
 
     #[tokio::test]
     async fn ssh_guard_blocks_user_drop_on_port_22() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend, pool);
 
@@ -261,7 +300,7 @@ mod tests {
 
     #[tokio::test]
     async fn wg_driver_source_bypasses_ssh_guard() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend, pool);
 
@@ -275,7 +314,7 @@ mod tests {
 
     #[tokio::test]
     async fn reconcile_reinserts_missing_and_prunes_stale() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend.clone(), pool);
 
@@ -309,7 +348,7 @@ mod tests {
 
     #[tokio::test]
     async fn register_rolls_back_on_backend_failure() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend.clone(), pool);
         backend.arm_append_failure("synthetic failure").await;
@@ -326,7 +365,7 @@ mod tests {
 
     #[tokio::test]
     async fn validate_rejects_shell_metacharacters() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend, pool);
 
@@ -340,7 +379,7 @@ mod tests {
 
     #[tokio::test]
     async fn validate_rejects_dangerous_options() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend.clone(), pool);
 
@@ -368,7 +407,7 @@ mod tests {
 
     #[tokio::test]
     async fn validate_rejects_unknown_table_and_chain() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend, pool);
 
@@ -391,7 +430,7 @@ mod tests {
 
     #[tokio::test]
     async fn validate_accepts_internal_mangle_and_nat_specs() {
-        let pool = pool().await;
+        let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());
         let mgr = DefaultManager::new(backend.clone(), pool);
 
@@ -426,5 +465,114 @@ mod tests {
             .expect("internal specs must validate");
         assert_eq!(rows.len(), 4);
         assert_eq!(backend.snapshot().await.len(), 4);
+    }
+    #[tokio::test]
+    async fn managed_firewall_control_insertion_preserves_successor_and_rejects_baseline() {
+        let backend = Arc::new(MockBackend::new());
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("position.db")).await.unwrap();
+        let manager = DefaultManager::new(backend.clone(), pool.clone());
+        let later = manager
+            .register(
+                Source::Control,
+                vec![RuleSpec::new("filter", "INPUT", "-j DROP")],
+                RegisterOptions::default(),
+            )
+            .await
+            .unwrap();
+        let first = manager
+            .register_control_before(
+                RuleSpec::new("filter", "INPUT", "-j ACCEPT"),
+                Some(&later[0].id),
+            )
+            .await
+            .unwrap();
+        let installed = backend.snapshot().await;
+        assert_eq!(installed.len(), 2);
+        assert_eq!(
+            installed[0].comment_tag.as_deref(),
+            Some(first.comment_tag().as_str())
+        );
+        assert_eq!(
+            installed[1].comment_tag.as_deref(),
+            Some(later[0].comment_tag().as_str())
+        );
+        assert!(nsp_db::IptablesRepo::new(&pool)
+            .get(&later[0].id)
+            .await
+            .unwrap()
+            .is_some());
+        let baseline = manager
+            .register(
+                Source::WgDriver,
+                vec![RuleSpec::new("filter", "INPUT", "-j ACCEPT")],
+                RegisterOptions::default(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            manager
+                .register_control_before(
+                    RuleSpec::new("filter", "INPUT", "-j DROP"),
+                    Some(&baseline[0].id)
+                )
+                .await,
+            Err(NetctlError::Forbidden(_))
+        ));
+        assert_eq!(backend.snapshot().await.len(), 3);
+        pool.close().await;
+    }
+    #[tokio::test]
+    async fn managed_firewall_reconcile_restores_priority_before_retained_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("reconcile-order.db"))
+            .await
+            .unwrap();
+        let backend = Arc::new(MockBackend::new());
+        let manager = DefaultManager::new(backend.clone(), pool.clone());
+        let mut later = RuleSpec::new("filter", "INPUT", "-j DROP");
+        later.priority = 100;
+        let later = manager.register_control_before(later, None).await.unwrap();
+        let mut earlier = RuleSpec::new("filter", "INPUT", "-j ACCEPT");
+        earlier.priority = 1;
+        let earlier = manager
+            .register_control_before(earlier, Some(&later.id))
+            .await
+            .unwrap();
+        nsp_db::IptablesRepo::new(&pool)
+            .set_managed_rule_id(&earlier.id, "early")
+            .await
+            .unwrap();
+        nsp_db::IptablesRepo::new(&pool)
+            .set_managed_rule_id(&later.id, "late")
+            .await
+            .unwrap();
+        let installed = backend.snapshot().await;
+        backend
+            .delete(
+                "filter",
+                "INPUT",
+                &installed[0]
+                    .spec
+                    .split_whitespace()
+                    .map(str::to_owned)
+                    .collect::<Vec<_>>(),
+            )
+            .await
+            .unwrap();
+        let result = manager.reconcile().await.unwrap();
+        assert_eq!(result.reinserted, 1);
+        assert_eq!(result.kept, 1);
+        let restored = backend.snapshot().await;
+        assert_eq!(
+            restored[0].comment_tag.as_deref(),
+            Some(earlier.comment_tag().as_str()),
+            "restored priority must precede retained control rules"
+        );
+        assert_eq!(
+            restored[1].comment_tag.as_deref(),
+            Some(later.comment_tag().as_str())
+        );
+        pool.close().await;
     }
 }

@@ -1,0 +1,11 @@
+{
+  "message": "registration_response",
+  "valid": true,
+  "body": {
+    "node_id": "node-1",
+    "bearer": "FAKE-BEARER-DO-NOT-USE"
+  },
+  "headers": {
+    "Cache-Control": "no-store"
+  }
+}

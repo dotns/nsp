@@ -1,0 +1,9 @@
+{
+  "message": "error",
+  "valid": true,
+  "body": {
+    "code": "bootstrap_consumed",
+    "message": "Synthetic error"
+  },
+  "status": 409
+}

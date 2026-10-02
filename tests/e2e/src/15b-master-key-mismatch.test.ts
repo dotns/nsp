@@ -1,4 +1,5 @@
 // PHASE: 15b-master-key-mismatch; OWNER: ops-risk-mk-rotate; QUARANTINED: false; SINCE: 2026-05-22
+import { runValue } from "./lib/run-scope.ts";
 import { beforeAll, describe, expect, test } from "bun:test";
 import { Client } from "./lib/client.ts";
 import { dockerStop, NSP_CONTAINER, sqliteAgainstNspDb } from "./lib/docker.ts";
@@ -28,7 +29,7 @@ async function bootWithSecondKey(volume: string): Promise<void> {
   await sh(["docker", "rm", NSP_CONTAINER]);
   await sh([
     "docker", "run", "-d", "--name", NSP_CONTAINER, "--hostname", "nsp",
-    "--label", "nsp.e2e=true", "--network", "nsp-e2e-net", "--network-alias", "nsp",
+    "--label", runValue("E2E_LABEL"), "--network", runValue("E2E_NETWORK"), "--ip", runValue("E2E_NSP_IP"), "--network-alias", "nsp",
     "--cap-add", "NET_ADMIN", "--device-cgroup-rule", "c 10:200 rwm",
     "--sysctl", "net.ipv4.ip_forward=1", "--mount", `source=${volume},target=/work`,
     "-e", `NSP_MASTER_KEY=${process.env["NSP_MASTER_KEY_B"]}`,
@@ -41,7 +42,7 @@ async function bootWithSecondKey(volume: string): Promise<void> {
     "-e", "NSP_OBFUSCATION_LISTEN=0.0.0.0:443",
     "-e", "NSP_OBFUSCATION_UPSTREAM=127.0.0.1:51820",
     "-e", "RUST_LOG=nsp=debug,nsp_wg_driver=debug,nsp_proxy_driver=debug,info",
-    "--entrypoint", "/bin/sh", "nsp:e2e", "-c",
+    "--entrypoint", "/bin/sh", runValue("E2E_NSP_IMAGE"), "-c",
     "mkdir -p /dev/net && { [ -c /dev/net/tun ] || mknod /dev/net/tun c 10 200; } && exec /sbin/tini -- /usr/local/bin/nsp serve",
   ]);
 }

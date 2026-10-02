@@ -204,11 +204,12 @@ impl WgBackend for UserspaceBackend {
                 let Some(device) = state.device.read().await.clone() else {
                     return Err(WgError::NotStarted);
                 };
+                let ctx = state.ctx.read().await.clone();
                 device
                     .add_or_update_peer(gtp)
                     .await
                     .map_err(|e| WgError::Gotatun(format!("add peer: {e}")))?;
-                if let Some(ctx) = state.ctx.read().await.as_ref() {
+                if let Some(ctx) = ctx {
                     ctx.note_installed(peer.public_key);
                 }
             }
@@ -250,6 +251,12 @@ impl WgBackend for UserspaceBackend {
         Err(WgError::Unsupported(format!(
             "userspace WireGuard backend cannot add secondary address {addr}; \
              set [dns] primary_bind / secondary_bind explicitly in nsp.toml"
+        )))
+    }
+
+    async fn remove_secondary_address(&self, addr: Ipv4Addr, _prefix: u8) -> Result<()> {
+        Err(WgError::Unsupported(format!(
+            "userspace WireGuard backend cannot remove secondary address {addr}"
         )))
     }
 
@@ -394,13 +401,20 @@ async fn spawn_eviction(
     *slot = Some(EvictionTask { cancel, handle });
 }
 
+fn peer_idle_expired(last_handshake: Option<Duration>, installation_age: Option<Duration>) -> bool {
+    match last_handshake {
+        Some(age) => age > EVICTION_IDLE,
+        None => installation_age.is_some_and(|age| age > EVICTION_IDLE),
+    }
+}
+
 async fn evict_idle(device: &Device<LazyTransports>, ctx: &Arc<LazyContext>) {
     let stats = device.peers().await;
     for ps in stats {
-        let idle_too_long = match ps.stats.last_handshake {
-            Some(d) => d > EVICTION_IDLE,
-            None => true,
-        };
+        let idle_too_long = peer_idle_expired(
+            ps.stats.last_handshake,
+            ctx.installation_age(&ps.peer.public_key.to_bytes()),
+        );
         if !idle_too_long {
             continue;
         }
@@ -561,6 +575,37 @@ fn has_cap_net_admin() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn never_handshaken_peer_receives_full_installation_interval() {
+        let installed = Instant::now();
+        let now = installed + Duration::from_millis(520);
+        // Calibrate the supplied monotonic time independently of the predicate.
+        assert_eq!(now.duration_since(installed), Duration::from_millis(520));
+        assert_eq!(EVICTION_IDLE, Duration::from_secs(180));
+        assert!(
+            !peer_idle_expired(None, Some(now.duration_since(installed))),
+            "a successfully installed peer must not expire after half a second"
+        );
+        assert!(!peer_idle_expired(None, Some(Duration::from_secs(179))));
+        assert!(!peer_idle_expired(None, Some(Duration::from_secs(180))));
+        assert!(peer_idle_expired(None, Some(Duration::from_secs(181))));
+        assert!(!peer_idle_expired(None, None));
+        for installation_age in [None, Some(Duration::ZERO), Some(Duration::from_secs(181))] {
+            assert!(!peer_idle_expired(
+                Some(Duration::from_secs(179)),
+                installation_age
+            ));
+            assert!(!peer_idle_expired(
+                Some(Duration::from_secs(180)),
+                installation_age
+            ));
+            assert!(peer_idle_expired(
+                Some(Duration::from_secs(181)),
+                installation_age
+            ));
+        }
+    }
 
     /// EBUSY io::Error wrapped through the tun-crate `Io` variant and
     /// the gotatun-tun `OpenTun` wrapper must be classified as busy.

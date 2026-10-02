@@ -1,6 +1,6 @@
 # nsp - Task List
 
-> Updated: 2026-09-28
+> Updated: 2026-10-01
 
 ## Usage
 
@@ -49,3 +49,34 @@ Each task is a single line linking to its detail file. All detailed information 
 
 - [x] [**20260929-0414-e2e-login-throttle Keep the docker end-to-end suite under the login throttle**](20260929-0414-e2e-login-throttle.md) `P1`
 - [x] [**20260929-0509-e2e-offline-tools Stop the end-to-end suite installing tools from the network at test time**](20260929-0509-e2e-offline-tools.md) `P1`
+- [x] [**20260929-0645-managed-control-contract Define the managed control contract**](20260929-0645-managed-control-contract.md) `P1`
+- [x] [**20260929-0648-runtime-quic-policy Apply QUIC gateway policy at runtime**](20260929-0648-runtime-quic-policy.md) `P1`
+- [x] [**20260929-0830-unique-test-database-directories Give each database unit test its own directory**](20260929-0830-unique-test-database-directories.md) `P1`
+- [x] [**20260929-0909-select-newest-backup-snapshot Follow the newest hourly backup snapshot**](20260929-0909-select-newest-backup-snapshot.md) `P1`
+- [x] [**20260929-0801-managed-contract-policy-shapes Align managed contract policy and descriptor shapes**](20260929-0801-managed-contract-policy-shapes.md) `P1`
+- [x] [**20260929-1114-managed-status-failures Carry unresolved managed failures in status**](20260929-1114-managed-status-failures.md) `P1`
+- [x] [**20260929-1145-stabilize-dns-listener-tests Stabilize DNS listener tests**](20260929-1145-stabilize-dns-listener-tests.md) `P1`
+- [x] [**20260929-1301-managed-contract-core Add managed contract types and canonical hashes**](20260929-1301-managed-contract-core.md) `P1`
+- [x] [**20260929-1031-managed-local-api-ownership Enforce managed ownership on the local API**](20260929-1031-managed-local-api-ownership.md) `P1`
+- [x] [**20260929-1323-cache-e2e-cargo-build Cache Cargo dependencies in the end-to-end image build**](20260929-1323-cache-e2e-cargo-build.md) `P1`
+- [x] [**20260929-1650-unique-test-database-paths Give the remaining test databases unique paths**](20260929-1650-unique-test-database-paths.md) `P1`
+- [x] [**20260929-1621-managed-node-ui Show managed ownership in the node UI**](20260929-1621-managed-node-ui.md) `P1`
+- [x] [**20260929-1628-managed-control-state Persist managed work, desired state, outcomes and reports**](20260929-1628-managed-control-state.md) `P1`
+- [x] [**20260929-1628-shadowsocks-managed-keys Type managed Shadowsocks keys as 16-byte keys**](20260929-1628-shadowsocks-managed-keys.md) `P1`
+- [x] [**20260929-2000-clean-test-temporary-directories Clean test temporary directories**](20260929-2000-clean-test-temporary-directories.md) `P1`
+- [x] [**20260929-2034-reject-empty-machine-codes Reject empty machine codes**](20260929-2034-reject-empty-machine-codes.md) `P1`
+- [x] [**20260929-2151-path-safe-node-identifiers Define path-safe node identifiers**](20260929-2151-path-safe-node-identifiers.md) `P1`
+- [x] [**20260929-1609-managed-node-enrollment Enroll nodes with a per-node bootstrap token**](20260929-1609-managed-node-enrollment.md) `P1`
+- [x] [**20260930-0003-inline-enrollment-tests Inline enrollment regression tests**](20260930-0003-inline-enrollment-tests.md) `P1`
+- [x] [**20260930-0223-isolate-docker-e2e-resources Isolate Docker end-to-end resources**](20260930-0223-isolate-docker-e2e-resources.md) `P1`
+- [x] [**20260930-0032-managed-user-projection Apply managed users through the existing drivers**](20260930-0032-managed-user-projection.md) `P1`
+- [x] [**20260930-0424-managed-policy-projection Apply managed settings and firewall policy**](20260930-0424-managed-policy-projection.md) `P1`
+- [x] [**20260930-0423-shadowsocks-user-session-cancellation Shadowsocks user session cancellation**](20260930-0423-shadowsocks-user-session-cancellation.md) `P1`
+- [x] [**20260930-0723-shadowsocks-access-isolation Shadowsocks access isolation**](20260930-0723-shadowsocks-access-isolation.md) `P1`
+- [x] [**20260930-1613-runtime-ipset Runtime ipset availability**](20260930-1613-runtime-ipset.md) `P1`
+- [x] [**20260930-0943-managed-control-processing Managed control processing**](20260930-0943-managed-control-processing.md) `P1`
+- [x] [**20261001-0455-test-fixture-ownership Test fixture ownership**](20261001-0455-test-fixture-ownership.md) `P1`
+- [x] [**20261001-0131-managed-event-delivery Managed event delivery**](20261001-0131-managed-event-delivery.md) `P1`
+- [x] [**20261001-1009-quic-listener-publication-lifetime QUIC listener publication lifetime**](20261001-1009-quic-listener-publication-lifetime.md) `P1`
+- [x] [**20261001-1813-idempotent-ss-shaping Idempotent SS shaping**](20261001-1813-idempotent-ss-shaping.md) `P1`
+- [x] [**20261001-2317-e2e-image-cleanup Remove run-owned end-to-end image tags**](20261001-2317-e2e-image-cleanup.md) `P1`
