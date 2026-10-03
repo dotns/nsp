@@ -90,6 +90,47 @@ async fn wrong_psk_returns_auth_failed_without_reconnecting_forever() -> TestRes
     shutdown(server).await
 }
 
+#[tokio::test]
+async fn forced_mode_mismatch_returns_mode_mismatch_without_reconnecting_forever() -> TestResult<()>
+{
+    let (tls, pin) = test_server_tls_with_pin()?;
+    let upstream = UdpSocket::bind("127.0.0.1:0").await?;
+    let server = spawn_server_with_mode_override(
+        "127.0.0.1:0".parse()?,
+        upstream.local_addr()?,
+        tls,
+        resolver(vec![(psk(12), identity(12))]),
+        ModeOverride::ForceDatagram,
+        Arc::new(|| Some(1500)),
+    )
+    .await?;
+    let server_addr = server
+        .local_addr()
+        .ok_or("listener not bound after readiness")?;
+
+    let (_, client) = spawn_client(ClientArgs {
+        remote: server_addr,
+        sni: "localhost".to_owned(),
+        trust: ClientTrust::Pin(pin),
+        psk: psk(12),
+        local: "127.0.0.1:0".parse()?,
+        mode: ClientMode::ForceStream,
+        cancel: CancellationToken::new(),
+    })
+    .await?;
+    let result = tokio::time::timeout(Duration::from_secs(3), client).await??;
+
+    match result {
+        Err(ClientError::ModeMismatch {
+            requested: ClientMode::ForceStream,
+            server: nsp_quic_tun::proto::ProtoMode::Datagram,
+        }) => {}
+        other => return Err(format!("expected a mode mismatch, got {other:?}").into()),
+    }
+
+    shutdown(server).await
+}
+
 async fn spawn_server(
     listener: &std::net::UdpSocket,
     upstream: std::net::SocketAddr,

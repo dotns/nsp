@@ -156,6 +156,7 @@ async fn run_with_config(
     let mut local_peer = None;
     let mut consecutive_auth_failures = 0_usize;
     let mut consecutive_rate_limited = 0_usize;
+    let mut consecutive_mode_mismatches = 0_usize;
 
     loop {
         tokio::select! {
@@ -167,12 +168,14 @@ async fn run_with_config(
                         backoff = INITIAL_BACKOFF;
                         consecutive_auth_failures = 0;
                         consecutive_rate_limited = 0;
+                        consecutive_mode_mismatches = 0;
                     }
                     Err(ClientError::HelloDenied(reason @ DenyReason::AuthFailed)) => {
                         warn!(reason = ?reason, remote = %args.remote, "QUIC tunnel Hello denied");
                         backoff = INITIAL_BACKOFF;
                         consecutive_auth_failures += 1;
                         consecutive_rate_limited = 0;
+                        consecutive_mode_mismatches = 0;
                         if consecutive_auth_failures > FATAL_HELLO_DENY_GRACE_RETRIES {
                             return Err(ClientError::HelloDenied(reason));
                         }
@@ -182,6 +185,7 @@ async fn run_with_config(
                         backoff = INITIAL_BACKOFF;
                         consecutive_auth_failures = 0;
                         consecutive_rate_limited += 1;
+                        consecutive_mode_mismatches = 0;
                         if consecutive_rate_limited > FATAL_HELLO_DENY_GRACE_RETRIES {
                             return Err(ClientError::HelloDenied(reason));
                         }
@@ -190,11 +194,23 @@ async fn run_with_config(
                         warn!(reason = ?reason, remote = %args.remote, "QUIC tunnel Hello denied");
                         consecutive_auth_failures = 0;
                         consecutive_rate_limited = 0;
+                        consecutive_mode_mismatches = 0;
+                    }
+                    Err(err @ ClientError::ModeMismatch { .. }) => {
+                        warn!(error = %err, remote = %args.remote, "QUIC tunnel mode mismatch");
+                        backoff = INITIAL_BACKOFF;
+                        consecutive_auth_failures = 0;
+                        consecutive_rate_limited = 0;
+                        consecutive_mode_mismatches += 1;
+                        if consecutive_mode_mismatches > FATAL_HELLO_DENY_GRACE_RETRIES {
+                            return Err(err);
+                        }
                     }
                     Err(err) => {
                         warn!(error = ?err, remote = %args.remote, "QUIC tunnel connection ended");
                         consecutive_auth_failures = 0;
                         consecutive_rate_limited = 0;
+                        consecutive_mode_mismatches = 0;
                     }
                 }
             }
