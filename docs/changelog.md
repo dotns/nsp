@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-10-03 02:55 [completed]
+
+The QUIC tunnel companion now prints its client warnings to stderr, with a
+`warn` default and a `RUST_LOG` override, and keeps running when stderr is
+closed. A client whose forced mode differs from the mode the server selects
+stops after one retry with an error naming both modes instead of reconnecting
+silently forever. See
+[QUIC tunnel client diagnostics](task/20261003-0248-quic-tun-client-diagnostics.md).
+
 ## 2026-10-02 12:30 [completed]
 
 Managed node mode is complete across the node and the center. An enrolled node
