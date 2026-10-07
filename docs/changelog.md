@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-10-07 18:30 [completed]
+
+A managed node now accepts a no-op response that carries the center's current
+cursor: it records the cursor as processed without applying anything and
+reports its status at once. A center write that changes no content no longer
+leaves the node failing every pull and shown as out of sync. The specification
+states the rule. See
+[Accept the current cursor on a managed no-op response](plan/20261007-0900-managed-noop-cursor.md).
+
 ## 2026-10-03 04:58 [completed]
 
 A WireGuard subnet change now moves the kernel interface gateway address to
