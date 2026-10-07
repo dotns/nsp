@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-10-07 18:50 [completed]
+
+The userspace WireGuard backend now assigns the gateway address to its TUN
+interface and raises the link at start, and moves the address on a subnet
+change, as the kernel backend does. A userspace-backend node carries traffic
+without manual addressing. End-to-end phases 21 and 27 assert on the address
+the node set instead of assigning it. See
+[Address the userspace WireGuard interface](plan/20261007-1840-wg-userspace-addressing.md).
+
 ## 2026-10-07 18:30 [completed]
 
 A managed node now accepts a no-op response that carries the center's current

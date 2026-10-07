@@ -81,9 +81,8 @@ pub struct BackendBringUp {
     pub interface: String,
     pub listen_port: u16,
     pub server_private_key: [u8; 32],
-    /// Subnet to assign to the interface in kernel mode (`ip addr
-    /// add`). Userspace mode ignores this — gotatun routes purely off
-    /// per-peer allowed-ips.
+    /// Subnet whose gateway address the backend assigns to the
+    /// interface at bring-up. `None` leaves the interface unaddressed.
     pub subnet: Option<Ipv4Network>,
     pub initial_peers: Vec<BackendPeer>,
 }
