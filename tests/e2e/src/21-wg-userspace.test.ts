@@ -19,18 +19,11 @@
 //      ICMP echo on the nsp side, the host kernel replies, and
 //      gotatun re-encrypts the reply back to the tester.
 //
-// Implementation note — TUN address assignment:
-//   gotatun creates the TUN device without binding an IPv4 to it
-//   (kernel backend assigns the host-side address via
-//   `InterfaceConfiguration.addresses`; userspace deliberately does
-//   not — see comment on `BackendBringUp.subnet` in wg-driver).
-//   For ICMP echo replies to actually originate from the nsp side
-//   the host kernel needs to recognise 10.99.99.1 as local, so the
-//   test assigns it via `ip addr add` from inside the nsp container
-//   before driving traffic. This is a deliberate test-side
-//   workaround for an nsp gap (the userspace backend should plumb
-//   the address itself); per PLAN-002 constraints we cannot edit
-//   nsp source, so the assignment lives here.
+// TUN address assignment:
+//   The userspace backend assigns the gateway address to the TUN
+//   device and raises the link itself, so ICMP echo replies
+//   originate from the nsp side without any help from the test.
+//   Scenario 1 asserts on that address and link state.
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { unlink } from "node:fs/promises";
@@ -65,7 +58,6 @@ const Q_PING = quarantined(
 const WG_IF = "wgtest21";
 const NSP_WG_IF = "wg0";
 const SERVER_WG_IP = "10.99.99.1";
-const SERVER_WG_CIDR = `${SERVER_WG_IP}/24`;
 
 let client: Client;
 let userId = "";
@@ -79,20 +71,6 @@ async function writeTmp(content: string): Promise<string> {
   const path = `/tmp/${crypto.randomUUID()}`;
   await Bun.write(path, content);
   return path;
-}
-
-/**
- * Assign the server-side WG IP to the gotatun-managed TUN inside
- * the nsp container. Idempotent: a second `ip addr add` for the
- * same address returns "File exists" and exits non-zero — we
- * tolerate that with `failOk` so re-runs are safe.
- */
-async function ensureServerWgAddress(): Promise<void> {
-  await dockerExec(["ip", "link", "set", NSP_WG_IF, "up"], { failOk: true });
-  await dockerExec(
-    ["ip", "addr", "add", SERVER_WG_CIDR, "dev", NSP_WG_IF],
-    { failOk: true },
-  );
 }
 
 async function setupTunnel(): Promise<void> {
@@ -139,8 +117,6 @@ beforeAll(async () => {
   const status = await client.ok<WgStatus>("GET", "/api/protocol/wg/status");
   serverPubkey = status.server_public_key;
 
-  await ensureServerWgAddress();
-
   ({ privateKey, publicKey } = await generateWgKeypair());
 
   const user = await client.ok<User>("POST", "/api/users", {
@@ -176,6 +152,17 @@ describe.skipIf(!USERSPACE_MODE)(
       expect(wg.subnet).toBe("10.99.99.0/24");
       expect(wg.listen_port).toBe(51820);
       expect(wg.server_public_key).toBeTruthy();
+      // The node addresses and raises its own TUN interface.
+      const link = JSON.parse(
+        (await dockerExec(["ip", "-j", "address", "show", "dev", NSP_WG_IF])).stdout,
+      );
+      expect(link[0].flags).toContain("UP");
+      expect(
+        link[0].addr_info.some(
+          (entry: { local: string; prefixlen: number }) =>
+            entry.local === SERVER_WG_IP && entry.prefixlen === 24,
+        ),
+      ).toBe(true);
     });
 
     test.skipIf(Q_CLIENT.skip)(Q_CLIENT.displayName, async () => {

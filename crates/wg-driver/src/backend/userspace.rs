@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use gotatun::device::Device;
 use gotatun::udp::socket::UdpSocketFactory;
-use ipnetwork::IpNetwork;
+use ipnetwork::{IpNetwork, Ipv4Network};
 use tokio::sync::{Mutex, RwLock};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
@@ -30,6 +30,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::error::{Result, WgError};
 
+use super::kernel::{ip_link_set_up, move_interface_address};
 use super::lazy::{
     peer_to_gotatun, AddPeerCallback, LazyContext, LazyPeerUdpFactory, PeerResolver,
 };
@@ -95,6 +96,8 @@ enum Mode {
 
 pub struct UserspaceBackend {
     mode: Mode,
+    /// Name of the live TUN interface, kept for address changes.
+    interface: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for UserspaceBackend {
@@ -123,6 +126,7 @@ impl UserspaceBackend {
             mode: Mode::Eager {
                 device: RwLock::new(None),
             },
+            interface: Mutex::new(None),
         }
     }
 
@@ -138,6 +142,7 @@ impl UserspaceBackend {
                 ctx: RwLock::new(None),
                 eviction: Mutex::new(None),
             }),
+            interface: Mutex::new(None),
         }
     }
 
@@ -158,13 +163,41 @@ impl WgBackend for UserspaceBackend {
     }
 
     async fn up(&self, params: BackendBringUp) -> Result<()> {
+        if self.is_running().await {
+            return Ok(());
+        }
+        let interface = params.interface.clone();
+        let subnet = params.subnet;
         match &self.mode {
             Mode::Eager { device: slot } => bring_up_eager(slot, params).await,
             Mode::Lazy(state) => bring_up_lazy(state, params).await,
+        }?;
+        // The TUN device is created bare: give it the gateway address and
+        // raise the link, or the host neither answers nor routes for peers.
+        if let Err(err) = configure_link(&interface, subnet).await {
+            let _ = self.down().await;
+            return Err(err);
         }
+        *self.interface.lock().await = Some(interface);
+        Ok(())
+    }
+
+    async fn set_interface_subnet(
+        &self,
+        old: Option<Ipv4Network>,
+        new: Option<Ipv4Network>,
+    ) -> Result<()> {
+        let interface = self
+            .interface
+            .lock()
+            .await
+            .clone()
+            .ok_or(WgError::NotStarted)?;
+        move_interface_address(interface, old, new).await
     }
 
     async fn down(&self) -> Result<()> {
+        *self.interface.lock().await = None;
         match &self.mode {
             Mode::Eager { device } => {
                 *device.write().await = None;
@@ -290,6 +323,11 @@ impl WgBackend for UserspaceBackend {
     fn eager_seed_peers(&self) -> bool {
         matches!(self.mode, Mode::Eager { .. })
     }
+}
+
+async fn configure_link(interface: &str, subnet: Option<Ipv4Network>) -> Result<()> {
+    move_interface_address(interface.to_owned(), None, subnet).await?;
+    ip_link_set_up(interface.to_owned()).await
 }
 
 async fn bring_up_eager(

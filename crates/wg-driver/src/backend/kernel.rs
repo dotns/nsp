@@ -205,15 +205,7 @@ impl WgBackend for KernelBackend {
             }
             guard.interface.clone().ok_or(WgError::NotStarted)?
         };
-        let (add, remove) = interface_address_change(old, new);
-        // Add first so the interface is never left without a gateway address.
-        if let Some((addr, prefix)) = add {
-            ip_addr_add(interface.clone(), addr, prefix).await?;
-        }
-        if let Some((addr, prefix)) = remove {
-            ip_addr_remove(interface, addr, prefix).await?;
-        }
-        Ok(())
+        move_interface_address(interface, old, new).await
     }
 
     async fn list_peer_stats(&self) -> Result<Vec<BackendPeerStats>> {
@@ -398,6 +390,42 @@ async fn ip_addr_add(interface: String, addr: Ipv4Addr, prefix: u8) -> Result<()
     };
     Err(WgError::Invalid(format!(
         "`ip addr add {cidr} dev {interface}` failed: {detail}"
+    )))
+}
+
+/// Move the gateway address of `interface` from the `old` subnet to `new`.
+pub(super) async fn move_interface_address(
+    interface: String,
+    old: Option<Ipv4Network>,
+    new: Option<Ipv4Network>,
+) -> Result<()> {
+    let (add, remove) = interface_address_change(old, new);
+    // Add first so the interface is never left without a gateway address.
+    if let Some((addr, prefix)) = add {
+        ip_addr_add(interface.clone(), addr, prefix).await?;
+    }
+    if let Some((addr, prefix)) = remove {
+        ip_addr_remove(interface, addr, prefix).await?;
+    }
+    Ok(())
+}
+
+/// Bring `interface` up.
+pub(super) async fn ip_link_set_up(interface: String) -> Result<()> {
+    let cmd_interface = interface.clone();
+    let output = blocking(move || {
+        Command::new("ip")
+            .args(["link", "set", "dev", &cmd_interface, "up"])
+            .output()
+    })
+    .await
+    .map_err(|e| WgError::Invalid(format!("run `ip link set dev {interface} up`: {e}")))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    Err(WgError::Invalid(format!(
+        "`ip link set dev {interface} up` failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
     )))
 }
 
