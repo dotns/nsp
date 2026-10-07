@@ -540,6 +540,12 @@ impl WgDriver {
                     .remove_secondary_address(address, old_subnet.prefix())
                     .await?;
             }
+            // Move the gateway address before the new subnet is recorded, so a
+            // failure leaves the previous subnet in place for the caller.
+            self.inner
+                .backend
+                .set_interface_subnet(prior_subnet, subnet)
+                .await?;
         }
         *self.inner.subnet.write().await = subnet;
         // Rebuild IPAM from DB peers so pre-existing in-subnet leases
@@ -3754,6 +3760,63 @@ mod tests {
         assert!(all.contains(&mover.id));
     }
 
+    async fn started_kernel_driver() -> (tempfile::TempDir, WgDriver, Arc<CannedBackend>) {
+        let (dir, pool) = pool().await;
+        let backend = Arc::new(CannedBackend::with_kind(BackendKind::Kernel));
+        let driver = WgDriver::with_backend(
+            cfg_for_backend(BackendKind::Kernel),
+            pool,
+            master_key(),
+            backend.clone() as Arc<dyn WgBackend>,
+            resolved_backend(BackendKind::Kernel),
+        );
+        driver.prepare().await.unwrap();
+        *driver.inner.started.write().await = true;
+        (dir, driver, backend)
+    }
+
+    #[tokio::test]
+    async fn set_subnet_readdresses_started_interface() {
+        let (_dir, driver, backend) = started_kernel_driver().await;
+        let old_subnet = driver.subnet().await;
+        let new_subnet: Ipv4Network = "10.200.0.0/24".parse().unwrap();
+
+        driver.set_subnet(old_subnet).await.unwrap();
+        assert!(backend.interface_subnets().await.is_empty());
+
+        driver.set_subnet(Some(new_subnet)).await.unwrap();
+        assert_eq!(
+            backend.interface_subnets().await,
+            vec![(old_subnet, Some(new_subnet))]
+        );
+        assert_eq!(driver.subnet().await, Some(new_subnet));
+    }
+
+    #[tokio::test]
+    async fn set_subnet_leaves_stopped_interface_alone() {
+        let (_dir, driver, backend) = started_kernel_driver().await;
+        *driver.inner.started.write().await = false;
+
+        let new_subnet: Ipv4Network = "10.200.0.0/24".parse().unwrap();
+        driver.set_subnet(Some(new_subnet)).await.unwrap();
+
+        assert!(backend.interface_subnets().await.is_empty());
+        assert_eq!(driver.subnet().await, Some(new_subnet));
+    }
+
+    #[tokio::test]
+    async fn set_subnet_keeps_previous_subnet_when_readdressing_fails() {
+        let (_dir, driver, backend) = started_kernel_driver().await;
+        let old_subnet = driver.subnet().await;
+        backend.set_fail_interface_subnet(true);
+
+        let new_subnet: Ipv4Network = "10.200.0.0/24".parse().unwrap();
+        let err = driver.set_subnet(Some(new_subnet)).await.unwrap_err();
+
+        assert!(matches!(err, WgError::Invalid(msg) if msg.contains("interface address change")));
+        assert_eq!(driver.subnet().await, old_subnet);
+    }
+
     #[tokio::test]
     async fn set_subnet_rebuilds_ipam() {
         let (_dir, pool) = pool().await;
@@ -3861,8 +3924,12 @@ mod tests {
         fail_secondary_add: std::sync::atomic::AtomicBool,
         fail_secondary_remove: std::sync::atomic::AtomicBool,
         supports_secondary_add: std::sync::atomic::AtomicBool,
+        interface_subnets: tokio::sync::Mutex<Vec<InterfaceSubnetChange>>,
+        fail_interface_subnet: std::sync::atomic::AtomicBool,
         up_calls: std::sync::atomic::AtomicUsize,
     }
+
+    type InterfaceSubnetChange = (Option<Ipv4Network>, Option<Ipv4Network>);
 
     impl CannedBackend {
         fn new() -> Self {
@@ -3878,6 +3945,8 @@ mod tests {
                 fail_secondary_add: std::sync::atomic::AtomicBool::new(false),
                 fail_secondary_remove: std::sync::atomic::AtomicBool::new(false),
                 supports_secondary_add: std::sync::atomic::AtomicBool::new(true),
+                interface_subnets: tokio::sync::Mutex::new(Vec::new()),
+                fail_interface_subnet: std::sync::atomic::AtomicBool::new(false),
                 up_calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
@@ -3902,6 +3971,15 @@ mod tests {
         fn set_supports_secondary_add(&self, supports: bool) {
             self.supports_secondary_add
                 .store(supports, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        async fn interface_subnets(&self) -> Vec<InterfaceSubnetChange> {
+            self.interface_subnets.lock().await.clone()
+        }
+
+        fn set_fail_interface_subnet(&self, fail: bool) {
+            self.fail_interface_subnet
+                .store(fail, std::sync::atomic::Ordering::SeqCst);
         }
 
         fn up_calls(&self) -> usize {
@@ -3969,6 +4047,20 @@ mod tests {
                 .lock()
                 .await
                 .retain(|value| *value != (addr, prefix));
+            Ok(())
+        }
+        async fn set_interface_subnet(
+            &self,
+            old: Option<Ipv4Network>,
+            new: Option<Ipv4Network>,
+        ) -> Result<()> {
+            if self
+                .fail_interface_subnet
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                return Err(WgError::Invalid("interface address change failed".into()));
+            }
+            self.interface_subnets.lock().await.push((old, new));
             Ok(())
         }
         async fn list_peer_stats(&self) -> Result<Vec<BackendPeerStats>> {

@@ -81,3 +81,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261001-1813-idempotent-ss-shaping Idempotent SS shaping**](20261001-1813-idempotent-ss-shaping.md) `P1`
 - [x] [**20261001-2317-e2e-image-cleanup Remove run-owned end-to-end image tags**](20261001-2317-e2e-image-cleanup.md) `P1`
 - [x] [**20261003-0248-quic-tun-client-diagnostics QUIC tunnel client diagnostics**](20261003-0248-quic-tun-client-diagnostics.md) `P2`
+- [x] [**20261003-0410-wg-subnet-interface-address Re-address the WireGuard interface on a subnet change**](20261003-0410-wg-subnet-interface-address.md) `P1`
