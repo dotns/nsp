@@ -1,6 +1,6 @@
 # nsp - Plan Index
 
-> Updated: 2026-10-03
+> Updated: 2026-10-07
 
 ## Usage
 
@@ -57,3 +57,4 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20261001-1813-idempotent-ss-shaping Idempotent SS shaping**](20261001-1813-idempotent-ss-shaping.md) `2026-10-01`
 - [x] [**20261001-2317-e2e-image-cleanup Remove run-owned end-to-end image tags**](20261001-2317-e2e-image-cleanup.md) `2026-10-01`
 - [x] [**20261003-0410-wg-subnet-interface-address Re-address the WireGuard interface on a subnet change**](20261003-0410-wg-subnet-interface-address.md) `2026-10-03`
+- [x] [**20261007-0900-managed-noop-cursor Accept the current cursor on a managed no-op response**](20261007-0900-managed-noop-cursor.md) `2026-10-07`

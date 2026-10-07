@@ -200,11 +200,26 @@ impl ControlClient {
         match envelope.kind {
             ConfigKind::Reset => return Ok(self.repo().reset().await?),
             ConfigKind::Noop => {
-                if envelope.cursor != self.repo().processed_cursor().await?
-                    && envelope.cursor.is_some()
-                {
-                    return Err(anyhow!("noop cursor does not match processed cursor"));
+                let Some(cursor) = envelope.cursor.clone() else {
+                    return Ok(());
+                };
+                let processed = self.repo().processed_cursor().await?;
+                if processed.as_deref() == Some(cursor.as_str()) {
+                    return Ok(());
                 }
+                // The center compares content only against a cursor the node sent.
+                if processed.is_none() {
+                    return Err(anyhow!("noop cursor without a processed cursor"));
+                }
+                // The content is unchanged at the center's current cursor: record it as
+                // work without items so completing it advances the processed cursor.
+                let received = ReceivedConfig {
+                    envelope,
+                    removals: vec![],
+                };
+                self.repo()
+                    .receive(&cursor, "noop", &serde_json::to_vec(&received)?, &[])
+                    .await?;
                 return Ok(());
             }
             _ => {}
@@ -528,8 +543,18 @@ impl ControlClient {
             .await?
             .error_for_status()?;
         let envelope = ConfigEnvelope::parse(response.json().await?)?;
+        let adopts_cursor = envelope.kind == ConfigKind::Noop
+            && envelope.cursor.is_some()
+            && envelope.cursor.as_deref() != request["cursor"].as_str();
         self.receive(envelope).await?;
         self.resume().await?;
+        // A no-op produces no outcome report, so tell the center the processed
+        // cursor now instead of leaving it to the next periodic status.
+        if adopts_cursor {
+            if let Err(error) = self.status().await {
+                tracing::warn!(%error, "managed status delivery failed");
+            }
+        }
         Ok(())
     }
 
@@ -2065,6 +2090,62 @@ mod tests {
         ] {
             assert!(ConfigEnvelope::parse(value).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn control_noop_with_current_cursor_advances_processed_cursor() {
+        let f = Fixture::new(vec![
+            full("full", vec![user("kept")]),
+            json!({"kind":"noop","cursor":"current"}),
+            json!({"kind":"noop","cursor":"current"}),
+            json!({"kind":"noop"}),
+        ])
+        .await;
+        let client = f.client();
+        client.pull().await.unwrap();
+        let reports = client.repo().next_outcome_sequence().await.unwrap();
+
+        // The center announces a new cursor for unchanged content.
+        client.pull().await.unwrap();
+        assert_eq!(
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some("current")
+        );
+        assert!(client.repo().incomplete().await.unwrap().is_empty());
+        assert!(UsersRepo::new(&f.pool).get("kept").await.unwrap().is_some());
+        // Nothing was applied, so no outcome sequence was consumed.
+        assert_eq!(
+            client.repo().next_outcome_sequence().await.unwrap(),
+            reports + 1
+        );
+        // No outcome report follows, so a status tells the center at once.
+        {
+            let statuses = f.center.state.statuses.lock().unwrap();
+            assert_eq!(statuses.len(), 1);
+            assert_eq!(statuses[0]["cursor"], "current");
+        }
+
+        // The same cursor again and a bare no-op leave it in place.
+        client.pull().await.unwrap();
+        client.pull().await.unwrap();
+        assert_eq!(
+            client.repo().processed_cursor().await.unwrap().as_deref(),
+            Some("current")
+        );
+        let configs = f.center.state.configs.lock().unwrap();
+        assert_eq!(configs[1]["cursor"], "full");
+        assert_eq!(configs[2]["cursor"], "current");
+        assert_eq!(configs[3]["cursor"], "current");
+    }
+
+    #[tokio::test]
+    async fn control_noop_cursor_without_processed_cursor_is_rejected() {
+        let f = Fixture::new(vec![json!({"kind":"noop","cursor":"unexpected"})]).await;
+        let client = f.client();
+
+        assert!(client.pull().await.is_err());
+        assert!(client.repo().processed_cursor().await.unwrap().is_none());
+        assert!(client.repo().incomplete().await.unwrap().is_empty());
     }
 
     #[tokio::test]

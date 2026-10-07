@@ -68,7 +68,7 @@ The only capabilities are `ss`, `wg`, `socks5`, `http_connect`, and `quic`. Each
 
 ### Config response
 
-`kind` is the sole discriminator. `noop` has no content and may echo the current cursor. `full` replaces the complete business state and includes all three sections. `delta` carries whole-user upserts and identity deletes and optional complete settings/firewall sections. A `reset` clears the processed cursor and requires the next pull without one; it carries no business content. A full response is never also a delta or reset. Empty optional delta sections mean a deliberate empty replacement, not omission. User identities in `delete` are unique and cannot also appear in `upsert`; firewall rule identities are unique within each section.
+`kind` is the sole discriminator. `noop` has no content. It may carry the center's current cursor, which the node records as its processed cursor without applying anything; a no-op cursor is valid only in answer to a request that carried a cursor. `full` replaces the complete business state and includes all three sections. `delta` carries whole-user upserts and identity deletes and optional complete settings/firewall sections. A `reset` clears the processed cursor and requires the next pull without one; it carries no business content. A full response is never also a delta or reset. Empty optional delta sections mean a deliberate empty replacement, not omission. User identities in `delete` are unique and cannot also appear in `upsert`; firewall rule identities are unique within each section.
 
 | Field | Type | Presence | Meaning |
 |---|---|---|---|
