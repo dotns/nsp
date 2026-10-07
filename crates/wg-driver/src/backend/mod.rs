@@ -186,6 +186,17 @@ pub trait WgBackend: Send + Sync + std::fmt::Debug {
         )))
     }
 
+    /// Move the interface gateway address from `old` to `new` after a
+    /// subnet change on a running interface. Backends that do not own
+    /// interface addressing keep the default, which does nothing.
+    async fn set_interface_subnet(
+        &self,
+        _old: Option<Ipv4Network>,
+        _new: Option<Ipv4Network>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Snapshot of every live peer's traffic counters. Backends
     /// return an empty list when no peer is installed.
     async fn list_peer_stats(&self) -> Result<Vec<BackendPeerStats>>;

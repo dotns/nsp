@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-10-03 04:58 [completed]
+
+A WireGuard subnet change now moves the kernel interface gateway address to
+the new subnet instead of leaving the start-up address until a restart. A
+freshly enrolled managed node carries WireGuard traffic as soon as the center
+allocates its slice. A failed address change fails the settings change and
+keeps the previous subnet. The userspace backend still leaves interface
+addressing to the operator. See
+[Re-address the WireGuard interface on a subnet change](plan/20261003-0410-wg-subnet-interface-address.md).
+
 ## 2026-10-03 02:55 [completed]
 
 The QUIC tunnel companion now prints its client warnings to stderr, with a

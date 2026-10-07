@@ -193,6 +193,29 @@ impl WgBackend for KernelBackend {
         ip_addr_remove(interface, addr, prefix).await
     }
 
+    async fn set_interface_subnet(
+        &self,
+        old: Option<Ipv4Network>,
+        new: Option<Ipv4Network>,
+    ) -> Result<()> {
+        let interface = {
+            let guard = self.state.lock().await;
+            if guard.api.is_none() {
+                return Err(WgError::NotStarted);
+            }
+            guard.interface.clone().ok_or(WgError::NotStarted)?
+        };
+        let (add, remove) = interface_address_change(old, new);
+        // Add first so the interface is never left without a gateway address.
+        if let Some((addr, prefix)) = add {
+            ip_addr_add(interface.clone(), addr, prefix).await?;
+        }
+        if let Some((addr, prefix)) = remove {
+            ip_addr_remove(interface, addr, prefix).await?;
+        }
+        Ok(())
+    }
+
     async fn list_peer_stats(&self) -> Result<Vec<BackendPeerStats>> {
         let Some(api) = self.try_api().await else {
             return Ok(Vec::new());
@@ -396,6 +419,24 @@ where
     }
 }
 
+/// Interface address with its prefix length.
+type InterfaceAddress = (Ipv4Addr, u8);
+
+/// Gateway address to add and to remove when the interface moves from
+/// `old` to `new`. An unchanged address is neither added nor removed.
+fn interface_address_change(
+    old: Option<Ipv4Network>,
+    new: Option<Ipv4Network>,
+) -> (Option<InterfaceAddress>, Option<InterfaceAddress>) {
+    let address = |subnet: Ipv4Network| (host_ip_for_subnet(subnet), subnet.prefix());
+    let (old, new) = (old.map(address), new.map(address));
+    if old == new {
+        (None, None)
+    } else {
+        (new, old)
+    }
+}
+
 fn host_ip_for_subnet(subnet: Ipv4Network) -> std::net::Ipv4Addr {
     // Mirror wg-quick: pick the first usable address for non-trivial
     // prefixes, fall back to the network address for /31 and /32.
@@ -479,6 +520,35 @@ mod tests {
         .expect("build cfg");
         assert!(cfg.addresses.is_empty());
         assert!(cfg.peers.is_empty());
+    }
+
+    #[test]
+    fn interface_address_change_swaps_gateway_addresses() {
+        let old: Ipv4Network = "10.255.0.0/16".parse().unwrap();
+        let new: Ipv4Network = "10.44.0.0/24".parse().unwrap();
+        let old_address = (Ipv4Addr::new(10, 255, 0, 1), 16);
+        let new_address = (Ipv4Addr::new(10, 44, 0, 1), 24);
+
+        assert_eq!(
+            interface_address_change(Some(old), Some(new)),
+            (Some(new_address), Some(old_address))
+        );
+        assert_eq!(
+            interface_address_change(None, Some(new)),
+            (Some(new_address), None)
+        );
+        assert_eq!(
+            interface_address_change(Some(old), None),
+            (None, Some(old_address))
+        );
+        assert_eq!(interface_address_change(Some(new), Some(new)), (None, None));
+
+        // Same gateway address under a different prefix is still a change.
+        let wider: Ipv4Network = "10.44.0.0/16".parse().unwrap();
+        assert_eq!(
+            interface_address_change(Some(new), Some(wider)),
+            (Some((Ipv4Addr::new(10, 44, 0, 1), 16)), Some(new_address))
+        );
     }
 
     #[test]
