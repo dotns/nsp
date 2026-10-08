@@ -157,6 +157,7 @@ describe.skipIf(!USERSPACE_MODE)(
         (await dockerExec(["ip", "-j", "address", "show", "dev", NSP_WG_IF])).stdout,
       );
       expect(link[0].flags).toContain("UP");
+      expect(link[0].mtu).toBe(1420);
       expect(
         link[0].addr_info.some(
           (entry: { local: string; prefixlen: number }) =>

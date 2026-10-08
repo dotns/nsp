@@ -325,9 +325,14 @@ impl WgBackend for UserspaceBackend {
     }
 }
 
+/// Interface MTU, matching the kernel WireGuard default: it leaves room for
+/// the tunnel overhead inside a 1500-byte path, so large packets are
+/// fragmented or refused before encryption, never after it.
+const INTERFACE_MTU: u32 = 1420;
+
 async fn configure_link(interface: &str, subnet: Option<Ipv4Network>) -> Result<()> {
     move_interface_address(interface.to_owned(), None, subnet).await?;
-    ip_link_set_up(interface.to_owned()).await
+    ip_link_set_up(interface.to_owned(), INTERFACE_MTU).await
 }
 
 async fn bring_up_eager(

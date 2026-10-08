@@ -196,6 +196,7 @@ if (managed) describe("center-supplied managed traffic", () => {
     // The node addresses and raises its own TUN link.
     const link = JSON.parse((await dockerExec(["ip", "-j", "address", "show", "dev", status.interface])).stdout);
     expect(link[0].flags).toContain("UP");
+    expect(link[0].mtu).toBe(1420);
     expect(link[0].addr_info.some((entry: { local: string; prefixlen: number }) =>
       entry.local === service.wg_reserved_addresses[0] && entry.prefixlen === 24)).toBe(true);
     const direct = await wgClient(service, keys.privateKey, psk, user.wg_peers[0].allowed_ip);

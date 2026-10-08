@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-10-08 01:40 [completed]
+
+The userspace WireGuard backend now sets its interface MTU to 1420, the value
+the kernel backend uses. Large packets toward a client are fragmented or
+refused before encryption instead of leaving the node as fragmented encrypted
+packets. End-to-end phases 21 and 27 assert the MTU. See
+[Set the userspace WireGuard interface MTU](task/20261008-0100-wg-userspace-mtu.md).
+
 ## 2026-10-07 18:50 [completed]
 
 The userspace WireGuard backend now assigns the gateway address to its TUN
