@@ -1,6 +1,6 @@
 # nsp - Task List
 
-> Updated: 2026-10-07
+> Updated: 2026-10-08
 
 ## Usage
 
@@ -84,3 +84,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261003-0410-wg-subnet-interface-address Re-address the WireGuard interface on a subnet change**](20261003-0410-wg-subnet-interface-address.md) `P1`
 - [x] [**20261007-0900-managed-noop-cursor Accept the current cursor on a managed no-op response**](20261007-0900-managed-noop-cursor.md) `P1`
 - [x] [**20261007-1840-wg-userspace-addressing Address the userspace WireGuard interface**](20261007-1840-wg-userspace-addressing.md) `P2`
+- [x] [**20261008-0100-wg-userspace-mtu Set the userspace WireGuard interface MTU**](20261008-0100-wg-userspace-mtu.md) `P2`

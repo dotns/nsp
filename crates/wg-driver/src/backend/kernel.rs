@@ -410,21 +410,26 @@ pub(super) async fn move_interface_address(
     Ok(())
 }
 
-/// Bring `interface` up.
-pub(super) async fn ip_link_set_up(interface: String) -> Result<()> {
+/// Set the MTU of `interface` and bring it up.
+pub(super) async fn ip_link_set_up(interface: String, mtu: u32) -> Result<()> {
     let cmd_interface = interface.clone();
     let output = blocking(move || {
         Command::new("ip")
-            .args(["link", "set", "dev", &cmd_interface, "up"])
+            .args(["link", "set", "dev", &cmd_interface])
+            .args(["mtu", &mtu.to_string(), "up"])
             .output()
     })
     .await
-    .map_err(|e| WgError::Invalid(format!("run `ip link set dev {interface} up`: {e}")))?;
+    .map_err(|e| {
+        WgError::Invalid(format!(
+            "run `ip link set dev {interface} mtu {mtu} up`: {e}"
+        ))
+    })?;
     if output.status.success() {
         return Ok(());
     }
     Err(WgError::Invalid(format!(
-        "`ip link set dev {interface} up` failed: {}",
+        "`ip link set dev {interface} mtu {mtu} up` failed: {}",
         String::from_utf8_lossy(&output.stderr).trim()
     )))
 }
