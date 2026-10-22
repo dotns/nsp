@@ -38,6 +38,7 @@ metrics = { workspace = true }
 metrics-exporter-prometheus = { workspace = true }
 hex = { workspace = true }
 hickory-proto = { workspace = true }
+ipnetwork = { workspace = true }
 rcgen = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
@@ -62,4 +63,3 @@ uuid = { workspace = true }
 [dev-dependencies]
 tempfile = "3"
 filetime = "0.2"
-ipnetwork = { workspace = true }

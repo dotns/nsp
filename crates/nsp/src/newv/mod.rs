@@ -1,17 +1,28 @@
 //! newv node contract: lets an nsp instance stand in for a newv WireGuard
-//! container driven by the newv central backend. This part sends the two
-//! reports the backend expects; see `docs/newv.md`.
+//! container driven by the newv central backend. It accepts the backend's
+//! peer pushes, sends the two reports the backend expects, optionally serves
+//! WireGuard exporter compatible metrics, and deletes the users it created
+//! once they expire; see `docs/newv.md`.
 
+mod metrics;
+mod push;
 mod report;
+#[cfg(test)]
+mod test_support;
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use anyhow::Context as _;
+use axum::Router;
 use dns_driver::DnsDriver;
 use nsp_core::config::ProxyConfig;
+use nsp_core::ReconcilerHandle;
+use nsp_db::Pool;
 use nsp_wg_driver::WgDriver;
 use secrecy::SecretString;
+use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 
 use report::{LineStatus, TxRate, LINE_INTERVAL, ONLINE_EVERY};
@@ -32,17 +43,88 @@ struct Reporter {
     tx: TxRate,
 }
 
-/// Start the report loop when `newv.enabled` is set and at least one
-/// report URL is configured. The configuration was validated at load.
-pub fn spawn(
+const SWEEP_INTERVAL: Duration = Duration::from_secs(600);
+
+/// Start the module when `newv.enabled` is set: the push listener, the
+/// expiry sweep, the reports when a report URL is configured, and the
+/// metrics listener when `metrics_listen` is set. The configuration was
+/// validated at load.
+pub async fn spawn(
+    config: &ProxyConfig,
+    pool: Pool,
+    wg: WgDriver,
+    dns: Option<Arc<DnsDriver>>,
+    reconciler: Option<ReconcilerHandle>,
+) -> anyhow::Result<Vec<JoinHandle<()>>> {
+    let newv = &config.newv;
+    if !newv.enabled {
+        return Ok(Vec::new());
+    }
+    let verify_key = newv
+        .verify_key
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("newv.enabled requires newv.verify_key"))?;
+    let mut tasks = Vec::new();
+
+    let state = Arc::new(push::PushState::new(
+        pool.clone(),
+        wg.clone(),
+        verify_key,
+        newv.allow_from.clone(),
+        reconciler.clone(),
+    ));
+    tasks.push(serve(newv.listen, push::router(state), "newv push").await?);
+
+    if let Some(addr) = newv.metrics_listen {
+        let app = metrics::router(wg.clone(), newv.metrics_allow_from.clone());
+        tasks.push(serve(addr, app, "newv metrics").await?);
+    }
+
+    tasks.push(tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(SWEEP_INTERVAL).await;
+            match push::sweep_expired(&pool, chrono::Utc::now().timestamp()).await {
+                Ok(0) => {}
+                Ok(deleted) => {
+                    tracing::info!(deleted, "newv: deleted expired users");
+                    if let Some(reconciler) = &reconciler {
+                        reconciler.notify();
+                    }
+                }
+                Err(err) => tracing::warn!(%err, "newv: expiry sweep failed"),
+            }
+        }
+    }));
+
+    if newv.report_url.is_some() || newv.line_api_url.is_some() {
+        tasks.push(spawn_reports(config, wg, dns)?);
+    }
+    Ok(tasks)
+}
+
+async fn serve(
+    addr: SocketAddr,
+    app: Router,
+    what: &'static str,
+) -> anyhow::Result<JoinHandle<()>> {
+    let listener = TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("bind {what} listener on {addr}"))?;
+    tracing::info!(%addr, "{what} listener started");
+    Ok(tokio::spawn(async move {
+        let app = app.into_make_service_with_connect_info::<SocketAddr>();
+        if let Err(err) = axum::serve(listener, app).await {
+            tracing::error!(%err, "{what} listener stopped");
+        }
+    }))
+}
+
+fn spawn_reports(
     config: &ProxyConfig,
     wg: WgDriver,
     dns: Option<Arc<DnsDriver>>,
-) -> anyhow::Result<Option<JoinHandle<()>>> {
+) -> anyhow::Result<JoinHandle<()>> {
     let newv = &config.newv;
-    if !newv.enabled || (newv.report_url.is_none() && newv.line_api_url.is_none()) {
-        return Ok(None);
-    }
     let route_id = config
         .newv_route_id()
         .ok_or_else(|| anyhow::anyhow!("newv reports need newv.route_id or http.domain"))?;
@@ -66,7 +148,7 @@ pub fn spawn(
         tx: TxRate::default(),
     };
     tracing::info!(route_id = %reporter.route_id, "newv reports enabled");
-    Ok(Some(tokio::spawn(async move { reporter.run().await })))
+    Ok(tokio::spawn(async move { reporter.run().await }))
 }
 
 impl Reporter {

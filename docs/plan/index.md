@@ -61,4 +61,4 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20261007-1840-wg-userspace-addressing Address the userspace WireGuard interface**](20261007-1840-wg-userspace-addressing.md) `2026-10-07`
 - [x] [**20261022-0427-config-listen-ports Take listen ports from the node configuration**](20261022-0427-config-listen-ports.md) `2026-10-22`
 - [x] [**20261022-1000-wg-peer-explicit-address Add WireGuard user peers with a caller-supplied address and no pre-shared key**](20261022-1000-wg-peer-explicit-address.md) `2026-10-22`
-- [-] [**20261022-1009-newv-compat-module Serve the newv node contract from nsp as an optional module**](20261022-1009-newv-compat-module.md) `2026-10-22`
+- [x] [**20261022-1009-newv-compat-module Serve the newv node contract from nsp as an optional module**](20261022-1009-newv-compat-module.md) `2026-10-22`

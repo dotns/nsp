@@ -576,9 +576,17 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         .transpose()
         .context("start managed control client")?;
 
-    let newv_task = match wg.clone() {
-        Some(wg) => newv::spawn(&config, wg, dns_driver.clone()).context("start newv reports")?,
-        None => None,
+    let newv_tasks = match wg.clone() {
+        Some(wg) => newv::spawn(
+            &config,
+            pool.clone(),
+            wg,
+            dns_driver.clone(),
+            state.reconciler.clone(),
+        )
+        .await
+        .context("start the newv module")?,
+        None => Vec::new(),
     };
 
     if let (Some(bundle), Some(wg_driver)) = (tls_bundle.as_ref(), wg.as_ref()) {
@@ -684,7 +692,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     if let Some(t) = control_task {
         t.abort();
     }
-    if let Some(t) = newv_task {
+    for t in newv_tasks {
         t.abort();
     }
 

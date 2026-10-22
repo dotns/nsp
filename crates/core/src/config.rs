@@ -10,6 +10,7 @@ use std::{
     path::PathBuf,
 };
 
+use ipnetwork::IpNetwork;
 use secrecy::SecretString;
 use serde::{Deserialize, Serialize};
 
@@ -143,6 +144,9 @@ impl ProxyConfig {
         }
         if !self.wireguard.enabled {
             return Err("newv.enabled requires wireguard.enabled".to_owned());
+        }
+        if newv.verify_key.is_none() {
+            return Err("newv.enabled requires newv.verify_key".to_owned());
         }
         if newv.line_api_url.is_some() && newv.line_api_key.is_none() {
             return Err("newv.line_api_url requires newv.line_api_key".to_owned());
@@ -1088,6 +1092,18 @@ pub struct NewvConfig {
     /// URLs probed for the network bit; it is set when none of them answers.
     /// Empty never sets it.
     pub net_probes: Vec<String>,
+    /// Listener for the backend's peer pushes.
+    pub listen: SocketAddr,
+    /// Shared key the backend sends verbatim in `Authorization`.
+    #[serde(deserialize_with = "de_opt_secret", serialize_with = "ser_opt_secret")]
+    pub verify_key: Option<SecretString>,
+    /// Sources allowed to push peers; empty allows any.
+    pub allow_from: Vec<IpNetwork>,
+    /// Listener for the WireGuard exporter compatible metrics; unset
+    /// disables it.
+    pub metrics_listen: Option<SocketAddr>,
+    /// Sources allowed to scrape those metrics; empty allows any.
+    pub metrics_allow_from: Vec<IpNetwork>,
 }
 
 impl Default for NewvConfig {
@@ -1100,6 +1116,11 @@ impl Default for NewvConfig {
             line_api_key: None,
             dns_probe_name: "google.com".to_owned(),
             net_probes: Vec::new(),
+            listen: SocketAddr::from(([0, 0, 0, 0], 45996)),
+            verify_key: None,
+            allow_from: Vec::new(),
+            metrics_listen: None,
+            metrics_allow_from: Vec::new(),
         }
     }
 }
@@ -1171,10 +1192,27 @@ mod tests {
             line_api_url = "https://backend.example/v2/line_info"
             line_api_key = "k"
             net_probes = ["1.1.1.1"]
+            verify_key = "shared"
+            allow_from = ["43.239.85.16/32"]
+            metrics_listen = "0.0.0.0:9586"
+            metrics_allow_from = ["10.0.0.0/8"]
             "#,
         )
         .expect("newv config decodes");
         assert!(cfg.newv.enabled);
+        assert_eq!(cfg.newv.listen, "0.0.0.0:45996".parse().unwrap());
+        assert_eq!(
+            cfg.newv.allow_from,
+            vec!["43.239.85.16/32".parse().unwrap()]
+        );
+        assert_eq!(
+            cfg.newv.metrics_listen,
+            Some("0.0.0.0:9586".parse().unwrap())
+        );
+        assert_eq!(
+            cfg.newv.metrics_allow_from,
+            vec!["10.0.0.0/8".parse().unwrap()]
+        );
         assert_eq!(cfg.newv_route_id().as_deref(), Some("156.146.56.201:19724"));
         assert_eq!(cfg.newv.net_probes, vec!["1.1.1.1".to_owned()]);
     }
@@ -1202,11 +1240,15 @@ mod tests {
             ),
             ("[newv]\nenabled = true\n", "wireguard.enabled"),
             (
-                "[wireguard]\nenabled = true\n[newv]\nenabled = true\nroute_id = \"r\"\nline_api_url = \"https://x\"\n",
+                "[wireguard]\nenabled = true\n[newv]\nenabled = true\n",
+                "verify_key",
+            ),
+            (
+                "[wireguard]\nenabled = true\n[newv]\nenabled = true\nverify_key = \"v\"\nroute_id = \"r\"\nline_api_url = \"https://x\"\n",
                 "line_api_key",
             ),
             (
-                "[wireguard]\nenabled = true\n[newv]\nenabled = true\nreport_url = \"https://x\"\n",
+                "[wireguard]\nenabled = true\n[newv]\nenabled = true\nverify_key = \"v\"\nreport_url = \"https://x\"\n",
                 "route_id",
             ),
         ];
