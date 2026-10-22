@@ -137,6 +137,10 @@ pub struct ServeArgs {
     #[arg(long, env = "NSP_WG_BACKEND")]
     pub wireguard_backend: Option<String>,
 
+    /// Override `wireguard.private_key` (base64 of 32 bytes).
+    #[arg(long, env = "NSP_WG_PRIVATE_KEY")]
+    pub wireguard_private_key: Option<String>,
+
     /// Override `obfuscation.enabled`.
     #[arg(long, env = "NSP_OBFUSCATION")]
     pub obfuscation_enabled: Option<bool>,
@@ -510,6 +514,10 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
     if let Some(ref key) = args.newv_verify_key {
         cfg.newv.verify_key = Some(SecretString::from(key.clone()));
     }
+    if let Some(ref key) = args.wireguard_private_key {
+        cfg.wireguard.private_key = Some(SecretString::from(key.clone()));
+    }
+    cfg.wireguard.validate().map_err(anyhow::Error::msg)?;
     cfg.validate_newv().map_err(anyhow::Error::msg)?;
     cfg.shadowsocks
         .validate_port_in_range()

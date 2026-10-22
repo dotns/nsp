@@ -200,6 +200,8 @@ struct WgDriverInner {
     /// When set, WireGuard baseline tc scaffolding is probed through this
     /// manager on `spawn_real` and reused by peer-level shaping paths.
     tc_manager: Option<Arc<dyn TcManager>>,
+    /// Server key from the configuration; overrides the stored one.
+    configured_server_key: Option<Zeroizing<[u8; 32]>>,
     /// True only after both the WG interface and its IFB root qdiscs were
     /// successfully provisioned through `tc_manager`.
     wg_tc_available: RwLock<bool>,
@@ -356,6 +358,7 @@ impl WgDriver {
                 availability_cache: RwLock::new(None),
                 iptables: RwLock::new(None),
                 tc_manager: None,
+                configured_server_key: None,
                 wg_tc_available: RwLock::new(false),
                 wg_tc_apply_degraded: RwLock::new(false),
                 wg_class_ids: Mutex::new(WgClassIdAllocator::default()),
@@ -648,6 +651,16 @@ impl WgDriver {
     /// `spawn_real` for the rules to be installed.
     pub async fn set_iptables(&self, mgr: Arc<dyn IptablesManager>) {
         *self.inner.iptables.write().await = Some(mgr);
+    }
+
+    /// Use `private` as the server key instead of the stored or generated
+    /// one; it replaces a different stored key at the next load. Must be
+    /// called before cloning or spawning the driver.
+    pub fn with_server_private_key(mut self, private: [u8; 32]) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("server key must be set before cloning WgDriver")
+            .configured_server_key = Some(Zeroizing::new(private));
+        self
     }
 
     /// Attach the tc manager used for WireGuard rate-cap scaffolding.
@@ -2007,9 +2020,27 @@ impl WgDriver {
     async fn load_or_generate_server_keys(&self) -> Result<(Zeroizing<[u8; 32]>, PublicKey)> {
         let repo = ServerConfigRepo::new(&self.inner.db);
         let key = self.data_key();
+        let stored = match repo.get(SERVER_PRIVATE_KEY).await? {
+            Some(enc) => Some(Zeroizing::new(key.open(&enc)?)),
+            None => None,
+        };
 
-        if let Some(enc) = repo.get(SERVER_PRIVATE_KEY).await? {
-            let plain = key.open(&enc)?;
+        if let Some(configured) = &self.inner.configured_server_key {
+            let public = PublicKey::from(&StaticSecret::from(**configured));
+            if stored.as_deref().map(Vec::as_slice) != Some(configured.as_slice()) {
+                repo.set(SERVER_PRIVATE_KEY, &key.seal(configured.as_slice())?)
+                    .await?;
+                repo.set(SERVER_PUBLIC_KEY, public.as_bytes()).await?;
+                tracing::info!(
+                    target: "nsp::wg",
+                    public_key = %B64.encode(public.as_bytes()),
+                    "stored the configured WG server key"
+                );
+            }
+            return Ok((configured.clone(), public));
+        }
+
+        if let Some(plain) = stored {
             let arr = <[u8; 32]>::try_from(plain.as_slice())
                 .map_err(|_| WgError::Invalid("stored server key length != 32".into()))?;
             let public = PublicKey::from(&StaticSecret::from(arr));
@@ -3894,6 +3925,49 @@ mod tests {
         driver.set_endpoint_host(None).await;
         let status = driver.status_view().await.unwrap();
         assert!(status.endpoint_host.is_none());
+    }
+
+    fn public_of(private: [u8; 32]) -> String {
+        B64.encode(PublicKey::from(&StaticSecret::from(private)).as_bytes())
+    }
+
+    #[tokio::test]
+    async fn configured_server_key_replaces_and_outlives_a_generated_one() {
+        let (_dir, pool) = pool().await;
+        let mk = master_key();
+        let generated = WgDriver::new(cfg(), pool.clone(), mk.clone(), None)
+            .status_view()
+            .await
+            .unwrap()
+            .server_public_key;
+        let configured = [7u8; 32];
+        assert_ne!(generated, public_of(configured));
+
+        let driver = WgDriver::new(cfg(), pool.clone(), mk.clone(), None)
+            .with_server_private_key(configured);
+        assert_eq!(
+            driver.status_view().await.unwrap().server_public_key,
+            public_of(configured)
+        );
+
+        // A later start without the setting keeps the stored key.
+        let restarted = WgDriver::new(cfg(), pool, mk, None);
+        assert_eq!(
+            restarted.status_view().await.unwrap().server_public_key,
+            public_of(configured)
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_server_key_is_used_on_an_empty_database() {
+        let (_dir, pool) = pool().await;
+        let driver =
+            WgDriver::new(cfg(), pool, master_key(), None).with_server_private_key([9u8; 32]);
+
+        assert_eq!(
+            driver.status_view().await.unwrap().server_public_key,
+            public_of([9u8; 32])
+        );
     }
 
     #[test]
