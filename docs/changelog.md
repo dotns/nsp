@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-10-22 04:38 [completed]
+
+Two fixes found while deploying a node with the new deploy playbook. On
+a host with the bonding module loaded, tc state was read from every
+entry of /sys/class/net including the bonding_masters control file, the
+apply failed and no WireGuard user could be enabled; only network
+devices are read now. Configured Shadowsocks and WireGuard listen ports
+never took effect because startup replaced them with the ports stored
+in the settings row; the configuration is now authoritative, the row
+records the ports in use, and the admin API and UI no longer change
+them. A real WireGuard client passed traffic through the fixed node.
+See [20261022-0406-tc-net-devices](task/20261022-0406-tc-net-devices.md) and [20261022-0427-config-listen-ports](task/20261022-0427-config-listen-ports.md).
+
 ## 2026-10-08 01:40 [completed]
 
 The userspace WireGuard backend now sets its interface MTU to 1420, the value

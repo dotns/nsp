@@ -1,6 +1,6 @@
 # 20261022-0427-config-listen-ports Take listen ports from the node configuration
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-10-22 04:27
 - **approvedAt**: 2026-10-22 04:27 (the owner replied "proceed")
 - **relatedTask**: 20261022-0427-config-listen-ports
