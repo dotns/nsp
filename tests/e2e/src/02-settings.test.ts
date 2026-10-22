@@ -130,63 +130,24 @@ describe("phase 2 — settings", () => {
     expect(ss.running).toBe(true);
   });
 
-  test("PATCH wg_listen_port — change rejected (400)", async () => {
-    // The settings handler explicitly refuses wg_listen_port changes
-    // at runtime; the field is bound at process startup. Picking the
-    // current port + 1 keeps the request well-formed (non-zero,
-    // u16-range) so the only path that fires is the "requires
-    // restart" 400 branch.
-    const r = await client.status("PATCH", "/api/settings", {
-      wg_listen_port: 51821,
-    });
-    expect(r.status).toBe(400);
-  });
-
-  test("PATCH ss_listen_port — listener swaps to the new port", async () => {
-    const newPort = originalSsPort + 1;
-    const patched = await client.ok<Settings>("PATCH", "/api/settings", {
-      ss_listen_port: newPort,
-    });
-    expect(patched.ss_listen_port).toBe(newPort);
-
-    // The SS driver coalesces listener updates behind a 500ms debounce.
-    // The snapshot's `listen_port` flips synchronously when set_listen
-    // runs, but the actual socket rebind happens after the swap
-    // notification fires. Poll the real TCP listener — that's the
-    // signal that proves the rebind landed, not the status snapshot.
-    await waitUntil(
-      5_000,
-      async () => tcpConnectOk(env.serverHost, newPort, 500),
-      { label: `TCP accept on ss_listen_port=${newPort}` },
-    );
-
-    // Old port must stop accepting connections. Wait too, because the
-    // rebind closes the old socket asynchronously.
-    await waitUntil(
-      5_000,
-      async () => !(await tcpConnectOk(env.serverHost, originalSsPort, 500)),
-      { label: `TCP refused on previous ss_listen_port=${originalSsPort}` },
-    );
-
-    // Status snapshot reports the new port too. The check is a sanity
-    // cross-check rather than the swap signal.
-    const ssStatus = await client.ok<SsStatus>(
-      "GET",
-      "/api/protocol/ss/status",
-    );
-    expect(ssStatus.listen_port).toBe(newPort);
-    expect(ssStatus.running).toBe(true);
-
-    // Restore for the next test in this phase, then wait for the
-    // reverse swap to land so subsequent tests see the steady state.
-    await client.ok<Settings>("PATCH", "/api/settings", {
+  test("PATCH listen ports — changes rejected, listener unchanged (400)", async () => {
+    // Listen ports come from the node configuration; the settings row
+    // only records the ports in use. Repeating them is accepted, a
+    // different value is refused and the SS listener stays put.
+    for (const body of [
+      { wg_listen_port: 51821 },
+      { ss_listen_port: originalSsPort + 1 },
+    ]) {
+      const r = await client.status<{ detail?: string }>("PATCH", "/api/settings", body);
+      expect(r.status).toBe(400);
+      expect(r.body.detail ?? "").toContain("listen ports come from the node configuration");
+    }
+    const same = await client.ok<Settings>("PATCH", "/api/settings", {
       ss_listen_port: originalSsPort,
+      wg_listen_port: 51820,
     });
-    await waitUntil(
-      5_000,
-      async () => tcpConnectOk(env.serverHost, originalSsPort, 500),
-      { label: `TCP accept on ss_listen_port=${originalSsPort} after restore` },
-    );
+    expect(same.ss_listen_port).toBe(originalSsPort);
+    expect(await tcpConnectOk(env.serverHost, originalSsPort, 500)).toBe(true);
   });
 
   test("PATCH domain — propagates to SS URL + WG endpoint host", async () => {

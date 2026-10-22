@@ -70,8 +70,6 @@ export function SettingsPage() {
 
   const [hostname, setHostname] = useState(observed.hostname);
   const [wgSubnet, setWgSubnet] = useState(observed.wgSubnet);
-  const [ssPort, setSsPort] = useState<string>(String(observed.ssPort || ''));
-  const [wgPort, setWgPort] = useState<string>(String(observed.wgPort || ''));
   const [adminPassword, setAdminPassword] = useState('');
   const [adminPasswordConfirm, setAdminPasswordConfirm] = useState('');
 
@@ -79,10 +77,8 @@ export function SettingsPage() {
     /* eslint-disable react/set-state-in-effect */
     setHostname(observed.hostname);
     setWgSubnet(observed.wgSubnet);
-    setSsPort(observed.ssPort ? String(observed.ssPort) : '');
-    setWgPort(observed.wgPort ? String(observed.wgPort) : '');
     /* eslint-enable react/set-state-in-effect */
-  }, [observed.hostname, observed.wgSubnet, observed.ssPort, observed.wgPort]);
+  }, [observed.hostname, observed.wgSubnet]);
 
   const onSubmit = (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -104,23 +100,6 @@ export function SettingsPage() {
     const nextSubnet = wgSubnet.trim() === '' ? null : wgSubnet.trim();
     if (!managed && nextSubnet !== currentSubnet)
       patch.wg_subnet = nextSubnet;
-
-    const parsedSsPort = Number.parseInt(ssPort, 10);
-    if (
-      Number.isFinite(parsedSsPort)
-      && parsedSsPort > 0
-      && parsedSsPort !== settings.data?.ss_listen_port
-    ) {
-      patch.ss_listen_port = parsedSsPort;
-    }
-    const parsedWgPort = Number.parseInt(wgPort, 10);
-    if (
-      Number.isFinite(parsedWgPort)
-      && parsedWgPort > 0
-      && parsedWgPort !== settings.data?.wg_listen_port
-    ) {
-      patch.wg_listen_port = parsedWgPort;
-    }
 
     const credentialsChanged = Boolean(adminPassword);
     if (adminPassword)
@@ -235,10 +214,8 @@ export function SettingsPage() {
                 <Input
                   id="ss-port"
                   type="number"
-                  min={1}
-                  max={65535}
-                  value={ssPort}
-                  onChange={(e) => setSsPort(e.target.value)}
+                  value={observed.ssPort || ''}
+                  readOnly
                 />
                 <p className="text-xs text-muted-foreground">{t('settings.network.ssPortHelp')}</p>
               </div>
@@ -247,10 +224,8 @@ export function SettingsPage() {
                 <Input
                   id="wg-port"
                   type="number"
-                  min={1}
-                  max={65535}
-                  value={wgPort}
-                  onChange={(e) => setWgPort(e.target.value)}
+                  value={observed.wgPort || ''}
+                  readOnly
                 />
                 <p className="text-xs text-muted-foreground">{t('settings.network.wgPortHelp')}</p>
               </div>

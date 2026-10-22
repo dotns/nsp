@@ -422,9 +422,9 @@ export const en = {
       subnetHelp:
         'Blank means no server-managed pool (clients must supply their own IP). Changing the subnet re-allocates peer IPs; existing clients will need new configs.',
       ssPortLabel: 'Shadowsocks port',
-      ssPortHelp: 'The SS listener rebinds hot; active connections on the old port are dropped.',
+      ssPortHelp: 'Set in the node configuration (NSP_SS_PORT); shown here as in use.',
       wgPortLabel: 'WireGuard listen port',
-      wgPortHelp: 'Requires a driver restart to take effect (set in boot config today).',
+      wgPortHelp: 'Set in the node configuration (NSP_WG_PORT); shown here as in use.',
     },
     credentials: {
       title: 'Admin credentials',

@@ -120,30 +120,31 @@ async fn patch_settings(
             }
         }
     }
-    if let Some(port) = body.ss_listen_port {
-        if port == 0 {
-            return Err(ApiError::BadRequest(
-                "ss_listen_port must be non-zero".into(),
-            ));
-        }
-    }
-    if let Some(port) = body.wg_listen_port {
-        if port == 0 {
-            return Err(ApiError::BadRequest(
-                "wg_listen_port must be non-zero".into(),
-            ));
-        }
-        if i64::from(port) != current.wg_listen_port {
-            return Err(ApiError::BadRequest(
-                "wg_listen_port changes require a process restart".into(),
-            ));
+    // Listen ports are node configuration; the row only records the ports
+    // in use, so a request may repeat them but not change them.
+    for (name, requested, current) in [
+        (
+            "ss_listen_port",
+            body.ss_listen_port,
+            current.ss_listen_port,
+        ),
+        (
+            "wg_listen_port",
+            body.wg_listen_port,
+            current.wg_listen_port,
+        ),
+    ] {
+        if requested.is_some_and(|port| i64::from(port) != current) {
+            return Err(ApiError::BadRequest(format!(
+                "{name}: listen ports come from the node configuration"
+            )));
         }
     }
 
     let mut patch = SettingsPatch {
         domain: body.domain,
         wg_subnet: body.wg_subnet.clone(),
-        ss_listen_port: body.ss_listen_port.map(i64::from),
+        ss_listen_port: None,
         wg_listen_port: None,
         ..Default::default()
     };
@@ -286,7 +287,6 @@ mod tests {
         config::PortRange,
         crypto::{JwtKey, MasterKey},
     };
-    use nsp_db::SsRepo;
     use nsp_ss_driver::{SsDriver, SsDriverConfig};
     use serde_json::Value;
     use std::{
@@ -366,7 +366,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn patch_settings_rejects_shadowsocks_port_outside_range() {
+    async fn patch_settings_rejects_listen_port_changes() {
         let (_dir, state) = test_state_with_ss_range(
             5000,
             PortRange {
@@ -381,7 +381,53 @@ mod tests {
                 ..Default::default()
             })
             .await
-            .expect("store valid settings");
+            .expect("store current settings");
+        let tok = token(&state.jwt_key);
+
+        for body in [r#"{"ss_listen_port":5001}"#, r#"{"wg_listen_port":51821}"#] {
+            let response = send(
+                state.clone(),
+                Method::PATCH,
+                "/api/settings",
+                &tok,
+                Some(body),
+            )
+            .await;
+
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{body}");
+            let detail = body_json(response).await["detail"].clone();
+            assert!(
+                detail
+                    .as_str()
+                    .expect("detail")
+                    .contains("listen ports come from the node configuration"),
+                "{detail}"
+            );
+        }
+        let row = SettingsRepo::new(&state.db).get().await.expect("settings");
+        assert_eq!(row.ss_listen_port, 5000);
+        assert_eq!(row.wg_listen_port, 51820);
+        let ss = state.ss_driver.as_ref().expect("ss driver");
+        assert_eq!(ss.listen_port().await, 5000);
+    }
+
+    #[tokio::test]
+    async fn patch_settings_accepts_unchanged_listen_ports() {
+        let (_dir, state) = test_state_with_ss_range(
+            5000,
+            PortRange {
+                low: 5000,
+                high: 5099,
+            },
+        )
+        .await;
+        SettingsRepo::new(&state.db)
+            .patch(SettingsPatch {
+                ss_listen_port: Some(5000),
+                ..Default::default()
+            })
+            .await
+            .expect("store current settings");
         let tok = token(&state.jwt_key);
 
         let response = send(
@@ -389,20 +435,13 @@ mod tests {
             Method::PATCH,
             "/api/settings",
             &tok,
-            Some(r#"{"ss_listen_port":4433}"#),
+            Some(r#"{"ss_listen_port":5000,"wg_listen_port":51820,"domain":"node.example"}"#),
         )
         .await;
 
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let body = body_json(response).await;
-        assert!(
-            body["detail"]
-                .as_str()
-                .expect("detail")
-                .contains("shadowsocks port 4433 is outside port_range 5000-5099"),
-            "{body}"
-        );
+        assert_eq!(response.status(), StatusCode::OK);
         let row = SettingsRepo::new(&state.db).get().await.expect("settings");
+        assert_eq!(row.domain.as_deref(), Some("node.example"));
         assert_eq!(row.ss_listen_port, 5000);
     }
 
@@ -438,66 +477,5 @@ mod tests {
         );
         let ss = state.ss_driver.as_ref().expect("ss driver");
         assert_eq!(ss.listen_port().await, 5000);
-    }
-
-    #[tokio::test]
-    async fn patch_settings_rejects_default_port_claimed_by_explicit_override() {
-        let (_dir, state) = test_state_with_ss_range(
-            5000,
-            PortRange {
-                low: 4500,
-                high: 5099,
-            },
-        )
-        .await;
-        SettingsRepo::new(&state.db)
-            .patch(SettingsPatch {
-                ss_listen_port: Some(5000),
-                ..Default::default()
-            })
-            .await
-            .expect("store current settings");
-        nsp_db::UsersRepo::new(&state.db)
-            .create("u1", "alice", None, None)
-            .await
-            .expect("create user");
-        let ss_repo = SsRepo::new(&state.db);
-        ss_repo
-            .enable_user("u1", b"sealed-psk")
-            .await
-            .expect("enable ss");
-        assert!(ss_repo
-            .set_port("u1", Some(4500))
-            .await
-            .expect("set explicit port"));
-        let tok = token(&state.jwt_key);
-
-        let response = send(
-            state.clone(),
-            Method::PATCH,
-            "/api/settings",
-            &tok,
-            Some(r#"{"ss_listen_port":4500}"#),
-        )
-        .await;
-
-        assert_eq!(response.status(), StatusCode::CONFLICT);
-        let body = body_json(response).await;
-        assert!(
-            body["detail"]
-                .as_str()
-                .expect("detail")
-                .contains("ss_listen_port 4500 conflicts with an explicit per-user port override"),
-            "{body}"
-        );
-        let row = SettingsRepo::new(&state.db).get().await.expect("settings");
-        assert_eq!(row.ss_listen_port, 5000);
-        assert_eq!(
-            SsRepo::new(&state.db)
-                .get_port("u1")
-                .await
-                .expect("get explicit port"),
-            Some(4500)
-        );
     }
 }
