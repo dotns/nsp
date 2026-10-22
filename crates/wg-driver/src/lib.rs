@@ -54,6 +54,7 @@ pub(crate) mod serde_base64_pubkey_opt {
     }
 }
 
+use std::collections::{BTreeMap, HashSet};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -95,6 +96,10 @@ pub use quic_psk::SqlitePskResolver;
 pub type Transports = backend::userspace::Transports;
 
 const SERVER_PRIVATE_KEY: &str = "wg_server_private_key";
+/// A peer with a handshake this recent counts as active and is shaped.
+const RATE_ACTIVE_SECS: u64 = 180;
+/// How often the shaped set is checked against peer activity.
+const RATE_REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 const SERVER_PUBLIC_KEY: &str = "wg_server_public_key";
 pub const DEFAULT_MAX_PEERS_PER_USER: u32 = 5;
 
@@ -206,6 +211,11 @@ struct WgDriverInner {
     tcp_mss: Option<u16>,
     /// Target of client DNS addressed to anything but the node.
     dns_redirect: Option<Ipv4Addr>,
+    /// Rated active peers (address -> kbit/s) in the last successful tc
+    /// apply; `None` before the first.
+    shaped: Mutex<Option<BTreeMap<Ipv4Addr, u32>>>,
+    /// Periodic check that reapplies tc when peers go active or idle.
+    rate_refresher: Mutex<Option<TrafficSampler>>,
     /// True only after both the WG interface and its IFB root qdiscs were
     /// successfully provisioned through `tc_manager`.
     wg_tc_available: RwLock<bool>,
@@ -365,6 +375,8 @@ impl WgDriver {
                 configured_server_key: None,
                 tcp_mss: None,
                 dns_redirect: None,
+                shaped: Mutex::new(None),
+                rate_refresher: Mutex::new(None),
                 wg_tc_available: RwLock::new(false),
                 wg_tc_apply_degraded: RwLock::new(false),
                 wg_class_ids: Mutex::new(WgClassIdAllocator::default()),
@@ -889,6 +901,7 @@ impl WgDriver {
             );
         }
         self.start_traffic_sampler().await;
+        self.start_rate_refresher().await;
 
         tracing::info!(
             target: "nsp::wg",
@@ -1072,6 +1085,7 @@ impl WgDriver {
             return Ok(());
         }
         self.stop_traffic_sampler().await;
+        self.stop_rate_refresher().await;
         if let Some(tc_manager) = self.inner.tc_manager.as_ref() {
             if let Err(err) = tc_manager.remove_owner(TcOwner::WgDriver).await {
                 tracing::warn!(
@@ -1742,6 +1756,53 @@ impl WgDriver {
         self.inner.wg_class_ids.lock().await.release(ip);
     }
 
+    /// Reapply tc when the rated peers that are active differ from those
+    /// shaped by the last apply. Run every [`RATE_REFRESH_INTERVAL`].
+    pub async fn refresh_rate_caps(&self) -> Result<()> {
+        if !*self.inner.wg_tc_available.read().await || self.inner.tc_manager.is_none() {
+            return Ok(());
+        }
+        let rows = WgRepo::new(&self.inner.db).list().await?;
+        let rated = self.rated_active_peers(&rows).await?;
+        if self.inner.shaped.lock().await.as_ref() == Some(&rated) {
+            return Ok(());
+        }
+        let _guard = self.inner.peer_state.lock().await;
+        self.apply_wg_tc_desired_locked().await
+    }
+
+    async fn start_rate_refresher(&self) {
+        let mut slot = self.inner.rate_refresher.lock().await;
+        if slot.is_some() {
+            return;
+        }
+        let cancel = CancellationToken::new();
+        let token = cancel.clone();
+        let inner = Arc::downgrade(&self.inner);
+        let handle = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = token.cancelled() => return,
+                    () = tokio::time::sleep(RATE_REFRESH_INTERVAL) => {}
+                }
+                let Some(inner) = inner.upgrade() else { return };
+                let driver = WgDriver { inner };
+                if let Err(err) = driver.refresh_rate_caps().await {
+                    tracing::warn!(target: "nsp::wg", %err, "rate caps refresh failed");
+                }
+            }
+        });
+        *slot = Some(TrafficSampler { cancel, handle });
+    }
+
+    async fn stop_rate_refresher(&self) {
+        let refresher = self.inner.rate_refresher.lock().await.take();
+        if let Some(r) = refresher {
+            r.cancel.cancel();
+            let _ = r.handle.await;
+        }
+    }
+
     /// Apply the peers' stored rates to tc, after a rate changed in the
     /// database. Unlike [`WgDriver::sync_from_db`] it leaves peers alone.
     pub async fn apply_rate_caps(&self) -> Result<()> {
@@ -1760,10 +1821,12 @@ impl WgDriver {
         };
 
         let rows = WgRepo::new(&self.inner.db).list().await?;
-        let desired = self.build_wg_tc_desired_set_locked(&rows).await?;
+        let rated = self.rated_active_peers(&rows).await?;
+        let desired = self.build_wg_tc_desired_set_locked(&rated).await?;
         match tc_manager.apply(TcOwner::WgDriver, desired).await {
             Ok(()) => {
                 *self.inner.wg_tc_apply_degraded.write().await = false;
+                *self.inner.shaped.lock().await = Some(rated);
                 Ok(())
             }
             Err(e) => {
@@ -1773,13 +1836,42 @@ impl WgDriver {
         }
     }
 
-    async fn build_wg_tc_desired_set_locked(
-        &self,
-        rows: &[WgPeerRow],
-    ) -> Result<Vec<DesiredClass>> {
-        let rated = rows
-            .iter()
+    /// Rated peers to shape: those with a handshake in the last
+    /// [`RATE_ACTIVE_SECS`]. When the device is not started or its stats
+    /// cannot be read every rated peer is kept, as before peers were
+    /// filtered by activity.
+    async fn rated_active_peers(&self, rows: &[WgPeerRow]) -> Result<BTreeMap<Ipv4Addr, u32>> {
+        let started = *self.inner.started.read().await;
+        let stats = if started {
+            self.inner.backend.list_peer_stats().await
+        } else {
+            Err(WgError::Invalid("device not started".into()))
+        };
+        let active: Option<HashSet<[u8; 32]>> = match stats {
+            Ok(stats) => Some(
+                stats
+                    .into_iter()
+                    .filter(|stat| {
+                        stat.last_handshake
+                            .is_some_and(|age| age.as_secs() < RATE_ACTIVE_SECS)
+                    })
+                    .map(|stat| stat.public_key)
+                    .collect(),
+            ),
+            Err(err) => {
+                if started {
+                    tracing::warn!(target: "nsp::wg", %err, "peer stats unavailable; shaping every rated peer");
+                }
+                None
+            }
+        };
+        rows.iter()
             .filter(|row| row.rate_kbps > 0)
+            .filter(|row| {
+                active
+                    .as_ref()
+                    .is_none_or(|keys| keys.contains(&row.public_key))
+            })
             .map(|row| {
                 let allowed_ip = row.allowed_ip.parse::<Ipv4Addr>().map_err(|e| {
                     WgError::Invalid(format!(
@@ -1789,13 +1881,18 @@ impl WgDriver {
                 })?;
                 Ok((allowed_ip, row.rate_kbps))
             })
-            .collect::<Result<Vec<_>>>()?;
+            .collect()
+    }
 
+    async fn build_wg_tc_desired_set_locked(
+        &self,
+        rated: &BTreeMap<Ipv4Addr, u32>,
+    ) -> Result<Vec<DesiredClass>> {
         let wg_iface = self.inner.cfg.interface.as_str();
         let mut class_ids = self.inner.wg_class_ids.lock().await;
-        class_ids.release_unreferenced(rated.iter().map(|(allowed_ip, _)| *allowed_ip));
+        class_ids.release_unreferenced(rated.keys().copied());
         let mut desired = Vec::with_capacity(rated.len() * 2);
-        for (allowed_ip, rate_kbps) in rated {
+        for (&allowed_ip, &rate_kbps) in rated {
             let class_id = class_ids.allocate(allowed_ip).map_err(|e| {
                 WgError::Invalid(format!("allocate wg tc class for {allowed_ip}: {e}"))
             })?;
@@ -3014,6 +3111,8 @@ mod tests {
         WgRepo::new(&pool).set_rate(&peer.id, 1_500).await.unwrap();
 
         let backend = Arc::new(CannedBackend::with_kind(BackendKind::Kernel));
+        // The peer is active: only active peers are shaped.
+        backend.set_stats(vec![stat(&peer, Some(5))]).await;
         let tc = Arc::new(MockTcManager::default());
         let driver = WgDriver::with_backend(
             cfg_for_backend(BackendKind::Kernel),
@@ -3120,6 +3219,103 @@ mod tests {
         assert!(normalize_user_peer_label(Some(" \t\n ".to_owned()))
             .unwrap()
             .is_none());
+    }
+
+    fn stat(peer: &PeerView, handshake_secs: Option<u64>) -> BackendPeerStats {
+        BackendPeerStats {
+            public_key: *peer.public_key.as_bytes(),
+            allowed_ip: Some(peer.allowed_ip),
+            preshared_key: None,
+            rx_bytes: 0,
+            tx_bytes: 0,
+            last_handshake: handshake_secs.map(std::time::Duration::from_secs),
+        }
+    }
+
+    /// A driver over a canned backend with a recording tc manager and two
+    /// peers rated 1500 kbit/s.
+    async fn rated_pair() -> (
+        tempfile::TempDir,
+        WgDriver,
+        Arc<CannedBackend>,
+        Arc<MockTcManager>,
+        PeerView,
+        PeerView,
+    ) {
+        let (dir, pool) = pool().await;
+        let backend = Arc::new(CannedBackend::new());
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::with_backend(
+            cfg(),
+            pool.clone(),
+            master_key(),
+            backend.clone() as Arc<dyn WgBackend>,
+            resolved_backend(BackendKind::Userspace),
+        )
+        .with_tc_manager(tc.clone());
+        driver.prepare().await.unwrap();
+        *driver.inner.wg_tc_available.write().await = true;
+        *driver.inner.started.write().await = true;
+        let (a, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
+        let (b, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
+        WgRepo::new(&pool).set_rate(&a.id, 1_500).await.unwrap();
+        WgRepo::new(&pool).set_rate(&b.id, 1_500).await.unwrap();
+        (dir, driver, backend, tc, a, b)
+    }
+
+    fn shaped_ips(desired: &[DesiredClass]) -> std::collections::BTreeSet<String> {
+        desired
+            .iter()
+            .map(|class| match &class.filter {
+                FilterSpec::DstIp(ip) | FilterSpec::SrcIp(ip) => ip.to_string(),
+                other => format!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn only_active_rated_peers_are_shaped() {
+        let (_dir, driver, backend, tc, a, b) = rated_pair().await;
+        backend
+            .set_stats(vec![stat(&a, Some(30)), stat(&b, Some(600))])
+            .await;
+
+        driver.apply_rate_caps().await.unwrap();
+
+        let applies = tc.applies().await;
+        let (_, desired) = applies.last().expect("apply call recorded");
+        assert_eq!(
+            desired.len(),
+            2,
+            "egress and ingress for the active peer only"
+        );
+        assert_eq!(shaped_ips(desired), [a.allowed_ip.to_string()].into());
+    }
+
+    #[tokio::test]
+    async fn the_rate_refresher_follows_activity_changes() {
+        let (_dir, driver, backend, tc, a, b) = rated_pair().await;
+        backend
+            .set_stats(vec![stat(&a, Some(30)), stat(&b, None)])
+            .await;
+        driver.apply_rate_caps().await.unwrap();
+        let before = tc.applies().await.len();
+
+        // Nothing changed: no apply.
+        driver.refresh_rate_caps().await.unwrap();
+        assert_eq!(tc.applies().await.len(), before);
+
+        // b becomes active, a goes idle.
+        backend
+            .set_stats(vec![stat(&a, Some(400)), stat(&b, Some(5))])
+            .await;
+        driver.refresh_rate_caps().await.unwrap();
+        let applies = tc.applies().await;
+        assert_eq!(applies.len(), before + 1);
+        assert_eq!(
+            shaped_ips(&applies.last().unwrap().1),
+            [b.allowed_ip.to_string()].into()
+        );
     }
 
     #[tokio::test]
@@ -3311,6 +3507,8 @@ mod tests {
         assert!(driver.wg_tc_available().await);
 
         let (peer, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
+        // The peer is active: only active peers are shaped.
+        backend.set_stats(vec![stat(&peer, Some(5))]).await;
         WgRepo::new(&pool).set_rate(&peer.id, 1_500).await.unwrap();
         driver.sync_from_db().await.unwrap();
         let original_class_id = driver
@@ -3336,7 +3534,8 @@ mod tests {
                 preshared_key: None,
                 rx_bytes: 0,
                 tx_bytes: 0,
-                last_handshake: None,
+                // Active, so it stays shaped after the address change.
+                last_handshake: Some(Duration::from_secs(5)),
             }])
             .await;
         sqlx::query(

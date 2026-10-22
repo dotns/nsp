@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-10-22 18:40 [completed]
+
+WireGuard rate limits are installed in tc only for active peers, those with
+a handshake in the last 180 s; a refresher checks every 10 s and reapplies
+when the set changes. Stored rates are unchanged. A newv port holds about
+1800 pushed peers with 85-185 online; shaping all of them put 3600 linearly
+matched u32 filters in every packet's path and made each peer add handle the
+whole set. When the device is not started or its stats cannot be read,
+every rated peer is shaped as before. See
+[20261022-1819-wg-rate-active-peers](task/20261022-1819-wg-rate-active-peers.md).
+
 ## 2026-10-22 17:40 [completed]
 
 The tc manager runs `tc` only for rules that are new, differ from the
