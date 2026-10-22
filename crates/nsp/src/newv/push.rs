@@ -23,7 +23,7 @@ use nsp_core::ReconcilerHandle;
 use nsp_db::{Pool, UsersRepo};
 use nsp_wg_driver::{UserPeerCreate, WgDriver};
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 
@@ -87,8 +87,21 @@ pub(crate) fn source_allowed(allow: &[IpNetwork], ip: IpAddr) -> bool {
     allow.is_empty() || allow.iter().any(|net| net.contains(ip))
 }
 
+/// The newv answer, with its fields in newv's order.
+#[derive(Serialize)]
+struct Answer {
+    code: i64,
+    msg: String,
+    data: serde_json::Map<String, serde_json::Value>,
+}
+
 fn answer(code: i64, msg: impl Into<String>) -> Response {
-    Json(serde_json::json!({ "code": code, "msg": msg.into(), "data": {} })).into_response()
+    Json(Answer {
+        code,
+        msg: msg.into(),
+        data: serde_json::Map::new(),
+    })
+    .into_response()
 }
 
 /// Source and `Authorization` checks shared by both routes; `Some` is the
