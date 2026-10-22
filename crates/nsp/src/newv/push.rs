@@ -272,8 +272,8 @@ async fn apply_add(
     apply_rate(state, &peer.id).await
 }
 
-/// Give a pushed peer the configured rate when it has another one. The
-/// driver picks the change up from the database, as for the admin API.
+/// Give a pushed peer the configured rate when it has another one, and
+/// apply the stored rates to tc.
 async fn apply_rate(state: &PushState, peer_id: &str) -> Result<(), String> {
     let repo = WgRepo::new(&state.pool);
     let current = repo
@@ -286,7 +286,11 @@ async fn apply_rate(state: &PushState, peer_id: &str) -> Result<(), String> {
     repo.set_rate(peer_id, state.peer_rate_kbps)
         .await
         .map_err(|err| err.to_string())?;
-    state.wg.sync_from_db().await.map_err(|err| err.to_string())
+    state
+        .wg
+        .apply_rate_caps()
+        .await
+        .map_err(|err| err.to_string())
 }
 
 async fn del_peer(
@@ -362,7 +366,7 @@ pub(crate) async fn align_rates(
         }
     }
     if changed > 0 {
-        wg.sync_from_db().await.map_err(|err| err.to_string())?;
+        wg.apply_rate_caps().await.map_err(|err| err.to_string())?;
     }
     Ok(changed)
 }

@@ -89,6 +89,24 @@ type TcRuleTuple = (
     i64,
 );
 
+/// Whether two rows hold the same rule, ignoring timestamps.
+fn same_tc_rule(a: &TcRuleRow, b: &TcRuleRow) -> bool {
+    a.id == b.id
+        && a.owner == b.owner
+        && a.class_dev == b.class_dev
+        && a.redirect_from == b.redirect_from
+        && a.parent == b.parent
+        && a.direction == b.direction
+        && a.class_id == b.class_id
+        && a.rate_kbps == b.rate_kbps
+        && a.filter_kind == b.filter_kind
+        && a.filter_protocol == b.filter_protocol
+        && a.filter_prio == b.filter_prio
+        && a.filter_handle == b.filter_handle
+        && a.filter_spec == b.filter_spec
+        && a.comment_tag == b.comment_tag
+}
+
 fn tc_rule_row_from_tuple(t: TcRuleTuple) -> TcRuleRow {
     let (
         id,
@@ -138,7 +156,8 @@ impl<'a> TcRulesRepo<'a> {
     }
 
     /// Replace one owner's rows in a single transaction. Other owners are
-    /// intentionally untouched.
+    /// intentionally untouched. Rows already stored as given are left as
+    /// they are, so a call that changes one rule writes one row.
     pub async fn replace_owner(
         &self,
         owner: &str,
@@ -147,40 +166,35 @@ impl<'a> TcRulesRepo<'a> {
         let now = chrono::Utc::now().timestamp();
         let mut tx = self.pool.begin().await?;
 
-        sqlx::query("DELETE FROM tc_rules WHERE owner = ?")
-            .bind(owner)
-            .execute(&mut *tx)
-            .await?;
+        let existing: Vec<TcRuleTuple> = sqlx::query_as(
+            "SELECT id, owner, class_dev, redirect_from, parent, direction, class_id, rate_kbps,
+                    filter_kind, filter_protocol, filter_prio, filter_handle, filter_spec,
+                    comment_tag, created_at, updated_at
+               FROM tc_rules
+              WHERE owner = ?",
+        )
+        .bind(owner)
+        .fetch_all(&mut *tx)
+        .await?;
+        let existing: std::collections::HashMap<String, TcRuleRow> = existing
+            .into_iter()
+            .map(tc_rule_row_from_tuple)
+            .map(|row| (row.id.clone(), row))
+            .collect();
+        let wanted: std::collections::HashSet<&str> =
+            inserts.iter().map(|insert| insert.id.as_str()).collect();
+
+        for id in existing.keys().filter(|id| !wanted.contains(id.as_str())) {
+            sqlx::query("DELETE FROM tc_rules WHERE id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await?;
+        }
 
         let mut out = Vec::with_capacity(inserts.len());
         for insert in inserts {
-            sqlx::query(
-                "INSERT INTO tc_rules(
-                    id, owner, class_dev, redirect_from, parent, direction, class_id, rate_kbps,
-                    filter_kind, filter_protocol, filter_prio, filter_handle, filter_spec,
-                    comment_tag, created_at, updated_at
-                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-            )
-            .bind(&insert.id)
-            .bind(&insert.owner)
-            .bind(&insert.class_dev)
-            .bind(insert.redirect_from.as_deref())
-            .bind(&insert.parent)
-            .bind(&insert.direction)
-            .bind(insert.class_id)
-            .bind(insert.rate_kbps)
-            .bind(&insert.filter_kind)
-            .bind(&insert.filter_protocol)
-            .bind(insert.filter_prio)
-            .bind(insert.filter_handle)
-            .bind(&insert.filter_spec)
-            .bind(&insert.comment_tag)
-            .bind(now)
-            .bind(now)
-            .execute(&mut *tx)
-            .await?;
-
-            out.push(TcRuleRow {
+            let stored = existing.get(&insert.id);
+            let row = TcRuleRow {
                 id: insert.id,
                 owner: insert.owner,
                 class_dev: insert.class_dev,
@@ -195,9 +209,72 @@ impl<'a> TcRulesRepo<'a> {
                 filter_handle: insert.filter_handle,
                 filter_spec: insert.filter_spec,
                 comment_tag: insert.comment_tag,
-                created_at: now,
-                updated_at: now,
-            });
+                created_at: stored.map_or(now, |s| s.created_at),
+                updated_at: stored.map_or(now, |s| s.updated_at),
+            };
+            match stored {
+                Some(stored) if same_tc_rule(stored, &row) => {}
+                Some(_) => {
+                    sqlx::query(
+                        "UPDATE tc_rules
+                            SET owner = ?, class_dev = ?, redirect_from = ?, parent = ?, direction = ?,
+                                class_id = ?, rate_kbps = ?, filter_kind = ?, filter_protocol = ?,
+                                filter_prio = ?, filter_handle = ?, filter_spec = ?, comment_tag = ?,
+                                updated_at = ?
+                          WHERE id = ?",
+                    )
+                    .bind(&row.owner)
+                    .bind(&row.class_dev)
+                    .bind(row.redirect_from.as_deref())
+                    .bind(&row.parent)
+                    .bind(&row.direction)
+                    .bind(row.class_id)
+                    .bind(row.rate_kbps)
+                    .bind(&row.filter_kind)
+                    .bind(&row.filter_protocol)
+                    .bind(row.filter_prio)
+                    .bind(row.filter_handle)
+                    .bind(&row.filter_spec)
+                    .bind(&row.comment_tag)
+                    .bind(now)
+                    .bind(&row.id)
+                    .execute(&mut *tx)
+                    .await?;
+                    out.push(TcRuleRow {
+                        updated_at: now,
+                        ..row
+                    });
+                    continue;
+                }
+                None => {
+                    sqlx::query(
+                        "INSERT INTO tc_rules(
+                            id, owner, class_dev, redirect_from, parent, direction, class_id, rate_kbps,
+                            filter_kind, filter_protocol, filter_prio, filter_handle, filter_spec,
+                            comment_tag, created_at, updated_at
+                         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    )
+                    .bind(&row.id)
+                    .bind(&row.owner)
+                    .bind(&row.class_dev)
+                    .bind(row.redirect_from.as_deref())
+                    .bind(&row.parent)
+                    .bind(&row.direction)
+                    .bind(row.class_id)
+                    .bind(row.rate_kbps)
+                    .bind(&row.filter_kind)
+                    .bind(&row.filter_protocol)
+                    .bind(row.filter_prio)
+                    .bind(row.filter_handle)
+                    .bind(&row.filter_spec)
+                    .bind(&row.comment_tag)
+                    .bind(now)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+            out.push(row);
         }
 
         tx.commit().await?;
@@ -2462,6 +2539,93 @@ mod tests {
     use sqlx::sqlite::{
         SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous,
     };
+
+    fn tc_insert(id: &str, rate_kbps: i64) -> TcRuleInsert {
+        let n = 0x2000 + i64::from(id.as_bytes()[0]);
+        TcRuleInsert {
+            id: id.to_owned(),
+            owner: "wg".to_owned(),
+            class_dev: "wg0".to_owned(),
+            redirect_from: None,
+            parent: "1:".to_owned(),
+            direction: "egress".to_owned(),
+            class_id: n,
+            rate_kbps,
+            filter_kind: "u32".to_owned(),
+            filter_protocol: "ip".to_owned(),
+            filter_prio: 10,
+            filter_handle: n,
+            filter_spec: format!("dst {id}"),
+            comment_tag: format!("tag-{id}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn replace_owner_rewrites_only_what_changed() {
+        let (_dir, pool) = pool().await;
+        let repo = TcRulesRepo::new(&pool);
+        repo.replace_owner(
+            "wg",
+            vec![
+                tc_insert("a", 100),
+                tc_insert("b", 100),
+                tc_insert("c", 100),
+            ],
+        )
+        .await
+        .unwrap();
+        repo.replace_owner(
+            "ss",
+            vec![TcRuleInsert {
+                owner: "ss".into(),
+                ..tc_insert("s", 5)
+            }],
+        )
+        .await
+        .unwrap();
+        // Mark the stored rows so a rewrite shows.
+        sqlx::query("UPDATE tc_rules SET created_at = 1, updated_at = 1")
+            .execute(&pool)
+            .await
+            .unwrap();
+
+        // a unchanged, b new rate, c removed, d added.
+        let out = repo
+            .replace_owner(
+                "wg",
+                vec![
+                    tc_insert("a", 100),
+                    tc_insert("b", 200),
+                    tc_insert("d", 100),
+                ],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            vec!["a", "b", "d"]
+        );
+
+        let rows = repo.list(Some("wg")).await.unwrap();
+        let by_id: std::collections::HashMap<_, _> =
+            rows.iter().map(|r| (r.id.as_str(), r)).collect();
+        assert_eq!(by_id.len(), 3);
+        assert_eq!(
+            (by_id["a"].created_at, by_id["a"].updated_at),
+            (1, 1),
+            "unchanged row kept"
+        );
+        assert_eq!(by_id["b"].rate_kbps, 200);
+        assert_eq!(by_id["b"].created_at, 1);
+        assert!(by_id["b"].updated_at > 1, "changed row updated");
+        assert!(by_id["d"].created_at > 1, "new row inserted");
+        assert!(!by_id.contains_key("c"), "removed row deleted");
+        assert_eq!(
+            repo.list(Some("ss")).await.unwrap().len(),
+            1,
+            "other owners untouched"
+        );
+    }
 
     async fn pool() -> (tempfile::TempDir, crate::Pool) {
         let dir = tempfile::Builder::new()
