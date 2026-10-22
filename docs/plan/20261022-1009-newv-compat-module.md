@@ -12,11 +12,20 @@ client addresses and expiry, and calls each node by host and port. The
 contract, read from a running container (deploy repository,
 `docs/newv-migration.md`):
 
-- Backend to node, `httpService` on container port 45996: `/api/add_peer`
-  (`public_key`, `allow_ip`, `expire_time`), `/api/del_peer`,
-  `/verify_peer`. Requests carry a JWT signed with a shared verify key
-  (HMAC); responses use `{ code, msg, data }`. HTTP methods, the body
-  encoding and the JWT claims are not confirmed.
+- Backend to node, `httpService` on container port 45996, plain HTTP,
+  confirmed by capture and by probing an empty port on 2026-10-22:
+  - `POST /api/add_peer`, JSON
+    `{"public_key": "<base64>", "allow_ip": "22.x.x.x/32", "expire_time": <unix>}`.
+  - `POST /api/del_peer`, JSON `{"public_key": "<base64>"}`; an unknown key
+    still answers success.
+  - The `Authorization` header carries the shared key verbatim (no JWT).
+  - Every answer is HTTP 200 with `{"code", "msg", "data": {}}`: `200` with
+    an empty `msg` on success; `1001` with the decoder's message for
+    malformed JSON or a bad public key; `1003` "字段无效" for a missing or
+    wrong `Authorization`; `1004` "时间已失效" when `expire_time` is not in
+    the future.
+  - `/api/verify_peer` answers 401 without a JWT and was never seen from
+    the backend; it is not part of the contract nsp serves.
 - Peers are short-lived: on one port 1804 stored peers against 140-215
   online users, each removed at `expire_time`. The server interface is
   `22.0.0.1/8`; peers carry no pre-shared key.
@@ -55,7 +64,7 @@ Configuration `[newv]`:
 |---|---|
 | `enabled` | default `false` |
 | `listen` | listener address, default `0.0.0.0:45996` |
-| `verify_key` | shared JWT key; required when enabled; env override |
+| `verify_key` | shared key compared with the `Authorization` header; required when enabled; env override |
 | `allow_from` | source addresses or CIDRs allowed to call the listener; empty means any |
 | `route_id` | reported line id, default `<domain>:<wireguard port>` |
 | `report_url` | online-count URL; empty disables that report |
@@ -68,15 +77,16 @@ without a WireGuard subnet is an error.
 
 Listener (its own axum listener, not the admin API):
 
-- Check the source against `allow_from`, then verify the JWT with
-  `verify_key`.
-- `add_peer`: the user id is derived from the public key in a path-safe
-  form. Create the user with `expires_at = expire_time` if absent,
-  otherwise update `expires_at`; ensure one peer with that key, the given
-  address and no pre-shared key, replacing it if the address changed.
-- `del_peer`: delete the user.
-- `verify_peer`: report whether an unexpired user exists for the key.
-- Responses in the newv `{ code, msg, data }` shape with the newv codes.
+- Check the source against `allow_from`, then compare `Authorization` with
+  `verify_key` in constant time; a mismatch answers `1003`.
+- `add_peer`: reject a malformed body or key with `1001` and an
+  `expire_time` not in the future with `1004`. The user id is derived from
+  the public key in a path-safe form. Create the user with
+  `expires_at = expire_time` if absent, otherwise update `expires_at`;
+  ensure one peer with that key, the given address and no pre-shared key,
+  replacing it if the address changed.
+- `del_peer`: delete the user if present; success either way.
+- Answers keep the newv shape and codes, always with HTTP 200.
 - Each request is applied under the driver's existing peer lock, so a
   push is all-or-nothing.
 
@@ -94,36 +104,28 @@ Reporters (one task):
 Users created by the module are ordinary local users, so the admin UI
 lists them and the existing expiry, rate and traffic features apply.
 
-Tests first: configuration validation; JWT and allowlist rejection;
-`add_peer` create, renew, address change and idempotent repeat;
-`del_peer`; `verify_peer` before and after expiry; report bodies against a
-local HTTP stub.
+Tests first: configuration validation; key and allowlist rejection;
+`add_peer` create, renew, address change, idempotent repeat and the
+`1001`/`1003`/`1004` answers; `del_peer` of a known and an unknown key;
+report bodies against a local HTTP stub.
 
 Deployment (deploy repository, after this lands): role variables for the
 section and publishing the listener on the host port the backend already
 calls.
 
-## Open questions (block implementation of the listener)
+## Open questions
 
-1. Capture of real `add_peer` and `del_peer` requests, or the contract from
-   the backend's owner: method, body encoding, where the JWT travels, its
-   claims (`key` appears among the field names), and the response codes
-   the backend checks. Capturing them means a short packet capture on the
-   newv host port; it holds live keys and needs approval.
-2. Whether `verify_peer` is still called, and with what.
-3. The production verify key and line API key (not read from the host).
+Resolved on 2026-10-22 by capture and probing (see Context). The production
+keys stay in the deployment's vault.
 
 ## Risks
 
-- A wrong guess at the request format fails every push; hence the capture
-  before the listener is built. The reporters and configuration do not
-  depend on it.
 - Several thousand users per instance from short-lived peers: the user
   table, the expiry sweep and IPAM scans must stay cheap at that size;
   covered by a test at 5000 peers.
-- The listener is reachable from the backend's addresses only through
-  `allow_from` and the JWT; with an empty allowlist the JWT alone
-  protects it, as in newv.
+- The shared key travels in clear over plain HTTP, as in newv. Restrict
+  the listener with `allow_from` to the backend's addresses; with an empty
+  allowlist the key alone protects it.
 
 ## Scope
 

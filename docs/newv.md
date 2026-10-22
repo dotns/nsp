@@ -6,8 +6,7 @@ expiry; nsp runs standalone with the `[newv]` section enabled. The section is
 off by default and cannot be combined with managed mode (`control.enabled`).
 
 Status: the two reports below are implemented. Accepting the backend's peer
-pushes (`/api/add_peer`, `/api/del_peer`, `/verify_peer`) follows once their
-request format is confirmed.
+pushes (`POST /api/add_peer`, `POST /api/del_peer`) follows.
 
 ## Configuration
 
