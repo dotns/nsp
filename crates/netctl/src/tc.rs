@@ -514,6 +514,30 @@ impl TcManager for ShellTcManager {
     }
 }
 
+const SYS_CLASS_NET: &str = "/sys/class/net";
+
+/// Names of the network devices listed under `root` (`/sys/class/net`).
+///
+/// The directory also holds driver control files such as the bonding
+/// driver's `bonding_masters`; only entries that expose an `ifindex`
+/// attribute are devices.
+async fn net_devices(root: &Path) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let mut entries = tokio::fs::read_dir(root).await?;
+    while let Some(entry) = entries.next_entry().await? {
+        match tokio::fs::metadata(entry.path().join("ifindex")).await {
+            Ok(_) => out.push(entry.file_name().to_string_lossy().into_owned()),
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone)]
 struct ShellTcKernel {
     bin: String,
@@ -888,9 +912,7 @@ impl TcKernel for ShellTcKernel {
 
     async fn list(&self) -> Result<Vec<LiveTcRule>> {
         let mut out = Vec::new();
-        let mut dirs = tokio::fs::read_dir(Path::new("/sys/class/net")).await?;
-        while let Some(entry) = dirs.next_entry().await? {
-            let dev = entry.file_name().to_string_lossy().to_string();
+        for dev in net_devices(Path::new(SYS_CLASS_NET)).await? {
             let live = self.filter_json(&dev, TC_PARENT_ROOT).await?;
             out.extend(parse_tc_filter_json(&dev, TC_PARENT_ROOT, &live)?);
         }
@@ -899,9 +921,7 @@ impl TcKernel for ShellTcKernel {
 
     async fn list_ingress_redirects(&self) -> Result<Vec<IngressRedirect>> {
         let mut out = Vec::new();
-        let mut dirs = tokio::fs::read_dir(Path::new("/sys/class/net")).await?;
-        while let Some(entry) = dirs.next_entry().await? {
-            let dev = entry.file_name().to_string_lossy().to_string();
+        for dev in net_devices(Path::new(SYS_CLASS_NET)).await? {
             let live = self.filter_json(&dev, TC_INGRESS_PARENT).await?;
             out.extend(parse_tc_ingress_redirect_json(&dev, &live)?);
         }
@@ -1617,6 +1637,21 @@ mod tests {
 
     use super::*;
     use std::collections::HashMap;
+
+    #[tokio::test]
+    async fn net_devices_skips_entries_that_are_not_devices() {
+        let root = tempfile::tempdir().unwrap();
+        for dev in ["eth0", "wg0"] {
+            std::fs::create_dir(root.path().join(dev)).unwrap();
+            std::fs::write(root.path().join(dev).join("ifindex"), "1\n").unwrap();
+        }
+        // The bonding driver adds this control file next to the devices.
+        std::fs::write(root.path().join("bonding_masters"), "\n").unwrap();
+
+        let mut devices = net_devices(root.path()).await.unwrap();
+        devices.sort();
+        assert_eq!(devices, ["eth0", "wg0"]);
+    }
 
     mod readable_kernel_state {
         use super::*;
