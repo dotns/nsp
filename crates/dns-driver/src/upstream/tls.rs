@@ -290,7 +290,7 @@ impl ServerCertVerifier for AcceptAnyVerifier {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -577,8 +577,16 @@ mod tests {
     /// A DoT server answering every query on a connection until the client
     /// closes it, or only the first when `close_after_answer`. Returns its
     /// address and the number of connections it accepted.
-    async fn counting_server(
+    pub(crate) async fn counting_server(
         close_after_answer: bool,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        delayed_server(close_after_answer, Duration::ZERO).await
+    }
+
+    /// As [`counting_server`], answering each query after `delay`.
+    pub(crate) async fn delayed_server(
+        close_after_answer: bool,
+        delay: Duration,
     ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let (acceptor, _) = self_signed_acceptor();
@@ -606,6 +614,7 @@ mod tests {
                         if tls.read_exact(&mut buf).await.is_err() {
                             return;
                         }
+                        tokio::time::sleep(delay).await;
                         let reply = build_noerror_response(&buf);
                         let _ = tls.write_all(&(reply.len() as u16).to_be_bytes()).await;
                         let _ = tls.write_all(&reply).await;
