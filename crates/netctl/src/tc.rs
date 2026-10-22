@@ -428,6 +428,8 @@ impl TcManager for ShellTcManager {
             .collect();
 
         let live = self.kernel.list().await?;
+        let live_identities: HashSet<TcRuleIdentity> =
+            live.iter().map(|live| live.identity.clone()).collect();
         let stale = live
             .into_iter()
             .filter(|live| {
@@ -436,7 +438,22 @@ impl TcManager for ShellTcManager {
             .collect::<Vec<_>>();
         self.delete_rules(&stale, &desired_rules).await?;
 
-        self.ensure_rules(&desired_rules).await?;
+        // A rule identical to the persisted one and present in the kernel
+        // needs no tc call; running tc for every rule on every apply made
+        // each change cost as much as the whole set.
+        let previous: HashMap<&TcRuleIdentity, &StoredTcRule> = previous_rules
+            .iter()
+            .map(|rule| (&rule.identity, rule))
+            .collect();
+        let changed: Vec<StoredTcRule> = desired_rules
+            .iter()
+            .filter(|rule| {
+                previous.get(&rule.identity) != Some(rule)
+                    || !live_identities.contains(&rule.identity)
+            })
+            .cloned()
+            .collect();
+        self.ensure_rules(&changed).await?;
         let mut remaining_rules = self.persisted_rules(None).await?;
         remaining_rules.retain(|rule| rule.identity.owner != owner);
         remaining_rules.extend(desired_rules);
@@ -2482,6 +2499,74 @@ mod tests {
             }]
         );
         assert_eq!(kernel.ensured().await.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn apply_runs_tc_only_for_new_changed_or_missing_rules() {
+        let (_dir, pool) = pool().await;
+        let kernel = Arc::new(MockTcKernel::default());
+        let mgr = manager(pool, kernel.clone());
+        let rule = |class, port, rate: u64| DesiredClass {
+            rate_kbps: rate,
+            ..desired(class, FilterSpec::TcpDstPort(port))
+        };
+        mgr.apply(
+            TcOwner::SsDriver,
+            vec![rule(0x1000, 10000, 100), rule(0x1001, 10001, 100)],
+        )
+        .await
+        .unwrap();
+        kernel.clear_calls().await;
+
+        // Unchanged: nothing to run.
+        mgr.apply(
+            TcOwner::SsDriver,
+            vec![rule(0x1000, 10000, 100), rule(0x1001, 10001, 100)],
+        )
+        .await
+        .unwrap();
+        assert!(kernel.ensured().await.is_empty());
+
+        // One rate changed, one rule added.
+        mgr.apply(
+            TcOwner::SsDriver,
+            vec![
+                rule(0x1000, 10000, 100),
+                rule(0x1001, 10001, 200),
+                rule(0x1002, 10002, 100),
+            ],
+        )
+        .await
+        .unwrap();
+        let mut changed: Vec<u32> = kernel
+            .ensured()
+            .await
+            .iter()
+            .map(|id| id.class_id().unwrap())
+            .collect();
+        changed.sort_unstable();
+        assert_eq!(changed, vec![0x1001, 0x1002]);
+        kernel.clear_calls().await;
+
+        // A rule gone from the kernel is put back.
+        let lost = kernel
+            .snapshot()
+            .await
+            .into_iter()
+            .find(|id| id.class_id().unwrap() == 0x1000)
+            .unwrap();
+        kernel.state.lock().await.live.remove(&lost);
+        mgr.apply(
+            TcOwner::SsDriver,
+            vec![
+                rule(0x1000, 10000, 100),
+                rule(0x1001, 10001, 200),
+                rule(0x1002, 10002, 100),
+            ],
+        )
+        .await
+        .unwrap();
+        assert_eq!(kernel.ensured().await, vec![lost]);
     }
 
     #[tokio::test]

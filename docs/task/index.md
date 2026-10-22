@@ -95,3 +95,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261022-1557-wg-forwarding-parity Clamp tunnel TCP MSS and redirect client DNS like newv**](20261022-1557-wg-forwarding-parity.md) `P0`
 - [x] [**20261022-1648-dns-reuse-and-cache Reuse DoT connections and cache DNS answers**](20261022-1648-dns-reuse-and-cache.md) `P0`
 - [x] [**20261022-1707-wg-tool-in-image Ship the wg tool in the release image**](20261022-1707-wg-tool-in-image.md) `P2`
+- [x] [**20261022-1725-tc-apply-changed-only Apply only changed tc rules**](20261022-1725-tc-apply-changed-only.md) `P0`
