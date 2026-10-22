@@ -15,6 +15,8 @@ use tokio::sync::Mutex;
 #[derive(Debug, Default)]
 pub(crate) struct RecordingBackend {
     pub(crate) peers: Mutex<HashMap<[u8; 32], BackendPeer>>,
+    /// Age of each peer's last handshake, as the data plane reports it.
+    pub(crate) handshakes: Mutex<HashMap<[u8; 32], std::time::Duration>>,
 }
 
 #[async_trait]
@@ -46,7 +48,21 @@ impl WgBackend for RecordingBackend {
         Ok(())
     }
     async fn list_peer_stats(&self) -> WgResult<Vec<BackendPeerStats>> {
-        Ok(Vec::new())
+        let handshakes = self.handshakes.lock().await;
+        Ok(self
+            .peers
+            .lock()
+            .await
+            .values()
+            .map(|peer| BackendPeerStats {
+                public_key: peer.public_key,
+                allowed_ip: Some(peer.allowed_ip),
+                preshared_key: peer.preshared_key,
+                rx_bytes: 0,
+                tx_bytes: 0,
+                last_handshake: handshakes.get(&peer.public_key).copied(),
+            })
+            .collect())
     }
     fn availability(&self) -> BackendAvailability {
         BackendAvailability::ok()

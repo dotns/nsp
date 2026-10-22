@@ -1,6 +1,7 @@
 //! WireGuard metrics in the format of `prometheus_wireguard_exporter` 3.2.2,
 //! which newv nodes exposed for traffic dashboards: unauthenticated
-//! `GET /metrics`, gated by a source allowlist.
+//! `GET /metrics`, gated by a source allowlist, listing the peers with a
+//! handshake in the last 600 s like newv did.
 
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -58,6 +59,7 @@ async fn scrape(
     };
     let peers: Vec<ExportPeer> = peers
         .into_iter()
+        .filter(|peer| recently_active(peer.last_handshake_secs))
         .map(|peer| ExportPeer {
             public_key: base64::engine::general_purpose::STANDARD
                 .encode(peer.public_key.as_bytes()),
@@ -73,6 +75,16 @@ async fn scrape(
         render(state.wg.interface(), &peers, now),
     )
         .into_response()
+}
+
+/// newv dropped a peer from its interface 600 s after its last handshake,
+/// so its exporter only listed peers active within that window. Exporting
+/// the same set keeps the series count at the newv level instead of one
+/// series per pushed, unexpired peer.
+const ACTIVE_WINDOW_SECS: u64 = 600;
+
+fn recently_active(handshake_age: Option<u64>) -> bool {
+    handshake_age.is_some_and(|age| age < ACTIVE_WINDOW_SECS)
 }
 
 /// Name, help, type and value of one exporter family.
