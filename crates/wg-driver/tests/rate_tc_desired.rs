@@ -139,7 +139,8 @@ impl WgBackend for CannedKernelBackend {
                 preshared_key: peer.preshared_key,
                 rx_bytes: 0,
                 tx_bytes: 0,
-                last_handshake: None,
+                // Installed peers count as active, so rated ones are shaped.
+                last_handshake: Some(std::time::Duration::from_secs(5)),
             })
             .collect())
     }
