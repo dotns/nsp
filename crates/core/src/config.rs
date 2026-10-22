@@ -584,6 +584,14 @@ pub struct WireguardConfig {
         serialize_with = "ser_opt_secret"
     )]
     pub private_key: Option<SecretString>,
+    /// Clamp the MSS of TCP SYNs through the WireGuard interface to this
+    /// value (536..=1460), for clients behind links with a smaller MTU.
+    #[serde(default)]
+    pub tcp_mss: Option<u16>,
+    /// Send client DNS (UDP 53) addressed to anything but the node itself
+    /// to this address, normally the DNS forwarder's primary bind.
+    #[serde(default)]
+    pub dns_redirect: Option<Ipv4Addr>,
 }
 
 impl Default for WireguardConfig {
@@ -597,6 +605,8 @@ impl Default for WireguardConfig {
             backend: default_wg_backend(),
             max_peers_per_user: default_wg_max_peers_per_user(),
             private_key: None,
+            tcp_mss: None,
+            dns_redirect: None,
         }
     }
 }
@@ -634,6 +644,13 @@ impl WireguardConfig {
             return Err("wireguard.max_peers_per_user must be between 1 and 64".to_owned());
         }
         self.server_private_key()?;
+        if let Some(mss) = self.tcp_mss {
+            if !(536..=1460).contains(&mss) {
+                return Err(format!(
+                    "wireguard.tcp_mss must be between 536 and 1460, got {mss}"
+                ));
+            }
+        }
         Ok(())
     }
 }
@@ -1262,6 +1279,22 @@ mod tests {
             serde_json::to_value(&plain).unwrap(),
             serde_json::json!({ "url": "1.1.1.1", "tls_insecure": false, "tls_server_name": null })
         );
+    }
+
+    #[test]
+    fn wireguard_forwarding_settings_parse_and_validate() {
+        let cfg = decode_config("[wireguard]\ntcp_mss = 1300\ndns_redirect = \"22.0.0.1\"\n")
+            .expect("forwarding settings decode");
+        assert_eq!(cfg.wireguard.tcp_mss, Some(1300));
+        assert_eq!(cfg.wireguard.dns_redirect, Some(Ipv4Addr::new(22, 0, 0, 1)));
+        assert_eq!(decode_config("").unwrap().wireguard.tcp_mss, None);
+
+        for bad in [0, 535, 1461] {
+            let err = decode_config(&format!("[wireguard]\ntcp_mss = {bad}\n"))
+                .expect_err("out of range")
+                .to_string();
+            assert!(err.contains("wireguard.tcp_mss"), "{bad}: {err}");
+        }
     }
 
     #[test]

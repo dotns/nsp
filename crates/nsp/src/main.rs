@@ -209,6 +209,12 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         {
             wg = wg.with_server_private_key(private);
         }
+        if let Some(mss) = config.wireguard.tcp_mss {
+            wg = wg.with_tcp_mss(mss);
+        }
+        if let Some(target) = config.wireguard.dns_redirect {
+            wg = wg.with_dns_redirect(target);
+        }
         if let Some(mgr) = iptables.clone() {
             wg.set_iptables(mgr).await;
         }

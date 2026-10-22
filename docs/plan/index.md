@@ -64,3 +64,4 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20261022-1009-newv-compat-module Serve the newv node contract from nsp as an optional module**](20261022-1009-newv-compat-module.md) `2026-10-22`
 - [x] [**20261022-1445-wg-configured-server-key Take the WireGuard server key from the configuration**](20261022-1445-wg-configured-server-key.md) `2026-10-22`
 - [x] [**20261022-1533-dns-newv-parity Resolve like newv: DoT client certificates, private CAs and static hosts**](20261022-1533-dns-newv-parity.md) `2026-10-22`
+- [x] [**20261022-1557-wg-forwarding-parity Clamp tunnel TCP MSS and redirect client DNS like newv**](20261022-1557-wg-forwarding-parity.md) `2026-10-22`
