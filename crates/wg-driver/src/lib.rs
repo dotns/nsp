@@ -202,6 +202,10 @@ struct WgDriverInner {
     tc_manager: Option<Arc<dyn TcManager>>,
     /// Server key from the configuration; overrides the stored one.
     configured_server_key: Option<Zeroizing<[u8; 32]>>,
+    /// MSS that tunnelled TCP SYNs are clamped to.
+    tcp_mss: Option<u16>,
+    /// Target of client DNS addressed to anything but the node.
+    dns_redirect: Option<Ipv4Addr>,
     /// True only after both the WG interface and its IFB root qdiscs were
     /// successfully provisioned through `tc_manager`.
     wg_tc_available: RwLock<bool>,
@@ -359,6 +363,8 @@ impl WgDriver {
                 iptables: RwLock::new(None),
                 tc_manager: None,
                 configured_server_key: None,
+                tcp_mss: None,
+                dns_redirect: None,
                 wg_tc_available: RwLock::new(false),
                 wg_tc_apply_degraded: RwLock::new(false),
                 wg_class_ids: Mutex::new(WgClassIdAllocator::default()),
@@ -663,6 +669,24 @@ impl WgDriver {
         self
     }
 
+    /// Clamp the MSS of TCP SYNs entering and leaving the interface. Must
+    /// be called before cloning or spawning the driver.
+    pub fn with_tcp_mss(mut self, mss: u16) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("tcp mss must be set before cloning WgDriver")
+            .tcp_mss = Some(mss);
+        self
+    }
+
+    /// Send client UDP DNS addressed to anything but the node itself to
+    /// `target`. Must be called before cloning or spawning the driver.
+    pub fn with_dns_redirect(mut self, target: Ipv4Addr) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("dns redirect must be set before cloning WgDriver")
+            .dns_redirect = Some(target);
+        self
+    }
+
     /// Attach the tc manager used for WireGuard rate-cap scaffolding.
     /// Must be called before cloning or spawning the driver.
     pub fn with_tc_manager(mut self, mgr: Arc<dyn TcManager>) -> Self {
@@ -914,6 +938,30 @@ impl WgDriver {
             )
             .with_comment(format!("wg-driver {iface} forward in")),
         );
+        if let Some(mss) = self.inner.tcp_mss {
+            for dir in ["-i", "-o"] {
+                rules.push(
+                    RuleSpec::new(
+                        "mangle",
+                        "FORWARD",
+                        format!("{dir} {iface} -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss {mss}"),
+                    )
+                    .with_comment(format!("wg-driver {iface} mss {dir}")),
+                );
+            }
+        }
+        if let Some(target) = self.inner.dns_redirect {
+            rules.push(
+                RuleSpec::new(
+                    "nat",
+                    "PREROUTING",
+                    format!(
+                        "-i {iface} -p udp --dport 53 -m addrtype ! --dst-type LOCAL -j DNAT --to-destination {target}"
+                    ),
+                )
+                .with_comment(format!("wg-driver {iface} dns redirect")),
+            );
+        }
         if let Err(err) = mgr
             .register(Source::WgDriver, rules, Default::default())
             .await
@@ -2778,6 +2826,101 @@ mod tests {
 
         assert_eq!(tc.dev_root_probes(), vec!["wg-test".to_owned()]);
         assert!(driver.wg_tc_available().await);
+    }
+
+    /// Records the rule specs the driver registers.
+    #[derive(Default)]
+    struct RecordingIptables {
+        rules: tokio::sync::Mutex<Vec<nsp_netctl::RuleSpec>>,
+    }
+
+    #[async_trait::async_trait]
+    impl nsp_netctl::IptablesManager for RecordingIptables {
+        async fn register(
+            &self,
+            _source: nsp_netctl::Source,
+            rules: Vec<nsp_netctl::RuleSpec>,
+            _opts: nsp_netctl::RegisterOptions,
+        ) -> NetctlResult<Vec<nsp_netctl::StoredRule>> {
+            self.rules.lock().await.extend(rules);
+            Ok(Vec::new())
+        }
+        async fn remove_by_source(&self, _source: nsp_netctl::Source) -> NetctlResult<usize> {
+            Ok(0)
+        }
+        async fn remove_user_rule(&self, _id: &str) -> NetctlResult<()> {
+            Ok(())
+        }
+        async fn remove_control_rule(&self, _id: &str) -> NetctlResult<()> {
+            Ok(())
+        }
+        async fn list(
+            &self,
+            _filter: nsp_netctl::ListFilter,
+        ) -> NetctlResult<Vec<nsp_netctl::StoredRule>> {
+            Ok(Vec::new())
+        }
+        async fn verify(
+            &self,
+            _spec: &nsp_netctl::RuleSpec,
+            _opts: nsp_netctl::RegisterOptions,
+        ) -> NetctlResult<()> {
+            Ok(())
+        }
+        async fn reconcile(&self) -> NetctlResult<ReconcileReport> {
+            Ok(ReconcileReport::default())
+        }
+    }
+
+    async fn baseline_specs(driver: &WgDriver) -> Vec<(String, String, String)> {
+        let recorder = Arc::new(RecordingIptables::default());
+        driver.set_iptables(recorder.clone()).await;
+        driver.install_baseline_rules().await;
+        let rules = recorder.rules.lock().await;
+        rules
+            .iter()
+            .map(|r| (r.table.clone(), r.chain.clone(), r.spec.clone()))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn baseline_rules_clamp_mss_and_redirect_dns_when_configured() {
+        let (_dir, pool) = pool().await;
+        let driver = WgDriver::new(cfg(), pool, master_key(), None)
+            .with_tcp_mss(1300)
+            .with_dns_redirect(Ipv4Addr::new(10, 66, 66, 1));
+
+        let specs = baseline_specs(&driver).await;
+
+        for dir in ["-i", "-o"] {
+            let spec =
+                format!("{dir} wg-test -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1300");
+            assert!(
+                specs.contains(&("mangle".into(), "FORWARD".into(), spec.clone())),
+                "{spec} missing from {specs:?}"
+            );
+        }
+        let dnat = "-i wg-test -p udp --dport 53 -m addrtype ! --dst-type LOCAL -j DNAT --to-destination 10.66.66.1";
+        assert!(
+            specs.contains(&("nat".into(), "PREROUTING".into(), dnat.into())),
+            "{specs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn baseline_rules_without_settings_stay_as_before() {
+        let (_dir, pool) = pool().await;
+        let driver = WgDriver::new(cfg(), pool, master_key(), None);
+
+        let specs = baseline_specs(&driver).await;
+
+        assert_eq!(specs.len(), 3, "{specs:?}");
+        assert!(specs
+            .iter()
+            .all(|(table, _, _)| table == "nat" || table == "filter"));
+        assert!(!specs
+            .iter()
+            .any(|(_, _, spec)| spec.contains("TCPMSS") || spec.contains("DNAT")));
     }
 
     #[tokio::test]

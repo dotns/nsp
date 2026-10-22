@@ -60,6 +60,17 @@ tls_client_key = "/etc/nsp/dns/client-key.pem"
 "k.cloud.com" = "22.0.0.1"
 ```
 
+newv also sent client DNS addressed elsewhere (UDP 53 to anything outside
+22.0.0.0/30) to its resolver, and clamped the MSS of every tunnelled TCP
+SYN to 1300; without the clamp, clients on smaller-MTU links stall on large
+transfers. In nsp:
+
+```toml
+[wireguard]
+tcp_mss = 1300
+dns_redirect = "22.0.0.1"
+```
+
 The certificate files come from the newv image (`/etc/coredns/client/`,
 `/etc/coredns/ca/`). DNS settings live in the database: `[dns]` in
 `nsp.toml` seeds them on a node whose settings were never set; change them

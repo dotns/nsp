@@ -406,6 +406,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn validate_accepts_mss_clamp_and_dns_redirect() {
+        let (_dir, pool) = pool().await;
+        let backend = Arc::new(MockBackend::new());
+        let mgr = DefaultManager::new(backend.clone(), pool);
+
+        let rules = vec![
+            RuleSpec::new(
+                "mangle",
+                "FORWARD",
+                "-i wg0 -p tcp --tcp-flags SYN,RST SYN -j TCPMSS --set-mss 1300",
+            ),
+            RuleSpec::new(
+                "nat",
+                "PREROUTING",
+                "-i wg0 -p udp --dport 53 -m addrtype ! --dst-type LOCAL -j DNAT --to-destination 22.0.0.1",
+            ),
+        ];
+        mgr.register(Source::WgDriver, rules, Default::default())
+            .await
+            .expect("forwarding parity rules are allowed");
+        assert_eq!(backend.snapshot().await.len(), 2);
+    }
+
+    #[tokio::test]
     async fn validate_rejects_unknown_table_and_chain() {
         let (_dir, pool) = pool().await;
         let backend = Arc::new(MockBackend::new());

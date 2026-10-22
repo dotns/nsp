@@ -133,6 +133,8 @@ const ALLOWED_FLAGS: &[&str] = &[
     "--to-source",
     "--limit",
     "--limit-burst",
+    "--set-mss",
+    "--dst-type",
 ];
 
 pub struct DefaultManager {

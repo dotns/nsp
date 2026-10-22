@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-10-22 17:10 [completed]
+
+`wireguard.tcp_mss` (`NSP_WG_TCP_MSS`) clamps the MSS of TCP SYNs entering
+and leaving the WireGuard interface (mangle FORWARD), and
+`wireguard.dns_redirect` (`NSP_WG_DNS_REDIRECT`) DNATs client UDP 53 that is
+not addressed to the node to the given address. Both are off unless set.
+The iptables manager now allows `--set-mss` and `--dst-type`. newv nodes did
+both (MSS 1300, DNS to their resolver); a newv client on nsp stalled on
+downloads. See [20261022-1557-wg-forwarding-parity](task/20261022-1557-wg-forwarding-parity.md).
+
 ## 2026-10-22 16:30 [completed]
 
 The DNS forwarder can resolve the way newv nodes did. A `tls://` upstream

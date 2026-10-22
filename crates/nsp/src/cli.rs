@@ -141,6 +141,14 @@ pub struct ServeArgs {
     #[arg(long, env = "NSP_WG_PRIVATE_KEY")]
     pub wireguard_private_key: Option<String>,
 
+    /// Override `wireguard.tcp_mss`.
+    #[arg(long, env = "NSP_WG_TCP_MSS")]
+    pub wireguard_tcp_mss: Option<u16>,
+
+    /// Override `wireguard.dns_redirect`.
+    #[arg(long, env = "NSP_WG_DNS_REDIRECT")]
+    pub wireguard_dns_redirect: Option<std::net::Ipv4Addr>,
+
     /// Override `obfuscation.enabled`.
     #[arg(long, env = "NSP_OBFUSCATION")]
     pub obfuscation_enabled: Option<bool>,
@@ -516,6 +524,12 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
     }
     if let Some(ref key) = args.wireguard_private_key {
         cfg.wireguard.private_key = Some(SecretString::from(key.clone()));
+    }
+    if let Some(mss) = args.wireguard_tcp_mss {
+        cfg.wireguard.tcp_mss = Some(mss);
+    }
+    if let Some(ip) = args.wireguard_dns_redirect {
+        cfg.wireguard.dns_redirect = Some(ip);
     }
     cfg.wireguard.validate().map_err(anyhow::Error::msg)?;
     cfg.validate_newv().map_err(anyhow::Error::msg)?;

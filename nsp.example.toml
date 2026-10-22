@@ -55,6 +55,12 @@ backend = "kernel"
 # generates one on first start and keeps it. Set it when clients already hold
 # configs for a key chosen elsewhere; it replaces a different stored key.
 # private_key = ""
+# Clamp the MSS of TCP SYNs through the tunnel (536..=1460), for clients
+# behind links with a smaller MTU; newv nodes used 1300.
+# tcp_mss = 1300
+# Send client UDP DNS addressed to anything but this node to this address,
+# normally dns.primary_bind.
+# dns_redirect = "22.0.0.1"
 # Per-peer rate limit is set via API: PUT /api/users/{id}/wg/rate body {kbps: N} (0..=1_000_000; 0 = unlimited).
 # Same kernel-tc + ifb requirement as Shadowsocks rate caps (see [shadowsocks].ingress_devs comment). Userspace WG backend does NOT install rate caps.
 
