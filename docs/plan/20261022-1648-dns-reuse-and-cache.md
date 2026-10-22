@@ -60,3 +60,7 @@ NXDOMAIN cached; SERVFAIL and TTL 0 not cached; bounded size.
 
 - 2026-10-22 16:48: approved by the user ("修复下").
 - 2026-10-22: implemented as proposed; served TTLs are capped at 120 s too.
+- 2026-10-22: on 19731 the pool still opened about 10 connections/s: the
+  forwarder aborted the slower upstream of each race, dropping its pooled
+  connection. Losers now run to completion (bounded by their timeout) and
+  return their connection.

@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-10-22 17:45 [completed]
+
+The DNS forwarder no longer aborts the upstreams that lose a race: they run
+to completion within their timeout, so their DoT connection goes back to
+the pool instead of being dropped, which had kept about 10 new connections
+per second on 19731. See [20261022-1648-dns-reuse-and-cache](task/20261022-1648-dns-reuse-and-cache.md).
+
 ## 2026-10-22 17:20 [completed]
 
 The DNS forwarder reuses DoT connections and caches answers. Each upstream

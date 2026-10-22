@@ -15,7 +15,6 @@ use std::time::Duration;
 
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::{rdata::A, RData, Record, RecordType};
-use tokio::task::JoinSet;
 use tracing::debug;
 
 use crate::cache::AnswerCache;
@@ -86,7 +85,10 @@ pub async fn forward(query: &[u8], group: &UpstreamSet) -> Vec<u8> {
     if let Some(hit) = parsed.as_ref().and_then(|q| group.cache.lookup(q)) {
         return hit;
     }
-    let mut tasks: JoinSet<Result<Vec<u8>, DnsError>> = JoinSet::new();
+    // Each upstream runs to completion on its own, bounded by its timeout:
+    // aborting the losers of the race would drop their pooled DoT
+    // connections and force a new handshake on the next query.
+    let (tx, mut rx) = tokio::sync::mpsc::channel(group.upstreams.len().max(1));
     for up in &group.upstreams {
         let addr = up.addr.clone();
         let proto = up.proto;
@@ -95,8 +97,9 @@ pub async fn forward(query: &[u8], group: &UpstreamSet) -> Vec<u8> {
         let tls_files = up.tls_files.clone();
         let to = group.timeout;
         let q = query.to_vec();
-        tasks.spawn(async move {
-            match proto {
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let result: Result<Vec<u8>, DnsError> = match proto {
                 UpstreamProto::Udp => plain::query_udp(&addr, &q, to).await,
                 UpstreamProto::Tcp => plain::query_tcp(&addr, &q, to).await,
                 UpstreamProto::Tls => {
@@ -110,17 +113,18 @@ pub async fn forward(query: &[u8], group: &UpstreamSet) -> Vec<u8> {
                     )
                     .await
                 }
-            }
+            };
+            let _ = tx.send(result).await;
         });
     }
+    drop(tx);
 
     let race = async {
-        while let Some(joined) = tasks.join_next().await {
-            match joined {
-                Ok(Ok(bytes)) if response_is_acceptable(&bytes) => return Some(bytes),
-                Ok(Ok(_)) => debug!("upstream returned non-acceptable rcode; waiting for siblings"),
-                Ok(Err(e)) => debug!("upstream failed: {e}"),
-                Err(e) => debug!("upstream task join error: {e}"),
+        while let Some(result) = rx.recv().await {
+            match result {
+                Ok(bytes) if response_is_acceptable(&bytes) => return Some(bytes),
+                Ok(_) => debug!("upstream returned non-acceptable rcode; waiting for siblings"),
+                Err(e) => debug!("upstream failed: {e}"),
             }
         }
         None
@@ -128,8 +132,6 @@ pub async fn forward(query: &[u8], group: &UpstreamSet) -> Vec<u8> {
 
     match tokio::time::timeout(group.timeout, race).await {
         Ok(Some(bytes)) => {
-            // Drop the JoinSet to abort any in-flight sibling tasks.
-            drop(tasks);
             if let Some(q) = &parsed {
                 group.cache.store(q, &bytes);
             }
@@ -348,6 +350,36 @@ mod tests {
         assert_eq!(second.metadata.id, 0xABCD);
         assert_eq!(second.answers.len(), 1);
         assert!(second.answers[0].ttl <= crate::cache::MAX_TTL);
+    }
+
+    #[tokio::test]
+    async fn a_slower_dot_upstream_keeps_its_connection_after_losing_a_race() {
+        use crate::upstream::tls::tests::delayed_server;
+        use std::sync::atomic::Ordering;
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (fast, _) = delayed_server(false, Duration::ZERO).await;
+        let (slow, slow_accepts) = delayed_server(false, Duration::from_millis(150)).await;
+        let dot = |addr: &str| ParsedUpstream {
+            proto: UpstreamProto::Tls,
+            addr: addr.to_owned(),
+            server_name: Some("localhost".into()),
+            tls_insecure: true,
+            tls_files: Default::default(),
+        };
+        let g = UpstreamSet {
+            upstreams: vec![dot(&fast), dot(&slow)],
+            timeout: Duration::from_secs(2),
+            hosts: Arc::default(),
+            cache: Arc::default(),
+        };
+
+        forward(&query_for("one.example.", RecordType::A), &g).await;
+        // Let the slow upstream finish its answer to the first query.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        forward(&query_for("two.example.", RecordType::A), &g).await;
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        assert_eq!(slow_accepts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
