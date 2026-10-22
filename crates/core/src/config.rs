@@ -64,6 +64,8 @@ pub struct ProxyConfig {
     /// and reconciles them into the local SQLite database.
     #[serde(default)]
     pub control: ControlConfig,
+    #[serde(default)]
+    pub newv: NewvConfig,
 }
 
 #[derive(Default, Deserialize)]
@@ -84,6 +86,7 @@ struct ProxyConfigUnchecked {
     backup: BackupConfig,
     expiry: ExpiryConfig,
     control: ControlConfig,
+    newv: NewvConfig,
 }
 
 impl From<ProxyConfigUnchecked> for ProxyConfig {
@@ -104,6 +107,7 @@ impl From<ProxyConfigUnchecked> for ProxyConfig {
             backup: value.backup,
             expiry: value.expiry,
             control: value.control,
+            newv: value.newv,
         }
     }
 }
@@ -123,7 +127,42 @@ impl ProxyConfig {
     pub fn validate(&self) -> Result<(), String> {
         self.wireguard.validate()?;
         self.obfuscation.validate()?;
-        self.split_tunnel.validate()
+        self.split_tunnel.validate()?;
+        self.validate_newv()
+    }
+
+    /// Checks the `[newv]` section against the rest of the configuration.
+    /// Run again after command-line and environment overrides.
+    pub fn validate_newv(&self) -> Result<(), String> {
+        let newv = &self.newv;
+        if !newv.enabled {
+            return Ok(());
+        }
+        if self.control.enabled {
+            return Err("newv.enabled cannot be combined with control.enabled".to_owned());
+        }
+        if !self.wireguard.enabled {
+            return Err("newv.enabled requires wireguard.enabled".to_owned());
+        }
+        if newv.line_api_url.is_some() && newv.line_api_key.is_none() {
+            return Err("newv.line_api_url requires newv.line_api_key".to_owned());
+        }
+        let reports = newv.report_url.is_some() || newv.line_api_url.is_some();
+        if reports && self.newv_route_id().is_none() {
+            return Err("newv reports need newv.route_id or http.domain".to_owned());
+        }
+        Ok(())
+    }
+
+    /// Line id sent in the newv reports: `newv.route_id`, otherwise
+    /// `<http.domain>:<wireguard.port>`.
+    pub fn newv_route_id(&self) -> Option<String> {
+        self.newv.route_id.clone().or_else(|| {
+            self.http
+                .domain
+                .as_ref()
+                .map(|domain| format!("{domain}:{}", self.wireguard.port))
+        })
     }
 }
 
@@ -1026,6 +1065,45 @@ fn default_control_status_interval_secs() -> u64 {
     60
 }
 
+/// newv node contract: the reports a newv central backend expects from a
+/// WireGuard node. Standalone nodes only; see `docs/newv.md`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NewvConfig {
+    pub enabled: bool,
+    /// Line id sent in both reports. Defaults to
+    /// `<http.domain>:<wireguard.port>`.
+    pub route_id: Option<String>,
+    /// Online-count URL, `POST {"online", "route_id"}` every 60 s. Unset
+    /// disables that report.
+    pub report_url: Option<String>,
+    /// Line-status URL, `PUT` every 10 s with the `APIKEY` header. Unset
+    /// disables that report.
+    pub line_api_url: Option<String>,
+    /// `APIKEY` header value for the line-status report.
+    #[serde(deserialize_with = "de_opt_secret", serialize_with = "ser_opt_secret")]
+    pub line_api_key: Option<SecretString>,
+    /// Name resolved through the local DNS forwarder for the DNS bit.
+    pub dns_probe_name: String,
+    /// URLs probed for the network bit; it is set when none of them answers.
+    /// Empty never sets it.
+    pub net_probes: Vec<String>,
+}
+
+impl Default for NewvConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            route_id: None,
+            report_url: None,
+            line_api_url: None,
+            line_api_key: None,
+            dns_probe_name: "google.com".to_owned(),
+            net_probes: Vec::new(),
+        }
+    }
+}
+
 /// DNS forwarder data plane. Wired into [`ProxyConfig`] in a later
 /// iteration (P6/P7) — defined here so the driver crate can consume
 /// the same types without a forward dependency on the binary.
@@ -1072,6 +1150,75 @@ mod tests {
 
     fn parse_port_range(value: &str) -> Result<PortRange, serde_json::Error> {
         serde_json::from_str(&format!("{value:?}"))
+    }
+
+    #[test]
+    fn newv_is_off_by_default_and_parses() {
+        let default_cfg = decode_config("").expect("default config decodes");
+        assert!(!default_cfg.newv.enabled);
+        assert_eq!(default_cfg.newv.dns_probe_name, "google.com");
+
+        let cfg = decode_config(
+            r#"
+            [http]
+            domain = "156.146.56.201"
+            [wireguard]
+            enabled = true
+            port = 19724
+            [newv]
+            enabled = true
+            report_url = "http://backend.example/api/app/sync/allow_ip"
+            line_api_url = "https://backend.example/v2/line_info"
+            line_api_key = "k"
+            net_probes = ["1.1.1.1"]
+            "#,
+        )
+        .expect("newv config decodes");
+        assert!(cfg.newv.enabled);
+        assert_eq!(cfg.newv_route_id().as_deref(), Some("156.146.56.201:19724"));
+        assert_eq!(cfg.newv.net_probes, vec!["1.1.1.1".to_owned()]);
+    }
+
+    #[test]
+    fn newv_route_id_overrides_the_domain() {
+        let cfg = decode_config(
+            r#"
+            [http]
+            domain = "node.example"
+            [newv]
+            route_id = "18.170.210.151:10020"
+            "#,
+        )
+        .expect("config decodes");
+        assert_eq!(cfg.newv_route_id().as_deref(), Some("18.170.210.151:10020"));
+    }
+
+    #[test]
+    fn newv_rejects_invalid_combinations() {
+        let cases = [
+            (
+                "[control]\nenabled = true\n[wireguard]\nenabled = true\n[newv]\nenabled = true\n",
+                "control.enabled",
+            ),
+            ("[newv]\nenabled = true\n", "wireguard.enabled"),
+            (
+                "[wireguard]\nenabled = true\n[newv]\nenabled = true\nroute_id = \"r\"\nline_api_url = \"https://x\"\n",
+                "line_api_key",
+            ),
+            (
+                "[wireguard]\nenabled = true\n[newv]\nenabled = true\nreport_url = \"https://x\"\n",
+                "route_id",
+            ),
+        ];
+        for (toml, needle) in cases {
+            let err = decode_config(toml).expect_err(toml).to_string();
+            assert!(err.contains(needle), "{toml}: {err}");
+        }
+    }
+
+    #[test]
+    fn newv_rejects_unknown_keys() {
+        assert!(decode_config("[newv]\nverify = 1\n").is_err());
     }
 
     #[test]
