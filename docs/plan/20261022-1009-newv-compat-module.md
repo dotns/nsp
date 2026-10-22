@@ -1,6 +1,6 @@
 # 20261022-1009-newv-compat-module Serve the newv node contract from nsp as an optional module
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-10-22 10:09
 - **approvedAt**: 2026-10-22 13:30
 - **relatedTask**: 20261022-1009-newv-compat-module
@@ -71,6 +71,8 @@ Configuration `[newv]`:
 | `line_api_url`, `line_api_key` | line-status URL and `APIKEY`; empty URL disables that report |
 | `dns_probe_name` | name resolved through the local DNS forwarder for the DNS bit, default `google.com` |
 | `net_probes` | URLs probed for the network bit; set when none answers |
+| `metrics_listen` | optional listener for the WireGuard exporter metrics |
+| `metrics_allow_from` | source addresses or CIDRs allowed to scrape; empty means any |
 
 Validation: enabling it with `control.enabled`, with WireGuard disabled, or
 without a WireGuard subnet is an error.
@@ -101,6 +103,20 @@ Reporters (one task):
   - `bandwidth` from the WireGuard interface's transmit counter.
   - `load` from `/proc/loadavg`.
 
+Prometheus WireGuard exporter compatibility (optional, `metrics_listen`):
+serve `GET /metrics` without authentication, gated by `metrics_allow_from`,
+with the three families `prometheus_wireguard_exporter` 3.2.2 exposes and
+the dashboards read: `wireguard_sent_bytes_total`,
+`wireguard_received_bytes_total` (counters) and
+`wireguard_latest_handshake_seconds` (gauge, the UNIX time of the last
+handshake, `0` if none), each labelled `interface`, `public_key` (base64)
+and `allowed_ips`. Values are read from the driver at scrape time. The
+nsp `/metrics` endpoint is unchanged.
+
+Cleanup: newv peers are short-lived, so users the module created
+(`newv-` id prefix) are deleted once `expires_at` has passed; a sweep runs
+every 10 minutes and wakes the reconciler.
+
 Users created by the module are ordinary local users, so the admin UI
 lists them and the existing expiry, rate and traffic features apply.
 
@@ -130,7 +146,7 @@ keys stay in the deployment's vault.
 ## Scope
 
 `crates/core/src/config.rs`, `crates/nsp/src/newv/` (listener, mapping,
-reporters), wiring in `crates/nsp/src/main.rs`, `nsp.example.toml`, a
+reporters, exporter, cleanup), wiring in `crates/nsp/src/main.rs`, `nsp.example.toml`, a
 `docs/newv.md` page, tests. No schema change.
 
 ## Alternatives
@@ -150,3 +166,8 @@ reporters), wiring in `crates/nsp/src/main.rs`, `nsp.example.toml`, a
   and both reporters are implemented (`crates/nsp/src/newv/`,
   `docs/newv.md`). `listen`, `verify_key` and `allow_from` arrive with the
   listener, which waits for the captured request format.
+- 2026-10-22: scope extended, by user approval, with the WireGuard exporter
+  compatibility listener and the cleanup of expired module users.
+- 2026-10-22: completed. Listener, exporter metrics and sweep are in
+  `crates/nsp/src/newv/{push,metrics}.rs`; `verify_peer` is not served.
+  The deploy role variables are follow-up work in the deploy repository.

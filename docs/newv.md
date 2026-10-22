@@ -5,20 +5,66 @@ central backend drives. The backend keeps owning users, client addresses and
 expiry; nsp runs standalone with the `[newv]` section enabled. The section is
 off by default and cannot be combined with managed mode (`control.enabled`).
 
-Status: the two reports below are implemented. Accepting the backend's peer
-pushes (`POST /api/add_peer`, `POST /api/del_peer`) follows.
+The module accepts the backend's peer pushes, sends the two reports the
+backend expects, can serve WireGuard exporter compatible metrics, and
+deletes the users it created once they expire.
 
 ## Configuration
 
 | Key | Default | Meaning |
 |---|---|---|
 | `newv.enabled` (`NSP_NEWV`) | `false` | Turn the module on. Needs `wireguard.enabled`. |
+| `newv.listen` | `0.0.0.0:45996` | Listener for the peer pushes. |
+| `newv.verify_key` (`NSP_NEWV_VERIFY_KEY`) | unset | Shared key the backend sends in `Authorization`; required. |
+| `newv.allow_from` | `[]` | Networks allowed to push; empty allows any. |
+| `newv.metrics_listen` | unset | Listener for the exporter compatible metrics; unset disables it. |
+| `newv.metrics_allow_from` | `[]` | Networks allowed to scrape; empty allows any. |
 | `newv.route_id` | `<http.domain>:<wireguard.port>` | Line id in both reports. |
 | `newv.report_url` | unset | Online-count URL; unset disables that report. |
 | `newv.line_api_url` | unset | Line-status URL; unset disables that report. |
 | `newv.line_api_key` (`NSP_NEWV_LINE_API_KEY`) | unset | `APIKEY` header; required with `line_api_url`. |
 | `newv.dns_probe_name` | `google.com` | Name resolved through the local DNS forwarder for the DNS bit. |
 | `newv.net_probes` | `[]` | URLs probed for the network bit; a URL without a scheme uses `http://`. |
+
+Set `wireguard.subnet` to the range the backend assigns from
+(`22.0.0.0/8`): nsp puts the server at its first host, `22.0.0.1`, as newv
+did.
+
+## Peer pushes
+
+Plain HTTP on `newv.listen`. A source outside `allow_from` gets HTTP 403;
+everything else gets HTTP 200 with `{"code", "msg", "data": {}}`.
+
+| Request | Effect |
+|---|---|
+| `POST /api/add_peer` `{"public_key", "allow_ip": "a.b.c.d/32", "expire_time"}` | Ensure user `newv-<hex key>` with `expires_at = expire_time` and one peer with that key at that address, without a pre-shared key. A repeat renews the expiry; a new address moves the peer. An address held by another pushed key moves to the new key. |
+| `POST /api/del_peer` `{"public_key"}` | Delete that user and its peer; an unknown key also succeeds. |
+
+| `code` | Meaning |
+|---|---|
+| `200` | Done |
+| `1001` | Malformed JSON, `allow_ip` not a `/32`, bad public key, or the address cannot be used (outside the subnet, held by a user the module does not own); `msg` says which |
+| `1003` | Missing or wrong `Authorization` (`msg` "字段无效") |
+| `1004` | `expire_time` is not in the future (`msg` "时间已失效") |
+
+The key travels in clear, as in newv: restrict `allow_from` to the backend's
+addresses. Every 10 minutes the module deletes its users whose expiry has
+passed; the expiry sweep has already removed their peers.
+
+## Exporter compatible metrics
+
+With `metrics_listen` set, `GET /metrics` there serves, without
+authentication, the families `prometheus_wireguard_exporter` 3.2.2 exposed on
+newv nodes, read from the driver at scrape time:
+
+| Family | Type | Value |
+|---|---|---|
+| `wireguard_sent_bytes_total` | counter | Bytes sent to the peer |
+| `wireguard_received_bytes_total` | counter | Bytes received from the peer |
+| `wireguard_latest_handshake_seconds` | gauge | UNIX time of the last handshake, `0` if none |
+
+Each series carries `interface`, `public_key` (base64) and `allowed_ips`. The
+nsp `/metrics` endpoint on the admin listener is unchanged.
 
 ## Reports
 

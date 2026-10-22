@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-10-22 15:30 [completed]
+
+The optional newv module now also accepts the newv backend's peer pushes
+and can serve WireGuard exporter compatible metrics. `POST /api/add_peer`
+and `POST /api/del_peer` on `newv.listen` keep newv's request bodies,
+plain `Authorization` key and `{"code", "msg", "data"}` answers (`200`,
+`1001`, `1003`, `1004`); each pushed key becomes a local user `newv-<hex>`
+with one peer at the pushed address, without a pre-shared key, expiring
+at the pushed time, and the module deletes those users once expired.
+`newv.metrics_listen` serves `wireguard_sent_bytes_total`,
+`wireguard_received_bytes_total` and `wireguard_latest_handshake_seconds`
+labelled like `prometheus_wireguard_exporter`. The contract was confirmed
+by capture and probing on a newv host. See [docs/newv.md](newv.md) and
+[20261022-1009-newv-compat-module](task/20261022-1009-newv-compat-module.md).
+
 ## 2026-10-22 14:00 [progress]
 
 nsp can send the two reports a newv central backend expects from a

@@ -301,6 +301,10 @@ pub struct ServeArgs {
     /// report.
     #[arg(long, env = "NSP_NEWV_LINE_API_KEY")]
     pub newv_line_api_key: Option<String>,
+
+    /// Override `newv.verify_key`, the shared key of the newv peer pushes.
+    #[arg(long, env = "NSP_NEWV_VERIFY_KEY")]
+    pub newv_verify_key: Option<String>,
 }
 
 /// Merge defaults -> TOML (if present) -> env-backed CLI args -> CLI overrides.
@@ -503,6 +507,9 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
     if let Some(ref key) = args.newv_line_api_key {
         cfg.newv.line_api_key = Some(SecretString::from(key.clone()));
     }
+    if let Some(ref key) = args.newv_verify_key {
+        cfg.newv.verify_key = Some(SecretString::from(key.clone()));
+    }
     cfg.validate_newv().map_err(anyhow::Error::msg)?;
     cfg.shadowsocks
         .validate_port_in_range()
@@ -599,8 +606,16 @@ mod tests {
         .expect("write config");
         let config = path.to_str().expect("utf-8 path");
 
-        let cli =
-            Cli::try_parse_from(["nsp", "--config", config, "--newv-enabled", "true"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "nsp",
+            "--config",
+            config,
+            "--newv-enabled",
+            "true",
+            "--newv-verify-key",
+            "v",
+        ])
+        .unwrap();
         let err = load_config(&cli.serve).expect_err("line api without a key");
         assert!(err.to_string().contains("line_api_key"), "{err}");
 
@@ -612,10 +627,13 @@ mod tests {
             "true",
             "--newv-line-api-key",
             "k",
+            "--newv-verify-key",
+            "v",
         ])
         .unwrap();
         let loaded = load_config(&cli.serve).expect("valid newv config");
         assert!(loaded.newv.enabled);
         assert!(loaded.newv.line_api_key.is_some());
+        assert!(loaded.newv.verify_key.is_some());
     }
 }

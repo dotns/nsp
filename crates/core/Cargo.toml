@@ -25,6 +25,7 @@ rand = { workspace = true }
 secrecy = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
+ipnetwork = { workspace = true, features = ["serde"] }
 sha2 = { workspace = true }
 subtle = { workspace = true }
 thiserror = { workspace = true }

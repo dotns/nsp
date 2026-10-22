@@ -88,5 +88,5 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261022-0406-tc-net-devices List only network devices when reading tc state**](20261022-0406-tc-net-devices.md) `P0`
 - [x] [**20261022-0427-config-listen-ports Take listen ports from the node configuration**](20261022-0427-config-listen-ports.md) `P0`
 - [x] [**20261022-1000-wg-peer-explicit-address Add WireGuard user peers with a caller-supplied address and no pre-shared key**](20261022-1000-wg-peer-explicit-address.md) `P1`
-- [-] [**20261022-1009-newv-compat-module Serve the newv node contract from nsp as an optional module**](20261022-1009-newv-compat-module.md) `P1`
+- [x] [**20261022-1009-newv-compat-module Serve the newv node contract from nsp as an optional module**](20261022-1009-newv-compat-module.md) `P1`
 - [ ] [**20261022-1259-duplicate-key-peer-rollback Keep the live peer when adding a duplicate public key fails**](20261022-1259-duplicate-key-peer-rollback.md) `P2`
