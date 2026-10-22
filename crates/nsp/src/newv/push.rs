@@ -20,7 +20,7 @@ use axum::{
 use base64::Engine as _;
 use ipnetwork::{IpNetwork, Ipv4Network};
 use nsp_core::ReconcilerHandle;
-use nsp_db::{Pool, UsersRepo};
+use nsp_db::{Pool, UsersRepo, WgRepo};
 use nsp_wg_driver::{UserPeerCreate, WgDriver};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,8 @@ pub(crate) struct PushState {
     wg: WgDriver,
     verify_key: SecretString,
     allow_from: Vec<IpNetwork>,
+    /// Rate limit of every pushed peer in kbit/s; 0 is unlimited.
+    peer_rate_kbps: u32,
     reconciler: Option<ReconcilerHandle>,
     /// Serializes pushes, so a push is applied as a whole before the next.
     lock: Mutex<()>,
@@ -54,6 +56,7 @@ impl PushState {
         wg: WgDriver,
         verify_key: SecretString,
         allow_from: Vec<IpNetwork>,
+        peer_rate_kbps: u32,
         reconciler: Option<ReconcilerHandle>,
     ) -> Self {
         Self {
@@ -61,6 +64,7 @@ impl PushState {
             wg,
             verify_key,
             allow_from,
+            peer_rate_kbps,
             reconciler,
             lock: Mutex::new(()),
         }
@@ -217,11 +221,11 @@ async fn apply_add(
     }
     if let [peer] = current.as_slice() {
         if peer.public_key.as_bytes() == &key && peer.allowed_ip == address {
-            return users
+            users
                 .update_expires_at(&id, Some(expire_time))
                 .await
-                .map(|_| ())
-                .map_err(|err| err.to_string());
+                .map_err(|err| err.to_string())?;
+            return apply_rate(state, &peer.id).await;
         }
     }
 
@@ -256,13 +260,33 @@ async fn apply_add(
             },
         )
         .await;
-    if let Err(err) = added {
-        if created {
-            let _ = users.delete(&id).await;
+    let peer = match added {
+        Ok((peer, _)) => peer,
+        Err(err) => {
+            if created {
+                let _ = users.delete(&id).await;
+            }
+            return Err(err.to_string());
         }
-        return Err(err.to_string());
+    };
+    apply_rate(state, &peer.id).await
+}
+
+/// Give a pushed peer the configured rate when it has another one. The
+/// driver picks the change up from the database, as for the admin API.
+async fn apply_rate(state: &PushState, peer_id: &str) -> Result<(), String> {
+    let repo = WgRepo::new(&state.pool);
+    let current = repo
+        .get_rate(peer_id)
+        .await
+        .map_err(|err| err.to_string())?;
+    if current == state.peer_rate_kbps {
+        return Ok(());
     }
-    Ok(())
+    repo.set_rate(peer_id, state.peer_rate_kbps)
+        .await
+        .map_err(|err| err.to_string())?;
+    state.wg.sync_from_db().await.map_err(|err| err.to_string())
 }
 
 async fn del_peer(
@@ -314,6 +338,33 @@ async fn remove_user(state: &PushState, id: &str) -> Result<(), String> {
         reconciler.notify();
     }
     Ok(())
+}
+
+/// Give every peer of the module's users the configured rate, for a rate
+/// changed since they were pushed. Returns the number of peers changed.
+pub(crate) async fn align_rates(
+    pool: &Pool,
+    wg: &WgDriver,
+    rate_kbps: u32,
+) -> Result<usize, String> {
+    let repo = WgRepo::new(pool);
+    let mut changed = 0;
+    for peer in repo.list().await.map_err(|err| err.to_string())? {
+        let owned = peer
+            .user_id
+            .as_deref()
+            .is_some_and(|id| id.starts_with(USER_PREFIX));
+        if owned && peer.rate_kbps != rate_kbps {
+            repo.set_rate(&peer.id, rate_kbps)
+                .await
+                .map_err(|err| err.to_string())?;
+            changed += 1;
+        }
+    }
+    if changed > 0 {
+        wg.sync_from_db().await.map_err(|err| err.to_string())?;
+    }
+    Ok(changed)
 }
 
 /// Delete the module's users whose expiry has passed at `now`. Their peers

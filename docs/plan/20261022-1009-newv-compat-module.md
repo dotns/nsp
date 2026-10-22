@@ -174,3 +174,6 @@ reporters, exporter, cleanup), wiring in `crates/nsp/src/main.rs`, `nsp.example.
 - 2026-10-22: the exporter lists only peers with a handshake in the last
   600 s, the set newv kept on its interface; with 100+ hosts the full set
   of pushed peers would multiply the series count about sevenfold.
+- 2026-10-22: by user request, pushed peers get `newv.peer_rate_kbps`
+  (default 30000 kbit/s, 0 unlimited) on push, and existing module peers are
+  aligned to it at start. newv itself ran with `ENABLE_TC=False`.

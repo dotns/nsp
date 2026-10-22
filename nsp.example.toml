@@ -180,6 +180,8 @@ allow_from = []
 # WireGuard exporter compatible metrics; unset disables them.
 # metrics_listen = "0.0.0.0:9586"
 metrics_allow_from = []
+# Rate limit of every pushed peer in kbit/s; 0 leaves them unlimited.
+peer_rate_kbps = 30000
 # Line id in both reports. Defaults to "<http.domain>:<wireguard.port>".
 # route_id = "203.0.113.10:19724"
 # Online count, POST every 60 s. Unset disables it.

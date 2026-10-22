@@ -19,6 +19,7 @@ deletes the users it created once they expire.
 | `newv.allow_from` | `[]` | Networks allowed to push; empty allows any. |
 | `newv.metrics_listen` | unset | Listener for the exporter compatible metrics; unset disables it. |
 | `newv.metrics_allow_from` | `[]` | Networks allowed to scrape; empty allows any. |
+| `newv.peer_rate_kbps` | `30000` | Rate limit of every pushed peer in kbit/s (30 Mbit/s); `0` leaves them unlimited. Applied on push and, for peers pushed before a change, at start. |
 | `newv.route_id` | `<http.domain>:<wireguard.port>` | Line id in both reports. |
 | `newv.report_url` | unset | Online-count URL; unset disables that report. |
 | `newv.line_api_url` | unset | Line-status URL; unset disables that report. |
