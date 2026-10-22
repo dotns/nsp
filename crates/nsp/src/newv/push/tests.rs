@@ -276,3 +276,23 @@ async fn sweep_deletes_only_expired_module_users() {
     assert!(users.get("newv-live").await.unwrap().is_some());
     assert!(users.get("local-old").await.unwrap().is_some());
 }
+
+#[tokio::test]
+async fn an_empty_key_admits_nobody() {
+    let dir = tempfile::tempdir().unwrap();
+    let pool = nsp_db::open(&dir.path().join("t.db")).await.unwrap();
+    let (wg, _backend) = test_support::driver(&pool, "22.0.0.0/8").await;
+    let app = router(Arc::new(PushState::new(
+        pool,
+        wg,
+        SecretString::from(""),
+        Vec::new(),
+        None,
+    )));
+    let body = serde_json::json!({ "public_key": b64([1; 32]) }).to_string();
+
+    for auth in [None, Some("")] {
+        let (_, answer) = call(&app, "/api/del_peer", auth, BACKEND, &body).await;
+        assert_eq!(code(&answer), 1003, "{auth:?}");
+    }
+}

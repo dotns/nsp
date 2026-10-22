@@ -15,7 +15,7 @@ deletes the users it created once they expire.
 |---|---|---|
 | `newv.enabled` (`NSP_NEWV`) | `false` | Turn the module on. Needs `wireguard.enabled`. |
 | `newv.listen` | `0.0.0.0:45996` | Listener for the peer pushes. |
-| `newv.verify_key` (`NSP_NEWV_VERIFY_KEY`) | unset | Shared key the backend sends in `Authorization`; required. |
+| `newv.verify_key` (`NSP_NEWV_VERIFY_KEY`) | unset | Shared key the backend sends in `Authorization`; required and non-empty. |
 | `newv.allow_from` | `[]` | Networks allowed to push; empty allows any. |
 | `newv.metrics_listen` | unset | Listener for the exporter compatible metrics; unset disables it. |
 | `newv.metrics_allow_from` | `[]` | Networks allowed to scrape; empty allows any. |

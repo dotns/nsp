@@ -11,7 +11,7 @@ use std::{
 };
 
 use ipnetwork::IpNetwork;
-use secrecy::SecretString;
+use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
 
 /// Fully resolved configuration after figment merging.
@@ -145,8 +145,12 @@ impl ProxyConfig {
         if !self.wireguard.enabled {
             return Err("newv.enabled requires wireguard.enabled".to_owned());
         }
-        if newv.verify_key.is_none() {
-            return Err("newv.enabled requires newv.verify_key".to_owned());
+        if newv
+            .verify_key
+            .as_ref()
+            .is_none_or(|key| key.expose_secret().is_empty())
+        {
+            return Err("newv.enabled requires a non-empty newv.verify_key".to_owned());
         }
         if newv.line_api_url.is_some() && newv.line_api_key.is_none() {
             return Err("newv.line_api_url requires newv.line_api_key".to_owned());
@@ -1241,6 +1245,10 @@ mod tests {
             ("[newv]\nenabled = true\n", "wireguard.enabled"),
             (
                 "[wireguard]\nenabled = true\n[newv]\nenabled = true\n",
+                "verify_key",
+            ),
+            (
+                "[wireguard]\nenabled = true\n[newv]\nenabled = true\nverify_key = \"\"\n",
                 "verify_key",
             ),
             (
