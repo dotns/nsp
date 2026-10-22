@@ -17,9 +17,8 @@ Acceptance:
 
 - Disabled by default; enabling it together with managed mode is a
   configuration error.
-- `add_peer`, `del_peer` and `verify_peer` behave as the newv
-  `httpService` does for the same requests, verified against captured
-  requests.
+- `add_peer` and `del_peer` behave as the newv `httpService` does for the
+  same requests, verified against captured requests.
 - Both reports are sent with the newv bodies and intervals.
 
 ## ActiveForm
