@@ -1392,12 +1392,11 @@ impl WgDriver {
         nsp_db::UsersRepo::new(&self.inner.db).standalone_issuance_count(true);
         let _guard = self.inner.peer_state.lock().await;
         let user_name = self.validate_user_peer_add_locked(user_id).await?;
-        let UserPeerCreate { public_key, label } = req;
         let req = UserPeerCreate {
-            public_key,
-            label: normalize_user_peer_label(label)?,
+            label: normalize_user_peer_label(req.label)?,
+            ..req
         };
-        let ip = self.allocate_user_peer_ip_locked().await?;
+        let ip = self.allocate_user_peer_ip_locked(req.allowed_ip).await?;
         self.add_user_peer_after_ip_locked(user_id, user_name, ip, req)
             .await
     }
@@ -1440,7 +1439,7 @@ impl WgDriver {
             return Ok((view, None));
         }
 
-        let ip = self.allocate_user_peer_ip_locked().await?;
+        let ip = self.allocate_user_peer_ip_locked(None).await?;
 
         self.add_user_peer_after_ip_locked(
             user_id,
@@ -1448,7 +1447,7 @@ impl WgDriver {
             ip,
             UserPeerCreate {
                 public_key: client_public_key,
-                label: None,
+                ..UserPeerCreate::default()
             },
         )
         .await
@@ -1469,12 +1468,18 @@ impl WgDriver {
         Ok(user.name)
     }
 
-    async fn allocate_user_peer_ip_locked(&self) -> Result<Ipv4Addr> {
+    async fn allocate_user_peer_ip_locked(&self, requested: Option<Ipv4Addr>) -> Result<Ipv4Addr> {
         let mut ipam = self.inner.ipam.lock().await;
         let ipam = ipam.as_mut().ok_or_else(|| {
             WgError::Invalid("wg_subnet is unset; set a subnet before enabling WG for users".into())
         })?;
-        Ok(ipam.allocate()?)
+        match requested {
+            Some(ip) => {
+                ipam.reserve(ip)?;
+                Ok(ip)
+            }
+            None => Ok(ipam.allocate()?),
+        }
     }
 
     async fn add_user_peer_after_ip_locked(
@@ -1492,12 +1497,15 @@ impl WgDriver {
             }
         };
 
-        let mut preshared_bytes = [0u8; 32];
-        rand::thread_rng().fill_bytes(&mut preshared_bytes);
+        let preshared = (!req.without_preshared_key).then(|| {
+            let mut buf = [0u8; 32];
+            rand::thread_rng().fill_bytes(&mut buf);
+            buf
+        });
 
         let key = self.data_key();
-        let preshared_key_enc = match key.seal(&preshared_bytes) {
-            Ok(sealed) => Some(sealed),
+        let preshared_key_enc = match preshared.as_ref().map(|psk| key.seal(psk)).transpose() {
+            Ok(sealed) => sealed,
             Err(err) => {
                 self.release_ip_locked(ip).await;
                 return Err(err.into());
@@ -1527,7 +1535,7 @@ impl WgDriver {
                 allowed_ip: ip,
                 endpoint: None,
                 keepalive: None,
-                preshared_key: Some(preshared_bytes),
+                preshared_key: preshared,
             };
             if let Err(err) = self.inner.backend.add_or_update_peer(peer).await {
                 self.release_ip_locked(ip).await;
@@ -1589,7 +1597,7 @@ impl WgDriver {
             view,
             PeerSecrets {
                 private_key: client_private,
-                preshared_key: Some(preshared_bytes),
+                preshared_key: preshared,
             },
         ))
     }
@@ -3475,6 +3483,7 @@ mod tests {
                     UserPeerCreate {
                         public_key: None,
                         label: Some(label.to_owned()),
+                        ..UserPeerCreate::default()
                     },
                 )
                 .await

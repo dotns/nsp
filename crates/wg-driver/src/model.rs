@@ -34,7 +34,7 @@ pub struct PeerCreate {
     pub keepalive: Option<u16>,
 }
 
-/// Per-user peer creation input. User-scoped peers always receive a
+/// Per-user peer creation input. By default a user-scoped peer receives a
 /// generated PSK and an IP allocated from the configured WG subnet.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -46,6 +46,14 @@ pub struct UserPeerCreate {
     /// Optional admin-facing peer label.
     #[serde(default)]
     pub label: Option<String>,
+    /// Address chosen by the caller instead of the allocator. It must be a
+    /// free host address of the configured subnet.
+    #[serde(default)]
+    pub allowed_ip: Option<Ipv4Addr>,
+    /// Create the peer without a pre-shared key, for clients whose
+    /// configuration carries none.
+    #[serde(default)]
+    pub without_preshared_key: bool,
 }
 
 /// What a driver caller sees about a peer. All byte fields are base64 encoded

@@ -136,6 +136,20 @@ impl Ipam {
         self.dns_secondary
     }
 
+    /// Lease a specific host address chosen by the caller. Rejects an
+    /// address outside the subnet, the network or broadcast address, the
+    /// server, the DNS secondary and an address already leased.
+    pub fn reserve(&mut self, ip: Ipv4Addr) -> Result<(), IpamError> {
+        self.check_in_range(ip)?;
+        if ip == self.server || Some(ip) == self.dns_secondary {
+            return Err(IpamError::Reserved(ip));
+        }
+        if !self.used.insert(u32::from(ip)) {
+            return Err(IpamError::AlreadyLeasedToPeer(ip));
+        }
+        Ok(())
+    }
+
     /// Take the next free host address. Returns [`IpamError::Exhausted`] when
     /// every usable address in the subnet is already taken.
     pub fn allocate(&mut self) -> Result<Ipv4Addr, IpamError> {
@@ -407,5 +421,63 @@ mod tests {
         assert!(
             matches!(err, IpamError::DnsSecondaryAlreadySet { current: c, requested: r } if c == current && r == requested)
         );
+    }
+
+    #[test]
+    fn reserve_takes_a_free_address() {
+        let mut ipam = Ipam::new(net("22.0.0.0/8")).unwrap();
+
+        ipam.reserve(ip("22.65.229.155")).unwrap();
+
+        assert!(ipam.is_allocated(ip("22.65.229.155")));
+        assert_eq!(ipam.allocate().unwrap(), ip("22.0.0.2"));
+    }
+
+    #[test]
+    fn reserve_rejects_the_server_address() {
+        let mut ipam = Ipam::new(net("10.66.66.0/24")).unwrap();
+        let server = ipam.server_addr();
+
+        let err = ipam.reserve(server).unwrap_err();
+
+        assert!(matches!(err, IpamError::Reserved(addr) if addr == server));
+    }
+
+    #[test]
+    fn reserve_rejects_the_dns_secondary() {
+        let mut ipam = Ipam::new(net("10.66.66.0/24")).unwrap();
+        ipam.reserve_dns_secondary(ip("10.66.66.53")).unwrap();
+
+        let err = ipam.reserve(ip("10.66.66.53")).unwrap_err();
+
+        assert!(matches!(err, IpamError::Reserved(addr) if addr == ip("10.66.66.53")));
+    }
+
+    #[test]
+    fn reserve_rejects_a_leased_address() {
+        let mut ipam = Ipam::new(net("10.66.66.0/24")).unwrap();
+        let leased = ipam.allocate().unwrap();
+
+        let err = ipam.reserve(leased).unwrap_err();
+
+        assert!(matches!(err, IpamError::AlreadyLeasedToPeer(addr) if addr == leased));
+    }
+
+    #[test]
+    fn reserve_rejects_out_of_subnet_and_edge_addresses() {
+        let mut ipam = Ipam::new(net("10.66.66.0/24")).unwrap();
+
+        assert!(matches!(
+            ipam.reserve(ip("10.77.0.2")).unwrap_err(),
+            IpamError::OutOfSubnet(_, _)
+        ));
+        assert!(matches!(
+            ipam.reserve(ip("10.66.66.0")).unwrap_err(),
+            IpamError::NetworkAddress(_)
+        ));
+        assert!(matches!(
+            ipam.reserve(ip("10.66.66.255")).unwrap_err(),
+            IpamError::BroadcastAddress(_)
+        ));
     }
 }
