@@ -1742,6 +1742,13 @@ impl WgDriver {
         self.inner.wg_class_ids.lock().await.release(ip);
     }
 
+    /// Apply the peers' stored rates to tc, after a rate changed in the
+    /// database. Unlike [`WgDriver::sync_from_db`] it leaves peers alone.
+    pub async fn apply_rate_caps(&self) -> Result<()> {
+        let _guard = self.inner.peer_state.lock().await;
+        self.apply_wg_tc_desired_locked().await
+    }
+
     async fn apply_wg_tc_desired_locked(&self) -> Result<()> {
         if !*self.inner.wg_tc_available.read().await {
             *self.inner.wg_tc_apply_degraded.write().await = false;

@@ -330,6 +330,9 @@ impl ShellTcManager {
     }
 
     async fn ensure_rules(&self, rules: &[StoredTcRule]) -> Result<()> {
+        if rules.is_empty() {
+            return Ok(());
+        }
         let mut seen = HashSet::new();
         for rule in rules {
             let setup = TcDeviceSetup::from(rule);
