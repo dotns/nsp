@@ -51,6 +51,10 @@ interface = "wg0"
 # implementation when the kernel module is unavailable. `auto` picks
 # `kernel` when its preconditions are met and otherwise falls back.
 backend = "kernel"
+# Server private key, base64 of 32 bytes (or NSP_WG_PRIVATE_KEY). Unset: nsp
+# generates one on first start and keeps it. Set it when clients already hold
+# configs for a key chosen elsewhere; it replaces a different stored key.
+# private_key = ""
 # Per-peer rate limit is set via API: PUT /api/users/{id}/wg/rate body {kbps: N} (0..=1_000_000; 0 = unlimited).
 # Same kernel-tc + ifb requirement as Shadowsocks rate caps (see [shadowsocks].ingress_devs comment). Userspace WG backend does NOT install rate caps.
 

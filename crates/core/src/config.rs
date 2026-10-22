@@ -575,6 +575,15 @@ pub struct WireguardConfig {
     pub backend: String,
     #[serde(default = "default_wg_max_peers_per_user")]
     pub max_peers_per_user: u32,
+    /// Server private key, base64 of 32 bytes. When set it replaces the
+    /// stored or generated key, for clients issued configs for a key
+    /// chosen elsewhere.
+    #[serde(
+        default,
+        deserialize_with = "de_opt_secret",
+        serialize_with = "ser_opt_secret"
+    )]
+    pub private_key: Option<SecretString>,
 }
 
 impl Default for WireguardConfig {
@@ -587,6 +596,7 @@ impl Default for WireguardConfig {
             wan_interface: None,
             backend: default_wg_backend(),
             max_peers_per_user: default_wg_max_peers_per_user(),
+            private_key: None,
         }
     }
 }
@@ -600,10 +610,30 @@ fn default_wg_max_peers_per_user() -> u32 {
 }
 
 impl WireguardConfig {
+    /// The configured server private key, decoded.
+    pub fn server_private_key(&self) -> Result<Option<[u8; 32]>, String> {
+        use base64::Engine as _;
+        let Some(key) = &self.private_key else {
+            return Ok(None);
+        };
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(key.expose_secret().trim())
+            .map_err(|err| format!("wireguard.private_key is not base64: {err}"))?;
+        <[u8; 32]>::try_from(bytes.as_slice())
+            .map(Some)
+            .map_err(|_| {
+                format!(
+                    "wireguard.private_key must be 32 bytes, got {}",
+                    bytes.len()
+                )
+            })
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if !(1..=64).contains(&self.max_peers_per_user) {
             return Err("wireguard.max_peers_per_user must be between 1 and 64".to_owned());
         }
+        self.server_private_key()?;
         Ok(())
     }
 }
@@ -1175,6 +1205,39 @@ mod tests {
 
     fn parse_port_range(value: &str) -> Result<PortRange, serde_json::Error> {
         serde_json::from_str(&format!("{value:?}"))
+    }
+
+    #[test]
+    fn wireguard_private_key_must_be_32_bytes_of_base64() {
+        use base64::Engine as _;
+        let key = "VPujWFTjDpr9NzCAPvzXuGaEe79vRlsoFBgvQMx15zw=";
+        let cfg = decode_config(&format!("[wireguard]\nprivate_key = \"{key}\"\n"))
+            .expect("valid key decodes");
+        assert_eq!(
+            cfg.wireguard.server_private_key().unwrap(),
+            Some(
+                base64::engine::general_purpose::STANDARD
+                    .decode(key)
+                    .unwrap()
+                    .try_into()
+                    .unwrap()
+            )
+        );
+        assert_eq!(
+            decode_config("")
+                .unwrap()
+                .wireguard
+                .server_private_key()
+                .unwrap(),
+            None
+        );
+
+        for bad in ["not base64!", "AAAA"] {
+            let err = decode_config(&format!("[wireguard]\nprivate_key = \"{bad}\"\n"))
+                .expect_err(bad)
+                .to_string();
+            assert!(err.contains("wireguard.private_key"), "{bad}: {err}");
+        }
     }
 
     #[test]

@@ -194,7 +194,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     let wg: Option<WgDriver> = if config.wireguard.enabled {
         let wg_cfg = WgConfig::from_core(&config.wireguard, config.http.domain.clone())
             .context("build wg config")?;
-        let wg = WgDriver::new_with_max_peers_per_user(
+        let mut wg = WgDriver::new_with_max_peers_per_user(
             wg_cfg,
             pool.clone(),
             master_key.clone(),
@@ -202,6 +202,13 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             tunnel_reap_tx.clone(),
         )
         .with_tc_manager(tc_manager.clone());
+        if let Some(private) = config
+            .wireguard
+            .server_private_key()
+            .map_err(anyhow::Error::msg)?
+        {
+            wg = wg.with_server_private_key(private);
+        }
         if let Some(mgr) = iptables.clone() {
             wg.set_iptables(mgr).await;
         }

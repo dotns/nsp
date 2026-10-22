@@ -28,7 +28,10 @@ deletes the users it created once they expire.
 
 Set `wireguard.subnet` to the range the backend assigns from
 (`22.0.0.0/8`): nsp puts the server at its first host, `22.0.0.1`, as newv
-did.
+did. Set `wireguard.private_key` (`NSP_WG_PRIVATE_KEY`) to the newv server
+key: the backend's client configs carry its public key, and newv nodes run
+with the fallback key of their start script. With a key of its own, nsp
+never completes a handshake with those clients.
 
 ## Peer pushes
 

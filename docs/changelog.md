@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-10-22 15:00 [completed]
+
+`wireguard.private_key` (`NSP_WG_PRIVATE_KEY`, base64 of 32 bytes) sets the
+WireGuard server key; it replaces a different stored key at start, and a
+later start without it keeps the stored key. Without it nothing changes.
+newv nodes all run with one fallback server key that the newv backend's
+client configs carry, so an nsp instance with its own key never completed a
+handshake with them (seen on port 19731). See
+[20261022-1445-wg-configured-server-key](task/20261022-1445-wg-configured-server-key.md).
+
 ## 2026-10-22 15:30 [completed]
 
 The optional newv module now also accepts the newv backend's peer pushes
