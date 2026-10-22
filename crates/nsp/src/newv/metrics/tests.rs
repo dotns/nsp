@@ -68,33 +68,44 @@ async fn scrape(app: &Router, from: [u8; 4]) -> (StatusCode, Option<String>, Str
 }
 
 #[tokio::test]
-async fn metrics_list_the_driver_peers_for_allowed_sources() {
+async fn metrics_list_recently_active_peers_for_allowed_sources() {
     let dir = tempfile::tempdir().unwrap();
     let pool = nsp_db::open(&dir.path().join("t.db")).await.unwrap();
-    let (wg, _backend) = test_support::driver(&pool, "22.0.0.0/8").await;
-    UsersRepo::new(&pool)
-        .create("u", "u", None, None)
+    let (wg, backend) = test_support::driver(&pool, "22.0.0.0/8").await;
+    for (n, user) in ["active", "idle", "never"].into_iter().enumerate() {
+        UsersRepo::new(&pool)
+            .create(user, user, None, None)
+            .await
+            .unwrap();
+        wg.add_user_peer(
+            user,
+            UserPeerCreate {
+                public_key: Some([n as u8 + 1; 32]),
+                allowed_ip: Some(format!("22.0.0.{}", n + 10).parse().unwrap()),
+                without_preshared_key: true,
+                ..UserPeerCreate::default()
+            },
+        )
         .await
         .unwrap();
-    wg.add_user_peer(
-        "u",
-        UserPeerCreate {
-            public_key: Some([1; 32]),
-            allowed_ip: Some("22.0.0.9".parse().unwrap()),
-            without_preshared_key: true,
-            ..UserPeerCreate::default()
-        },
-    )
-    .await
-    .unwrap();
+    }
+    let mut handshakes = backend.handshakes.lock().await;
+    handshakes.insert([1; 32], std::time::Duration::from_secs(30));
+    handshakes.insert([2; 32], std::time::Duration::from_secs(600));
+    drop(handshakes);
     let app = router(wg, vec!["10.0.0.0/8".parse().unwrap()]);
 
     let (status, content_type, body) = scrape(&app, [10, 1, 2, 3]).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(content_type.as_deref(), Some("text/plain; version=0.0.4"));
     assert!(body.contains(
-        "wireguard_sent_bytes_total{interface=\"wgtest-newv\",public_key=\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\",allowed_ips=\"22.0.0.9/32\"} 0\n"
+        "wireguard_sent_bytes_total{interface=\"wgtest-newv\",public_key=\"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\",allowed_ips=\"22.0.0.10/32\"} 0\n"
     ));
+    assert!(!body.contains("22.0.0.11/32"), "idle peer exported: {body}");
+    assert!(
+        !body.contains("22.0.0.12/32"),
+        "never connected peer exported: {body}"
+    );
 
     let (status, _, _) = scrape(&app, [192, 0, 2, 1]).await;
     assert_eq!(status, StatusCode::FORBIDDEN);

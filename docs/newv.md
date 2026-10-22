@@ -63,8 +63,14 @@ newv nodes, read from the driver at scrape time:
 | `wireguard_received_bytes_total` | counter | Bytes received from the peer |
 | `wireguard_latest_handshake_seconds` | gauge | UNIX time of the last handshake, `0` if none |
 
-Each series carries `interface`, `public_key` (base64) and `allowed_ips`. The
-nsp `/metrics` endpoint on the admin listener is unchanged.
+Each series carries `interface`, `public_key` (base64) and `allowed_ips`.
+Only peers with a handshake in the last 600 s are listed: newv removed idle
+peers from its interface after 600 s, so this keeps the series count at the
+newv level rather than one series per pushed, unexpired peer. A peer's
+series stops while it is idle and resumes under the same labels; its
+counters keep counting instead of restarting at 0, which `rate()` and
+`increase()` treat the same. The nsp `/metrics` endpoint on the admin
+listener is unchanged.
 
 ## Reports
 

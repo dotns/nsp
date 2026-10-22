@@ -171,3 +171,6 @@ reporters, exporter, cleanup), wiring in `crates/nsp/src/main.rs`, `nsp.example.
 - 2026-10-22: completed. Listener, exporter metrics and sweep are in
   `crates/nsp/src/newv/{push,metrics}.rs`; `verify_peer` is not served.
   The deploy role variables are follow-up work in the deploy repository.
+- 2026-10-22: the exporter lists only peers with a handshake in the last
+  600 s, the set newv kept on its interface; with 100+ hosts the full set
+  of pushed peers would multiply the series count about sevenfold.
