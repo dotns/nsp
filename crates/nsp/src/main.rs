@@ -747,6 +747,7 @@ fn dns_configs_equal(left: &DnsConfig, right: &DnsConfig) -> bool {
         && left.query_timeout_ms == right.query_timeout_ms
         && dns_upstreams_equal(&left.primary_upstreams, &right.primary_upstreams)
         && dns_upstreams_equal(&left.secondary_upstreams, &right.secondary_upstreams)
+        && left.hosts == right.hosts
 }
 
 fn dns_upstreams_equal(left: &[DnsUpstream], right: &[DnsUpstream]) -> bool {
@@ -755,6 +756,9 @@ fn dns_upstreams_equal(left: &[DnsUpstream], right: &[DnsUpstream]) -> bool {
             left.url == right.url
                 && left.tls_insecure == right.tls_insecure
                 && left.tls_server_name == right.tls_server_name
+                && left.tls_ca == right.tls_ca
+                && left.tls_client_cert == right.tls_client_cert
+                && left.tls_client_key == right.tls_client_key
         })
 }
 
@@ -1013,10 +1017,24 @@ mod tests {
                 url: "udp://1.1.1.1:53".into(),
                 tls_insecure: false,
                 tls_server_name: None,
+                ..DnsUpstream::default()
             }],
             ..DnsConfig::default()
         };
         assert!(should_seed_dns_settings_from_toml(&uninitialized, &toml));
+
+        let hosts_only = DnsConfig {
+            hosts: [(
+                "k.cloud.com".to_owned(),
+                std::net::Ipv4Addr::new(22, 0, 0, 1),
+            )]
+            .into(),
+            ..DnsConfig::default()
+        };
+        assert!(should_seed_dns_settings_from_toml(
+            &uninitialized,
+            &hosts_only
+        ));
 
         let stored_non_default = nsp_db::dns::DnsSettings {
             config: DnsConfig {
@@ -1051,6 +1069,7 @@ mod tests {
                     url: "udp://9.9.9.9:53".into(),
                     tls_insecure: false,
                     tls_server_name: None,
+                    ..DnsUpstream::default()
                 }],
                 ..DnsConfig::default()
             },
@@ -1063,6 +1082,7 @@ mod tests {
                 url: "udp://1.1.1.1:53".into(),
                 tls_insecure: false,
                 tls_server_name: None,
+                ..DnsUpstream::default()
             }],
             ..DnsConfig::default()
         };

@@ -158,6 +158,7 @@ pub fn merge(host: &ProxyConfig, policy: &ManagedSettings) -> Result<ProxyConfig
                 url: value.url().clone(),
                 tls_insecure: *value.tls_insecure(),
                 tls_server_name: None,
+                ..DnsUpstream::default()
             })
             .collect()
     };
@@ -1368,6 +1369,7 @@ pub(crate) mod tests {
             url: "udp://127.0.0.1:53".into(),
             tls_insecure: false,
             tls_server_name: None,
+            ..DnsUpstream::default()
         }];
         let dns = DnsDriver::spawn(&config.dns, None)
             .await
@@ -1419,6 +1421,7 @@ pub(crate) mod tests {
             url: format!("udp://{first}"),
             tls_insecure: false,
             tls_server_name: None,
+            ..DnsUpstream::default()
         }];
         let dns = DnsDriver::spawn(&config.dns, None).await.unwrap();
         let endpoints = dns.listener_addresses().await;

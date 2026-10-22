@@ -33,6 +33,38 @@ key: the backend's client configs carry its public key, and newv nodes run
 with the fallback key of their start script. With a key of its own, nsp
 never completes a handshake with those clients.
 
+## DNS
+
+newv clients resolve through the node: they send DNS to 22.0.0.1 and
+22.0.0.2. newv's coredns forwarded 22.0.0.1 to one pair of DoT resolvers
+and 22.0.0.2 to another, presenting a client certificate (the resolvers
+refuse a handshake without one), verifying them with a private CA under the
+name `www.example.net`, and answered `k.cloud.com` with 22.0.0.1. The same
+in nsp:
+
+```toml
+[dns]
+enabled = true
+primary_bind = "22.0.0.1"
+secondary_bind = "22.0.0.2"
+
+[[dns.primary_upstreams]]
+url = "tls://<DNS_SERVER1>"
+tls_server_name = "www.example.net"
+tls_ca = "/etc/nsp/dns/ca.pem"
+tls_client_cert = "/etc/nsp/dns/client.pem"
+tls_client_key = "/etc/nsp/dns/client-key.pem"
+# ... DNS_SERVER2 alike; secondary_upstreams with DNS_SERVER3 and 4
+
+[dns.hosts]
+"k.cloud.com" = "22.0.0.1"
+```
+
+The certificate files come from the newv image (`/etc/coredns/client/`,
+`/etc/coredns/ca/`). DNS settings live in the database: `[dns]` in
+`nsp.toml` seeds them on a node whose settings were never set; change them
+later through `PUT /api/dns`.
+
 ## Peer pushes
 
 Plain HTTP on `newv.listen`. A source outside `allow_from` gets HTTP 403;

@@ -5,11 +5,16 @@
 //! NXDOMAIN. SERVFAIL / errors are treated as failure for the race.
 //! If every upstream fails, or the wall-clock timeout elapses first,
 //! a SERVFAIL is synthesised with the original query's ID and Question
-//! section preserved.
+//! section preserved. Names in the group's `hosts` are answered locally
+//! before any upstream is asked.
 
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
+use hickory_proto::rr::{rdata::A, RData, Record, RecordType};
 use tokio::task::JoinSet;
 use tracing::debug;
 
@@ -24,6 +29,46 @@ use crate::upstream::{plain, tls};
 pub struct UpstreamSet {
     pub upstreams: Vec<ParsedUpstream>,
     pub timeout: Duration,
+    /// Names answered locally, lowercase without the trailing dot.
+    pub hosts: Arc<BTreeMap<String, Ipv4Addr>>,
+}
+
+/// TTL of local answers, as coredns' hosts plugin.
+const HOSTS_TTL: u32 = 3600;
+
+/// Key `hosts` by lowercase name without the trailing dot.
+pub fn normalise_hosts(hosts: &BTreeMap<String, Ipv4Addr>) -> BTreeMap<String, Ipv4Addr> {
+    hosts
+        .iter()
+        .map(|(name, ip)| (normalise_name(name), *ip))
+        .collect()
+}
+
+fn normalise_name(name: &str) -> String {
+    name.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+/// Answer a single-question query for a name in `hosts`: an A record for
+/// type A, an empty NOERROR otherwise. `None` when the name is not listed.
+fn local_answer(query: &[u8], hosts: &BTreeMap<String, Ipv4Addr>) -> Option<Vec<u8>> {
+    if hosts.is_empty() {
+        return None;
+    }
+    let mut msg = Message::from_vec(query).ok()?;
+    let [question] = msg.queries.as_slice() else {
+        return None;
+    };
+    let ip = *hosts.get(&normalise_name(&question.name().to_ascii()))?;
+    let answer = (question.query_type() == RecordType::A)
+        .then(|| Record::from_rdata(question.name().clone(), HOSTS_TTL, RData::A(A(ip))));
+    msg.metadata.message_type = MessageType::Response;
+    msg.metadata.authoritative = true;
+    msg.metadata.recursion_available = true;
+    msg.metadata.response_code = ResponseCode::NoError;
+    if let Some(record) = answer {
+        msg.add_answer(record);
+    }
+    msg.to_vec().ok()
 }
 
 /// Race `query` against every upstream and return the response bytes.
@@ -31,12 +76,16 @@ pub struct UpstreamSet {
 /// Always returns *some* bytes — on full failure / timeout, a synthesised
 /// SERVFAIL with the original query's ID, RD bit, and Question section.
 pub async fn forward(query: &[u8], group: &UpstreamSet) -> Vec<u8> {
+    if let Some(answer) = local_answer(query, &group.hosts) {
+        return answer;
+    }
     let mut tasks: JoinSet<Result<Vec<u8>, DnsError>> = JoinSet::new();
     for up in &group.upstreams {
         let addr = up.addr.clone();
         let proto = up.proto;
         let server_name = up.server_name.clone();
         let tls_insecure = up.tls_insecure;
+        let tls_files = up.tls_files.clone();
         let to = group.timeout;
         let q = query.to_vec();
         tasks.spawn(async move {
@@ -44,7 +93,15 @@ pub async fn forward(query: &[u8], group: &UpstreamSet) -> Vec<u8> {
                 UpstreamProto::Udp => plain::query_udp(&addr, &q, to).await,
                 UpstreamProto::Tcp => plain::query_tcp(&addr, &q, to).await,
                 UpstreamProto::Tls => {
-                    tls::query_dot(&addr, server_name.as_deref(), tls_insecure, &q, to).await
+                    tls::query_dot(
+                        &addr,
+                        server_name.as_deref(),
+                        tls_insecure,
+                        &tls_files,
+                        &q,
+                        to,
+                    )
+                    .await
                 }
             }
         });
@@ -186,10 +243,54 @@ mod tests {
                     addr: addr.to_owned(),
                     server_name: None,
                     tls_insecure: false,
+                    tls_files: Default::default(),
                 })
                 .collect(),
             timeout,
+            hosts: Arc::default(),
         }
+    }
+
+    fn query_for(name: &str, kind: RecordType) -> Vec<u8> {
+        let mut q = Message::new(QID, MessageType::Query, OpCode::Query);
+        q.metadata.recursion_desired = true;
+        q.add_query(Query::query(Name::from_ascii(name).expect("name"), kind));
+        q.to_vec().expect("serialize query")
+    }
+
+    fn with_hosts(mut g: UpstreamSet) -> UpstreamSet {
+        g.hosts = Arc::new(normalise_hosts(
+            &[("K.Cloud.com.".to_owned(), Ipv4Addr::new(22, 0, 0, 1))].into(),
+        ));
+        g
+    }
+
+    #[tokio::test]
+    async fn hosts_answer_locally_and_other_names_are_forwarded() {
+        // No upstream answers: anything that reaches one becomes SERVFAIL.
+        let g = with_hosts(group(
+            vec![(UpstreamProto::Udp, "127.0.0.1:1")],
+            Duration::from_millis(300),
+        ));
+
+        let a = Message::from_vec(&forward(&query_for("k.cloud.com.", RecordType::A), &g).await)
+            .expect("parse A");
+        assert_eq!(a.id, QID);
+        assert_eq!(a.response_code, ResponseCode::NoError);
+        assert_eq!(a.answers.len(), 1);
+        assert!(matches!(a.answers[0].data, RData::A(A(ip)) if ip == Ipv4Addr::new(22, 0, 0, 1)));
+        assert_eq!(a.answers[0].ttl, 3600);
+
+        let aaaa =
+            Message::from_vec(&forward(&query_for("K.CLOUD.COM.", RecordType::AAAA), &g).await)
+                .expect("parse AAAA");
+        assert_eq!(aaaa.response_code, ResponseCode::NoError);
+        assert!(aaaa.answers.is_empty());
+
+        let other =
+            Message::from_vec(&forward(&query_for("example.com.", RecordType::A), &g).await)
+                .expect("parse other");
+        assert_eq!(other.response_code, ResponseCode::ServFail);
     }
 
     #[tokio::test]

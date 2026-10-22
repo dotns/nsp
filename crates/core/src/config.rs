@@ -4,9 +4,9 @@
 //! `Defaults -> /etc/nsp/nsp.toml -> NSP_* env / CLI args`.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeMap, HashSet},
     fmt,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     path::PathBuf,
 };
 
@@ -1174,11 +1174,14 @@ pub struct DnsConfig {
     pub query_timeout_ms: Option<u64>,
     pub primary_upstreams: Vec<DnsUpstream>,
     pub secondary_upstreams: Vec<DnsUpstream>,
+    /// Names answered locally by both listeners, name -> IPv4 address. A
+    /// queries get the address; other types an empty answer.
+    pub hosts: BTreeMap<String, Ipv4Addr>,
 }
 
 /// One upstream resolver entry. The `url` is parsed at driver
 /// startup; see `dns-driver::upstream::url::parse`.
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct DnsUpstream {
     pub url: String,
@@ -1186,6 +1189,17 @@ pub struct DnsUpstream {
     pub tls_insecure: bool,
     #[serde(default)]
     pub tls_server_name: Option<String>,
+    /// `tls://` only: PEM bundle of the CAs that verify the server, used
+    /// instead of the public roots.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ca: Option<String>,
+    /// `tls://` only: PEM client certificate (chain) presented to the
+    /// server, with `tls_client_key`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_cert: Option<String>,
+    /// `tls://` only: PEM private key of `tls_client_cert`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_client_key: Option<String>,
 }
 
 #[cfg(test)]
@@ -1205,6 +1219,49 @@ mod tests {
 
     fn parse_port_range(value: &str) -> Result<PortRange, serde_json::Error> {
         serde_json::from_str(&format!("{value:?}"))
+    }
+
+    #[test]
+    fn dns_parses_client_tls_files_and_hosts() {
+        let cfg = decode_config(
+            r#"
+            [dns]
+            enabled = true
+            [[dns.primary_upstreams]]
+            url = "tls://43.239.85.8"
+            tls_server_name = "www.example.net"
+            tls_ca = "/etc/nsp/dns/ca.pem"
+            tls_client_cert = "/etc/nsp/dns/client.pem"
+            tls_client_key = "/etc/nsp/dns/client-key.pem"
+            [dns.hosts]
+            "k.cloud.com" = "22.0.0.1"
+            "#,
+        )
+        .expect("dns config decodes");
+        let up = &cfg.dns.primary_upstreams[0];
+        assert_eq!(up.tls_ca.as_deref(), Some("/etc/nsp/dns/ca.pem"));
+        assert_eq!(
+            up.tls_client_cert.as_deref(),
+            Some("/etc/nsp/dns/client.pem")
+        );
+        assert_eq!(
+            up.tls_client_key.as_deref(),
+            Some("/etc/nsp/dns/client-key.pem")
+        );
+        assert_eq!(
+            cfg.dns.hosts.get("k.cloud.com"),
+            Some(&"22.0.0.1".parse::<Ipv4Addr>().unwrap())
+        );
+
+        // Unset TLS files stay out of the JSON stored for upstreams.
+        let plain = DnsUpstream {
+            url: "1.1.1.1".into(),
+            ..DnsUpstream::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            serde_json::json!({ "url": "1.1.1.1", "tls_insecure": false, "tls_server_name": null })
+        );
     }
 
     #[test]

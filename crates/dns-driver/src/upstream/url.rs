@@ -5,9 +5,12 @@
 //! `(proto, addr, server_name)` triple. Network resolution is deferred
 //! to the transport layer in P3+.
 
+use std::path::PathBuf;
+
 use nsp_core::config::DnsUpstream;
 use rustls::pki_types::ServerName;
 
+use crate::upstream::tls::TlsFiles;
 use crate::DnsError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,6 +30,8 @@ pub struct ParsedUpstream {
     /// Skip server certificate validation on TLS. Operator escape hatch
     /// for self-signed upstreams; defaults to `false`.
     pub tls_insecure: bool,
+    /// `tls://` only: private CA and client certificate files.
+    pub tls_files: TlsFiles,
 }
 
 /// Parse an upstream URL.
@@ -82,6 +87,7 @@ pub fn parse(input: &str) -> Result<ParsedUpstream, DnsError> {
         addr,
         server_name,
         tls_insecure: false,
+        tls_files: TlsFiles::default(),
     })
 }
 
@@ -92,6 +98,26 @@ pub fn parse(input: &str) -> Result<ParsedUpstream, DnsError> {
 pub fn from_upstream(u: &DnsUpstream) -> Result<ParsedUpstream, DnsError> {
     let mut parsed = parse(&u.url)?;
     parsed.tls_insecure = u.tls_insecure;
+    let files = TlsFiles {
+        ca: path(&u.tls_ca),
+        client_cert: path(&u.tls_client_cert),
+        client_key: path(&u.tls_client_key),
+    };
+    if files != TlsFiles::default() {
+        if !matches!(parsed.proto, UpstreamProto::Tls) {
+            return Err(DnsError::InvalidUrl(format!(
+                "{}: tls_ca, tls_client_cert and tls_client_key need a tls:// upstream",
+                u.url
+            )));
+        }
+        if files.client_cert.is_some() != files.client_key.is_some() {
+            return Err(DnsError::InvalidUrl(format!(
+                "{}: tls_client_cert and tls_client_key must be set together",
+                u.url
+            )));
+        }
+        parsed.tls_files = files;
+    }
     if let Some(name) = &u.tls_server_name {
         if matches!(parsed.proto, UpstreamProto::Tls) {
             let trimmed = name.trim();
@@ -102,6 +128,14 @@ pub fn from_upstream(u: &DnsUpstream) -> Result<ParsedUpstream, DnsError> {
         }
     }
     Ok(parsed)
+}
+
+fn path(value: &Option<String>) -> Option<PathBuf> {
+    value
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
 }
 
 fn require_valid_tls_server_name_override(raw: &str, trimmed: &str) -> Result<(), DnsError> {
@@ -326,6 +360,7 @@ mod tests {
             url: "tls://1.1.1.1".into(),
             tls_insecure: true,
             tls_server_name: Some("cloudflare-dns.com".into()),
+            ..DnsUpstream::default()
         };
         let p = from_upstream(&u).expect("from_upstream");
         assert_eq!(p.proto, UpstreamProto::Tls);
@@ -340,6 +375,7 @@ mod tests {
             url: "udp://1.1.1.1".into(),
             tls_insecure: false,
             tls_server_name: Some("noisy.example".into()),
+            ..DnsUpstream::default()
         };
         let p = from_upstream(&u).expect("from_upstream");
         assert_eq!(p.proto, UpstreamProto::Udp);
@@ -352,6 +388,7 @@ mod tests {
             url: "tls://dns.example".into(),
             tls_insecure: false,
             tls_server_name: None,
+            ..DnsUpstream::default()
         };
         let p = from_upstream(&u).expect("from_upstream");
         assert_eq!(p.server_name.as_deref(), Some("dns.example"));
@@ -365,6 +402,7 @@ mod tests {
                 url: "tls://dns.example".into(),
                 tls_insecure: false,
                 tls_server_name: Some(name.into()),
+                ..DnsUpstream::default()
             }
         }
 

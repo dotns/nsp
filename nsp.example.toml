@@ -225,6 +225,11 @@ tls_server_name = "cloudflare-dns.com"
 # upstream. When `tls_insecure = true` the IP-literal SNI rule above is
 # also bypassed.
 # tls_insecure = false
+# Private CA bundle that verifies the server instead of the public roots,
+# and a client certificate for resolvers that require one (PEM paths).
+# tls_ca = "/etc/nsp/dns/ca.pem"
+# tls_client_cert = "/etc/nsp/dns/client.pem"
+# tls_client_key = "/etc/nsp/dns/client-key.pem"
 
 # Upstream group B — queries arriving on `secondary_bind` go here.
 [[dns.secondary_upstreams]]
@@ -233,3 +238,7 @@ url = "8.8.8.8"
 [[dns.secondary_upstreams]]
 url = "tls://8.8.8.8"
 tls_server_name = "dns.google"
+
+# Names both listeners answer locally (A: the address, other types: empty).
+# [dns.hosts]
+# "k.cloud.com" = "22.0.0.1"

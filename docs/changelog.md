@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-10-22 16:30 [completed]
+
+The DNS forwarder can resolve the way newv nodes did. A `tls://` upstream
+takes `tls_ca` (a private CA bundle that replaces the public roots) and
+`tls_client_cert` / `tls_client_key` (a client certificate for resolvers
+that require one), as PEM paths read per query and checked when the
+settings are saved. `dns.hosts` (name -> IPv4) is answered locally by both
+listeners: A queries get the address, other types an empty NOERROR. The
+settings persist (migration 0023 adds `dns_settings.hosts`), and the admin
+UI keeps the new fields when it saves. A newv client on nsp had no DNS:
+newv's resolvers refuse a handshake without its client certificate. See
+[20261022-1533-dns-newv-parity](task/20261022-1533-dns-newv-parity.md).
+
 ## 2026-10-22 15:00 [completed]
 
 `wireguard.private_key` (`NSP_WG_PRIVATE_KEY`, base64 of 32 bytes) sets the
