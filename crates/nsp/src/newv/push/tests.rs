@@ -18,24 +18,31 @@ const BACKEND: [u8; 4] = [43, 239, 85, 16];
 
 struct Fixture {
     app: Router,
+    wg: nsp_wg_driver::WgDriver,
     pool: nsp_db::Pool,
     backend: Arc<RecordingBackend>,
     _dir: TempDir,
 }
 
 async fn fixture(allow_from: Vec<ipnetwork::IpNetwork>) -> Fixture {
+    fixture_with_rate(allow_from, 0).await
+}
+
+async fn fixture_with_rate(allow_from: Vec<ipnetwork::IpNetwork>, peer_rate_kbps: u32) -> Fixture {
     let dir = tempfile::tempdir().expect("tempdir");
     let pool = nsp_db::open(&dir.path().join("t.db")).await.expect("db");
     let (wg, backend) = test_support::driver(&pool, "22.0.0.0/8").await;
     let state = Arc::new(PushState::new(
         pool.clone(),
-        wg,
+        wg.clone(),
         SecretString::from(KEY),
         allow_from,
+        peer_rate_kbps,
         None,
     ));
     Fixture {
         app: router(state),
+        wg,
         pool,
         backend,
         _dir: dir,
@@ -287,6 +294,7 @@ async fn an_empty_key_admits_nobody() {
         wg,
         SecretString::from(""),
         Vec::new(),
+        0,
         None,
     )));
     let body = serde_json::json!({ "public_key": b64([1; 32]) }).to_string();
@@ -315,4 +323,66 @@ async fn answers_keep_the_newv_field_order() {
         std::str::from_utf8(&bytes).unwrap(),
         r#"{"code":1003,"msg":"字段无效","data":{}}"#
     );
+}
+
+async fn peer_rate(f: &Fixture, key: [u8; 32]) -> u32 {
+    let peers = nsp_db::WgRepo::new(&f.pool).list().await.unwrap();
+    let peer = peers
+        .iter()
+        .find(|p| p.user_id.as_deref() == Some(user_id(&key).as_str()))
+        .expect("peer");
+    nsp_db::WgRepo::new(&f.pool)
+        .get_rate(&peer.id)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn pushed_peers_get_the_configured_rate() {
+    let f = fixture_with_rate(Vec::new(), 30_000).await;
+
+    assert_eq!(code(&add(&f, [1; 32], "22.0.0.10/32", future()).await), 200);
+    assert_eq!(peer_rate(&f, [1; 32]).await, 30_000);
+
+    // A repeat and a move keep it.
+    assert_eq!(code(&add(&f, [1; 32], "22.0.0.10/32", future()).await), 200);
+    assert_eq!(code(&add(&f, [1; 32], "22.0.0.11/32", future()).await), 200);
+    assert_eq!(peer_rate(&f, [1; 32]).await, 30_000);
+}
+
+#[tokio::test]
+async fn a_zero_rate_leaves_pushed_peers_unlimited() {
+    let f = fixture(Vec::new()).await;
+
+    add(&f, [1; 32], "22.0.0.10/32", future()).await;
+
+    assert_eq!(peer_rate(&f, [1; 32]).await, 0);
+}
+
+#[tokio::test]
+async fn start_up_aligns_existing_module_peers_to_the_rate() {
+    let f = fixture(Vec::new()).await;
+    add(&f, [1; 32], "22.0.0.10/32", future()).await;
+    UsersRepo::new(&f.pool)
+        .create("local", "local", None, None)
+        .await
+        .unwrap();
+    let wg = f.wg.clone();
+    let (local_peer, _) = wg
+        .add_user_peer("local", nsp_wg_driver::UserPeerCreate::default())
+        .await
+        .unwrap();
+
+    assert_eq!(align_rates(&f.pool, &wg, 30_000).await.unwrap(), 1);
+
+    assert_eq!(peer_rate(&f, [1; 32]).await, 30_000);
+    assert_eq!(
+        nsp_db::WgRepo::new(&f.pool)
+            .get_rate(&local_peer.id)
+            .await
+            .unwrap(),
+        0,
+        "users the module does not own keep their rate"
+    );
+    assert_eq!(align_rates(&f.pool, &wg, 30_000).await.unwrap(), 0);
 }

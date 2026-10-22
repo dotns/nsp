@@ -64,6 +64,15 @@ pub async fn spawn(
         .verify_key
         .clone()
         .ok_or_else(|| anyhow::anyhow!("newv.enabled requires newv.verify_key"))?;
+    match push::align_rates(&pool, &wg, newv.peer_rate_kbps).await {
+        Ok(0) => {}
+        Ok(changed) => tracing::info!(
+            changed,
+            rate_kbps = newv.peer_rate_kbps,
+            "newv: aligned peer rates"
+        ),
+        Err(err) => tracing::warn!(error = %err, "newv: aligning peer rates failed"),
+    }
     let mut tasks = Vec::new();
 
     let state = Arc::new(push::PushState::new(
@@ -71,6 +80,7 @@ pub async fn spawn(
         wg.clone(),
         verify_key,
         newv.allow_from.clone(),
+        newv.peer_rate_kbps,
         reconciler.clone(),
     ));
     tasks.push(serve(newv.listen, push::router(state), "newv push").await?);

@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-10-22 17:40 [completed]
+
+Peers pushed through the newv module are rate limited to
+`newv.peer_rate_kbps`, 30000 kbit/s unless configured (0 leaves them
+unlimited). The rate is set when a push changes or creates a peer, and peers
+pushed before a change are aligned when the module starts. newv nodes had
+rate tiers configured but ran with `ENABLE_TC=False`. See
+[20261022-1009-newv-compat-module](task/20261022-1009-newv-compat-module.md).
+
 ## 2026-10-22 17:10 [completed]
 
 `wireguard.tcp_mss` (`NSP_WG_TCP_MSS`) clamps the MSS of TCP SYNs entering

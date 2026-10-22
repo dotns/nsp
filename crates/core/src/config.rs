@@ -152,6 +152,9 @@ impl ProxyConfig {
         {
             return Err("newv.enabled requires a non-empty newv.verify_key".to_owned());
         }
+        if newv.peer_rate_kbps > 1_000_000 {
+            return Err("newv.peer_rate_kbps must be between 0 and 1000000".to_owned());
+        }
         if newv.line_api_url.is_some() && newv.line_api_key.is_none() {
             return Err("newv.line_api_url requires newv.line_api_key".to_owned());
         }
@@ -1155,6 +1158,8 @@ pub struct NewvConfig {
     pub metrics_listen: Option<SocketAddr>,
     /// Sources allowed to scrape those metrics; empty allows any.
     pub metrics_allow_from: Vec<IpNetwork>,
+    /// Rate limit of every pushed peer in kbit/s; 0 leaves them unlimited.
+    pub peer_rate_kbps: u32,
 }
 
 impl Default for NewvConfig {
@@ -1172,6 +1177,7 @@ impl Default for NewvConfig {
             allow_from: Vec::new(),
             metrics_listen: None,
             metrics_allow_from: Vec::new(),
+            peer_rate_kbps: 30_000,
         }
     }
 }
@@ -1335,6 +1341,7 @@ mod tests {
         let default_cfg = decode_config("").expect("default config decodes");
         assert!(!default_cfg.newv.enabled);
         assert_eq!(default_cfg.newv.dns_probe_name, "google.com");
+        assert_eq!(default_cfg.newv.peer_rate_kbps, 30_000);
 
         let cfg = decode_config(
             r#"
@@ -1417,6 +1424,17 @@ mod tests {
             let err = decode_config(toml).expect_err(toml).to_string();
             assert!(err.contains(needle), "{toml}: {err}");
         }
+    }
+
+    #[test]
+    fn newv_peer_rate_is_bounded() {
+        let base = "[wireguard]\nenabled = true\n[newv]\nenabled = true\nverify_key = \"v\"\n";
+        let cfg = decode_config(&format!("{base}peer_rate_kbps = 0\n")).expect("0 is unlimited");
+        assert_eq!(cfg.newv.peer_rate_kbps, 0);
+        let err = decode_config(&format!("{base}peer_rate_kbps = 1000001\n"))
+            .expect_err("above the WireGuard rate limit")
+            .to_string();
+        assert!(err.contains("peer_rate_kbps"), "{err}");
     }
 
     #[test]
