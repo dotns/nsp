@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-10-22 18:39 [completed]
+
+Every database transaction begins with `BEGIN IMMEDIATE`. Transactions that
+read and then wrote began deferred; in WAL mode such a transaction fails at
+once with `database is locked` when another connection wrote in between,
+without waiting for the lock. Bursts of newv pushes alongside the WireGuard
+traffic sampler hit this on 11 of 1800 pushes. See
+[20261022-1835-sqlite-immediate-tx](task/20261022-1835-sqlite-immediate-tx.md).
+
 ## 2026-10-22 18:40 [completed]
 
 WireGuard rate limits are installed in tc only for active peers, those with

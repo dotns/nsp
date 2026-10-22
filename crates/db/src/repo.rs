@@ -580,7 +580,7 @@ impl<'a> UsersRepo<'a> {
         use std::collections::BTreeSet;
         use std::net::Ipv4Addr;
         let invalid = || crate::DbError::Invalid("invalid managed user".into());
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         // Acquire SQLite's write reservation before validating node-wide uniqueness.
         sqlx::query("UPDATE managed_control_state SET outcome_sequence = outcome_sequence WHERE singleton = 1")
             .execute(&mut *tx).await?;
@@ -975,7 +975,7 @@ impl<'a> UsersRepo<'a> {
     }
 
     pub async fn finish_managed_removals(&self, user_id: &str) -> crate::Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         for key in [
             format!("managed.proxy_revoke.{user_id}"),
             format!("managed.ss_revoke.{user_id}"),
@@ -1249,7 +1249,7 @@ impl<'a> UsersRepo<'a> {
                 .collect::<Vec<_>>()
                 .join(",");
 
-            let mut tx = self.pool.begin().await?;
+            let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
             // Pre-state is read inside the same transaction as the
             // UPDATE/DELETEs and under the same expiry predicate. A
@@ -1429,7 +1429,7 @@ impl<'a> SsRepo<'a> {
         note: Option<&str>,
     ) -> crate::Result<()> {
         let now = chrono::Utc::now().timestamp();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO users(id, name, created_at, ss_enabled, wg_enabled, proxy_enabled, note, source)
              VALUES (?, ?, ?, 1, 0, 0, ?, 'local')",
@@ -1519,7 +1519,7 @@ impl<'a> SsRepo<'a> {
     /// already exists in `users`.
     pub async fn enable_user(&self, user_id: &str, psk_enc: &[u8]) -> crate::Result<()> {
         let now = chrono::Utc::now().timestamp();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let exists: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM users WHERE id = ?")
             .bind(user_id)
             .fetch_optional(&mut *tx)
@@ -1550,7 +1550,7 @@ impl<'a> SsRepo<'a> {
     /// `users.ss_enabled` flag. Returns `true` when the user existed
     /// and was updated.
     pub async fn disable_user(&self, user_id: &str) -> crate::Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM ss_credentials WHERE user_id = ?")
             .bind(user_id)
             .execute(&mut *tx)
@@ -1989,7 +1989,7 @@ impl<'a> WgRepo<'a> {
             ));
         }
         let now = chrono::Utc::now().timestamp();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let exists: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM users WHERE id = ?")
             .bind(user_id)
             .fetch_optional(&mut *tx)
@@ -2057,7 +2057,7 @@ impl<'a> WgRepo<'a> {
     /// Delete one peer under `user_id`, clearing `users.wg_enabled` in
     /// the same transaction when it was the last peer.
     pub async fn delete_for_user(&self, user_id: &str, peer_id: &str) -> crate::Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query("DELETE FROM wg_peers WHERE id = ? AND user_id = ?")
             .bind(peer_id)
             .bind(user_id)
@@ -2097,7 +2097,7 @@ impl<'a> WgRepo<'a> {
     /// Disable WG for `user_id`: drop the peer row (if any) and clear
     /// `users.wg_enabled`. Returns `true` when the user existed.
     pub async fn disable_user(&self, user_id: &str) -> crate::Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM wg_peers WHERE user_id = ?")
             .bind(user_id)
             .execute(&mut *tx)
@@ -2153,7 +2153,7 @@ impl<'a> WgRepo<'a> {
 
     pub async fn disable_tunnel(&self, peer_id: &str) -> crate::Result<()> {
         let now = chrono::Utc::now().timestamp();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let result = sqlx::query(
             "UPDATE wg_peers
                 SET tunnel_psk_enc = NULL,
@@ -2242,7 +2242,7 @@ impl<'a> WgRepo<'a> {
         hash: &[u8; 32],
     ) -> crate::Result<Option<[u8; 32]>> {
         let now = chrono::Utc::now().timestamp();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let prior_hash: Option<(Vec<u8>,)> = sqlx::query_as(
             "SELECT tunnel_psk_lookup_hash
                FROM wg_peers
@@ -2412,7 +2412,7 @@ impl<'a> ProxyRepo<'a> {
         password_enc: &[u8],
     ) -> crate::Result<()> {
         let now = chrono::Utc::now().timestamp();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let exists: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM users WHERE id = ?")
             .bind(user_id)
             .fetch_optional(&mut *tx)
@@ -2458,7 +2458,7 @@ impl<'a> ProxyRepo<'a> {
     /// clear `users.proxy_enabled`. Returns `true` when the user
     /// existed (regardless of whether a credential row was present).
     pub async fn disable_user(&self, user_id: &str) -> crate::Result<bool> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM proxy_credentials WHERE user_id = ?")
             .bind(user_id)
             .execute(&mut *tx)
