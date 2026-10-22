@@ -296,3 +296,23 @@ async fn an_empty_key_admits_nobody() {
         assert_eq!(code(&answer), 1003, "{auth:?}");
     }
 }
+
+#[tokio::test]
+async fn answers_keep_the_newv_field_order() {
+    let f = fixture(Vec::new()).await;
+    let mut request = Request::post("/api/del_peer")
+        .header("authorization", "wrong")
+        .body(Body::from("{}"))
+        .unwrap();
+    request
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from((BACKEND, 50000))));
+
+    let response = f.app.clone().oneshot(request).await.unwrap();
+    let bytes = to_bytes(response.into_body(), 1 << 16).await.unwrap();
+
+    assert_eq!(
+        std::str::from_utf8(&bytes).unwrap(),
+        r#"{"code":1003,"msg":"字段无效","data":{}}"#
+    );
+}
