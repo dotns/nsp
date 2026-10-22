@@ -1,6 +1,6 @@
 # 20261022-1707-wg-tool-in-image Ship the wg tool in the release image
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P2
 - **owner**: main/2026-10-22-newv
 - **createdAt**: 2026-10-22 17:07
@@ -26,3 +26,5 @@ Adding the wg tool to the release image
 ## Notes
 
 Approved by the user on 2026-10-22 17:07.
+
+- complete: Dockerfile.release installs wireguard-tools-wg (commit 1326b7bd); docker exec nsp-newv-19731 wg show works on 156.146.56.201.
