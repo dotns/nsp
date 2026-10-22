@@ -164,7 +164,7 @@ impl<'a> WgTrafficRepo<'a> {
         last_handshake_at: Option<i64>,
         now: i64,
     ) -> Result<RecordOutcome> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let prev: Option<(i64, i64, i64, i64)> = sqlx::query_as(
             "SELECT total_rx_bytes, total_tx_bytes, last_rx_seen, last_tx_seen
@@ -376,7 +376,7 @@ impl<'a> ProxyTrafficRepo<'a> {
             });
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let prev: Option<(i64, i64)> = sqlx::query_as(
             "SELECT total_rx_bytes, total_tx_bytes
@@ -554,7 +554,7 @@ impl<'a> SsTrafficRepo<'a> {
             });
         }
 
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let prev: Option<(i64, i64)> = sqlx::query_as(
             "SELECT total_rx_bytes, total_tx_bytes
@@ -663,6 +663,41 @@ mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn concurrent_records_all_commit() {
+        // Each record reads the previous reading and then writes; with the
+        // pool's connections racing, none may fail on a stale snapshot.
+        let (_dir, pool) = pool().await;
+        let peers: Vec<String> = (0..32).map(|i| format!("c{i:02}")).collect();
+        for (i, peer) in peers.iter().enumerate() {
+            create_peer(&pool, peer).await;
+            // create_peer's key and address are not unique across peers.
+            sqlx::query("UPDATE wg_peers SET public_key = ?, allowed_ip = ? WHERE id = ?")
+                .bind(vec![i as u8 + 1; 32])
+                .bind(format!("10.66.67.{}", i + 2))
+                .bind(peer)
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
+        let now = 1_700_000_000;
+        let mut tasks = tokio::task::JoinSet::new();
+        for round in 1..=4u64 {
+            for peer in &peers {
+                let pool = pool.clone();
+                let peer = peer.clone();
+                tasks.spawn(async move {
+                    WgTrafficRepo::new(&pool)
+                        .record(&peer, round * 100, round * 100, Some(now), now)
+                        .await
+                });
+            }
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap().unwrap();
+        }
     }
 
     #[tokio::test]

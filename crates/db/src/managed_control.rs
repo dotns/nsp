@@ -165,7 +165,7 @@ impl<'a> ManagedControlRepo<'a> {
 
     /// Reserve a local ordering token before beginning an identity operation.
     pub async fn next_outcome_sequence(&self) -> Result<i64> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let (sequence,): (i64,) = sqlx::query_as(
             "UPDATE managed_control_state SET outcome_sequence = outcome_sequence + 1 WHERE singleton = 1 RETURNING outcome_sequence",
         )
@@ -189,7 +189,7 @@ impl<'a> ManagedControlRepo<'a> {
             .key
             .seal(payload)
             .map_err(|_| DbError::Invalid("could not seal config work".into()))?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let id = sqlx::query(
             "INSERT INTO managed_config_work(cursor, kind, sealed_payload) VALUES (?, ?, ?)",
         )
@@ -264,7 +264,7 @@ impl<'a> ManagedControlRepo<'a> {
         if sequence <= 0 {
             return Err(DbError::Invalid("outcome sequence must be positive".into()));
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let cursor: Option<(String,)> =
             sqlx::query_as("SELECT cursor FROM managed_config_work WHERE id = ? AND completed = 0")
                 .bind(work_id)
@@ -312,7 +312,7 @@ impl<'a> ManagedControlRepo<'a> {
     }
 
     pub async fn complete(&self, work_id: i64) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let exists: Option<(i64,)> =
             sqlx::query_as("SELECT id FROM managed_config_work WHERE id = ? AND completed = 0")
                 .bind(work_id)
@@ -367,7 +367,7 @@ impl<'a> ManagedControlRepo<'a> {
     }
 
     pub async fn reset(&self) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "UPDATE managed_control_state
              SET processed_sequence = MAX(processed_sequence,
@@ -416,7 +416,7 @@ impl<'a> ManagedControlRepo<'a> {
         let digest = managed::hash_users(&Value::Array(vec![content.clone()]))
             .map_err(|_| DbError::Invalid("invalid desired user".into()))?;
         let sealed = seal_json(self.key, content)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO managed_desired_users(user_id, sealed_content, semantic_digest) VALUES (?, ?, ?)
              ON CONFLICT(user_id) DO UPDATE SET sealed_content = excluded.sealed_content, semantic_digest = excluded.semantic_digest",
@@ -442,7 +442,7 @@ impl<'a> ManagedControlRepo<'a> {
     }
 
     pub async fn delete_desired_user(&self, user_id: &str) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("DELETE FROM managed_desired_users WHERE user_id = ?")
             .bind(user_id)
             .execute(&mut *tx)
@@ -459,7 +459,7 @@ impl<'a> ManagedControlRepo<'a> {
         }
         .map_err(|_| DbError::Invalid("invalid desired policy".into()))?;
         let sealed = seal_json(self.key, content)?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query(
             "INSERT INTO managed_desired_policy(section, sealed_content, semantic_digest) VALUES (?, ?, ?)
              ON CONFLICT(section) DO UPDATE SET sealed_content = excluded.sealed_content, semantic_digest = excluded.semantic_digest",
@@ -491,7 +491,7 @@ impl<'a> ManagedControlRepo<'a> {
             .map_err(|_| DbError::Invalid("invalid report payload".into()))?;
         let safe_payload = serde_json::to_vec(&value)
             .map_err(|_| DbError::Invalid("invalid report payload".into()))?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let id = sqlx::query(
             "INSERT INTO managed_report_outbox(payload, next_attempt_at) VALUES (?, ?)",
         )
@@ -508,7 +508,7 @@ impl<'a> ManagedControlRepo<'a> {
         if limit <= 0 {
             return Ok(Vec::new());
         }
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let rows: Vec<(i64,)> = sqlx::query_as(
             "SELECT id FROM managed_report_outbox
              WHERE next_attempt_at <= ? AND claimed_until <= ? ORDER BY id LIMIT ?",
@@ -544,7 +544,7 @@ impl<'a> ManagedControlRepo<'a> {
     }
 
     pub async fn reschedule_report(&self, report: &OutboxReport, now: i64) -> Result<i64> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let attempts = report.attempts.saturating_add(1);
         let shift = attempts.saturating_sub(1).min(7) as u32;
         let delay = (30_i64 << shift).min(3600);
@@ -567,7 +567,7 @@ impl<'a> ManagedControlRepo<'a> {
     }
 
     pub async fn mark_report_delivered(&self, report: &OutboxReport) -> Result<()> {
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let changed = sqlx::query(
             "DELETE FROM managed_report_outbox WHERE id = ? AND claim_generation = ? AND claimed_until > 0",
         )

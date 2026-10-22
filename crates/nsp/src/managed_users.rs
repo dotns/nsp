@@ -554,7 +554,7 @@ impl ManagedUsers {
         cursor: &str,
         now: i64,
     ) -> nsp_db::Result<()> {
-        let mut tx = self.inner.pool.begin().await?;
+        let mut tx = self.inner.pool.begin_with("BEGIN IMMEDIATE").await?;
         let (sequence,):(i64,) = sqlx::query_as("UPDATE managed_control_state SET outcome_sequence=outcome_sequence+1 WHERE singleton=1 RETURNING outcome_sequence")
             .fetch_one(&mut *tx).await?;
         let mut report = Vec::new();

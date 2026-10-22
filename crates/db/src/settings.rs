@@ -131,7 +131,7 @@ impl<'a> SettingsRepo<'a> {
             };
         let interval = i64::try_from(split.refresh_interval_secs)
             .map_err(|_| crate::DbError::Invalid("split interval out of range".into()))?;
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         sqlx::query("INSERT INTO managed_effective_policy(singleton, settings_json) VALUES (1, ?) ON CONFLICT(singleton) DO UPDATE SET settings_json = excluded.settings_json")
             .bind(json).execute(&mut *tx).await?;
         let updated = sqlx::query("UPDATE settings SET domain = ?, wg_subnet = ?, managed_domain_set = 1, managed_subnet_set = 1, updated_at = strftime('%s','now') WHERE id = 1")
@@ -201,7 +201,7 @@ impl<'a> SettingsRepo<'a> {
 
         let writes_business = local && (patch.domain.is_some() || patch.wg_subnet.is_some());
         let now = chrono::Utc::now().timestamp();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         if managed {
             sqlx::query("UPDATE settings SET managed_domain_set = MAX(managed_domain_set, ?), managed_subnet_set = MAX(managed_subnet_set, ?) WHERE id = 1")
