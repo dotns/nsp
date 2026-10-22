@@ -164,7 +164,10 @@ impl<'a> TcRulesRepo<'a> {
         inserts: Vec<TcRuleInsert>,
     ) -> crate::Result<Vec<TcRuleRow>> {
         let now = chrono::Utc::now().timestamp();
-        let mut tx = self.pool.begin().await?;
+        // Take the write lock up front: this transaction reads the rows it
+        // then rewrites, and a deferred one fails with SQLITE_BUSY_SNAPSHOT
+        // when another writer commits in between.
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
 
         let existing: Vec<TcRuleTuple> = sqlx::query_as(
             "SELECT id, owner, class_dev, redirect_from, parent, direction, class_id, rate_kbps,
