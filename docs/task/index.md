@@ -85,5 +85,5 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261007-0900-managed-noop-cursor Accept the current cursor on a managed no-op response**](20261007-0900-managed-noop-cursor.md) `P1`
 - [x] [**20261007-1840-wg-userspace-addressing Address the userspace WireGuard interface**](20261007-1840-wg-userspace-addressing.md) `P2`
 - [x] [**20261008-0100-wg-userspace-mtu Set the userspace WireGuard interface MTU**](20261008-0100-wg-userspace-mtu.md) `P2`
-- [-] [**20261022-0406-tc-net-devices List only network devices when reading tc state**](20261022-0406-tc-net-devices.md) `P0`
-- [-] [**20261022-0427-config-listen-ports Take listen ports from the node configuration**](20261022-0427-config-listen-ports.md) `P0`
+- [x] [**20261022-0406-tc-net-devices List only network devices when reading tc state**](20261022-0406-tc-net-devices.md) `P0`
+- [x] [**20261022-0427-config-listen-ports Take listen ports from the node configuration**](20261022-0427-config-listen-ports.md) `P0`

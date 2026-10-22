@@ -59,4 +59,4 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20261003-0410-wg-subnet-interface-address Re-address the WireGuard interface on a subnet change**](20261003-0410-wg-subnet-interface-address.md) `2026-10-03`
 - [x] [**20261007-0900-managed-noop-cursor Accept the current cursor on a managed no-op response**](20261007-0900-managed-noop-cursor.md) `2026-10-07`
 - [x] [**20261007-1840-wg-userspace-addressing Address the userspace WireGuard interface**](20261007-1840-wg-userspace-addressing.md) `2026-10-07`
-- [-] [**20261022-0427-config-listen-ports Take listen ports from the node configuration**](20261022-0427-config-listen-ports.md) `2026-10-22`
+- [x] [**20261022-0427-config-listen-ports Take listen ports from the node configuration**](20261022-0427-config-listen-ports.md) `2026-10-22`
