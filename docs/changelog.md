@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-10-22 20:00 [completed]
+
+On process exit the kernel WireGuard device is set down and left to the
+network namespace instead of being deleted; turning WireGuard off at runtime
+still deletes it. Deleting a device frees its peers one RCU grace period at
+a time in a call SIGKILL cannot interrupt: a container with about 1200 peers
+took 70-90 s to stop (3000 peers: 105 s, against 3 s without the delete),
+past Docker's stop timeout. On a host network namespace the down device
+stays until the next start removes it. See
+[20261022-1946-wg-fast-exit](task/20261022-1946-wg-fast-exit.md).
+
 ## 2026-10-22 18:39 [completed]
 
 Every database transaction begins with `BEGIN IMMEDIATE`. Transactions that

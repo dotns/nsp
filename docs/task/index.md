@@ -99,3 +99,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261022-1746-rate-push-cost Keep a rate-limited peer push from rewriting the whole tc state**](20261022-1746-rate-push-cost.md) `P0`
 - [x] [**20261022-1819-wg-rate-active-peers Rate-limit only active WireGuard peers in tc**](20261022-1819-wg-rate-active-peers.md) `P0`
 - [x] [**20261022-1835-sqlite-immediate-tx Take the SQLite write lock when a transaction begins**](20261022-1835-sqlite-immediate-tx.md) `P0`
+- [x] [**20261022-1946-wg-fast-exit Leave the WireGuard device to the network namespace on process exit**](20261022-1946-wg-fast-exit.md) `P1`

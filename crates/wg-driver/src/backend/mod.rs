@@ -146,6 +146,15 @@ pub trait WgBackend: Send + Sync + std::fmt::Debug {
     /// Tear the interface down. Idempotent.
     async fn down(&self) -> Result<()>;
 
+    /// Give the interface up at process exit. Idempotent. Deleting a
+    /// kernel device frees its peers one RCU grace period at a time in a
+    /// call SIGKILL cannot interrupt, so the kernel backend only sets the
+    /// link down and leaves the device to the network namespace teardown,
+    /// or to the next `up`, which removes a leftover device.
+    async fn release(&self) -> Result<()> {
+        self.down().await
+    }
+
     async fn is_running(&self) -> bool;
 
     /// Install or replace a peer. Backends must accept calls before
