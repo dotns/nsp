@@ -13,7 +13,8 @@
 //! in P6 — at that point a bad bind should surface as a config error
 //! rather than silently disable the listener.
 
-use std::net::IpAddr;
+use std::collections::BTreeMap;
+use std::net::{IpAddr, Ipv4Addr};
 
 use nsp_core::config::{DnsConfig, DnsUpstream};
 
@@ -28,6 +29,7 @@ type DnsRowTuple = (
     String,         // primary_upstreams JSON
     String,         // secondary_upstreams JSON
     i64,            // initialized (0/1)
+    String,         // hosts JSON
 );
 
 #[derive(Debug, Clone)]
@@ -50,7 +52,7 @@ pub async fn load_dns_settings_with_state(pool: &Pool) -> crate::Result<DnsSetti
     let row: Option<DnsRowTuple> = sqlx::query_as(
         "SELECT enabled, port, primary_bind, secondary_bind,
                 query_timeout_ms, primary_upstreams, secondary_upstreams,
-                initialized
+                initialized, hosts
            FROM dns_settings WHERE id = 1",
     )
     .fetch_optional(pool)
@@ -80,6 +82,8 @@ fn config_from_row(row: DnsRowTuple) -> crate::Result<DnsConfig> {
         .map_err(|e| crate::DbError::Invalid(format!("primary_upstreams JSON: {e}")))?;
     let secondary_upstreams: Vec<DnsUpstream> = serde_json::from_str(&row.6)
         .map_err(|e| crate::DbError::Invalid(format!("secondary_upstreams JSON: {e}")))?;
+    let hosts: BTreeMap<String, Ipv4Addr> = serde_json::from_str(&row.8)
+        .map_err(|e| crate::DbError::Invalid(format!("hosts JSON: {e}")))?;
 
     Ok(DnsConfig {
         enabled: row.0 != 0,
@@ -89,6 +93,7 @@ fn config_from_row(row: DnsRowTuple) -> crate::Result<DnsConfig> {
         query_timeout_ms: row.4.and_then(|t| u64::try_from(t).ok()),
         primary_upstreams,
         secondary_upstreams,
+        hosts,
     })
 }
 
@@ -98,6 +103,8 @@ pub async fn save_dns_settings(pool: &Pool, cfg: &DnsConfig) -> crate::Result<()
         .map_err(|e| crate::DbError::Invalid(format!("primary_upstreams JSON: {e}")))?;
     let secondary = serde_json::to_string(&cfg.secondary_upstreams)
         .map_err(|e| crate::DbError::Invalid(format!("secondary_upstreams JSON: {e}")))?;
+    let hosts = serde_json::to_string(&cfg.hosts)
+        .map_err(|e| crate::DbError::Invalid(format!("hosts JSON: {e}")))?;
     let timeout: Option<i64> = cfg
         .query_timeout_ms
         .map(|t| i64::try_from(t).unwrap_or(i64::MAX));
@@ -111,6 +118,7 @@ pub async fn save_dns_settings(pool: &Pool, cfg: &DnsConfig) -> crate::Result<()
                 query_timeout_ms = ?,
                 primary_upstreams = ?,
                 secondary_upstreams = ?,
+                hosts = ?,
                 updated_at = strftime('%s','now')
           WHERE id = 1",
     )
@@ -121,6 +129,7 @@ pub async fn save_dns_settings(pool: &Pool, cfg: &DnsConfig) -> crate::Result<()
     .bind(timeout)
     .bind(primary)
     .bind(secondary)
+    .bind(hosts)
     .execute(pool)
     .await?;
 
@@ -143,6 +152,8 @@ pub async fn save_dns_settings_with_state(
         .map_err(|e| crate::DbError::Invalid(format!("primary_upstreams JSON: {e}")))?;
     let secondary = serde_json::to_string(&cfg.secondary_upstreams)
         .map_err(|e| crate::DbError::Invalid(format!("secondary_upstreams JSON: {e}")))?;
+    let hosts = serde_json::to_string(&cfg.hosts)
+        .map_err(|e| crate::DbError::Invalid(format!("hosts JSON: {e}")))?;
     let timeout: Option<i64> = cfg
         .query_timeout_ms
         .map(|t| i64::try_from(t).unwrap_or(i64::MAX));
@@ -156,6 +167,7 @@ pub async fn save_dns_settings_with_state(
                 query_timeout_ms = ?,
                 primary_upstreams = ?,
                 secondary_upstreams = ?,
+                hosts = ?,
                 initialized = ?,
                 updated_at = strftime('%s','now')
           WHERE id = 1",
@@ -167,6 +179,7 @@ pub async fn save_dns_settings_with_state(
     .bind(timeout)
     .bind(primary)
     .bind(secondary)
+    .bind(hosts)
     .bind(i64::from(initialized))
     .execute(pool)
     .await?;
@@ -240,6 +253,9 @@ mod tests {
         assert_eq!(a.url, b.url);
         assert_eq!(a.tls_insecure, b.tls_insecure);
         assert_eq!(a.tls_server_name, b.tls_server_name);
+        assert_eq!(a.tls_ca, b.tls_ca);
+        assert_eq!(a.tls_client_cert, b.tls_client_cert);
+        assert_eq!(a.tls_client_key, b.tls_client_key);
     }
 
     fn assert_config_eq(a: &DnsConfig, b: &DnsConfig) {
@@ -260,6 +276,38 @@ mod tests {
         {
             assert_upstream_eq(l, r);
         }
+        assert_eq!(a.hosts, b.hosts);
+    }
+
+    #[tokio::test]
+    async fn round_trip_keeps_hosts_and_tls_files() {
+        let (_dir, pool) = test_pool().await;
+        let saved = DnsConfig {
+            enabled: true,
+            primary_upstreams: vec![DnsUpstream {
+                url: "tls://43.239.85.8".into(),
+                tls_server_name: Some("www.example.net".into()),
+                tls_ca: Some("/etc/nsp/dns/ca.pem".into()),
+                tls_client_cert: Some("/etc/nsp/dns/client.pem".into()),
+                tls_client_key: Some("/etc/nsp/dns/client-key.pem".into()),
+                ..DnsUpstream::default()
+            }],
+            hosts: [("k.cloud.com".to_owned(), Ipv4Addr::new(22, 0, 0, 1))].into(),
+            ..DnsConfig::default()
+        };
+
+        save_dns_settings(&pool, &saved).await.expect("save");
+        assert_config_eq(&load_dns_settings(&pool).await.expect("load"), &saved);
+        save_dns_settings_with_state(&pool, &saved, true)
+            .await
+            .expect("save state");
+        assert_config_eq(
+            &load_dns_settings_with_state(&pool)
+                .await
+                .expect("load")
+                .config,
+            &saved,
+        );
     }
 
     #[tokio::test]
@@ -297,18 +345,22 @@ mod tests {
                     url: "udp://1.1.1.1:53".into(),
                     tls_insecure: false,
                     tls_server_name: None,
+                    ..DnsUpstream::default()
                 },
                 DnsUpstream {
                     url: "tls://1.0.0.1:853".into(),
                     tls_insecure: true,
                     tls_server_name: Some("one.one.one.one".into()),
+                    ..DnsUpstream::default()
                 },
             ],
             secondary_upstreams: vec![DnsUpstream {
                 url: "udp://8.8.8.8:53".into(),
                 tls_insecure: false,
                 tls_server_name: None,
+                ..DnsUpstream::default()
             }],
+            ..DnsConfig::default()
         };
 
         save_dns_settings(&pool, &saved).await.expect("save");
@@ -328,6 +380,7 @@ mod tests {
                 url: "udp://1.1.1.1:53".into(),
                 tls_insecure: false,
                 tls_server_name: None,
+                ..DnsUpstream::default()
             }],
             ..DnsConfig::default()
         };
@@ -387,6 +440,11 @@ mod tests {
             include_str!("../../../migrations/0008_dns_settings_initialized.sql"),
         )
         .await;
+        run_dns_migration(
+            &pool,
+            include_str!("../../../migrations/0023_dns_hosts.sql"),
+        )
+        .await;
 
         let loaded = load_dns_settings_with_state(&pool)
             .await
@@ -409,6 +467,11 @@ mod tests {
         run_dns_migration(
             &pool,
             include_str!("../../../migrations/0008_dns_settings_initialized.sql"),
+        )
+        .await;
+        run_dns_migration(
+            &pool,
+            include_str!("../../../migrations/0023_dns_hosts.sql"),
         )
         .await;
 

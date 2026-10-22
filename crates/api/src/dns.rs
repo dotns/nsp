@@ -163,6 +163,7 @@ mod tests {
             url: url.into(),
             tls_insecure: false,
             tls_server_name: None,
+            ..DnsUpstream::default()
         }
     }
 
@@ -555,6 +556,7 @@ mod tests {
             primary_bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             secondary_bind: Some(IpAddr::V4(Ipv4Addr::LOCALHOST)),
             primary_upstreams: vec![upstream("udp://1.1.1.1:53")],
+            hosts: [("k.cloud.com".to_owned(), Ipv4Addr::new(22, 0, 0, 1))].into(),
             ..DnsConfig::default()
         };
         let resp = put_dns_with_port_retry(state, &token, &mut cfg).await;

@@ -53,10 +53,20 @@ function normaliseUpstream(u: DnsUpstream): DnsUpstream {
   const url = u.url.trim();
   const isTls = url.toLowerCase().startsWith('tls://');
   const sni = normaliseString(u.tls_server_name);
+  // The TLS file paths have no editor here; keep them as loaded so a save
+  // does not drop them, and only on TLS upstreams, which the server needs.
+  const files = isTls
+    ? Object.fromEntries(
+        (['tls_ca', 'tls_client_cert', 'tls_client_key'] as const)
+          .filter((key) => normaliseString(u[key]) !== '')
+          .map((key) => [key, normaliseString(u[key])]),
+      )
+    : {};
   return {
     url,
     tls_insecure: Boolean(u.tls_insecure),
     tls_server_name: isTls && sni ? sni : null,
+    ...files,
   };
 }
 
@@ -74,6 +84,7 @@ function buildPayload(form: FormState): DnsConfig {
     secondary_upstreams: form.secondaryUpstreams
       .filter((u) => u.url.trim() !== '')
       .map(normaliseUpstream),
+    hosts: form.hosts,
   };
 }
 
@@ -85,15 +96,16 @@ function configToForm(cfg: DnsConfig | undefined): FormState {
     secondaryBind: cfg?.secondary_bind ?? '',
     queryTimeoutMs: cfg?.query_timeout_ms == null ? '' : String(cfg.query_timeout_ms),
     primaryUpstreams: (cfg?.primary_upstreams ?? []).map((u) => ({
-      url: u.url,
+      ...u,
       tls_insecure: u.tls_insecure ?? false,
       tls_server_name: u.tls_server_name ?? '',
     })),
     secondaryUpstreams: (cfg?.secondary_upstreams ?? []).map((u) => ({
-      url: u.url,
+      ...u,
       tls_insecure: u.tls_insecure ?? false,
       tls_server_name: u.tls_server_name ?? '',
     })),
+    hosts: cfg?.hosts ?? {},
   };
 }
 
@@ -105,6 +117,7 @@ interface FormState {
   queryTimeoutMs: string;
   primaryUpstreams: DnsUpstream[];
   secondaryUpstreams: DnsUpstream[];
+  hosts: Record<string, string>;
 }
 
 export function DnsPage() {

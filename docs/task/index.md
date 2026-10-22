@@ -91,3 +91,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261022-1009-newv-compat-module Serve the newv node contract from nsp as an optional module**](20261022-1009-newv-compat-module.md) `P1`
 - [ ] [**20261022-1259-duplicate-key-peer-rollback Keep the live peer when adding a duplicate public key fails**](20261022-1259-duplicate-key-peer-rollback.md) `P2`
 - [x] [**20261022-1445-wg-configured-server-key Take the WireGuard server key from the configuration**](20261022-1445-wg-configured-server-key.md) `P0`
+- [x] [**20261022-1533-dns-newv-parity Resolve like newv: DoT client certificates, private CAs and static hosts**](20261022-1533-dns-newv-parity.md) `P0`

@@ -7,9 +7,9 @@ pub mod forwarder;
 pub mod server;
 pub mod upstream;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -149,6 +149,28 @@ pub fn validate(cfg: &DnsConfig) -> Result<(), DnsError> {
         if matches!(parsed.proto, crate::upstream::url::UpstreamProto::Tls) {
             let sni = parsed.server_name.as_deref().unwrap_or("");
             crate::upstream::url::require_valid_dot_sni(sni, parsed.tls_insecure)?;
+            if parsed.tls_files != crate::upstream::tls::TlsFiles::default() {
+                // Load the files now so a bad path or key is refused here
+                // rather than failing every query.
+                crate::upstream::tls::client_config(
+                    parsed.tls_insecure,
+                    &parsed.tls_files,
+                    &parsed.addr,
+                )?;
+            }
+        }
+    }
+    for name in cfg.hosts.keys() {
+        let trimmed = name.trim().trim_end_matches('.');
+        let valid = !trimmed.is_empty()
+            && hickory_proto::rr::Name::from_ascii(trimmed).is_ok()
+            && trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.' || b == b'_');
+        if !valid {
+            return Err(DnsError::InvalidUrl(format!(
+                "dns hosts: invalid name `{name}`"
+            )));
         }
     }
     Ok(())
@@ -447,8 +469,9 @@ async fn desired_listeners(
     };
 
     let timeout = Duration::from_millis(cfg.query_timeout_ms.unwrap_or(2500));
-    let primary_set = build_set(&cfg.primary_upstreams, timeout)?;
-    let secondary_set = build_set(&cfg.secondary_upstreams, timeout)?;
+    let hosts = Arc::new(crate::forwarder::normalise_hosts(&cfg.hosts));
+    let primary_set = build_set(&cfg.primary_upstreams, timeout, &hosts)?;
+    let secondary_set = build_set(&cfg.secondary_upstreams, timeout, &hosts)?;
 
     let mut wg_secondary_reserve = None;
     let mut specs = Vec::with_capacity(2);
@@ -538,7 +561,11 @@ fn reject_wildcard(label: &str, ip: IpAddr) -> Result<(), DnsError> {
     Ok(())
 }
 
-fn build_set(ups: &[DnsUpstream], timeout: Duration) -> Result<UpstreamSet, DnsError> {
+fn build_set(
+    ups: &[DnsUpstream],
+    timeout: Duration,
+    hosts: &Arc<BTreeMap<String, Ipv4Addr>>,
+) -> Result<UpstreamSet, DnsError> {
     let mut parsed = Vec::with_capacity(ups.len());
     for u in ups {
         parsed.push(crate::upstream::url::from_upstream(u)?);
@@ -546,6 +573,7 @@ fn build_set(ups: &[DnsUpstream], timeout: Duration) -> Result<UpstreamSet, DnsE
     Ok(UpstreamSet {
         upstreams: parsed,
         timeout,
+        hosts: Arc::clone(hosts),
     })
 }
 
@@ -568,6 +596,7 @@ mod tests {
             url: url.into(),
             tls_insecure: false,
             tls_server_name: None,
+            ..DnsUpstream::default()
         }
     }
 
@@ -920,6 +949,49 @@ mod tests {
     }
 
     #[test]
+    fn validate_rejects_bad_tls_files_and_host_names() {
+        let tls = |files: [Option<&str>; 3]| DnsConfig {
+            enabled: true,
+            primary_upstreams: vec![DnsUpstream {
+                url: "tls://dns.example".into(),
+                tls_ca: files[0].map(str::to_owned),
+                tls_client_cert: files[1].map(str::to_owned),
+                tls_client_key: files[2].map(str::to_owned),
+                ..DnsUpstream::default()
+            }],
+            ..DnsConfig::default()
+        };
+        let missing = "/nonexistent/nsp-dns-test.pem";
+
+        assert!(validate(&tls([Some(missing), None, None])).is_err());
+        assert!(validate(&tls([None, Some(missing), None])).is_err());
+        let on_udp = DnsConfig {
+            enabled: true,
+            primary_upstreams: vec![DnsUpstream {
+                url: "udp://1.1.1.1".into(),
+                tls_ca: Some(missing.into()),
+                ..DnsUpstream::default()
+            }],
+            ..DnsConfig::default()
+        };
+        assert!(validate(&on_udp).is_err());
+
+        let mut hosts = DnsConfig {
+            enabled: true,
+            primary_upstreams: vec![upstream("udp://1.1.1.1:53")],
+            ..DnsConfig::default()
+        };
+        hosts
+            .hosts
+            .insert("k.cloud.com".into(), Ipv4Addr::new(22, 0, 0, 1));
+        validate(&hosts).expect("valid host name");
+        hosts
+            .hosts
+            .insert("bad name!".into(), Ipv4Addr::new(22, 0, 0, 1));
+        assert!(validate(&hosts).is_err());
+    }
+
+    #[test]
     fn validate_rejects_enabled_empty_upstreams() {
         let cfg = DnsConfig {
             enabled: true,
@@ -983,6 +1055,7 @@ mod tests {
                 url: url.into(),
                 tls_insecure,
                 tls_server_name: sni.map(str::to_owned),
+                ..DnsUpstream::default()
             }
         }
         fn cfg_with(u: DnsUpstream) -> DnsConfig {

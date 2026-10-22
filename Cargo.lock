@@ -1251,6 +1251,7 @@ dependencies = [
  "nsp-wg-driver",
  "rcgen",
  "rustls",
+ "rustls-pemfile",
  "serde",
  "tempfile",
  "thiserror 1.0.69",

@@ -226,6 +226,46 @@ describe('dnsPage initial loading and error states', () => {
     expect(screen.queryByRole('button', { name: en.dns.addUpstream })).toBeNull();
   });
 
+  it('keeps hosts and upstream TLS files it does not edit when saving', async () => {
+    const seed: DnsConfig = {
+      enabled: true,
+      port: null,
+      primary_bind: '22.0.0.1',
+      secondary_bind: '22.0.0.2',
+      query_timeout_ms: null,
+      primary_upstreams: [{
+        url: 'tls://43.239.85.8',
+        tls_insecure: false,
+        tls_server_name: 'www.example.net',
+        tls_ca: '/etc/nsp/dns/ca.pem',
+        tls_client_cert: '/etc/nsp/dns/client.pem',
+        tls_client_key: '/etc/nsp/dns/client-key.pem',
+      }],
+      secondary_upstreams: [],
+      hosts: { 'k.cloud.com': '22.0.0.1' },
+    };
+    const fetchMock = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) =>
+      new Response(init?.body as string, {
+        status: 200,
+        headers: { 'Content-Type': 'application/json' },
+      }));
+    vi.stubGlobal('fetch', fetchMock);
+    renderPage(seed);
+
+    fireEvent.change(screen.getByLabelText(en.dns.queryTimeoutMs), { target: { value: '3000' } });
+    fireEvent.click(findSaveButton());
+    const confirm = screen.getAllByRole('button', { name: en.dns.save });
+    fireEvent.click(confirm[confirm.length - 1]!);
+
+    const isPut = (call: Parameters<typeof fetchMock>) => call[1]?.method === 'PUT';
+    await waitFor(() => expect(fetchMock.mock.calls.some(isPut)).toBe(true));
+    const put = fetchMock.mock.calls.find(isPut)!;
+    const body = JSON.parse(put[1]!.body as string) as DnsConfig;
+    expect(body.query_timeout_ms).toBe(3000);
+    expect(body.hosts).toEqual(seed.hosts);
+    expect(body.primary_upstreams[0]).toEqual(seed.primary_upstreams[0]);
+  });
+
   it('shows an error alert with a retry action when the initial query fails', async () => {
     vi.stubGlobal(
       'fetch',

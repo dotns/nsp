@@ -348,6 +348,10 @@ export interface DnsUpstream {
   url: string;
   tls_insecure?: boolean;
   tls_server_name?: string | null;
+  /** `tls://` only: PEM paths on the node; set through the API or nsp.toml. */
+  tls_ca?: string | null;
+  tls_client_cert?: string | null;
+  tls_client_key?: string | null;
 }
 
 /**
@@ -365,6 +369,8 @@ export interface DnsConfig {
   query_timeout_ms?: number | null;
   primary_upstreams: DnsUpstream[];
   secondary_upstreams: DnsUpstream[];
+  /** Names answered locally, name -> IPv4. Not edited by the UI. */
+  hosts?: Record<string, string>;
 }
 
 // ---- Split tunnel ----
