@@ -72,6 +72,9 @@ tcp_mss = 1300
 dns_redirect = "22.0.0.1"
 ```
 
+Like newv's coredns, the forwarder keeps DoT connections open for later
+queries and caches answers per upstream group for up to 120 s.
+
 The certificate files come from the newv image (`/etc/coredns/client/`,
 `/etc/coredns/ca/`). DNS settings live in the database: `[dns]` in
 `nsp.toml` seeds them on a node whose settings were never set; change them

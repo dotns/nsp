@@ -18,6 +18,7 @@ use hickory_proto::rr::{rdata::A, RData, Record, RecordType};
 use tokio::task::JoinSet;
 use tracing::debug;
 
+use crate::cache::AnswerCache;
 use crate::error::DnsError;
 use crate::upstream::url::{ParsedUpstream, UpstreamProto};
 use crate::upstream::{plain, tls};
@@ -31,6 +32,8 @@ pub struct UpstreamSet {
     pub timeout: Duration,
     /// Names answered locally, lowercase without the trailing dot.
     pub hosts: Arc<BTreeMap<String, Ipv4Addr>>,
+    /// Answers of this group, served again until their TTL runs out.
+    pub cache: Arc<AnswerCache>,
 }
 
 /// TTL of local answers, as coredns' hosts plugin.
@@ -79,6 +82,10 @@ pub async fn forward(query: &[u8], group: &UpstreamSet) -> Vec<u8> {
     if let Some(answer) = local_answer(query, &group.hosts) {
         return answer;
     }
+    let parsed = Message::from_vec(query).ok();
+    if let Some(hit) = parsed.as_ref().and_then(|q| group.cache.lookup(q)) {
+        return hit;
+    }
     let mut tasks: JoinSet<Result<Vec<u8>, DnsError>> = JoinSet::new();
     for up in &group.upstreams {
         let addr = up.addr.clone();
@@ -123,6 +130,9 @@ pub async fn forward(query: &[u8], group: &UpstreamSet) -> Vec<u8> {
         Ok(Some(bytes)) => {
             // Drop the JoinSet to abort any in-flight sibling tasks.
             drop(tasks);
+            if let Some(q) = &parsed {
+                group.cache.store(q, &bytes);
+            }
             bytes
         }
         Ok(None) | Err(_) => synthesize_servfail(query),
@@ -248,6 +258,7 @@ mod tests {
                 .collect(),
             timeout,
             hosts: Arc::default(),
+            cache: Arc::default(),
         }
     }
 
@@ -291,6 +302,52 @@ mod tests {
             Message::from_vec(&forward(&query_for("example.com.", RecordType::A), &g).await)
                 .expect("parse other");
         assert_eq!(other.response_code, ResponseCode::ServFail);
+    }
+
+    /// A UDP resolver answering every query with one A record (TTL 300),
+    /// counting the queries it gets.
+    async fn counting_udp_upstream() -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind udp");
+        let addr = sock.local_addr().expect("addr").to_string();
+        let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = Arc::clone(&count);
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((len, peer)) = sock.recv_from(&mut buf).await {
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut m = Message::from_vec(&buf[..len]).expect("query");
+                m.metadata.message_type = MessageType::Response;
+                m.metadata.response_code = ResponseCode::NoError;
+                let name = m.queries[0].name().clone();
+                m.add_answer(Record::from_rdata(
+                    name,
+                    300,
+                    RData::A(A(Ipv4Addr::new(192, 0, 2, 7))),
+                ));
+                let _ = sock.send_to(&m.to_vec().expect("answer"), peer).await;
+            }
+        });
+        (addr, count)
+    }
+
+    #[tokio::test]
+    async fn repeated_queries_are_answered_from_the_cache() {
+        let (addr, count) = counting_udp_upstream().await;
+        let g = group(vec![(UpstreamProto::Udp, &addr)], Duration::from_secs(1));
+
+        let first =
+            Message::from_vec(&forward(&query_for("example.com.", RecordType::A), &g).await)
+                .expect("first");
+        let mut again = query_for("example.com.", RecordType::A);
+        again[0] = 0xAB;
+        again[1] = 0xCD;
+        let second = Message::from_vec(&forward(&again, &g).await).expect("second");
+
+        assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(first.answers.len(), 1);
+        assert_eq!(second.metadata.id, 0xABCD);
+        assert_eq!(second.answers.len(), 1);
+        assert!(second.answers[0].ttl <= crate::cache::MAX_TTL);
     }
 
     #[tokio::test]
