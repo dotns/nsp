@@ -102,7 +102,8 @@ fn reject(state: &PushState, from: SocketAddr, headers: &HeaderMap) -> Option<Re
         .map(|value| value.as_bytes())
         .unwrap_or_default();
     let expected = state.verify_key.expose_secret().as_bytes();
-    if !bool::from(given.ct_eq(expected)) {
+    // An empty key would admit requests without the header; fail closed.
+    if expected.is_empty() || !bool::from(given.ct_eq(expected)) {
         return Some(answer(BAD_AUTH, "字段无效"));
     }
     None
