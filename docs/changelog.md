@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-10-22 17:20 [completed]
+
+The DNS forwarder reuses DoT connections and caches answers. Each upstream
+keeps up to 8 idle connections for 20 s; a query takes one or connects, and
+a connection the server closed is replaced. Each upstream group caches
+NOERROR and NXDOMAIN answers for their lowest TTL, at most 120 s (served
+TTLs capped as well), up to 10000 entries, answering later askers with
+their own ID and question. On a node with 34 clients the forwarder had
+opened a mutual-TLS connection per query and upstream, about 65 per second.
+See [20261022-1648-dns-reuse-and-cache](task/20261022-1648-dns-reuse-and-cache.md).
+
 ## 2026-10-22 17:40 [completed]
 
 Peers pushed through the newv module are rate limited to

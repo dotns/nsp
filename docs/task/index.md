@@ -93,3 +93,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261022-1445-wg-configured-server-key Take the WireGuard server key from the configuration**](20261022-1445-wg-configured-server-key.md) `P0`
 - [x] [**20261022-1533-dns-newv-parity Resolve like newv: DoT client certificates, private CAs and static hosts**](20261022-1533-dns-newv-parity.md) `P0`
 - [x] [**20261022-1557-wg-forwarding-parity Clamp tunnel TCP MSS and redirect client DNS like newv**](20261022-1557-wg-forwarding-parity.md) `P0`
+- [x] [**20261022-1648-dns-reuse-and-cache Reuse DoT connections and cache DNS answers**](20261022-1648-dns-reuse-and-cache.md) `P0`

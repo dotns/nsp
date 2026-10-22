@@ -1,8 +1,9 @@
 //! DoT (DNS-over-TLS) upstream transport.
 //!
 //! RFC 7858: TLS over TCP with the same length-prefixed framing as plain TCP
-//! (RFC 1035 §4.2.2). One TCP+TLS handshake per query — no connection pooling
-//! in P4; pooling is a future optimisation if it ever becomes necessary.
+//! (RFC 1035 §4.2.2). Connections are kept in a per-upstream pool and reused
+//! for later queries, one query at a time per connection; a pooled
+//! connection the server has closed is replaced by a new one.
 //!
 //! Trust model:
 //! - Default: validate against the Mozilla CA bundle via `webpki-roots`.
@@ -20,15 +21,17 @@
 //! (see `crates/nsp/src/tls/mod.rs::install_default_crypto_provider`).
 //! No additional install here.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio_rustls::client::TlsStream;
 use tokio_rustls::TlsConnector;
 use tracing::warn;
 
@@ -36,7 +39,7 @@ use crate::error::DnsError;
 
 /// PEM files of a DoT upstream: the CAs that verify the server and the
 /// client certificate with its key.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub struct TlsFiles {
     pub ca: Option<PathBuf>,
     pub client_cert: Option<PathBuf>,
@@ -71,30 +74,91 @@ pub async fn query_dot(
     let sni: ServerName<'static> = ServerName::try_from(sni_str.to_owned())
         .map_err(|_| DnsError::InvalidUrl(sni_str.to_owned()))?;
 
-    let client_config = client_config(tls_insecure, files, addr)?;
-    let connector = TlsConnector::from(Arc::new(client_config));
-
-    let addr_owned = addr.to_owned();
-    let query_owned = query.to_vec();
-    let fut = async move {
-        let tcp = TcpStream::connect(&addr_owned).await?;
-        let mut tls = connector.connect(sni, tcp).await?;
-        tls.write_all(&len.to_be_bytes()).await?;
-        tls.write_all(&query_owned).await?;
-        tls.flush().await?;
-
-        let mut len_buf = [0u8; 2];
-        tls.read_exact(&mut len_buf).await?;
-        let resp_len = u16::from_be_bytes(len_buf) as usize;
-        let mut buf = vec![0u8; resp_len];
-        tls.read_exact(&mut buf).await?;
-        Ok::<Vec<u8>, DnsError>(buf)
+    let key = PoolKey {
+        addr: addr.to_owned(),
+        sni: sni_str.to_owned(),
+        insecure: tls_insecure,
+        files: files.clone(),
     };
-
-    match tokio::time::timeout(timeout, fut).await {
+    let exchange = async {
+        if let Some(stream) = take_idle(&key) {
+            // The server may have closed it since; fall back to a new one.
+            if let Ok((resp, stream)) = exchange(stream, len, query).await {
+                put_idle(key.clone(), stream);
+                return Ok(resp);
+            }
+        }
+        let connector = TlsConnector::from(Arc::new(client_config(tls_insecure, files, addr)?));
+        let tcp = TcpStream::connect(addr).await?;
+        let stream = connector.connect(sni, tcp).await?;
+        let (resp, stream) = exchange(stream, len, query).await?;
+        put_idle(key.clone(), stream);
+        Ok(resp)
+    };
+    match tokio::time::timeout(timeout, exchange).await {
         Ok(res) => res,
         Err(_) => Err(DnsError::Timeout),
     }
+}
+
+/// Idle connections are dropped after this long.
+const IDLE_TTL: Duration = Duration::from_secs(20);
+/// Idle connections kept per upstream.
+const MAX_IDLE: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct PoolKey {
+    addr: String,
+    sni: String,
+    insecure: bool,
+    files: TlsFiles,
+}
+
+type Stream = TlsStream<TcpStream>;
+
+/// Idle connections of one upstream with the time each was put back.
+type Idle = Vec<(Stream, Instant)>;
+
+static POOL: LazyLock<Mutex<HashMap<PoolKey, Idle>>> = LazyLock::new(Default::default);
+
+/// The most recently used idle connection of `key` that is still fresh.
+fn take_idle(key: &PoolKey) -> Option<Stream> {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let idle = pool.get_mut(key)?;
+    idle.retain(|(_, since)| since.elapsed() < IDLE_TTL);
+    idle.pop().map(|(stream, _)| stream)
+}
+
+fn put_idle(key: PoolKey, stream: Stream) {
+    let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let idle = pool.entry(key).or_default();
+    idle.retain(|(_, since)| since.elapsed() < IDLE_TTL);
+    if idle.len() < MAX_IDLE {
+        idle.push((stream, Instant::now()));
+    }
+}
+
+/// One length-prefixed query and response on `stream`. The response must
+/// carry the query's ID, otherwise the stream is out of step and dropped.
+async fn exchange(
+    mut stream: Stream,
+    len: u16,
+    query: &[u8],
+) -> Result<(Vec<u8>, Stream), DnsError> {
+    stream.write_all(&len.to_be_bytes()).await?;
+    stream.write_all(query).await?;
+    stream.flush().await?;
+    let mut len_buf = [0u8; 2];
+    stream.read_exact(&mut len_buf).await?;
+    let mut buf = vec![0u8; u16::from_be_bytes(len_buf) as usize];
+    stream.read_exact(&mut buf).await?;
+    if buf.get(..2) != query.get(..2) {
+        return Err(DnsError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "DoT response ID does not match the query",
+        )));
+    }
+    Ok((buf, stream))
 }
 
 /// Build the client config of one DoT upstream, reading its PEM files.
@@ -508,5 +572,90 @@ mod tests {
             ..TlsFiles::default()
         };
         assert!(client_config(false, &key_as_cert, "x:853").is_err());
+    }
+
+    /// A DoT server answering every query on a connection until the client
+    /// closes it, or only the first when `close_after_answer`. Returns its
+    /// address and the number of connections it accepted.
+    async fn counting_server(
+        close_after_answer: bool,
+    ) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (acceptor, _) = self_signed_acceptor();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&accepted);
+        tokio::spawn(async move {
+            loop {
+                let Ok((tcp, _)) = listener.accept().await else {
+                    return;
+                };
+                count.fetch_add(1, Ordering::SeqCst);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        return;
+                    };
+                    loop {
+                        let mut len_buf = [0u8; 2];
+                        if tls.read_exact(&mut len_buf).await.is_err() {
+                            return;
+                        }
+                        let mut buf = vec![0u8; u16::from_be_bytes(len_buf) as usize];
+                        if tls.read_exact(&mut buf).await.is_err() {
+                            return;
+                        }
+                        let reply = build_noerror_response(&buf);
+                        let _ = tls.write_all(&(reply.len() as u16).to_be_bytes()).await;
+                        let _ = tls.write_all(&reply).await;
+                        let _ = tls.flush().await;
+                        if close_after_answer {
+                            let _ = tls.shutdown().await;
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        (addr, accepted)
+    }
+
+    async fn ask(addr: &str) -> Result<Vec<u8>, DnsError> {
+        query_dot(
+            addr,
+            Some("localhost"),
+            true,
+            &TlsFiles::default(),
+            &build_query(),
+            Duration::from_secs(3),
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn consecutive_queries_share_one_connection() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (addr, accepted) = counting_server(false).await;
+
+        for _ in 0..3 {
+            let resp = ask(&addr).await.expect("query");
+            assert_eq!(Message::from_vec(&resp).unwrap().id, QID);
+        }
+
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_by_the_server_is_replaced() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (addr, accepted) = counting_server(true).await;
+
+        ask(&addr).await.expect("first query");
+        // Let the server's close reach the pooled stream.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        ask(&addr).await.expect("second query on a new connection");
+
+        assert_eq!(accepted.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 }

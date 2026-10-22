@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod cache;
 pub mod error;
 pub mod forwarder;
 pub mod server;
@@ -574,6 +575,7 @@ fn build_set(
         upstreams: parsed,
         timeout,
         hosts: Arc::clone(hosts),
+        cache: Arc::default(),
     })
 }
 
