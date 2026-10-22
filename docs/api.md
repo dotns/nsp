@@ -18,6 +18,11 @@ Managed requests use the same limit for ownership classification; larger
 bodies return `413` with `{"code":"payload_too_large"}` before any settings
 change. Login retains its separate 64 KiB limit.
 
+`ss_listen_port` and `wg_listen_port` in `GET /api/settings` report the
+ports in use, which come from the node configuration (`NSP_SS_PORT`,
+`NSP_WG_PORT` or the TOML file). `PATCH /api/settings` accepts the current
+values and rejects any other value with `400`.
+
 | Method | Path | Body | Response |
 | --- | --- | --- | --- |
 | `GET` | `/api/wg/quic/status` | none | `200 { "enabled": bool, "listen": string, "mode": "auto" \| "datagram" \| "stream", "active_slots": number, "cert_source": string }` |

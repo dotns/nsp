@@ -346,13 +346,16 @@ async fn managed_host_only_and_boundary_password_updates_succeed() {
     let (_dir, state) = state(ManagedEnrollmentState::Enrolled).await;
     let (_, _, _, _, ss_port, wg_port) = settings_snapshot(&state).await;
     for body in [
-        format!(r#"{{"ss_listen_port":{}}}"#, ss_port + 1),
+        format!(r#"{{"ss_listen_port":{ss_port}}}"#),
         format!(r#"{{"wg_listen_port":{wg_port}}}"#),
     ] {
         let (status, response) = send(state.clone(), Method::PATCH, "/api/settings", &body).await;
         assert_eq!(status, StatusCode::OK, "{body}: {response}");
     }
-    assert_eq!(settings_snapshot(&state).await.4, ss_port + 1);
+    let body = format!(r#"{{"ss_listen_port":{}}}"#, ss_port + 1);
+    let (status, response) = send(state.clone(), Method::PATCH, "/api/settings", &body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{response}");
+    assert_eq!(settings_snapshot(&state).await.4, ss_port);
     let prefix = r#"{"new_password":"new-password"}"#;
     let body = format!("{prefix}{}", " ".repeat(2_097_152 - prefix.len()));
     assert_eq!(body.len(), 2_097_152);
@@ -384,15 +387,15 @@ async fn standalone_settings_above_login_limit_reach_the_handler_unchanged() {
 #[tokio::test]
 async fn standalone_settings_accepts_large_valid_host_patch() {
     let (_dir, state) = state(ManagedEnrollmentState::None).await;
-    let small = String::from(r#"{"ss_listen_port":8388}"#);
-    let mut large = String::from(r#"{"ss_listen_port":8389}"#);
+    let small = String::from(r#"{"domain":"small.example"}"#);
+    let mut large = String::from(r#"{"domain":"large.example"}"#);
     large.push_str(&" ".repeat(65_537 - large.len()));
     assert_eq!(large.len(), 65_537);
     for body in [small, large] {
         let (status, response) = send(state.clone(), Method::PATCH, "/api/settings", &body).await;
         assert_eq!(status, StatusCode::OK, "{response}");
     }
-    assert_eq!(settings_snapshot(&state).await.4, 8389);
+    assert_eq!(settings_snapshot(&state).await.0, "'large.example'");
 }
 
 #[tokio::test]

@@ -750,6 +750,11 @@ fn cert_source_for_config(tls: &TlsConfig) -> &'static str {
 /// the singleton row takes precedence over its toml / CLI value; when the
 /// row is still pristine (first boot) we push the toml `wg_subnet` back
 /// into the row so subsequent boots see a consistent source of truth.
+///
+/// Listen ports are node configuration: the configured SS and WireGuard
+/// ports are written into the row on every boot and never read back from
+/// it, so the row (and the service descriptor built from it) reports the
+/// ports actually in use.
 async fn hydrate_config_from_settings(
     pool: &nsp_db::Pool,
     config: &mut nsp_core::config::ProxyConfig,
@@ -771,6 +776,12 @@ async fn hydrate_config_from_settings(
             seed.domain = Some(Some(d.clone()));
         }
     }
+    if row.ss_listen_port != i64::from(config.shadowsocks.port) {
+        seed.ss_listen_port = Some(i64::from(config.shadowsocks.port));
+    }
+    if row.wg_listen_port != i64::from(config.wireguard.port) {
+        seed.wg_listen_port = Some(i64::from(config.wireguard.port));
+    }
     let row = if seed.is_empty() {
         row
     } else {
@@ -784,21 +795,6 @@ async fn hydrate_config_from_settings(
         config.wireguard.subnet = s.clone();
     } else {
         config.wireguard.subnet = String::new();
-    }
-    if let Ok(port) = u16::try_from(row.ss_listen_port) {
-        let prior_port = config.shadowsocks.port;
-        config.shadowsocks.port = port;
-        if let Err(err) = config.shadowsocks.validate_port_in_range() {
-            tracing::warn!(
-                ss_listen_port = row.ss_listen_port,
-                %err,
-                "settings ss_listen_port outside shadowsocks.port_range; keeping config value"
-            );
-            config.shadowsocks.port = prior_port;
-        }
-    }
-    if let Ok(port) = u16::try_from(row.wg_listen_port) {
-        config.wireguard.port = port;
     }
     Ok(())
 }
@@ -902,7 +898,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn settings_hydrate_skips_shadowsocks_port_outside_range() {
+    async fn settings_hydrate_replaces_a_stored_port_with_the_configured_one() {
         let mut config = ProxyConfig::default();
         config.shadowsocks.port = 5000;
         config.shadowsocks.port_range = PortRange {
@@ -927,6 +923,29 @@ mod tests {
             .expect("hydrate settings");
 
         assert_eq!(config.shadowsocks.port, 5000);
+        let row = nsp_db::SettingsRepo::new(&pool).get().await.expect("row");
+        assert_eq!(row.ss_listen_port, 5000);
+    }
+
+    #[tokio::test]
+    async fn settings_hydrate_keeps_configured_listen_ports_and_records_them() {
+        let mut config = ProxyConfig::default();
+        config.wireguard.port = 19740;
+        config.shadowsocks.port = 4500;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let pool = nsp_db::open(&dir.path().join("test.db"))
+            .await
+            .expect("open db");
+        hydrate_config_from_settings(&pool, &mut config)
+            .await
+            .expect("hydrate settings");
+
+        assert_eq!(config.wireguard.port, 19740);
+        assert_eq!(config.shadowsocks.port, 4500);
+        let row = nsp_db::SettingsRepo::new(&pool).get().await.expect("row");
+        assert_eq!(row.wg_listen_port, 19740);
+        assert_eq!(row.ss_listen_port, 4500);
     }
 
     #[tokio::test]

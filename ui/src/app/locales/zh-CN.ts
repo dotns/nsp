@@ -408,9 +408,9 @@ export const zhCN: EnResources = {
       subnetHelp:
         '留空表示不由服务器分配地址池,客户端需自带 IP。调整子网将重新分配节点 IP,现有客户端需下发新配置。',
       ssPortLabel: 'Shadowsocks 端口',
-      ssPortHelp: 'SS 监听会热重绑,使用旧端口的连接将被断开。',
+      ssPortHelp: '由节点配置决定(NSP_SS_PORT),此处显示当前使用的端口。',
       wgPortLabel: 'WireGuard 监听端口',
-      wgPortHelp: '当前实现需重启驱动才能生效(启动配置中设置)。',
+      wgPortHelp: '由节点配置决定(NSP_WG_PORT),此处显示当前使用的端口。',
     },
     credentials: {
       title: '管理员凭据',

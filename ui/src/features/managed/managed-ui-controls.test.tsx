@@ -272,6 +272,16 @@ describe('managed ownership', () => {
     expectControl(screen.getByRole('button', { name: en.iptables.deleteAria.replace('{{id}}', 'rule-1') }), mode);
   });
 
+  it.each(['managed', 'standalone'] as const)('shows listen ports from the node configuration read-only for %s', async (mode) => {
+    await renderPage('/settings', mode);
+    const ssPort = screen.getByLabelText(en.settings.network.ssPortLabel);
+    const wgPort = screen.getByLabelText(en.settings.network.wgPortLabel);
+    expect(ssPort).toHaveAttribute('readonly');
+    expect(ssPort).toHaveValue(8388);
+    expect(wgPort).toHaveAttribute('readonly');
+    expect(wgPort).toHaveValue(51820);
+  });
+
   it.each(['managed', 'standalone'] as const)('gates business settings and keeps password maintenance for %s', async (mode) => {
     await renderPage('/settings', mode);
     expectControl(screen.getByLabelText(en.settings.network.domainLabel), mode);
