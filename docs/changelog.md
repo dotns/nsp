@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-10-22 17:40 [completed]
+
+The tc manager runs `tc` only for rules that are new, differ from the
+persisted rule, or are missing from the kernel; it ran it for every desired
+rule on every apply. The WireGuard driver applies its whole rate set on each
+peer add, so with rate-limited peers each newv push cost grew with the peer
+count (100 pushes in 63 s on a test node, against 300 in 4.8 s without
+rates). See [20261022-1725-tc-apply-changed-only](task/20261022-1725-tc-apply-changed-only.md).
+
 ## 2026-10-22 17:45 [completed]
 
 The DNS forwarder no longer aborts the upstreams that lose a race: they run
