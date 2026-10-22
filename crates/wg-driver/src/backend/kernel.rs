@@ -141,6 +141,20 @@ impl WgBackend for KernelBackend {
         Ok(())
     }
 
+    async fn release(&self) -> Result<()> {
+        let (api, interface) = {
+            let mut guard = self.state.lock().await;
+            (guard.api.take(), guard.interface.take())
+        };
+        // Best effort, as `down`: the process is exiting either way.
+        if let (Some(_), Some(interface)) = (api, interface) {
+            if let Err(err) = ip_link_down(interface).await {
+                tracing::warn!(target: "nsp::wg::kernel", %err, "set interface down at exit");
+            }
+        }
+        Ok(())
+    }
+
     async fn is_running(&self) -> bool {
         self.state.lock().await.api.is_some()
     }
@@ -334,6 +348,24 @@ fn peer_to_defguard(peer: &BackendPeer) -> Result<DfPeer> {
 fn new_api(ifname: String) -> Result<WGApi<Kernel>> {
     WGApi::<Kernel>::new(ifname)
         .map_err(|e| WgError::Invalid(format!("init wireguard kernel api: {e}")))
+}
+
+async fn ip_link_down(interface: String) -> Result<()> {
+    let output = blocking(move || {
+        Command::new("ip")
+            .args(["link", "set", "dev", &interface, "down"])
+            .output()
+    })
+    .await
+    .map_err(|error| WgError::Invalid(format!("set interface down: {error}")))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(WgError::Invalid(format!(
+            "set interface down: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )))
+    }
 }
 
 async fn ip_addr_remove(interface: String, addr: Ipv4Addr, prefix: u8) -> Result<()> {

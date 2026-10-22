@@ -1074,6 +1074,13 @@ impl WgDriver {
     /// said at startup.
     #[tracing::instrument(skip(self))]
     pub async fn stop(&self) -> Result<()> {
+        self.halt(false).await
+    }
+
+    /// Stop as [`Self::stop`]; with `release_device` the backend gives the
+    /// device up ([`WgBackend::release`]) instead of deleting it, for
+    /// process exit.
+    async fn halt(&self, release_device: bool) -> Result<()> {
         let _guard = self.inner.peer_state.lock().await;
         let was_started = {
             let mut guard = self.inner.started.write().await;
@@ -1097,7 +1104,11 @@ impl WgDriver {
         }
         *self.inner.wg_tc_available.write().await = false;
         *self.inner.wg_tc_apply_degraded.write().await = false;
-        self.inner.backend.down().await?;
+        if release_device {
+            self.inner.backend.release().await?;
+        } else {
+            self.inner.backend.down().await?;
+        }
 
         if let Some(mgr) = self.inner.iptables.read().await.clone() {
             if let Err(err) = mgr.remove_by_source(Source::WgDriver).await {
@@ -2339,8 +2350,10 @@ impl Driver for WgDriver {
         })
     }
 
+    /// Process exit: as `stop`, but the device is left to the network
+    /// namespace instead of deleted (see [`WgBackend::release`]).
     async fn shutdown(&self) -> nsp_core::Result<()> {
-        self.stop()
+        self.halt(true)
             .await
             .map_err(|e| nsp_core::CoreError::Internal(format!("wg down: {e}")))
     }
@@ -3683,6 +3696,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shutdown_releases_the_device_and_stop_deletes_it() {
+        // Process exit leaves the device to the network namespace: deleting
+        // a kernel device frees its peers one RCU grace period at a time.
+        let (_dir, pool) = pool().await;
+        let backend = Arc::new(CannedBackend::with_kind(BackendKind::Kernel));
+        let tc = Arc::new(MockTcManager::default());
+        let driver = WgDriver::with_backend(
+            cfg_for_backend(BackendKind::Kernel),
+            pool,
+            master_key(),
+            backend.clone() as Arc<dyn WgBackend>,
+            resolved_backend(BackendKind::Kernel),
+        )
+        .with_tc_manager(tc.clone());
+
+        driver.spawn_real().await.expect("spawn");
+        Driver::shutdown(&driver).await.expect("shutdown");
+        assert_eq!((backend.release_calls(), backend.down_calls()), (1, 0));
+        assert_eq!(tc.remove_owners().await, vec![TcOwner::WgDriver]);
+        assert!(!driver.wg_tc_available().await);
+
+        driver.spawn_real().await.expect("spawn again");
+        driver.stop().await.expect("stop");
+        assert_eq!((backend.release_calls(), backend.down_calls()), (1, 1));
+    }
+
+    #[tokio::test]
     async fn peer_apply_stays_uncapped_when_wg_tc_available_is_false() {
         let (_dir, pool) = pool().await;
         let mk = master_key();
@@ -4359,6 +4399,8 @@ mod tests {
         interface_subnets: tokio::sync::Mutex<Vec<InterfaceSubnetChange>>,
         fail_interface_subnet: std::sync::atomic::AtomicBool,
         up_calls: std::sync::atomic::AtomicUsize,
+        down_calls: std::sync::atomic::AtomicUsize,
+        release_calls: std::sync::atomic::AtomicUsize,
     }
 
     type InterfaceSubnetChange = (Option<Ipv4Network>, Option<Ipv4Network>);
@@ -4380,6 +4422,8 @@ mod tests {
                 interface_subnets: tokio::sync::Mutex::new(Vec::new()),
                 fail_interface_subnet: std::sync::atomic::AtomicBool::new(false),
                 up_calls: std::sync::atomic::AtomicUsize::new(0),
+                down_calls: std::sync::atomic::AtomicUsize::new(0),
+                release_calls: std::sync::atomic::AtomicUsize::new(0),
             }
         }
 
@@ -4417,6 +4461,14 @@ mod tests {
         fn up_calls(&self) -> usize {
             self.up_calls.load(std::sync::atomic::Ordering::SeqCst)
         }
+
+        fn down_calls(&self) -> usize {
+            self.down_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        fn release_calls(&self) -> usize {
+            self.release_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
     }
 
     #[async_trait]
@@ -4430,6 +4482,13 @@ mod tests {
             Ok(())
         }
         async fn down(&self) -> Result<()> {
+            self.down_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        async fn release(&self) -> Result<()> {
+            self.release_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(())
         }
         async fn is_running(&self) -> bool {
