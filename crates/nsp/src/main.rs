@@ -14,6 +14,7 @@ mod enroll;
 mod expiry;
 mod managed_policy;
 pub mod managed_users;
+mod newv;
 mod observability;
 mod server;
 mod tls;
@@ -575,6 +576,11 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         .transpose()
         .context("start managed control client")?;
 
+    let newv_task = match wg.clone() {
+        Some(wg) => newv::spawn(&config, wg, dns_driver.clone()).context("start newv reports")?,
+        None => None,
+    };
+
     if let (Some(bundle), Some(wg_driver)) = (tls_bundle.as_ref(), wg.as_ref()) {
         server::publish_quic_certificate_metadata(
             wg_driver,
@@ -676,6 +682,9 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         t.abort();
     }
     if let Some(t) = control_task {
+        t.abort();
+    }
+    if let Some(t) = newv_task {
         t.abort();
     }
 

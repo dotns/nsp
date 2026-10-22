@@ -1,8 +1,8 @@
 # 20261022-1009-newv-compat-module Serve the newv node contract from nsp as an optional module
 
-- **status**: draft
+- **status**: implementing
 - **createdAt**: 2026-10-22 10:09
-- **approvedAt**: (pending)
+- **approvedAt**: 2026-10-22 13:30
 - **relatedTask**: 20261022-1009-newv-compat-module
 
 ## Context
@@ -60,6 +60,8 @@ Configuration `[newv]`:
 | `route_id` | reported line id, default `<domain>:<wireguard port>` |
 | `report_url` | online-count URL; empty disables that report |
 | `line_api_url`, `line_api_key` | line-status URL and `APIKEY`; empty URL disables that report |
+| `dns_probe_name` | name resolved through the local DNS forwarder for the DNS bit, default `google.com` |
+| `net_probes` | URLs probed for the network bit; set when none answers |
 
 Validation: enabling it with `control.enabled`, with WireGuard disabled, or
 without a WireGuard subnet is an error.
@@ -85,7 +87,7 @@ Reporters (one task):
   - bit 1 when WireGuard is not running;
   - bit 2 when the DNS forwarder is enabled and failing;
   - bit 4 never (no relay);
-  - bit 8 when the backend host is unreachable.
+  - bit 8 when none of `net_probes` answers.
   - `bandwidth` from the WireGuard interface's transmit counter.
   - `load` from `/proc/loadavg`.
 
@@ -141,3 +143,8 @@ reporters), wiring in `crates/nsp/src/main.rs`, `nsp.example.toml`, a
 
 - 2026-10-22: built into nsp as an optional module and kept long-term, by
   user decision.
+- 2026-10-22: approved. Configuration (`enabled`, `route_id`, report URLs,
+  `line_api_key`, probes; `NSP_NEWV`, `NSP_NEWV_LINE_API_KEY`), validation
+  and both reporters are implemented (`crates/nsp/src/newv/`,
+  `docs/newv.md`). `listen`, `verify_key` and `allow_from` arrive with the
+  listener, which waits for the captured request format.

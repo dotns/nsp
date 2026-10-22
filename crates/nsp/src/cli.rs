@@ -292,6 +292,15 @@ pub struct ServeArgs {
     /// value as `interval_secs`.
     #[arg(long, env = "NSP_CONTROL_STATUS_INTERVAL_SECS")]
     pub control_status_interval_secs: Option<u64>,
+
+    /// Override `newv.enabled`.
+    #[arg(long, env = "NSP_NEWV")]
+    pub newv_enabled: Option<bool>,
+
+    /// Override `newv.line_api_key`, the `APIKEY` of the newv line-status
+    /// report.
+    #[arg(long, env = "NSP_NEWV_LINE_API_KEY")]
+    pub newv_line_api_key: Option<String>,
 }
 
 /// Merge defaults -> TOML (if present) -> env-backed CLI args -> CLI overrides.
@@ -488,6 +497,13 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
     if let Some(secs) = args.control_status_interval_secs {
         cfg.control.status_interval_secs = secs;
     }
+    if let Some(enabled) = args.newv_enabled {
+        cfg.newv.enabled = enabled;
+    }
+    if let Some(ref key) = args.newv_line_api_key {
+        cfg.newv.line_api_key = Some(SecretString::from(key.clone()));
+    }
+    cfg.validate_newv().map_err(anyhow::Error::msg)?;
     cfg.shadowsocks
         .validate_port_in_range()
         .map_err(anyhow::Error::msg)?;
@@ -570,5 +586,36 @@ mod tests {
                 .contains("shadowsocks port 4433 is outside port_range 5000-5099"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn newv_overrides_apply_and_are_validated_after_merge() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("nsp.toml");
+        std::fs::write(
+            &path,
+            "[wireguard]\nenabled = true\n[newv]\nroute_id = \"r\"\nline_api_url = \"https://x\"\n",
+        )
+        .expect("write config");
+        let config = path.to_str().expect("utf-8 path");
+
+        let cli =
+            Cli::try_parse_from(["nsp", "--config", config, "--newv-enabled", "true"]).unwrap();
+        let err = load_config(&cli.serve).expect_err("line api without a key");
+        assert!(err.to_string().contains("line_api_key"), "{err}");
+
+        let cli = Cli::try_parse_from([
+            "nsp",
+            "--config",
+            config,
+            "--newv-enabled",
+            "true",
+            "--newv-line-api-key",
+            "k",
+        ])
+        .unwrap();
+        let loaded = load_config(&cli.serve).expect("valid newv config");
+        assert!(loaded.newv.enabled);
+        assert!(loaded.newv.line_api_key.is_some());
     }
 }

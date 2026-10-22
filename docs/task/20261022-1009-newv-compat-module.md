@@ -1,8 +1,8 @@
 # 20261022-1009-newv-compat-module Serve the newv node contract from nsp as an optional module
 
-- **status**: pending
+- **status**: in_progress
 - **priority**: P1
-- **owner**: (unassigned)
+- **owner**: main/2026-10-22-newv
 - **createdAt**: 2026-10-22 10:09
 
 ## Description
@@ -35,3 +35,6 @@ Adding the newv compatibility module
 
 Plan: `docs/plan/20261022-1009-newv-compat-module.md`. The exact request
 format is still to be captured; see the plan's open questions.
+
+- 2026-10-22: configuration, validation and both reporters done and
+  tested; the peer-push listener remains.

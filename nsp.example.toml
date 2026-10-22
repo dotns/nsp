@@ -158,6 +158,22 @@ timeout_secs = 10
 # Cadence of POST /status (independent of /config). Defaults to interval_secs.
 status_interval_secs = 60
 
+# newv node contract (docs/newv.md): send the reports a newv central backend
+# expects from a WireGuard node. Standalone nodes only; needs WireGuard.
+[newv]
+enabled = false
+# Line id in both reports. Defaults to "<http.domain>:<wireguard.port>".
+# route_id = "203.0.113.10:19724"
+# Online count, POST every 60 s. Unset disables it.
+# report_url = "https://backend.example/api/app/sync/allow_ip"
+# Line status, PUT every 10 s with the APIKEY header. Unset disables it.
+# line_api_url = "https://backend.example/v2/line_info"
+# line_api_key = ""          # or NSP_NEWV_LINE_API_KEY
+# Name resolved through the local DNS forwarder for the DNS status bit.
+dns_probe_name = "google.com"
+# URLs probed for the network status bit; set when none answers.
+net_probes = []
+
 # Built-in DNS forwarder. Two listen IPs route to two independent upstream
 # groups so peers can pick a primary/secondary resolver pair. See
 # docs/operations/dns.md for the full story.

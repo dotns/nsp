@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-10-22 14:00 [progress]
+
+nsp can send the two reports a newv central backend expects from a
+WireGuard node: the online count every 60 s and the line status every
+10 s, with newv's bodies, `APIKEY` header and `check_status` bits. The
+optional `[newv]` section enables it on standalone nodes with WireGuard;
+it is rejected together with managed mode. Accepting the backend's peer
+pushes follows once their request format is confirmed. See
+[docs/newv.md](newv.md) and
+[20261022-1009-newv-compat-module](task/20261022-1009-newv-compat-module.md).
+
 ## 2026-10-22 13:00 [completed]
 
 The WireGuard driver can add a user peer at an address chosen by the
