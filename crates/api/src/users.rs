@@ -1077,6 +1077,7 @@ async fn create_wg_peer(
             UserPeerCreate {
                 public_key,
                 label: req.label,
+                ..UserPeerCreate::default()
             },
         )
         .await?;

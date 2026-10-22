@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-10-22 13:00 [completed]
+
+The WireGuard driver can add a user peer at an address chosen by the
+caller and without a pre-shared key. The address must be a free host of
+the configured subnet other than the server and the DNS secondary; the
+allocator then skips it, and a failed add releases it. Peers created
+without a pre-shared key keep none across rotation. This is the driver
+side of the newv compatibility module; the admin API is unchanged. See
+[20261022-1000-wg-peer-explicit-address](task/20261022-1000-wg-peer-explicit-address.md).
+
 ## 2026-10-22 04:38 [completed]
 
 Two fixes found while deploying a node with the new deploy playbook. On
