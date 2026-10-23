@@ -1,6 +1,6 @@
 # 20261023-0258-tc-fq-codel-leaf Keep latency low when a rate-limited peer fills its cap
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **owner**: main/2026-10-23-userspace
 - **createdAt**: 2026-10-23 02:58
@@ -34,3 +34,4 @@ Plan: `docs/plan/20261023-0258-tc-fq-codel-leaf.md`.
 
 - implemented (afc44cd7): `ensure_command_plan` adds `tc qdisc replace ... parent 1:<class> fq_codel flows 64`; `LiveTcRule.leaf` from a per-device `tc -j qdisc show`; `apply` and `reconcile` reinstall rules without a leaf. Unit tests `every_class_gets_an_fq_codel_leaf`, `fq_codel_leaves_are_read_from_the_qdisc_inventory`, `apply_and_reconcile_reinstall_a_rule_without_its_leaf`; netns `rate_caps_on_tun` checks real leaves and that reconcile reads them back. Workspace tests and clippy pass.
 - verified 2026-10-23 03:15 on 156.146.56.201 with a 30 Mbit test peer, saturating download / upload: kernel (19730) ping avg 1.3 ms max 4.7 ms, userspace (19731) avg 1.4 ms max 3.7 ms (before: 299/634 and 481/882 ms); throughput 28 / 28.8 Mbit/s as before.
+- rolled out 2026-10-23 03:08-03:18 to all 16 newv instances on 156.146.56.201 (image afc44cd7): every HTB class on wg0 and nsp-ifb-wg0 carries its fq_codel leaf, no errors.

@@ -1,6 +1,6 @@
 # 20261023-0258-tc-fq-codel-leaf Keep latency low when a rate-limited peer fills its cap
 
-- **status**: approved
+- **status**: completed
 - **createdAt**: 2026-10-23 02:58
 - **approvedAt**: 2026-10-23 02:58
 - **relatedTask**: 20261023-0258-tc-fq-codel-leaf
@@ -73,3 +73,4 @@ rollout through the deploy playbook (container restart per port, about
 ## Annotations
 
 - 2026-10-23 02:58: the user asked to push and then handle the rate-cap latency (tk #622); the fq_codel leaf was the proposed fix.
+- 2026-10-23 03:18: implemented as proposed and rolled out on 201.
