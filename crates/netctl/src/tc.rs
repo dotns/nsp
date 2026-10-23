@@ -31,6 +31,8 @@ const TC_FILTER_KIND_U32: &str = "u32";
 const TC_FILTER_PROTOCOL_IP: &str = "ip";
 const TC_FILTER_UDP_PRIO_OFFSET: u16 = 1;
 const TC_INGRESS_REDIRECT_PRIO: u16 = 1;
+/// Hash buckets of the fq_codel leaf under each class: one user's flows.
+const TC_LEAF_FLOWS: &str = "64";
 
 const SS_RANGES: OwnerRanges = OwnerRanges {
     class_min: 0x1000,
@@ -213,6 +215,9 @@ impl TcRuleIdentity {
 struct LiveTcRule {
     identity: TcRuleIdentity,
     handle: u32,
+    /// Whether the class carries its fq_codel leaf; a rule without it is
+    /// incomplete and gets reinstalled.
+    leaf: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -387,6 +392,14 @@ impl ShellTcManager {
     }
 }
 
+/// Live rules with both their filter and their class's fq_codel leaf.
+fn complete_identities(live: &[LiveTcRule]) -> HashSet<TcRuleIdentity> {
+    live.iter()
+        .filter(|live| live.leaf)
+        .map(|live| live.identity.clone())
+        .collect()
+}
+
 fn ingress_redirects_from_rules(rules: &[StoredTcRule]) -> HashSet<IngressRedirect> {
     rules.iter().filter_map(ingress_redirect_for_rule).collect()
 }
@@ -431,8 +444,7 @@ impl TcManager for ShellTcManager {
             .collect();
 
         let live = self.kernel.list().await?;
-        let live_identities: HashSet<TcRuleIdentity> =
-            live.iter().map(|live| live.identity.clone()).collect();
+        let live_identities = complete_identities(&live);
         let stale = live
             .into_iter()
             .filter(|live| {
@@ -481,8 +493,7 @@ impl TcManager for ShellTcManager {
         let persisted_identities: HashSet<TcRuleIdentity> =
             persisted.iter().map(|rule| rule.identity.clone()).collect();
         let live = self.kernel.list().await?;
-        let live_identities: HashSet<TcRuleIdentity> =
-            live.iter().map(|live| live.identity.clone()).collect();
+        let live_identities = complete_identities(&live);
         let missing_rules = persisted
             .iter()
             .filter(|rule| !live_identities.contains(&rule.identity))
@@ -612,9 +623,19 @@ impl KernelCommand {
 }
 
 impl ShellTcKernel {
+    async fn qdisc_json(&self, dev: &str) -> Result<String> {
+        self.inventory_json(&["-j", "qdisc", "show", "dev", dev])
+            .await
+    }
+
     async fn filter_json(&self, dev: &str, parent: &str) -> Result<String> {
+        self.inventory_json(&["-j", "filter", "show", "dev", dev, "parent", parent])
+            .await
+    }
+
+    async fn inventory_json(&self, args: &[&str]) -> Result<String> {
         let output = Command::new(&self.bin)
-            .args(["-j", "filter", "show", "dev", dev, "parent", parent])
+            .args(args)
             .stdin(Stdio::null())
             .output()
             .await
@@ -934,7 +955,14 @@ impl TcKernel for ShellTcKernel {
         let mut out = Vec::new();
         for dev in net_devices(Path::new(SYS_CLASS_NET)).await? {
             let live = self.filter_json(&dev, TC_PARENT_ROOT).await?;
-            out.extend(parse_tc_filter_json(&dev, TC_PARENT_ROOT, &live)?);
+            let mut rules = parse_tc_filter_json(&dev, TC_PARENT_ROOT, &live)?;
+            if !rules.is_empty() {
+                let leaves = parse_tc_fq_codel_leaves(&self.qdisc_json(&dev).await?)?;
+                for rule in &mut rules {
+                    rule.leaf = leaves.contains(&rule.identity.class_id()?);
+                }
+            }
+            out.extend(rules);
         }
         Ok(out)
     }
@@ -1069,6 +1097,20 @@ fn ensure_command_plan(rule: &StoredTcRule) -> Result<Vec<KernelCommand>> {
         rate.clone(),
         "ceil".to_owned(),
         rate,
+    ]));
+    // fq_codel keeps the class's own queue short and fair between the
+    // user's flows; the default leaf is a FIFO as long as the device's tx
+    // queue. One user's traffic needs few hash buckets.
+    commands.push(KernelCommand::tc(vec![
+        "qdisc".to_owned(),
+        "replace".to_owned(),
+        "dev".to_owned(),
+        class_dev.clone(),
+        "parent".to_owned(),
+        rule.classid_token(),
+        "fq_codel".to_owned(),
+        "flows".to_owned(),
+        TC_LEAF_FLOWS.to_owned(),
     ]));
 
     let mut filter_args = vec![
@@ -1526,6 +1568,7 @@ fn parse_tc_filter_json(dev: &str, parent: &str, text: &str) -> Result<Vec<LiveT
             let logical_handle = handle_for_class(owner, class_id).ok()?;
             Some(LiveTcRule {
                 handle: filter_handle,
+                leaf: false,
                 identity: TcRuleIdentity {
                     owner,
                     class_dev: dev.to_owned(),
@@ -1538,6 +1581,35 @@ fn parse_tc_filter_json(dev: &str, parent: &str, text: &str) -> Result<Vec<LiveT
             })
         })
         .collect())
+}
+
+/// Minors of the `1:` classes that carry an fq_codel leaf.
+fn parse_tc_fq_codel_leaves(text: &str) -> Result<HashSet<u32>> {
+    let items = serde_json::from_str::<Vec<serde_json::Value>>(text)
+        .map_err(|error| NetctlError::Backend(format!("decode tc qdisc inventory: {error}")))?;
+    let mut leaves = HashSet::new();
+    for item in &items {
+        let kind = item
+            .get("kind")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| invalid_inventory("qdisc without a kind"))?;
+        let parent = match item.get("parent") {
+            None => continue,
+            Some(parent) => parent
+                .as_str()
+                .ok_or_else(|| invalid_inventory("invalid qdisc parent"))?,
+        };
+        if kind != "fq_codel" {
+            continue;
+        }
+        if let Some(minor) = parent
+            .strip_prefix(TC_PARENT_ROOT)
+            .and_then(|minor| u32::from_str_radix(minor, 16).ok())
+        {
+            leaves.insert(minor);
+        }
+    }
+    Ok(leaves)
 }
 
 fn parse_tc_ingress_redirect_json(real_dev: &str, text: &str) -> Result<Vec<IngressRedirect>> {
@@ -1951,6 +2023,8 @@ mod tests {
         deleted_ingress_redirects: Vec<IngressRedirect>,
         dev_root_available: HashMap<String, bool>,
         dev_root_probes: Vec<String>,
+        /// Live rules whose class lost its fq_codel leaf.
+        leafless: HashSet<TcRuleIdentity>,
     }
 
     impl MockTcKernel {
@@ -1960,6 +2034,10 @@ mod tests {
 
         async fn clear(&self) {
             self.state.lock().await.live.clear();
+        }
+
+        async fn strip_leaf(&self, identity: &TcRuleIdentity) {
+            self.state.lock().await.leafless.insert(identity.clone());
         }
 
         async fn snapshot(&self) -> Vec<TcRuleIdentity> {
@@ -2018,6 +2096,7 @@ mod tests {
             let mut state = self.state.lock().await;
             state.ensured.push(rule.identity.clone());
             state.live.insert(rule.identity.clone());
+            state.leafless.remove(&rule.identity);
             Ok(())
         }
 
@@ -2045,15 +2124,14 @@ mod tests {
         }
 
         async fn list(&self) -> Result<Vec<LiveTcRule>> {
-            Ok(self
-                .state
-                .lock()
-                .await
+            let state = self.state.lock().await;
+            Ok(state
                 .live
                 .iter()
                 .cloned()
                 .map(|identity| LiveTcRule {
                     handle: identity.filter_handle,
+                    leaf: !state.leafless.contains(&identity),
                     identity,
                 })
                 .collect())
@@ -2172,6 +2250,50 @@ mod tests {
                 .map(String::as_str)
                 .eq(expected.iter().copied())
         })
+    }
+
+    #[test]
+    fn every_class_gets_an_fq_codel_leaf() {
+        // Without a leaf the class falls back to a long FIFO: a peer that
+        // fills its cap waits hundreds of milliseconds behind its own queue.
+        let rule = StoredTcRule {
+            identity: identity(TcOwner::SsDriver, "eth0", 0x1000),
+            redirect_from: None,
+            class_id: 0x1000,
+            rate_kbps: 1000,
+            filter: FilterSpec::TcpDstPort(10000),
+        };
+        let commands = ensure_command_plan(&rule).unwrap();
+        let kinds: Vec<&str> = commands
+            .iter()
+            .map(|command| command.args[0].as_str())
+            .collect();
+        assert_eq!(kinds, ["class", "qdisc", "filter"]);
+        assert_eq!(
+            commands[1],
+            KernelCommand::tc(
+                [
+                    "qdisc", "replace", "dev", "eth0", "parent", "1:1000", "fq_codel", "flows",
+                    "64"
+                ]
+                .map(str::to_owned)
+                .to_vec()
+            )
+        );
+    }
+
+    #[test]
+    fn fq_codel_leaves_are_read_from_the_qdisc_inventory() {
+        let leaves = parse_tc_fq_codel_leaves(
+            r#"[{"kind":"htb","handle":"1:","root":true,"options":{}},
+                {"kind":"fq_codel","handle":"8001:","parent":"1:2cb5","options":{}},
+                {"kind":"pfifo","handle":"8002:","parent":"1:10","options":{}},
+                {"kind":"fq_codel","handle":"0:","parent":"ffff:fff1","options":{}},
+                {"kind":"ingress","handle":"ffff:","parent":"ffff:fff1","options":{}}]"#,
+        )
+        .unwrap();
+        assert_eq!(leaves, HashSet::from([0x2cb5]));
+        assert!(parse_tc_fq_codel_leaves("not json").is_err());
     }
 
     #[test]
@@ -2352,7 +2474,8 @@ mod tests {
                 .iter()
                 .filter(|command| command.args.first().map(String::as_str) == Some("qdisc"))
                 .count(),
-            0
+            1,
+            "only the class's fq_codel leaf"
         );
     }
 
@@ -2570,6 +2693,33 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(kernel.ensured().await, vec![lost]);
+    }
+
+    #[tokio::test]
+    async fn apply_and_reconcile_reinstall_a_rule_without_its_leaf() {
+        let (_dir, pool) = pool().await;
+        let kernel = Arc::new(MockTcKernel::default());
+        let mgr = manager(pool, kernel.clone());
+        let rules = || vec![desired(0x1000, FilterSpec::TcpDstPort(10000))];
+        mgr.apply(TcOwner::SsDriver, rules()).await.unwrap();
+        let id = kernel.snapshot().await.pop().unwrap();
+        kernel.clear_calls().await;
+
+        // A class left without its leaf (an older version, or by hand) is
+        // not complete: apply puts the rule back...
+        kernel.strip_leaf(&id).await;
+        mgr.apply(TcOwner::SsDriver, rules()).await.unwrap();
+        assert_eq!(kernel.ensured().await, vec![id.clone()]);
+        kernel.clear_calls().await;
+        mgr.apply(TcOwner::SsDriver, rules()).await.unwrap();
+        assert!(kernel.ensured().await.is_empty());
+
+        // ...and so does reconcile, without deleting the filter first.
+        kernel.strip_leaf(&id).await;
+        let report = mgr.reconcile().await.unwrap();
+        assert_eq!(kernel.ensured().await, vec![id]);
+        assert_eq!((report.reinserted, report.pruned), (1, 0));
+        assert!(kernel.deleted().await.is_empty());
     }
 
     #[tokio::test]
