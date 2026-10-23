@@ -984,15 +984,6 @@ impl WgDriver {
     }
 
     async fn install_baseline_tc(&self) {
-        if self.backend_kind() == BackendKind::Userspace {
-            *self.inner.wg_tc_available.write().await = false;
-            tracing::warn!(
-                target: "nsp::wg",
-                "WG rate caps unavailable — tc backing not validated for userspace WG backend; see PLAN-012 §Risks"
-            );
-            return;
-        }
-
         let Some(tc_manager) = self.inner.tc_manager.clone() else {
             *self.inner.wg_tc_available.write().await = false;
             return;
@@ -3073,7 +3064,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn spawn_real_skips_tc_probe_on_userspace_backend() {
+    async fn spawn_real_runs_tc_probe_on_userspace_backend() {
+        // tc shapes on the gotatun TUN device as on the kernel device.
         let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::new());
@@ -3089,8 +3081,8 @@ mod tests {
 
         driver.spawn_real().await.expect("spawn");
 
-        assert!(!driver.wg_tc_available().await);
-        assert!(tc.dev_root_probes().is_empty());
+        assert!(driver.wg_tc_available().await);
+        assert_eq!(tc.dev_root_probes(), vec!["wg-test".to_owned()]);
     }
 
     #[tokio::test]
@@ -3184,27 +3176,6 @@ mod tests {
 
         driver.spawn_real().await.expect("second spawn is no-op");
         assert_eq!(backend.up_calls(), 1);
-    }
-
-    #[tokio::test]
-    async fn spawn_real_logs_warn_when_userspace_backend_skips_tc() {
-        let (_dir, pool) = pool().await;
-        let mk = master_key();
-        let backend = Arc::new(CannedBackend::new());
-        let tc = Arc::new(MockTcManager::default());
-        let driver = WgDriver::with_backend(
-            cfg(),
-            pool,
-            mk,
-            backend as Arc<dyn WgBackend>,
-            resolved_backend(BackendKind::Userspace),
-        )
-        .with_tc_manager(tc);
-        *driver.inner.wg_tc_available.write().await = true;
-
-        driver.spawn_real().await.expect("spawn");
-
-        assert!(!driver.wg_tc_available().await);
     }
 
     #[test]
@@ -3738,7 +3709,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn peer_apply_uncapped_when_backend_is_userspace() {
+    async fn peer_apply_caps_active_rated_peer_on_userspace_backend() {
         let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::new());
@@ -3747,7 +3718,7 @@ mod tests {
             cfg(),
             pool.clone(),
             mk,
-            backend as Arc<dyn WgBackend>,
+            backend.clone() as Arc<dyn WgBackend>,
             resolved_backend(BackendKind::Userspace),
         )
         .with_tc_manager(tc.clone());
@@ -3755,11 +3726,18 @@ mod tests {
         driver.spawn_real().await.expect("spawn");
 
         let (peer, _) = driver.add_peer(PeerCreate::default()).await.unwrap();
+        // Lazy userspace stats list the peers installed, active ones included.
+        backend.set_stats(vec![stat(&peer, Some(5))]).await;
         WgRepo::new(&pool).set_rate(&peer.id, 1_500).await.unwrap();
         driver.sync_from_db().await.unwrap();
 
-        assert!(!driver.wg_tc_available().await);
-        assert!(tc.applies().await.is_empty());
+        assert!(driver.wg_tc_available().await);
+        let applies = tc.applies().await;
+        let (owner, desired) = applies.last().expect("apply call recorded");
+        assert_eq!(*owner, TcOwner::WgDriver);
+        assert!(desired.iter().any(|class| class.class_dev == "wg-test"
+            && class.rate_kbps == 1_500
+            && class.filter == FilterSpec::DstIp(peer.allowed_ip)));
     }
 
     #[tokio::test]

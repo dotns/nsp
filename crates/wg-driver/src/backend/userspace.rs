@@ -30,7 +30,7 @@ use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::error::{Result, WgError};
 
-use super::kernel::{ip_link_set_up, move_interface_address};
+use super::kernel::{ip_addr_add, ip_addr_remove, ip_link_set_up, move_interface_address};
 use super::lazy::{
     peer_to_gotatun, AddPeerCallback, LazyContext, LazyPeerUdpFactory, PeerResolver,
 };
@@ -280,17 +280,28 @@ impl WgBackend for UserspaceBackend {
         Ok(())
     }
 
-    async fn add_secondary_address(&self, addr: Ipv4Addr, _prefix: u8) -> Result<()> {
-        Err(WgError::Unsupported(format!(
-            "userspace WireGuard backend cannot add secondary address {addr}; \
-             set [dns] primary_bind / secondary_bind explicitly in nsp.toml"
-        )))
+    fn supports_secondary_address(&self) -> bool {
+        true
     }
 
-    async fn remove_secondary_address(&self, addr: Ipv4Addr, _prefix: u8) -> Result<()> {
-        Err(WgError::Unsupported(format!(
-            "userspace WireGuard backend cannot remove secondary address {addr}"
-        )))
+    async fn add_secondary_address(&self, addr: Ipv4Addr, prefix: u8) -> Result<()> {
+        let interface = self
+            .interface
+            .lock()
+            .await
+            .clone()
+            .ok_or(WgError::NotStarted)?;
+        ip_addr_add(interface, addr, prefix).await
+    }
+
+    async fn remove_secondary_address(&self, addr: Ipv4Addr, prefix: u8) -> Result<()> {
+        let interface = self
+            .interface
+            .lock()
+            .await
+            .clone()
+            .ok_or(WgError::NotStarted)?;
+        ip_addr_remove(interface, addr, prefix).await
     }
 
     async fn list_peer_stats(&self) -> Result<Vec<BackendPeerStats>> {
@@ -653,6 +664,12 @@ mod tests {
     /// EBUSY io::Error wrapped through the tun-crate `Io` variant and
     /// the gotatun-tun `OpenTun` wrapper must be classified as busy.
     /// This is the exact chain create_tun produces on a fast restart.
+    #[test]
+    fn supports_secondary_addresses() {
+        // The DNS forwarder binds its second address on the TUN device.
+        assert!(UserspaceBackend::new().supports_secondary_address());
+    }
+
     #[test]
     fn ebusy_chain_is_recognised_as_busy() {
         let io_err = std::io::Error::from_raw_os_error(16);

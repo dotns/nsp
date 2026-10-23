@@ -368,7 +368,7 @@ async fn ip_link_down(interface: String) -> Result<()> {
     }
 }
 
-async fn ip_addr_remove(interface: String, addr: Ipv4Addr, prefix: u8) -> Result<()> {
+pub(super) async fn ip_addr_remove(interface: String, addr: Ipv4Addr, prefix: u8) -> Result<()> {
     let cidr = format!("{addr}/{prefix}");
     let output = blocking(move || {
         Command::new("ip")
@@ -389,7 +389,7 @@ async fn ip_addr_remove(interface: String, addr: Ipv4Addr, prefix: u8) -> Result
     }
 }
 
-async fn ip_addr_add(interface: String, addr: Ipv4Addr, prefix: u8) -> Result<()> {
+pub(super) async fn ip_addr_add(interface: String, addr: Ipv4Addr, prefix: u8) -> Result<()> {
     let cidr = format!("{addr}/{prefix}");
     let cmd_cidr = cidr.clone();
     let cmd_interface = interface.clone();
