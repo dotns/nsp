@@ -20,7 +20,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use gotatun::device::Device;
+use gotatun::device::{Device, DeviceTransports, Peer as GtPeer};
 use gotatun::udp::socket::UdpSocketFactory;
 use ipnetwork::{IpNetwork, Ipv4Network};
 use tokio::sync::{Mutex, RwLock};
@@ -228,22 +228,23 @@ impl WgBackend for UserspaceBackend {
                 let Some(device) = device.read().await.clone() else {
                     return Err(WgError::NotStarted);
                 };
-                device
-                    .add_or_update_peer(gtp)
-                    .await
-                    .map_err(|e| WgError::Gotatun(format!("add peer: {e}")))?;
+                upsert_peer(&device, gtp, true).await?;
             }
             Mode::Lazy(state) => {
                 let Some(device) = state.device.read().await.clone() else {
                     return Err(WgError::NotStarted);
                 };
                 let ctx = state.ctx.read().await.clone();
-                device
-                    .add_or_update_peer(gtp)
-                    .await
-                    .map_err(|e| WgError::Gotatun(format!("add peer: {e}")))?;
+                // A peer without an endpoint can receive nothing before its
+                // client's handshake, which installs it: installing it now
+                // would only feed the eviction loop.
+                let install = gtp.endpoint.is_some();
+                let outcome = upsert_peer(&device, gtp, install).await?;
                 if let Some(ctx) = ctx {
-                    ctx.note_installed(peer.public_key);
+                    match outcome {
+                        Upsert::Skipped => ctx.note_known(peer.public_key),
+                        Upsert::Installed | Upsert::Updated => ctx.note_installed(peer.public_key),
+                    }
                 }
             }
         }
@@ -529,11 +530,9 @@ impl AddPeerCallback for DeviceInstaller {
         let Some(device) = self.device.upgrade() else {
             return Err(WgError::NotStarted);
         };
-        let gtp = peer_to_gotatun(&peer)?;
-        device
-            .add_or_update_peer(gtp)
+        upsert_peer(&device, peer_to_gotatun(&peer)?, true)
             .await
-            .map_err(|e| WgError::Gotatun(format!("lazy add_peer: {e}")))
+            .map(|_| ())
     }
 
     async fn remove(&self, public_key: [u8; 32]) -> Result<()> {
@@ -546,6 +545,51 @@ impl AddPeerCallback for DeviceInstaller {
             .map(|_| ())
             .map_err(|e| WgError::Gotatun(format!("lazy remove_peer: {e}")))
     }
+}
+
+/// What [`upsert_peer`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Upsert {
+    Updated,
+    Installed,
+    Skipped,
+}
+
+/// Update `peer` in place when the device has it, or install it when
+/// `install` allows. An update without an endpoint keeps the one the peer
+/// has, as the kernel does; gotatun's own update would clear it.
+async fn upsert_peer<T: DeviceTransports>(
+    device: &Device<T>,
+    peer: GtPeer,
+    install: bool,
+) -> Result<Upsert> {
+    let key = peer.public_key;
+    device
+        .write(async |device| {
+            let (endpoint, allowed_ips) = (peer.endpoint, peer.allowed_ips.clone());
+            let (preshared_key, keepalive) = (peer.preshared_key, peer.keepalive);
+            let updated = device
+                .modify_peer(&key, |current| {
+                    current.clear_allowed_ips();
+                    current.add_allowed_ips(allowed_ips);
+                    current.set_preshared_key(preshared_key);
+                    current.set_keepalive(keepalive);
+                    if endpoint.is_some() {
+                        current.set_endpoint(endpoint);
+                    }
+                })
+                .await;
+            if updated {
+                Upsert::Updated
+            } else if install {
+                device.add_peer(peer);
+                Upsert::Installed
+            } else {
+                Upsert::Skipped
+            }
+        })
+        .await
+        .map_err(|e| WgError::Gotatun(format!("add peer: {e}")))
 }
 
 /// Open a TUN device by name, retrying for [`TUN_OPEN_RETRY_TOTAL`] on
@@ -708,5 +752,130 @@ mod tests {
         let tun_err = tun::Error::String("Resource busy (os error 16)".into());
         let err = gotatun::tun::tun_async_device::Error::OpenTun(tun_err);
         assert!(is_tun_busy(&err));
+    }
+}
+
+/// Privileged tests on a real TUN device. Run with
+/// `cargo test -p nsp-wg-driver --features netns --lib -- --ignored`
+/// as root or with CAP_NET_ADMIN.
+#[cfg(all(test, feature = "netns", target_os = "linux"))]
+mod netns_tests {
+    use super::*;
+
+    #[derive(Debug)]
+    struct NoPeers;
+
+    #[async_trait]
+    impl PeerResolver for NoPeers {
+        async fn resolve(&self, _: [u8; 32]) -> Result<Option<BackendPeer>> {
+            Ok(None)
+        }
+    }
+
+    fn is_root() -> bool {
+        std::process::Command::new("id")
+            .arg("-u")
+            .output()
+            .is_ok_and(|out| String::from_utf8_lossy(&out.stdout).trim() == "0")
+    }
+
+    fn bring_up(interface: &str, listen_port: u16) -> BackendBringUp {
+        BackendBringUp {
+            interface: interface.to_owned(),
+            listen_port,
+            server_private_key: [7; 32],
+            subnet: Some("10.77.81.0/24".parse().unwrap()),
+            initial_peers: Vec::new(),
+        }
+    }
+
+    fn peer(key: u8, ip: &str, endpoint: Option<&str>) -> BackendPeer {
+        BackendPeer {
+            public_key: [key; 32],
+            allowed_ip: ip.parse().unwrap(),
+            endpoint: endpoint.map(|e| e.parse().unwrap()),
+            keepalive: None,
+            preshared_key: None,
+        }
+    }
+
+    impl UserspaceBackend {
+        async fn device_peers(&self) -> Vec<gotatun::device::configure::PeerStats> {
+            match &self.mode {
+                Mode::Eager { device } => device.read().await.clone().unwrap().peers().await,
+                Mode::Lazy(state) => state.device.read().await.clone().unwrap().peers().await,
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn lazy_mode_installs_only_peers_it_can_reach() {
+        if !is_root() {
+            return;
+        }
+        let backend = UserspaceBackend::lazy(Arc::new(NoPeers));
+        backend.up(bring_up("wgl834", 51834)).await.unwrap();
+
+        // No endpoint: its client's handshake installs it.
+        backend
+            .add_or_update_peer(peer(1, "10.77.81.2", None))
+            .await
+            .unwrap();
+        assert!(backend.list_peer_stats().await.unwrap().is_empty());
+
+        // With an endpoint the server may have to start the handshake.
+        backend
+            .add_or_update_peer(peer(2, "10.77.81.3", Some("127.0.0.1:61000")))
+            .await
+            .unwrap();
+        let live: Vec<[u8; 32]> = backend
+            .list_peer_stats()
+            .await
+            .unwrap()
+            .iter()
+            .map(|stat| stat.public_key)
+            .collect();
+        assert_eq!(live, vec![[2; 32]]);
+
+        // Removing a peer that was never installed succeeds.
+        backend.remove_peer(&[1; 32]).await.unwrap();
+        backend.down().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn an_update_without_an_endpoint_keeps_the_endpoint() {
+        if !is_root() {
+            return;
+        }
+        for (backend, interface, port) in [
+            (UserspaceBackend::new(), "wgl835", 51835),
+            (UserspaceBackend::lazy(Arc::new(NoPeers)), "wgl836", 51836),
+        ] {
+            backend.up(bring_up(interface, port)).await.unwrap();
+            backend
+                .add_or_update_peer(peer(3, "10.77.81.4", Some("127.0.0.1:61001")))
+                .await
+                .unwrap();
+            // As the kernel does: no endpoint means keep the current one.
+            backend
+                .add_or_update_peer(peer(3, "10.77.81.5", None))
+                .await
+                .unwrap();
+            let peers = backend.device_peers().await;
+            assert_eq!(peers.len(), 1, "{interface}");
+            assert_eq!(
+                peers[0].peer.endpoint,
+                Some("127.0.0.1:61001".parse().unwrap()),
+                "{interface}"
+            );
+            assert_eq!(
+                peers[0].peer.allowed_ips,
+                vec!["10.77.81.5/32".parse::<IpNetwork>().unwrap()],
+                "{interface}"
+            );
+            backend.down().await.unwrap();
+        }
     }
 }
