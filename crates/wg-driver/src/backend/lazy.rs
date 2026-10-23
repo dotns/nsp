@@ -192,6 +192,15 @@ impl LazyContext {
         self.record_installation(pubkey, true);
     }
 
+    /// Forget an "unknown" resolution of `pubkey`: its peer exists now, so
+    /// its next handshake resolves it instead of waiting out
+    /// [`NEGATIVE_TTL`].
+    pub fn note_known(&self, pubkey: [u8; 32]) {
+        if let Ok(mut negative) = self.negative.lock() {
+            negative.remove(&pubkey);
+        }
+    }
+
     fn record_installation(&self, pubkey: [u8; 32], validated: bool) {
         if let Ok(mut installed) = self.installed.write() {
             let peer = installed.entry(pubkey).or_insert_with(|| InstalledPeer {
@@ -1190,6 +1199,41 @@ mod tests {
         assert_eq!(peers[0].public_key, pubkey);
         assert_eq!(resolver.hits.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert!(ctx.installed_keys().contains(&pubkey));
+    }
+
+    #[tokio::test]
+    async fn a_peer_known_after_an_unknown_handshake_resolves_on_the_next_one() {
+        // The client handshakes before the push that creates its peer: the
+        // key is cached as unknown. Once the peer exists, `note_known` must
+        // let the next handshake resolve it instead of waiting out the TTL.
+        let server_priv = StaticSecret::random();
+        let resolver = Arc::new(MapResolver::default());
+        let ctx = LazyContext::new(server_priv.clone(), resolver.clone());
+        let recorder = Arc::new(Recorder::default());
+        ctx.install_add_peer(recorder.clone()).unwrap();
+        let (packet, pubkey) =
+            build_init_packet(&StaticSecret::random(), &PublicKey::from(&server_priv));
+
+        ctx.try_register(&packet);
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if ctx.negative.lock().unwrap().contains_key(&pubkey) {
+                break;
+            }
+        }
+        assert!(ctx.negative.lock().unwrap().contains_key(&pubkey));
+
+        resolver.insert(pubkey, dummy_peer(pubkey));
+        ctx.note_known(pubkey);
+        assert!(!ctx.negative.lock().unwrap().contains_key(&pubkey));
+        ctx.try_register(&packet);
+        for _ in 0..50 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            if recorder.peers.lock().await.len() == 1 {
+                break;
+            }
+        }
+        assert_eq!(recorder.peers.lock().await.len(), 1);
     }
 
     #[tokio::test]
