@@ -68,3 +68,4 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20261022-1648-dns-reuse-and-cache Reuse DoT connections and cache DNS answers**](20261022-1648-dns-reuse-and-cache.md) `2026-10-22`
 - [x] [**20261022-1819-wg-rate-active-peers Rate-limit only active WireGuard peers in tc**](20261022-1819-wg-rate-active-peers.md) `2026-10-22`
 - [x] [**20261022-1946-wg-fast-exit Leave the WireGuard device to the network namespace on process exit**](20261022-1946-wg-fast-exit.md) `2026-10-22`
+- [ ] [**20261023-0211-wg-userspace-parity Give the userspace WireGuard backend the newv node features**](20261023-0211-wg-userspace-parity.md) `2026-10-23`
