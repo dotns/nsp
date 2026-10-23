@@ -1100,10 +1100,12 @@ fn ensure_command_plan(rule: &StoredTcRule) -> Result<Vec<KernelCommand>> {
     ]));
     // fq_codel keeps the class's own queue short and fair between the
     // user's flows; the default leaf is a FIFO as long as the device's tx
-    // queue. One user's traffic needs few hash buckets.
-    commands.push(KernelCommand::tc(vec![
+    // queue. One user's traffic needs few hash buckets. Added, not
+    // replaced: fq_codel rejects a change of its flow count, so replacing
+    // an existing leaf fails with EINVAL; an existing leaf is kept.
+    commands.push(KernelCommand::tc_existing_ok(vec![
         "qdisc".to_owned(),
-        "replace".to_owned(),
+        "add".to_owned(),
         "dev".to_owned(),
         class_dev.clone(),
         "parent".to_owned(),
@@ -2271,13 +2273,10 @@ mod tests {
         assert_eq!(kinds, ["class", "qdisc", "filter"]);
         assert_eq!(
             commands[1],
-            KernelCommand::tc(
-                [
-                    "qdisc", "replace", "dev", "eth0", "parent", "1:1000", "fq_codel", "flows",
-                    "64"
-                ]
-                .map(str::to_owned)
-                .to_vec()
+            KernelCommand::tc_existing_ok(
+                ["qdisc", "add", "dev", "eth0", "parent", "1:1000", "fq_codel", "flows", "64"]
+                    .map(str::to_owned)
+                    .to_vec()
             )
         );
     }

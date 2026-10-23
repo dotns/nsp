@@ -244,6 +244,22 @@ async fn rate_caps_on_tun() {
         "complete rules were reinstalled: {qdiscs_before}"
     );
 
+    // A rule whose filter went missing while its class and leaf stayed is
+    // reinstalled over the existing leaf: fq_codel rejects a parameter
+    // change, so the leaf must not be re-created in place.
+    let deleted = Command::new("tc")
+        .args(["filter", "del", "dev", "wgt833", "parent", "1:"])
+        .status()
+        .expect("run tc filter del");
+    assert!(deleted.success());
+    let report = tc
+        .reconcile()
+        .await
+        .expect("reconcile over an existing leaf");
+    assert_eq!(report.reinserted, 1);
+    let filters = tc_show(&["filter", "show", "dev", "wgt833", "parent", "1:"]);
+    assert!(filters.contains("flowid"), "filter not back: {filters}");
+
     tc.remove_owner(TcOwner::WgDriver)
         .await
         .expect("remove classes");
