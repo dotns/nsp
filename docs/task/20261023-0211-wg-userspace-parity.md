@@ -38,3 +38,4 @@ Plan: `docs/plan/20261023-0211-wg-userspace-parity.md`.
   - 30 Mbit cap: download 27 Mbit/s, upload 28.8 Mbit/s on both backends; egress HTB and ifb classes count the traffic.
   - Ping under a saturating download: userspace avg 481 ms / max 882 ms, kernel avg 299 ms / max 634 ms (idle 0.2-0.3 ms); under upload both about 5 ms. The queue is the HTB leaf's default FIFO, on both backends.
   - Server CPU at about 28 Mbit/s: userspace 14-16 % of a core in the container, memory 31-34 MB.
+- trial started 2026-10-23 03:18 UTC: nsp-newv-19225 on userspace (image afc44cd7, egress202); DNS on 22.0.0.1/22.0.0.2, egress .202, 63/63 active peers back, 63 HTB classes with fq_codel leaves, no warnings. Compare in the 16:30-18:45 UTC window against the 2026-10-22 newv baseline and the kernel ports (sampler /var/log/nsp-perf, scripts in ~/warehouse/newv-201-migrate/scripts).
