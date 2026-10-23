@@ -228,6 +228,21 @@ async fn rate_caps_on_tun() {
     );
     let redirect = tc_show(&["filter", "show", "dev", "wgt833", "ingress"]);
     assert!(redirect.contains("nsp-ifb-wgt833"), "redirect: {redirect}");
+    for dev in ["wgt833", "nsp-ifb-wgt833"] {
+        let leaf = tc_show(&["qdisc", "show", "dev", dev]);
+        assert!(
+            leaf.contains("fq_codel") && leaf.contains(&format!("parent 1:{class_id:x}")),
+            "{dev} leaf: {leaf}"
+        );
+    }
+    // Leaves are read back: a second apply of the same set runs no tc.
+    let qdiscs_before = tc_show(&["-s", "qdisc", "show", "dev", "wgt833"]);
+    tc.reconcile().await.expect("reconcile");
+    let report = tc.reconcile().await.expect("reconcile again");
+    assert_eq!(
+        report.reinserted, 0,
+        "complete rules were reinstalled: {qdiscs_before}"
+    );
 
     tc.remove_owner(TcOwner::WgDriver)
         .await
