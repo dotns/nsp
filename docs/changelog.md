@@ -1,5 +1,23 @@
 # Changelog
 
+## 2026-10-23 03:20 [completed]
+
+Every rate-limit class carries an fq_codel leaf (64 flows) on the device and
+on its ifb. The classes had none and fell back to a long FIFO: a peer
+filling a 30 Mbit cap saw its ping rise from 0.2 ms to 300-630 ms on the
+kernel backend and 480-880 ms on userspace; with the leaf it stays at
+1-5 ms at the same throughput. A rule whose class lacks the leaf counts as
+missing, so apply and reconcile add it to classes made by older versions.
+See [20261023-0258-tc-fq-codel-leaf](task/20261023-0258-tc-fq-codel-leaf.md).
+
+## 2026-10-23 02:45 [completed]
+
+The userspace (gotatun) WireGuard backend adds and removes secondary
+interface addresses, so the DNS forwarder binds its second address on it,
+and rate caps install on its TUN device as on a kernel device. Both were
+refused before. See
+[20261023-0211-wg-userspace-parity](task/20261023-0211-wg-userspace-parity.md).
+
 ## 2026-10-22 20:00 [completed]
 
 On process exit the kernel WireGuard device is set down and left to the
