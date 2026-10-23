@@ -216,6 +216,8 @@ async fn rate_caps_on_tun() {
     .await
     .expect("apply rate classes on TUN");
 
+    let detail = tc_show(&["-d", "class", "show", "dev", "wgt833"]);
+    assert!(detail.contains("quantum 1514"), "class quantum: {detail}");
     let egress = tc_show(&["class", "show", "dev", "wgt833"]);
     assert!(
         egress.contains("htb") && egress.contains("30Mbit"),

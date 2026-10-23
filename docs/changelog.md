@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-10-23 17:00 [completed]
+
+Rate-limit classes are created with an explicit quantum (1514 bytes). HTB
+derived it from rate / r2q, which at 30 Mbit exceeds the kernel's limit and
+logged "quantum of class ... is big" for every class created, about 230
+kernel log lines an hour on a newv host. The classes never borrow, so
+shaping is unchanged. See [20261023-1700-tc-class-quantum](task/20261023-1700-tc-class-quantum.md).
+
 ## 2026-10-23 13:20 [completed]
 
 The lazy userspace WireGuard backend installs a peer without an endpoint
