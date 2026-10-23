@@ -70,4 +70,4 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20261022-1946-wg-fast-exit Leave the WireGuard device to the network namespace on process exit**](20261022-1946-wg-fast-exit.md) `2026-10-22`
 - [ ] [**20261023-0211-wg-userspace-parity Give the userspace WireGuard backend the newv node features**](20261023-0211-wg-userspace-parity.md) `2026-10-23`
 - [x] [**20261023-0258-tc-fq-codel-leaf Keep latency low when a rate-limited peer fills its cap**](20261023-0258-tc-fq-codel-leaf.md) `2026-10-23`
-- [ ] [**20261023-1243-wg-lazy-no-eager-install Keep the lazy userspace backend lazy**](20261023-1243-wg-lazy-no-eager-install.md) `2026-10-23`
+- [x] [**20261023-1243-wg-lazy-no-eager-install Keep the lazy userspace backend lazy**](20261023-1243-wg-lazy-no-eager-install.md) `2026-10-23`
