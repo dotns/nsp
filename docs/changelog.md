@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-10-23 05:50 [completed]
+
+The fq_codel leaf of a rate-limit class is added, and kept when it exists,
+instead of replaced. fq_codel rejects a change of its flow count, so
+reinstalling a rule whose class already had its leaf failed with EINVAL;
+one such rule failed every later tc apply on the instance, which left new
+peers unshaped and made newv pushes answer with an error. Seen on one
+newv port about 1.5 h after the leaf rollout. See
+[20261023-0258-tc-fq-codel-leaf](task/20261023-0258-tc-fq-codel-leaf.md).
+
 ## 2026-10-23 03:20 [completed]
 
 Every rate-limit class carries an fq_codel leaf (64 flows) on the device and
