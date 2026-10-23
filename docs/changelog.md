@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-10-23 13:20 [completed]
+
+The lazy userspace WireGuard backend installs a peer without an endpoint
+only through its client's handshake. The reconciler used to install every
+offline peer each 30 s and eviction removed them each minute: on a newv
+port about 900 peers per tick, with a gotatun "No endpoint" error for each
+packet routed to them (about 1700 an hour, now about 100) and the CPU of
+the churn. Updating an installed userspace peer without an endpoint keeps
+its endpoint, as the kernel does. See
+[20261023-1243-wg-lazy-no-eager-install](task/20261023-1243-wg-lazy-no-eager-install.md).
+
 ## 2026-10-23 05:50 [completed]
 
 The fq_codel leaf of a rate-limit class is added, and kept when it exists,

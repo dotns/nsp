@@ -102,4 +102,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261022-1946-wg-fast-exit Leave the WireGuard device to the network namespace on process exit**](20261022-1946-wg-fast-exit.md) `P1`
 - [ ] [**20261023-0211-wg-userspace-parity Give the userspace WireGuard backend the newv node features**](20261023-0211-wg-userspace-parity.md) `P1`
 - [x] [**20261023-0258-tc-fq-codel-leaf Keep latency low when a rate-limited peer fills its cap**](20261023-0258-tc-fq-codel-leaf.md) `P1`
-- [ ] [**20261023-1243-wg-lazy-no-eager-install Keep the lazy userspace backend lazy**](20261023-1243-wg-lazy-no-eager-install.md) `P2`
+- [x] [**20261023-1243-wg-lazy-no-eager-install Keep the lazy userspace backend lazy**](20261023-1243-wg-lazy-no-eager-install.md) `P2`

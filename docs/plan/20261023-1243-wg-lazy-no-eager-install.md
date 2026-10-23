@@ -1,6 +1,6 @@
 # 20261023-1243-wg-lazy-no-eager-install Keep the lazy userspace backend lazy
 
-- **status**: approved
+- **status**: completed
 - **createdAt**: 2026-10-23 12:43
 - **approvedAt**: 2026-10-23 12:46
 - **relatedTask**: 20261023-1243-wg-lazy-no-eager-install
@@ -83,3 +83,4 @@ Verification on 156.146.56.201, port 19225 (userspace):
 
 - 2026-10-23 12:43: drafted after tracing 19225's "No endpoint" log flood to reconcile/eviction churn.
 - 2026-10-23 12:46: approved by the user.
+- 2026-10-23 13:20: implemented as proposed, rolled out to the two userspace ports.
