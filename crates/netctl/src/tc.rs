@@ -31,6 +31,11 @@ const TC_FILTER_KIND_U32: &str = "u32";
 const TC_FILTER_PROTOCOL_IP: &str = "ip";
 const TC_FILTER_UDP_PRIO_OFFSET: u16 = 1;
 const TC_INGRESS_REDIRECT_PRIO: u16 = 1;
+/// Quantum of every rate-limit class. The classes hang off the root and
+/// never borrow, so it has no effect; set explicitly, it keeps HTB from
+/// deriving rate / r2q, which above about 16 Mbit exceeds the kernel's
+/// limit and logs "quantum of class ... is big" on every class creation.
+const TC_CLASS_QUANTUM: &str = "1514";
 /// Hash buckets of the fq_codel leaf under each class: one user's flows.
 const TC_LEAF_FLOWS: &str = "64";
 
@@ -1097,6 +1102,8 @@ fn ensure_command_plan(rule: &StoredTcRule) -> Result<Vec<KernelCommand>> {
         rate.clone(),
         "ceil".to_owned(),
         rate,
+        "quantum".to_owned(),
+        TC_CLASS_QUANTUM.to_owned(),
     ]));
     // fq_codel keeps the class's own queue short and fair between the
     // user's flows; the default leaf is a FIFO as long as the device's tx
@@ -2279,6 +2286,24 @@ mod tests {
                     .to_vec()
             )
         );
+    }
+
+    #[test]
+    fn classes_carry_an_explicit_quantum() {
+        // HTB derives the quantum from rate / r2q; above about 16 Mbit it
+        // exceeds the kernel's limit and every class creation logs "quantum
+        // of class ... is big". The classes never borrow, so the value has
+        // no effect: an explicit one-packet quantum keeps the log quiet.
+        let rule = StoredTcRule {
+            identity: identity(TcOwner::SsDriver, "eth0", 0x1000),
+            redirect_from: None,
+            class_id: 0x1000,
+            rate_kbps: 30_000,
+            filter: FilterSpec::TcpDstPort(10000),
+        };
+        let class = &ensure_command_plan(&rule).unwrap()[0];
+        assert_eq!(class.args[0], "class");
+        assert!(contains_arg_sequence(&class.args, &["quantum", "1514"]));
     }
 
     #[test]
