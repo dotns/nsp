@@ -116,3 +116,121 @@ async fn rapid_stop_start_cycle_releases_tun() {
         assert!(!driver.is_running().await, "iteration {i}: still running");
     }
 }
+
+fn ip_addresses(interface: &str) -> String {
+    let out = Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "dev", interface])
+        .output()
+        .expect("run ip addr show");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// The DNS forwarder binds its second address (newv's 22.0.0.2) on the
+/// TUN device, as on a kernel WireGuard device.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn secondary_address_on_tun() {
+    if !has_cap_net_admin() {
+        eprintln!("skipping netns test: missing CAP_NET_ADMIN");
+        return;
+    }
+
+    let (driver, _guard) = build_driver(51832, "10.77.79.0/24").await;
+    driver.spawn_real().await.expect("spawn");
+    let secondary = Ipv4Addr::new(10, 77, 79, 2);
+
+    driver
+        .reserve_dns_secondary(secondary)
+        .await
+        .expect("add secondary address");
+    assert!(ip_addresses("wgtest51832").contains("10.77.79.2/24"));
+
+    driver
+        .restore_dns_secondary(None)
+        .await
+        .expect("remove secondary address");
+    assert!(!ip_addresses("wgtest51832").contains("10.77.79.2/24"));
+    driver.stop().await.expect("stop");
+}
+
+fn tc_show(args: &[&str]) -> String {
+    let out = Command::new("tc").args(args).output().expect("run tc");
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// Rate caps work on the TUN device as on a kernel WireGuard device: the
+/// driver's tc probe passes, and a peer's egress class on the device and
+/// ingress class on its ifb (fed by a mirred redirect) install.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn rate_caps_on_tun() {
+    use nsp_netctl::{DesiredClass, Direction, FilterSpec, ShellTcManager, TcManager, TcOwner};
+
+    if !has_cap_net_admin() {
+        eprintln!("skipping netns test: missing CAP_NET_ADMIN");
+        return;
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pool = nsp_db::open(&dir.path().join("t.db"))
+        .await
+        .expect("open db");
+    // Short name: the driver's ifb is `nsp-ifb-<interface>`, within IFNAMSIZ.
+    let cfg = WgConfig {
+        interface: "wgt833".into(),
+        listen_port: 51833,
+        subnet: Some("10.77.80.0/24".parse().expect("subnet")),
+        endpoint_host: Some("127.0.0.1".into()),
+        wan_interface: None,
+        backend: BackendKind::Userspace,
+    };
+    let tc = Arc::new(ShellTcManager::new(pool.clone()));
+    let driver =
+        WgDriver::new(cfg, pool, Arc::new(MasterKey::generate()), None).with_tc_manager(tc.clone());
+    driver.spawn_real().await.expect("spawn");
+    assert!(driver.wg_tc_available().await, "tc probe failed on TUN");
+
+    let class_id = ShellTcManager::owner_ranges(TcOwner::WgDriver).class_min;
+    let peer = Ipv4Addr::new(10, 77, 80, 2);
+    tc.apply(
+        TcOwner::WgDriver,
+        vec![
+            DesiredClass {
+                class_dev: "wgt833".into(),
+                redirect_from: None,
+                direction: Direction::Egress,
+                class_id,
+                rate_kbps: 30_000,
+                filter: FilterSpec::DstIp(peer),
+            },
+            DesiredClass {
+                class_dev: "nsp-ifb-wgt833".into(),
+                redirect_from: Some("wgt833".into()),
+                direction: Direction::Ingress,
+                class_id,
+                rate_kbps: 30_000,
+                filter: FilterSpec::SrcIp(peer),
+            },
+        ],
+    )
+    .await
+    .expect("apply rate classes on TUN");
+
+    let egress = tc_show(&["class", "show", "dev", "wgt833"]);
+    assert!(
+        egress.contains("htb") && egress.contains("30Mbit"),
+        "egress: {egress}"
+    );
+    let ingress = tc_show(&["class", "show", "dev", "nsp-ifb-wgt833"]);
+    assert!(
+        ingress.contains("htb") && ingress.contains("30Mbit"),
+        "ingress: {ingress}"
+    );
+    let redirect = tc_show(&["filter", "show", "dev", "wgt833", "ingress"]);
+    assert!(redirect.contains("nsp-ifb-wgt833"), "redirect: {redirect}");
+
+    tc.remove_owner(TcOwner::WgDriver)
+        .await
+        .expect("remove classes");
+    driver.stop().await.expect("stop");
+}
