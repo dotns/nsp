@@ -8,13 +8,14 @@
 //! section preserved. Names in the group's `hosts` are answered locally
 //! before any upstream is asked.
 //!
-//! A group may also hold backup upstreams. While its main upstreams
-//! answer, a backup is asked only when the main ones have not answered
-//! after half the timeout. Once the main upstreams fail
-//! [`FallbackPolicy::down_after`] queries in a row, queries go to the
-//! backups alone, and one query per [`FallbackPolicy::probe_interval`]
-//! is also sent to the main upstreams until they answer
-//! [`FallbackPolicy::up_after`] in a row.
+//! A group may also hold backup upstreams, asked only while its main
+//! upstreams are unreachable: a main reply of any RCODE is the group's
+//! answer. A query to which no main upstream replies goes to the backups
+//! in what is left of the timeout. Once [`FallbackPolicy::down_after`]
+//! queries in a row get no main reply, queries go to the backups alone,
+//! and one query per [`FallbackPolicy::probe_interval`] also probes the
+//! main upstreams until they reply to [`FallbackPolicy::up_after`] probes
+//! in a row.
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -23,7 +24,7 @@ use std::time::{Duration, Instant};
 
 use hickory_proto::op::{Message, MessageType, OpCode, ResponseCode};
 use hickory_proto::rr::{rdata::A, RData, Record, RecordType};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use crate::cache::AnswerCache;
@@ -51,9 +52,10 @@ pub struct UpstreamSet {
 /// When a group gives up on its main upstreams and when it goes back.
 #[derive(Debug, Clone, Copy)]
 pub struct FallbackPolicy {
-    /// Main-tier failures in a row that send queries to the backups alone.
+    /// Queries in a row without a main reply that send queries to the
+    /// backups alone.
     pub down_after: u32,
-    /// Main-tier answers in a row, to probes, that bring the group back.
+    /// Probes in a row with a main reply that bring the group back.
     pub up_after: u32,
     /// Least time between two probes of main upstreams that are down.
     pub probe_interval: Duration,
@@ -112,11 +114,13 @@ impl TierHealth {
         due
     }
 
-    /// Record whether the main upstreams answered one query.
-    fn record(&self, answered: bool) {
+    /// Record whether a main upstream replied to one query. While the
+    /// group is down only probes count: replies to queries sent before it
+    /// went down say nothing about the main upstreams now.
+    fn record(&self, replied: bool, probe: bool) {
         let mut state = self.state.lock().expect("health lock");
         if !state.down {
-            if answered {
+            if replied {
                 state.failures = 0;
             } else {
                 state.failures += 1;
@@ -127,19 +131,21 @@ impl TierHealth {
                     warn!(
                         upstreams = %self.label,
                         failures = state.failures,
-                        "dns: main upstreams failing; answering from the fallback upstreams"
+                        "dns: main upstreams not replying; answering from the fallback upstreams"
                     );
                 }
             }
-        } else if answered {
-            state.successes += 1;
-            if state.successes >= self.policy.up_after {
-                state.down = false;
-                state.failures = 0;
-                info!(upstreams = %self.label, "dns: main upstreams answer again; back to them");
+        } else if probe {
+            if replied {
+                state.successes += 1;
+                if state.successes >= self.policy.up_after {
+                    state.down = false;
+                    state.failures = 0;
+                    info!(upstreams = %self.label, "dns: main upstreams reply again; back to them");
+                }
+            } else {
+                state.successes = 0;
             }
-        } else {
-            state.successes = 0;
         }
     }
 }
@@ -201,11 +207,7 @@ pub async fn forward(query: &[u8], group: &UpstreamSet) -> Vec<u8> {
         return hit;
     }
     let answer = if group.fallback.is_empty() {
-        let mut main = spawn_race(&group.upstreams, query, group.timeout);
-        tokio::time::timeout(group.timeout, first_acceptable(&mut main))
-            .await
-            .ok()
-            .flatten()
+        race(&group.upstreams, query, group.timeout).await.0
     } else {
         forward_tiered(query, group).await
     };
@@ -260,35 +262,32 @@ fn spawn_race(ups: &[ParsedUpstream], query: &[u8], timeout: Duration) -> RaceRe
 }
 
 /// The first acceptable reply of a race, or `None` once every upstream
-/// failed. Cancel-safe: dropping it leaves the remaining results queued.
-async fn first_acceptable(results: &mut RaceResults) -> Option<Vec<u8>> {
+/// failed. Sets `replied` when any upstream replied at all.
+async fn first_acceptable(results: &mut RaceResults, replied: &mut bool) -> Option<Vec<u8>> {
     while let Some(result) = results.recv().await {
         match result {
             Ok(bytes) if response_is_acceptable(&bytes) => return Some(bytes),
-            Ok(_) => debug!("upstream returned non-acceptable rcode; waiting for siblings"),
+            Ok(_) => {
+                *replied = true;
+                debug!("upstream returned non-acceptable rcode; waiting for siblings");
+            }
             Err(e) => debug!("upstream failed: {e}"),
         }
     }
     None
 }
 
-/// Ask the main tier and record whether it answered within the timeout.
-/// The answer, if any, arrives on the returned channel; recording does
-/// not wait for the caller.
-fn watch_main(query: &[u8], group: &UpstreamSet) -> oneshot::Receiver<Option<Vec<u8>>> {
-    let mut main = spawn_race(&group.upstreams, query, group.timeout);
-    let (tx, rx) = oneshot::channel();
-    let health = Arc::clone(&group.health);
-    let timeout = group.timeout;
-    tokio::spawn(async move {
-        let answer = tokio::time::timeout(timeout, first_acceptable(&mut main))
-            .await
-            .ok()
-            .flatten();
-        health.record(answer.is_some());
-        let _ = tx.send(answer);
-    });
-    rx
+/// The first acceptable reply of `ups` to `query` within `timeout`, and
+/// whether any upstream replied at all.
+async fn race(ups: &[ParsedUpstream], query: &[u8], timeout: Duration) -> (Option<Vec<u8>>, bool) {
+    let mut results = spawn_race(ups, query, timeout);
+    let mut replied = false;
+    let answer = tokio::time::timeout(timeout, first_acceptable(&mut results, &mut replied))
+        .await
+        .ok()
+        .flatten();
+    let replied = replied || answer.is_some();
+    (answer, replied)
 }
 
 /// Forward through a group that has backup upstreams.
@@ -296,44 +295,28 @@ async fn forward_tiered(query: &[u8], group: &UpstreamSet) -> Option<Vec<u8>> {
     let deadline = tokio::time::Instant::now() + group.timeout;
     if group.health.is_down() {
         if group.health.take_probe() {
-            // The probe's answer is not used: the backups serve the client.
-            drop(watch_main(query, group));
+            // The backups serve the client; the probe only feeds the health.
+            let (ups, q, timeout) = (group.upstreams.clone(), query.to_vec(), group.timeout);
+            let health = Arc::clone(&group.health);
+            tokio::spawn(async move {
+                let (_, replied) = race(&ups, &q, timeout).await;
+                health.record(replied, true);
+            });
         }
-        let mut backup = spawn_race(&group.fallback, query, group.timeout);
-        return tokio::time::timeout_at(deadline, first_acceptable(&mut backup))
-            .await
-            .ok()
-            .flatten();
+        return race(&group.fallback, query, group.timeout).await.0;
     }
 
-    let mut main = watch_main(query, group);
-    let mut main_open = true;
-    tokio::select! {
-        answer = &mut main => match answer {
-            Ok(Some(bytes)) => return Some(bytes),
-            _ => main_open = false,
-        },
-        () = tokio::time::sleep(group.timeout / 2) => {}
+    let (answer, replied) = race(&group.upstreams, query, group.timeout).await;
+    group.health.record(replied, false);
+    if replied {
+        return answer;
     }
-    // The main upstreams are slow or failed: race the backups against them.
-    let mut backup = spawn_race(&group.fallback, query, group.timeout);
-    let mut backup_open = true;
-    let pick = async {
-        loop {
-            tokio::select! {
-                answer = &mut main, if main_open => match answer {
-                    Ok(Some(bytes)) => return Some(bytes),
-                    _ => main_open = false,
-                },
-                answer = first_acceptable(&mut backup), if backup_open => match answer {
-                    Some(bytes) => return Some(bytes),
-                    None => backup_open = false,
-                },
-                else => return None,
-            }
-        }
-    };
-    tokio::time::timeout_at(deadline, pick).await.ok().flatten()
+    // No main upstream replied: the backups get what is left of the timeout.
+    let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if left.is_zero() {
+        return None;
+    }
+    race(&group.fallback, query, left).await.0
 }
 
 fn response_is_acceptable(bytes: &[u8]) -> bool {
@@ -776,29 +759,86 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backups_answer_while_the_main_upstreams_are_silent() {
+    async fn backups_take_over_from_silent_main_upstreams() {
         let (main, _) = switchable_udp_upstream(Arc::new(AtomicBool::new(false))).await;
         let (backup, backup_count) = switchable_udp_upstream(Arc::new(AtomicBool::new(true))).await;
         let g = tiered(&main, &backup);
 
-        // Up: the backup is asked once half the timeout has passed.
+        // Up: a main upstream that never replies uses up the timeout.
         for n in 0..3 {
             let (code, took) = ask(&g, n).await;
-            assert_eq!(code, ResponseCode::NoError);
-            assert!(
-                took >= TIER_TIMEOUT / 2 && took < TIER_TIMEOUT,
-                "{n}: {took:?}"
-            );
+            assert_eq!(code, ResponseCode::ServFail);
+            assert!(took >= TIER_TIMEOUT, "{n}: {took:?}");
         }
-        // Let the three main-tier timeouts be recorded: the group is down.
-        tokio::time::sleep(TIER_TIMEOUT).await;
         assert!(g.health.is_down());
 
         // Down: the backup answers without waiting for the main upstreams.
         let (code, took) = ask(&g, 3).await;
         assert_eq!(code, ResponseCode::NoError);
         assert!(took < TIER_TIMEOUT / 4, "{took:?}");
-        assert_eq!(backup_count.load(Ordering::SeqCst), 4);
+        assert_eq!(backup_count.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_main_hands_the_query_to_the_backups_at_once() {
+        // A closed port refuses the query at once.
+        let closed = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let main = closed.local_addr().unwrap().to_string();
+        drop(closed);
+        let (backup, _) = switchable_udp_upstream(Arc::new(AtomicBool::new(true))).await;
+        let g = tiered(&main, &backup);
+
+        let (code, took) = ask(&g, 0).await;
+        assert_eq!(code, ResponseCode::NoError);
+        assert!(took < TIER_TIMEOUT / 2, "{took:?}");
+    }
+
+    /// A UDP resolver that answers every query with SERVFAIL.
+    async fn servfail_udp_upstream() -> String {
+        let sock = UdpSocket::bind("127.0.0.1:0").await.expect("bind udp");
+        let addr = sock.local_addr().expect("addr").to_string();
+        tokio::spawn(async move {
+            let mut buf = vec![0u8; 4096];
+            while let Ok((len, peer)) = sock.recv_from(&mut buf).await {
+                let mut m = Message::from_vec(&buf[..len]).expect("query");
+                m.metadata.message_type = MessageType::Response;
+                m.metadata.response_code = ResponseCode::ServFail;
+                let _ = sock.send_to(&m.to_vec().expect("reply"), peer).await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn a_main_servfail_stays_the_answer_and_keeps_the_group_up() {
+        let main = servfail_udp_upstream().await;
+        let (backup, backup_count) = switchable_udp_upstream(Arc::new(AtomicBool::new(true))).await;
+        let g = tiered(&main, &backup);
+
+        for n in 0..5 {
+            assert_eq!(ask(&g, n).await.0, ResponseCode::ServFail);
+        }
+        assert!(!g.health.is_down());
+        assert_eq!(backup_count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn only_probes_bring_a_down_group_back() {
+        let health = TierHealth::new(String::new(), FallbackPolicy::default());
+        for _ in 0..3 {
+            health.record(false, false);
+        }
+        assert!(health.is_down());
+        // Replies to queries sent before the group went down.
+        health.record(true, false);
+        health.record(true, false);
+        assert!(health.is_down());
+        health.record(true, true);
+        health.record(false, true);
+        health.record(true, true);
+        assert!(health.is_down());
+        health.record(true, true);
+        assert!(!health.is_down());
     }
 
     #[tokio::test]
@@ -810,7 +850,6 @@ mod tests {
         for n in 0..3 {
             ask(&g, n).await;
         }
-        tokio::time::sleep(TIER_TIMEOUT).await;
         assert!(g.health.is_down());
 
         main_up.store(true, Ordering::SeqCst);
