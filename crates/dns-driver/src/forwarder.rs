@@ -11,11 +11,13 @@
 //! A group may also hold backup upstreams, asked only while its main
 //! upstreams are unreachable: a main reply of any RCODE is the group's
 //! answer. A query to which no main upstream replies goes to the backups
-//! in what is left of the timeout. Once [`FallbackPolicy::down_after`]
-//! queries in a row get no main reply, queries go to the backups alone,
+//! in what is left of the timeout. Once the main upstreams have replied to
+//! nothing for [`FallbackPolicy::dead_after`], over at least
+//! [`FallbackPolicy::down_after`] queries, queries go to the backups alone,
 //! and one query per [`FallbackPolicy::probe_interval`] also probes the
 //! main upstreams until they reply to [`FallbackPolicy::up_after`] probes
-//! in a row.
+//! in a row. A single name that never resolves does not trip it while
+//! other queries get replies.
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -52,9 +54,12 @@ pub struct UpstreamSet {
 /// When a group gives up on its main upstreams and when it goes back.
 #[derive(Debug, Clone, Copy)]
 pub struct FallbackPolicy {
-    /// Queries in a row without a main reply that send queries to the
-    /// backups alone.
+    /// Least number of queries without a main reply before the group goes
+    /// down.
     pub down_after: u32,
+    /// How long the main upstreams must have replied to nothing before the
+    /// group goes down.
+    pub dead_after: Duration,
     /// Probes in a row with a main reply that bring the group back.
     pub up_after: u32,
     /// Least time between two probes of main upstreams that are down.
@@ -65,6 +70,7 @@ impl Default for FallbackPolicy {
     fn default() -> Self {
         Self {
             down_after: 3,
+            dead_after: Duration::from_secs(10),
             up_after: 2,
             probe_interval: Duration::from_secs(5),
         }
@@ -83,7 +89,10 @@ pub struct TierHealth {
 #[derive(Debug, Default)]
 struct HealthState {
     down: bool,
+    /// Queries without a main reply since the last reply, and when the
+    /// first of them failed.
     failures: u32,
+    failing_since: Option<Instant>,
     successes: u32,
     last_probe: Option<Instant>,
 }
@@ -122,9 +131,13 @@ impl TierHealth {
         if !state.down {
             if replied {
                 state.failures = 0;
+                state.failing_since = None;
             } else {
                 state.failures += 1;
-                if state.failures >= self.policy.down_after {
+                let since = *state.failing_since.get_or_insert_with(Instant::now);
+                if state.failures >= self.policy.down_after
+                    && since.elapsed() >= self.policy.dead_after
+                {
                     state.down = true;
                     state.successes = 0;
                     state.last_probe = Some(Instant::now());
@@ -141,6 +154,7 @@ impl TierHealth {
                 if state.successes >= self.policy.up_after {
                     state.down = false;
                     state.failures = 0;
+                    state.failing_since = None;
                     info!(upstreams = %self.label, "dns: main upstreams reply again; back to them");
                 }
             } else {
@@ -721,18 +735,19 @@ mod tests {
 
     const TIER_TIMEOUT: Duration = Duration::from_millis(400);
 
+    /// Down after three silent queries spanning 300 ms; probes every 50 ms.
+    const TEST_POLICY: FallbackPolicy = FallbackPolicy {
+        down_after: 3,
+        dead_after: Duration::from_millis(300),
+        up_after: 2,
+        probe_interval: Duration::from_millis(50),
+    };
+
     /// One main and one backup UDP upstream, probing every 50 ms.
     fn tiered(main: &str, backup: &str) -> UpstreamSet {
         let mut g = group(vec![(UpstreamProto::Udp, main)], TIER_TIMEOUT);
         g.fallback = group(vec![(UpstreamProto::Udp, backup)], TIER_TIMEOUT).upstreams;
-        g.health = Arc::new(TierHealth::new(
-            main.to_owned(),
-            FallbackPolicy {
-                down_after: 3,
-                up_after: 2,
-                probe_interval: Duration::from_millis(50),
-            },
-        ));
+        g.health = Arc::new(TierHealth::new(main.to_owned(), TEST_POLICY));
         g
     }
 
@@ -822,9 +837,35 @@ mod tests {
         assert_eq!(backup_count.load(Ordering::SeqCst), 0);
     }
 
+    /// A policy that goes down on three silent queries at once.
+    const INSTANT: FallbackPolicy = FallbackPolicy {
+        dead_after: Duration::ZERO,
+        ..TEST_POLICY
+    };
+
+    #[test]
+    fn a_reply_between_silent_queries_keeps_the_group_up() {
+        let health = TierHealth::new(String::new(), INSTANT);
+        for _ in 0..10 {
+            health.record(false, false);
+            health.record(false, false);
+            health.record(true, false);
+        }
+        assert!(!health.is_down());
+    }
+
+    #[test]
+    fn silence_shorter_than_dead_after_keeps_the_group_up() {
+        let health = TierHealth::new(String::new(), FallbackPolicy::default());
+        for _ in 0..20 {
+            health.record(false, false);
+        }
+        assert!(!health.is_down());
+    }
+
     #[test]
     fn only_probes_bring_a_down_group_back() {
-        let health = TierHealth::new(String::new(), FallbackPolicy::default());
+        let health = TierHealth::new(String::new(), INSTANT);
         for _ in 0..3 {
             health.record(false, false);
         }

@@ -88,10 +88,11 @@ fallback = true
 
 Backups are asked only while no main upstream replies: a main reply of any
 RCODE, SERVFAIL included, is the answer. A query that gets no main reply
-goes to the backups in what is left of `query_timeout_ms`. After three such
-queries in a row the group answers from its backups alone and, every 5 s,
-also probes the main upstreams with one query; replies to two probes in a
-row bring it back. Both switches are logged (`main upstreams not replying`,
+goes to the backups in what is left of `query_timeout_ms`. Once the main
+upstreams have replied to nothing for 10 s (and at least three queries) the
+group answers from its backups alone and, every 5 s, also probes the main
+upstreams with one query; replies to two probes in a row bring it back. A
+name that never resolves does not trip it while other queries get replies. Both switches are logged (`main upstreams not replying`,
 `main upstreams reply again`). A group needs at least one upstream that is
 not a backup.
 
