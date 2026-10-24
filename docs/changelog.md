@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-10-24 16:30 [completed]
+
+A DNS config apply (`PUT /api/dns`) works on kernels that report an existing
+address as "Address already assigned": the secondary DNS address is added
+with `ip addr replace`, which keeps an address already present. Every apply
+on the newv hosts failed and rolled back before. See
+[20261024-1630-dns-apply-readd-secondary](task/20261024-1630-dns-apply-readd-secondary.md).
+
 ## 2026-10-24 16:21 [completed]
 
 `wg show` works on the userspace WireGuard backend: nsp serves a read-only

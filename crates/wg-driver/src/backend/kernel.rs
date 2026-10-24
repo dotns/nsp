@@ -389,6 +389,8 @@ pub(super) async fn ip_addr_remove(interface: String, addr: Ipv4Addr, prefix: u8
     }
 }
 
+/// Give `interface` the address `addr/prefix`. Idempotent: `replace` keeps
+/// an address the interface already holds instead of failing on it.
 pub(super) async fn ip_addr_add(interface: String, addr: Ipv4Addr, prefix: u8) -> Result<()> {
     let cidr = format!("{addr}/{prefix}");
     let cmd_cidr = cidr.clone();
@@ -396,24 +398,20 @@ pub(super) async fn ip_addr_add(interface: String, addr: Ipv4Addr, prefix: u8) -
     let output = blocking(move || {
         Command::new("ip")
             .arg("addr")
-            .arg("add")
+            .arg("replace")
             .arg(&cmd_cidr)
             .arg("dev")
             .arg(&cmd_interface)
             .output()
     })
     .await
-    .map_err(|e| WgError::Invalid(format!("run `ip addr add {cidr} dev {interface}`: {e}")))?;
+    .map_err(|e| WgError::Invalid(format!("run `ip addr replace {cidr} dev {interface}`: {e}")))?;
 
     if output.status.success() {
         return Ok(());
     }
 
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains("File exists") || stderr.contains("RTNETLINK answers: File exists") {
-        return Ok(());
-    }
-
     let stderr = stderr.trim();
     let detail = if stderr.is_empty() {
         output.status.to_string()
@@ -421,7 +419,7 @@ pub(super) async fn ip_addr_add(interface: String, addr: Ipv4Addr, prefix: u8) -
         format!("{}: {stderr}", output.status)
     };
     Err(WgError::Invalid(format!(
-        "`ip addr add {cidr} dev {interface}` failed: {detail}"
+        "`ip addr replace {cidr} dev {interface}` failed: {detail}"
     )))
 }
 
@@ -690,5 +688,31 @@ mod tests {
 
         backend.down().await.expect("tear down");
         assert!(!backend.is_running().await);
+    }
+
+    /// Adding an address the interface already holds succeeds: every DNS
+    /// config apply re-adds the secondary address. Recent kernels report
+    /// "Address already assigned" rather than "File exists".
+    #[tokio::test]
+    #[ignore = "requires CAP_NET_ADMIN; run with `--ignored`"]
+    async fn adding_a_present_address_succeeds() {
+        if !crate::backend::kernel::has_cap_net_admin().unwrap_or(false) {
+            eprintln!("skipping: CAP_NET_ADMIN missing");
+            return;
+        }
+        let ip = |args: &[&str]| {
+            std::process::Command::new("ip")
+                .args(args)
+                .status()
+                .unwrap()
+        };
+        assert!(ip(&["link", "add", "nspaddr0", "type", "dummy"]).success());
+        let addr = "10.99.98.2".parse().unwrap();
+        ip_addr_add("nspaddr0".into(), addr, 24)
+            .await
+            .expect("first add");
+        let again = ip_addr_add("nspaddr0".into(), addr, 24).await;
+        ip(&["link", "del", "nspaddr0"]);
+        again.expect("second add of the same address");
     }
 }
