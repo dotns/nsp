@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-10-24 16:21 [completed]
+
+`wg show` works on the userspace WireGuard backend: nsp serves a read-only
+UAPI socket at `/var/run/wireguard/<interface>.sock`, answering `get` from the
+gotatun device and refusing `set`. It used to print nothing, as newv's
+wireguard-go had served the socket and nsp did not. See
+[20261024-1604-userspace-wg-uapi](task/20261024-1604-userspace-wg-uapi.md).
+
 ## 2026-10-24 16:16 [completed]
 
 A DNS upstream can be marked `fallback = true`: it stays out of its group's

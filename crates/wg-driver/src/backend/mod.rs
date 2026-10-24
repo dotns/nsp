@@ -24,6 +24,7 @@ use crate::error::Result;
 
 pub mod kernel;
 pub mod lazy;
+mod uapi;
 pub mod userspace;
 
 pub use kernel::KernelBackend;

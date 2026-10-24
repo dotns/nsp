@@ -215,7 +215,10 @@ selected by `wireguard.backend` (or `NSP_WG_BACKEND`):
   to userspace.
 * `userspace` — runs `mullvad/gotatun` in-process and exposes a
   `tun` device. Self-contained fallback when the kernel module is
-  unavailable. Requires `/dev/net/tun` and `CAP_NET_ADMIN`.
+  unavailable. Requires `/dev/net/tun` and `CAP_NET_ADMIN`. `wg show`
+  reads the device through a read-only UAPI socket,
+  `/var/run/wireguard/<interface>.sock` (root only); `wg set` is refused,
+  as peers come from the database.
 * `auto` — pick `kernel` when its preconditions are met, otherwise
   fall back to `userspace`. Useful when the same image runs across
   hosts with mixed kernel module availability.
