@@ -126,6 +126,7 @@ pub async fn serve(
     addr: SocketAddr,
     acceptor: Acceptor,
     router: Router,
+    background: Vec<JoinHandle<()>>,
     pool: Pool,
     ss: Option<SsDriver>,
     split: Option<Arc<SplitDriver>>,
@@ -153,7 +154,7 @@ pub async fn serve(
     tracing::info!(%addr, kind = acceptor.kind(), protocol = acceptor.protocol(), "listening");
     let result = crate::tls::serve(addr, acceptor, handle, router).await;
 
-    shutdown_runtime(pool, ss, split, wg, proxy, obfuscation).await;
+    shutdown_runtime(background, pool, ss, split, wg, proxy, obfuscation).await;
     result
 }
 
@@ -164,6 +165,7 @@ pub async fn serve(
 /// reverse-API control center, so the local admin port isn't even
 /// bound (one less attack surface).
 pub async fn wait_for_shutdown_signal(
+    background: Vec<JoinHandle<()>>,
     pool: Pool,
     ss: Option<SsDriver>,
     split: Option<Arc<SplitDriver>>,
@@ -180,7 +182,7 @@ pub async fn wait_for_shutdown_signal(
     } else {
         tracing::info!("shutdown signal received; tearing down headless node");
     }
-    shutdown_runtime(pool, ss, split, wg, proxy, obfuscation).await;
+    shutdown_runtime(background, pool, ss, split, wg, proxy, obfuscation).await;
     Ok(())
 }
 
@@ -266,7 +268,12 @@ fn mode_override(mode: ObfuscationMode) -> ModeOverride {
     }
 }
 
+/// Tear the node down: background tasks that use the database (the newv
+/// listeners, backups, the expiry sweep, the control client) stop first,
+/// so none of them is still serving when the pool closes; then the
+/// drivers; then the pool.
 async fn shutdown_runtime(
+    background: Vec<JoinHandle<()>>,
     pool: Pool,
     ss: Option<SsDriver>,
     split: Option<Arc<SplitDriver>>,
@@ -274,6 +281,14 @@ async fn shutdown_runtime(
     proxy: Option<ProxyDriver>,
     obfuscation: Option<RunningObfuscationGateway>,
 ) {
+    tracing::info!("stopping background tasks");
+    for task in &background {
+        task.abort();
+    }
+    for task in background {
+        let _ = task.await;
+    }
+
     tracing::info!("shutting down drivers");
     if let Some(gateway) = obfuscation {
         gateway.cancel.cancel();
@@ -327,6 +342,36 @@ async fn wait_for_signal() -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn background_tasks_stop_before_the_pool_closes() {
+        // A background task still serving (the newv push listener, the
+        // expiry sweep) while the pool closes answers with "closed pool".
+        let dir = tempfile::tempdir().unwrap();
+        let pool = nsp_db::open(&dir.path().join("t.db")).await.unwrap();
+        let saw_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let task = {
+            let (pool, saw_closed) = (pool.clone(), saw_closed.clone());
+            tokio::spawn(async move {
+                loop {
+                    if let Err(sqlx::Error::PoolClosed) =
+                        sqlx::query("SELECT 1").execute(&pool).await
+                    {
+                        saw_closed.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        shutdown_runtime(vec![task], pool.clone(), None, None, None, None, None).await;
+
+        assert!(pool.is_closed());
+        // Give a task that survived the teardown a chance to hit the pool.
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!saw_closed.load(std::sync::atomic::Ordering::SeqCst));
+    }
     use nsp_core::config::{HttpConfig, TlsConfig};
     use nsp_core::crypto::MasterKey;
     use nsp_wg_driver::WgConfig;

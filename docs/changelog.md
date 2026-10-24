@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-10-24 02:20 [completed]
+
+On shutdown, background tasks that use the database (the newv push and
+metrics listeners, backups, the expiry sweeper, the control client) stop
+before the drivers and the database pool. They used to run until after the
+pool had closed, so a newv push arriving during a restart was answered with
+"attempted to acquire a connection on a closed pool". See
+[20261024-0215-stop-background-before-pool](task/20261024-0215-stop-background-before-pool.md).
+
 ## 2026-10-23 17:00 [completed]
 
 Rate-limit classes are created with an explicit quantum (1514 bytes). HTB
