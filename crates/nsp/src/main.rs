@@ -631,6 +631,14 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         None
     };
 
+    // Stopped before the drivers and the pool on shutdown, so none of them
+    // still serves once the pool is closed.
+    let background: Vec<_> = backup_task
+        .into_iter()
+        .chain(expiry_task)
+        .chain(control_task)
+        .chain(newv_tasks)
+        .collect();
     let result = if bind_listener {
         // Build the router only when we'll actually bind a
         // listener. In `Disabled` mode the entire router (and the
@@ -663,6 +671,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             config.http.listen,
             acceptor,
             router,
+            background,
             pool,
             ss_driver,
             split_driver,
@@ -683,6 +692,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         // admin channel at all (legitimate, if unusual).
         tracing::info!("api=disabled — listener not bound; admin port is not present on this host");
         server::wait_for_shutdown_signal(
+            background,
             pool,
             ss_driver,
             split_driver,
@@ -695,18 +705,6 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
 
     if let Some(d) = dns_driver {
         d.abort().await;
-    }
-    if let Some(t) = backup_task {
-        t.abort();
-    }
-    if let Some(t) = expiry_task {
-        t.abort();
-    }
-    if let Some(t) = control_task {
-        t.abort();
-    }
-    for t in newv_tasks {
-        t.abort();
     }
 
     // Hold `obs` (and its renewal task) alive for the whole server lifetime.

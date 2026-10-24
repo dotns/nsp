@@ -104,3 +104,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261023-0258-tc-fq-codel-leaf Keep latency low when a rate-limited peer fills its cap**](20261023-0258-tc-fq-codel-leaf.md) `P1`
 - [x] [**20261023-1243-wg-lazy-no-eager-install Keep the lazy userspace backend lazy**](20261023-1243-wg-lazy-no-eager-install.md) `P2`
 - [x] [**20261023-1700-tc-class-quantum Set an explicit quantum on rate-limit classes**](20261023-1700-tc-class-quantum.md) `P3`
+- [x] [**20261024-0215-stop-background-before-pool Stop background tasks before the database pool closes**](20261024-0215-stop-background-before-pool.md) `P3`
