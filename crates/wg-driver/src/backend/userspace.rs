@@ -20,6 +20,7 @@ use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use gotatun::device::uapi::UapiServer;
 use gotatun::device::{Device, DeviceTransports, Peer as GtPeer};
 use gotatun::udp::socket::UdpSocketFactory;
 use ipnetwork::{IpNetwork, Ipv4Network};
@@ -34,6 +35,7 @@ use super::kernel::{ip_addr_add, ip_addr_remove, ip_link_set_up, move_interface_
 use super::lazy::{
     peer_to_gotatun, AddPeerCallback, LazyContext, LazyPeerUdpFactory, PeerResolver,
 };
+use super::uapi::UapiSocket;
 use super::{
     BackendAvailability, BackendBringUp, BackendKind, BackendPeer, BackendPeerStats, WgBackend,
 };
@@ -98,6 +100,8 @@ pub struct UserspaceBackend {
     mode: Mode,
     /// Name of the live TUN interface, kept for address changes.
     interface: Mutex<Option<String>>,
+    /// Read-only UAPI socket of the live device, for `wg show`.
+    uapi: Mutex<Option<UapiSocket>>,
 }
 
 impl std::fmt::Debug for UserspaceBackend {
@@ -127,6 +131,7 @@ impl UserspaceBackend {
                 device: RwLock::new(None),
             },
             interface: Mutex::new(None),
+            uapi: Mutex::new(None),
         }
     }
 
@@ -143,6 +148,7 @@ impl UserspaceBackend {
                 eviction: Mutex::new(None),
             }),
             interface: Mutex::new(None),
+            uapi: Mutex::new(None),
         }
     }
 
@@ -168,15 +174,21 @@ impl WgBackend for UserspaceBackend {
         }
         let interface = params.interface.clone();
         let subnet = params.subnet;
+        let (uapi_client, uapi_server) = UapiServer::new();
         match &self.mode {
-            Mode::Eager { device: slot } => bring_up_eager(slot, params).await,
-            Mode::Lazy(state) => bring_up_lazy(state, params).await,
+            Mode::Eager { device: slot } => bring_up_eager(slot, params, uapi_server).await,
+            Mode::Lazy(state) => bring_up_lazy(state, params, uapi_server).await,
         }?;
         // The TUN device is created bare: give it the gateway address and
         // raise the link, or the host neither answers nor routes for peers.
         if let Err(err) = configure_link(&interface, subnet).await {
             let _ = self.down().await;
             return Err(err);
+        }
+        match UapiSocket::bind(&interface, uapi_client) {
+            Ok(socket) => *self.uapi.lock().await = Some(socket),
+            // Only `wg show` depends on it; the tunnel works without.
+            Err(err) => tracing::warn!(%interface, %err, "wg: no UAPI socket for wg show"),
         }
         *self.interface.lock().await = Some(interface);
         Ok(())
@@ -197,6 +209,7 @@ impl WgBackend for UserspaceBackend {
     }
 
     async fn down(&self) -> Result<()> {
+        *self.uapi.lock().await = None;
         *self.interface.lock().await = None;
         match &self.mode {
             Mode::Eager { device } => {
@@ -350,6 +363,7 @@ async fn configure_link(interface: &str, subnet: Option<Ipv4Network>) -> Result<
 async fn bring_up_eager(
     slot: &RwLock<Option<Arc<Device<Transports>>>>,
     params: BackendBringUp,
+    uapi: UapiServer,
 ) -> Result<()> {
     if slot.read().await.is_some() {
         return Ok(());
@@ -360,7 +374,8 @@ async fn bring_up_eager(
         .with_default_udp()
         .with_ip(tun)
         .with_private_key(static_secret)
-        .with_listen_port(params.listen_port);
+        .with_listen_port(params.listen_port)
+        .with_uapi(uapi);
 
     for peer in &params.initial_peers {
         builder = builder.with_peer(peer_to_gotatun(peer)?);
@@ -374,7 +389,7 @@ async fn bring_up_eager(
     Ok(())
 }
 
-async fn bring_up_lazy(state: &LazyState, params: BackendBringUp) -> Result<()> {
+async fn bring_up_lazy(state: &LazyState, params: BackendBringUp, uapi: UapiServer) -> Result<()> {
     if state.device.read().await.is_some() {
         return Ok(());
     }
@@ -392,6 +407,7 @@ async fn bring_up_lazy(state: &LazyState, params: BackendBringUp) -> Result<()> 
         .with_udp(factory)
         .with_ip(tun)
         .with_listen_port(params.listen_port)
+        .with_uapi(uapi)
         .build()
         .await
         .map_err(|e| WgError::Gotatun(format!("build device: {e}")))?;
@@ -841,6 +857,55 @@ mod netns_tests {
         // Removing a peer that was never installed succeeds.
         backend.remove_peer(&[1; 32]).await.unwrap();
         backend.down().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore]
+    async fn wg_show_reads_the_device_through_its_uapi_socket() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        if !is_root() {
+            return;
+        }
+        // gotatun binds its socket at build time only when it has peers.
+        let backend = UserspaceBackend::new();
+        let mut params = bring_up("wgl837", 51837);
+        params.initial_peers = vec![peer(4, "10.77.81.6", Some("127.0.0.1:61002"))];
+        backend.up(params).await.unwrap();
+        let path = "/var/run/wireguard/wgl837.sock";
+
+        let read = |request: &'static str| async move {
+            let mut stream = tokio::net::UnixStream::connect(path).await.unwrap();
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut lines = BufReader::new(stream).lines();
+            let mut reply = Vec::new();
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if line.is_empty() {
+                    break;
+                }
+                reply.push(line);
+            }
+            reply
+        };
+        let config = read("get=1\n\n").await;
+        assert!(
+            config.contains(&"listen_port=51837".to_owned()),
+            "{config:?}"
+        );
+        assert!(
+            config.contains(&format!("public_key={}", "04".repeat(32))),
+            "{config:?}"
+        );
+        assert!(
+            config.contains(&"allowed_ip=10.77.81.6/32".to_owned()),
+            "{config:?}"
+        );
+        assert_eq!(config.last().map(String::as_str), Some("errno=0"));
+
+        assert_eq!(read("set=1\nreplace_peers=true\n\n").await, vec!["errno=1"]);
+        assert_eq!(backend.list_peer_stats().await.unwrap().len(), 1);
+
+        backend.down().await.unwrap();
+        assert!(!Path::new(path).exists());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1,6 +1,6 @@
 # 20261024-1604-userspace-wg-uapi Let wg show read the userspace WireGuard device
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P2
 - **owner**: main/2026-10-24
 - **createdAt**: 2026-10-24 16:04
@@ -35,3 +35,6 @@ Serving a read-only WireGuard UAPI socket
 
 ## Notes
 
+- complete: `backend/uapi.rs` serves the socket (`get` forwarded through gotatun's `UapiClient`, `set` answered `errno=1`, other requests `errno=22`; directory 0700, socket 0600, removed when the backend goes down). Unit tests `get_is_answered_by_the_device`, `set_is_refused_without_reaching_the_device`, `the_socket_serves_until_dropped_and_then_goes_away`; root test `wg_show_reads_the_device_through_its_uapi_socket` (feature `netns`) passed in a container with NET_ADMIN and /dev/net/tun. In lazy mode only installed peers are listed.
+
+- complete: wg-driver suite (137), root netns tests, workspace clippy -D warnings and fmt pass.
