@@ -764,6 +764,7 @@ fn dns_upstreams_equal(left: &[DnsUpstream], right: &[DnsUpstream]) -> bool {
                 && left.tls_ca == right.tls_ca
                 && left.tls_client_cert == right.tls_client_cert
                 && left.tls_client_key == right.tls_client_key
+                && left.fallback == right.fallback
         })
 }
 

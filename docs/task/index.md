@@ -106,3 +106,5 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261023-1700-tc-class-quantum Set an explicit quantum on rate-limit classes**](20261023-1700-tc-class-quantum.md) `P3`
 - [x] [**20261024-0215-stop-background-before-pool Stop background tasks before the database pool closes**](20261024-0215-stop-background-before-pool.md) `P3`
 - [x] [**20261024-0610-stop-reconciler-before-pool Stop the reconciler before the database pool closes**](20261024-0610-stop-reconciler-before-pool.md) `P3`
+- [x] [**20261024-1604-dns-fallback-upstreams Fall back to backup DNS upstreams while the main ones fail**](20261024-1604-dns-fallback-upstreams.md) `P1`
+- [-] [**20261024-1604-userspace-wg-uapi Let wg show read the userspace WireGuard device**](20261024-1604-userspace-wg-uapi.md) `P2`
