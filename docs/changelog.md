@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-10-24 06:10 [completed]
+
+On shutdown the driver reconciler also stops before the drivers and the
+database pool. It was left running, and a sync during a restart logged
+"reconcile failed ... attempted to acquire a connection on a closed pool". See
+[20261024-0610-stop-reconciler-before-pool](task/20261024-0610-stop-reconciler-before-pool.md).
+
 ## 2026-10-24 02:20 [completed]
 
 On shutdown, background tasks that use the database (the newv push and

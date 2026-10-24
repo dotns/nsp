@@ -433,7 +433,8 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     if let Some(p) = proxy_driver.clone() {
         reconcile_targets.push(Arc::new(p) as Arc<dyn ReconcileTarget>);
     }
-    let reconciler = spawn_reconciler(reconcile_targets, ReconcilerConfig::default());
+    let (reconciler, reconciler_task) =
+        spawn_reconciler(reconcile_targets, ReconcilerConfig::default());
     let notify = reconciler.notify_handle();
     if let Some(ss) = ss_driver.as_ref() {
         ss.set_reconcile_notify(notify.clone()).await;
@@ -633,8 +634,8 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
 
     // Stopped before the drivers and the pool on shutdown, so none of them
     // still serves once the pool is closed.
-    let background: Vec<_> = backup_task
-        .into_iter()
+    let background: Vec<_> = std::iter::once(reconciler_task)
+        .chain(backup_task)
         .chain(expiry_task)
         .chain(control_task)
         .chain(newv_tasks)

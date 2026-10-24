@@ -15,6 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use tokio::select;
 use tokio::sync::Notify;
+use tokio::task::JoinHandle;
 use tokio::time::{interval, sleep, MissedTickBehavior};
 
 /// A single protocol driver capable of walking its in-memory state
@@ -66,14 +67,18 @@ impl ReconcilerHandle {
 }
 
 /// Spawn the long-lived reconcile task. Returns immediately with a
-/// handle that can be cloned into the API layer.
-pub fn spawn(targets: Vec<Arc<dyn ReconcileTarget>>, config: ReconcilerConfig) -> ReconcilerHandle {
+/// handle that can be cloned into the API layer, and the task itself so
+/// shutdown can stop it before the database pool closes.
+pub fn spawn(
+    targets: Vec<Arc<dyn ReconcileTarget>>,
+    config: ReconcilerConfig,
+) -> (ReconcilerHandle, JoinHandle<()>) {
     let notify = Arc::new(Notify::new());
     let handle = ReconcilerHandle {
         notify: Arc::clone(&notify),
     };
-    tokio::spawn(run_loop(targets, config, notify));
-    handle
+    let task = tokio::spawn(run_loop(targets, config, notify));
+    (handle, task)
 }
 
 async fn run_loop(
@@ -159,7 +164,7 @@ mod tests {
     #[tokio::test]
     async fn notify_triggers_sync_after_debounce() {
         let tgt = CountingTarget::new("t");
-        let handle = spawn(
+        let (handle, _task) = spawn(
             vec![tgt.clone() as Arc<dyn ReconcileTarget>],
             ReconcilerConfig {
                 tick_interval: Duration::from_secs(60),
@@ -174,7 +179,7 @@ mod tests {
     #[tokio::test]
     async fn multiple_notifies_coalesce() {
         let tgt = CountingTarget::new("t");
-        let handle = spawn(
+        let (handle, _task) = spawn(
             vec![tgt.clone() as Arc<dyn ReconcileTarget>],
             ReconcilerConfig {
                 tick_interval: Duration::from_secs(60),
@@ -193,7 +198,7 @@ mod tests {
     async fn failures_are_logged_and_loop_continues() {
         let tgt = CountingTarget::new("t");
         tgt.fail_until.store(2, Ordering::Relaxed);
-        let handle = spawn(
+        let (handle, _task) = spawn(
             vec![tgt.clone() as Arc<dyn ReconcileTarget>],
             ReconcilerConfig {
                 tick_interval: Duration::from_secs(60),
@@ -210,7 +215,7 @@ mod tests {
     #[tokio::test]
     async fn periodic_tick_fires_without_notify() {
         let tgt = CountingTarget::new("t");
-        let _handle = spawn(
+        let (_handle, _task) = spawn(
             vec![tgt.clone() as Arc<dyn ReconcileTarget>],
             ReconcilerConfig {
                 tick_interval: Duration::from_millis(50),
@@ -219,5 +224,25 @@ mod tests {
         );
         sleep(Duration::from_millis(180)).await;
         assert!(tgt.count() >= 2, "count {}", tgt.count());
+    }
+
+    #[tokio::test]
+    async fn aborted_task_stops_syncing() {
+        // Shutdown aborts the task before the pool closes; a loop that
+        // kept ticking would sync against the closed pool.
+        let tgt = CountingTarget::new("t");
+        let (_handle, task) = spawn(
+            vec![tgt.clone() as Arc<dyn ReconcileTarget>],
+            ReconcilerConfig {
+                tick_interval: Duration::from_millis(20),
+                debounce: Duration::from_millis(5),
+            },
+        );
+        sleep(Duration::from_millis(50)).await;
+        task.abort();
+        let _ = task.await;
+        let stopped_at = tgt.count();
+        sleep(Duration::from_millis(100)).await;
+        assert_eq!(tgt.count(), stopped_at);
     }
 }
