@@ -71,3 +71,4 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [ ] [**20261023-0211-wg-userspace-parity Give the userspace WireGuard backend the newv node features**](20261023-0211-wg-userspace-parity.md) `2026-10-23`
 - [x] [**20261023-0258-tc-fq-codel-leaf Keep latency low when a rate-limited peer fills its cap**](20261023-0258-tc-fq-codel-leaf.md) `2026-10-23`
 - [x] [**20261023-1243-wg-lazy-no-eager-install Keep the lazy userspace backend lazy**](20261023-1243-wg-lazy-no-eager-install.md) `2026-10-23`
+- [x] [**20261024-1606-dns-fallback-upstreams Fall back to backup DNS upstreams while the main ones fail**](20261024-1606-dns-fallback-upstreams.md) `2026-10-24`

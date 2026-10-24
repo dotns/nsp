@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-10-24 16:16 [completed]
+
+A DNS upstream can be marked `fallback = true`: it stays out of its group's
+race while the other upstreams answer, is asked when they have not answered
+after half the query timeout, and answers alone after three main failures in
+a row until two probes of the main upstreams succeed. On 2026-10-24 the DoT
+resolvers behind 22.0.0.2 hung in the TLS handshake for about an hour and
+every query to them returned SERVFAIL after 2.5 s. See
+[20261024-1606-dns-fallback-upstreams](plan/20261024-1606-dns-fallback-upstreams.md).
+
 ## 2026-10-24 06:10 [completed]
 
 On shutdown the driver reconciler also stops before the drivers and the

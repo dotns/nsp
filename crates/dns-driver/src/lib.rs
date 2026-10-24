@@ -120,6 +120,16 @@ pub fn validate(cfg: &DnsConfig) -> Result<(), DnsError> {
             "dns enabled but no upstreams configured".into(),
         ));
     }
+    for (label, ups) in [
+        ("primary_upstreams", &cfg.primary_upstreams),
+        ("secondary_upstreams", &cfg.secondary_upstreams),
+    ] {
+        if !ups.is_empty() && ups.iter().all(|u| u.fallback) {
+            return Err(DnsError::InvalidUrl(format!(
+                "dns {label}: fallback upstreams need a main upstream in the same group"
+            )));
+        }
+    }
     if !cfg.primary_upstreams.is_empty() {
         if let Some(ip) = cfg.primary_bind {
             reject_wildcard("primary_bind", ip)?;
@@ -567,15 +577,31 @@ fn build_set(
     timeout: Duration,
     hosts: &Arc<BTreeMap<String, Ipv4Addr>>,
 ) -> Result<UpstreamSet, DnsError> {
-    let mut parsed = Vec::with_capacity(ups.len());
+    let mut main = Vec::with_capacity(ups.len());
+    let mut fallback = Vec::new();
     for u in ups {
-        parsed.push(crate::upstream::url::from_upstream(u)?);
+        let parsed = crate::upstream::url::from_upstream(u)?;
+        if u.fallback {
+            fallback.push(parsed);
+        } else {
+            main.push(parsed);
+        }
     }
+    let label = main
+        .iter()
+        .map(|u| u.addr.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
     Ok(UpstreamSet {
-        upstreams: parsed,
+        upstreams: main,
+        fallback,
         timeout,
         hosts: Arc::clone(hosts),
         cache: Arc::default(),
+        health: Arc::new(crate::forwarder::TierHealth::new(
+            label,
+            crate::forwarder::FallbackPolicy::default(),
+        )),
     })
 }
 
@@ -1000,6 +1026,46 @@ mod tests {
             ..DnsConfig::default()
         };
         assert!(matches!(validate(&cfg), Err(DnsError::InvalidUrl(_))));
+    }
+
+    #[test]
+    fn validate_wants_a_main_upstream_beside_fallback_ones() {
+        let backup = DnsUpstream {
+            fallback: true,
+            ..upstream("1.1.1.1")
+        };
+        let only_backups = DnsConfig {
+            enabled: true,
+            primary_upstreams: vec![upstream("9.9.9.9")],
+            secondary_upstreams: vec![backup.clone()],
+            ..DnsConfig::default()
+        };
+        let err = validate(&only_backups).expect_err("secondary has no main upstream");
+        assert!(err.to_string().contains("secondary_upstreams"), "{err}");
+
+        let with_main = DnsConfig {
+            secondary_upstreams: vec![upstream("8.8.8.8"), backup],
+            ..only_backups
+        };
+        validate(&with_main).expect("main and backup upstreams");
+    }
+
+    #[test]
+    fn build_set_splits_main_and_fallback_upstreams() {
+        let backup = DnsUpstream {
+            fallback: true,
+            ..upstream("1.1.1.1")
+        };
+        let set = build_set(
+            &[upstream("8.8.8.8"), backup],
+            Duration::from_secs(1),
+            &Arc::default(),
+        )
+        .unwrap();
+        assert_eq!(set.upstreams.len(), 1);
+        assert_eq!(set.upstreams[0].addr, "8.8.8.8:53");
+        assert_eq!(set.fallback.len(), 1);
+        assert_eq!(set.fallback[0].addr, "1.1.1.1:53");
     }
 
     #[test]

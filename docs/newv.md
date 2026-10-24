@@ -75,6 +75,24 @@ dns_redirect = "22.0.0.1"
 Like newv's coredns, the forwarder keeps DoT connections open for later
 queries and caches answers per upstream group for up to 120 s.
 
+A group's upstreams are raced, so each answers part of the traffic. An
+upstream marked `fallback = true` stays out of the race while the others
+answer:
+
+```toml
+[[dns.secondary_upstreams]]
+url = "tls://1.1.1.1"
+tls_server_name = "cloudflare-dns.com"
+fallback = true
+```
+
+A backup is asked when the main upstreams have not answered after half of
+`query_timeout_ms`. After three main failures in a row the group answers
+from its backups alone and, every 5 s, also sends one query to the main
+upstreams; two answers in a row bring it back. Both switches are logged
+(`main upstreams failing`, `main upstreams answer again`). A group needs at
+least one upstream that is not a backup.
+
 The certificate files come from the newv image (`/etc/coredns/client/`,
 `/etc/coredns/ca/`). DNS settings live in the database: `[dns]` in
 `nsp.toml` seeds them on a node whose settings were never set; change them

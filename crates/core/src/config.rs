@@ -1223,6 +1223,14 @@ pub struct DnsUpstream {
     /// `tls://` only: PEM private key of `tls_client_cert`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_client_key: Option<String>,
+    /// Backup upstream: asked only while the group's other upstreams
+    /// fail, and left alone again once they answer.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fallback: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 #[cfg(test)]
@@ -1285,6 +1293,18 @@ mod tests {
             serde_json::to_value(&plain).unwrap(),
             serde_json::json!({ "url": "1.1.1.1", "tls_insecure": false, "tls_server_name": null })
         );
+
+        // A backup upstream says so in TOML and in the stored JSON.
+        let cfg = decode_config(
+            "[dns]\n[[dns.secondary_upstreams]]\nurl = \"tls://1.1.1.1\"\ntls_server_name = \"cloudflare-dns.com\"\nfallback = true\n",
+        )
+        .expect("fallback upstream decodes");
+        let backup = &cfg.dns.secondary_upstreams[0];
+        assert!(backup.fallback);
+        assert_eq!(serde_json::to_value(backup).unwrap()["fallback"], true);
+        let stored: DnsUpstream =
+            serde_json::from_value(serde_json::json!({ "url": "1.1.1.1" })).unwrap();
+        assert!(!stored.fallback);
     }
 
     #[test]
