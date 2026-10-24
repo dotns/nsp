@@ -86,12 +86,14 @@ tls_server_name = "cloudflare-dns.com"
 fallback = true
 ```
 
-A backup is asked when the main upstreams have not answered after half of
-`query_timeout_ms`. After three main failures in a row the group answers
-from its backups alone and, every 5 s, also sends one query to the main
-upstreams; two answers in a row bring it back. Both switches are logged
-(`main upstreams failing`, `main upstreams answer again`). A group needs at
-least one upstream that is not a backup.
+Backups are asked only while no main upstream replies: a main reply of any
+RCODE, SERVFAIL included, is the answer. A query that gets no main reply
+goes to the backups in what is left of `query_timeout_ms`. After three such
+queries in a row the group answers from its backups alone and, every 5 s,
+also probes the main upstreams with one query; replies to two probes in a
+row bring it back. Both switches are logged (`main upstreams not replying`,
+`main upstreams reply again`). A group needs at least one upstream that is
+not a backup.
 
 The certificate files come from the newv image (`/etc/coredns/client/`,
 `/etc/coredns/ca/`). DNS settings live in the database: `[dns]` in
