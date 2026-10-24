@@ -20,8 +20,9 @@ wireguard-go had served the socket and nsp did not. See
 
 A DNS upstream can be marked `fallback = true`: it stays out of its group's
 race and is asked only for queries no main upstream replies to (a main
-SERVFAIL stays the answer); after three such queries in a row the backups
-answer alone until the main upstreams reply to two probes in a row. On 2026-10-24 the DoT
+SERVFAIL stays the answer); once the main upstreams have replied to nothing
+for 10 s the backups answer alone until the main upstreams reply to two
+probes in a row. On 2026-10-24 the DoT
 resolvers behind 22.0.0.2 hung in the TLS handshake for about an hour and
 every query to them returned SERVFAIL after 2.5 s. See
 [20261024-1606-dns-fallback-upstreams](plan/20261024-1606-dns-fallback-upstreams.md).
