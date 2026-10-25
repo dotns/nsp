@@ -42,7 +42,7 @@ pub const METRIC_SS_TX_BYTES: &str = "nsp_ss_tx_bytes_total";
 /// `port`.
 pub const METRIC_SS_ACTIVE_USERS: &str = "nsp_ss_active_users";
 
-/// Outline client-side byte counter, labelled by access key (user id) and direction.
+/// Outline client-side byte counter, labelled by access key (the user name, which newv OL sets to the backend key id) and direction.
 pub const METRIC_OUTLINE_DATA_BYTES: &str = "shadowsocks_data_bytes";
 
 /// Dedicated recorder, separate from the admin metrics registry.
@@ -63,12 +63,12 @@ impl OutlineMetrics {
 
     /// Record server-side flow deltas. The legacy app maps transmit to
     /// c<p and receive to c>p. Shared-port multi-user traffic is not attributed.
-    pub fn record(&self, user_id: &str, rx: u64, tx: u64) {
+    pub fn record(&self, access_key: &str, rx: u64, tx: u64) {
         metrics::with_local_recorder(self.0.as_ref(), || {
             for (dir, bytes) in [("c<p", tx), ("c>p", rx)] {
                 metrics::counter!(
                     METRIC_OUTLINE_DATA_BYTES,
-                    "access_key" => user_id.to_owned(),
+                    "access_key" => access_key.to_owned(),
                     "dir" => dir
                 )
                 .increment(bytes);

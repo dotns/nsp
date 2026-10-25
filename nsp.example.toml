@@ -140,7 +140,7 @@ tc_active_window_secs = 120
 # Explicit resolver for all SS outbound domain lookups.
 # dns_server = "127.0.0.1:5353"
 # Standalone plaintext /metrics for Outline monitoring, independent of [metrics].
-# Only single-user ports are attributed; access_key is the user id.
+# Only single-user ports are attributed; access_key is the user name (the backend key id on newv OL nodes).
 # Server transmit maps to c<p; receive maps to c>p.
 outline_compat = false
 # Required when enabled; must not overlap any SS port or other listener.

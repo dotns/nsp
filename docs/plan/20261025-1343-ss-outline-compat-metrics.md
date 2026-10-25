@@ -105,3 +105,8 @@ deploy role + survey (~40), tests (~200).
   keeps returning `<ip>:<PROM_EPORT>`), only `c<p`/`c>p` are used (drop the
   proxy-target open question), and the migrated pilot `10.27.30.237:40387` is
   currently the one DOWN target in that job.
+- 2026-10-25 coordinator fix after preflight: `access_key` is the user name,
+  not the nsp user id. On newv OL nodes the name is the backend key id
+  (`liangzi-211234`), the value the old outline exported; the id carries the
+  internal `newvol-` prefix and would have split every key's series at the
+  migration.
