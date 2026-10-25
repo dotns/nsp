@@ -190,9 +190,12 @@ fn parse_file_source(input: &str) -> Result<Vec<Ipv4Network>, SourceError> {
 }
 
 fn should_skip_apnic_line(line: &str) -> bool {
+    // Comments, the version line (starts with the format version) and the
+    // six-field summary lines (`registry|*|type|*|count|summary`).
     line.is_empty()
         || line.starts_with('#')
         || line.chars().next().is_some_and(|ch| ch.is_ascii_digit())
+        || line.ends_with("|summary")
 }
 
 fn is_apnic_detect_line(raw_line: &str) -> bool {
@@ -357,6 +360,23 @@ mod tests {
 apnic|CN|ipv4|1.0.1.0|256|20110414|allocated
 apnic|JP|ipv4|1.0.2.0|256|20110414|allocated
 # comment
+";
+
+        let cidrs = parse_apnic_delegated(input).expect("APNIC input parses");
+
+        assert_eq!(cidrs, vec![cidr("1.0.1.0/24")]);
+    }
+
+    #[test]
+    fn parse_apnic_skips_version_and_summary_lines() {
+        // Header of the live delegated-apnic-latest file: the version line and
+        // the six-field summary lines precede the records.
+        let input = "\
+2|apnic|20261025|89584|19830613|20261024|+1000
+apnic|*|asn|*|13978|summary
+apnic|*|ipv4|*|58324|summary
+apnic|*|ipv6|*|17282|summary
+apnic|CN|ipv4|1.0.1.0|256|20110414|allocated
 ";
 
         let cidrs = parse_apnic_delegated(input).expect("APNIC input parses");
