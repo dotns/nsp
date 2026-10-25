@@ -77,3 +77,5 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20261025-0507-upstream-wg-tunnel Run an upstream WireGuard client tunnel owned by nsp**](20261025-0507-upstream-wg-tunnel.md) `2026-10-25`
 - [x] [**20261025-0507-newv-outline-mode Serve newv outline nodes from the Shadowsocks driver**](20261025-0507-newv-outline-mode.md) `2026-10-25`
 - [-] [**20261025-0507-outline-node-migration Migrate newv outline nodes to nsp**](20261025-0507-outline-node-migration.md) `2026-10-25`
+- [-] [**20261025-1343-ss-lazy-tc-shaping Install Shadowsocks tc shaping lazily for active ports only**](plan/20261025-1343-ss-lazy-tc-shaping.md) `2026-10-25`
+- [-] [**20261025-1343-ss-outline-compat-metrics Export outline-compatible shadowsocks_data_bytes metrics**](plan/20261025-1343-ss-outline-compat-metrics.md) `2026-10-25`
