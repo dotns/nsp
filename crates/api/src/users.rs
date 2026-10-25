@@ -729,6 +729,15 @@ async fn rotate_ss(
     if !user.ss_enabled {
         return Err(ApiError::NotFound);
     }
+    if nsp_db::SsRepo::new(&state.db)
+        .get_user(&id)
+        .await?
+        .is_some_and(|row| row.method != "2022-blake3-aes-128-gcm")
+    {
+        return Err(ApiError::Conflict(
+            "legacy SS passwords cannot be rotated".into(),
+        ));
+    }
     let d = ss_driver(&state)?;
     let material = d.rotate_user(&id).await?;
     state.notify_reconciler();

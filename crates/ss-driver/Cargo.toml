@@ -31,6 +31,7 @@ governor = "0.10.4"
 hex = { workspace = true }
 rand = { workspace = true }
 serde = { workspace = true }
+secrecy = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }
 tokio = { workspace = true }
@@ -41,6 +42,8 @@ uuid = { workspace = true }
 shadowsocks-service = { version = "~1.25.0", default-features = false, features = [
     "server",
     "aead-cipher-2022",
+    "aead-cipher",
+    "security-replay-attack-detect",
 ] }
 qrcodegen = "1.8"
 png = "0.17"

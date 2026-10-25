@@ -1,4 +1,4 @@
-//! Live Shadowsocks 2022 driver embedding `shadowsocks-service`.
+//! Live Shadowsocks driver embedding `shadowsocks-service`.
 //!
 //! The driver owns a tokio task that runs `shadowsocks_service::run_server`
 //! with a freshly built `Config`. Every mutation (add / remove / rotate
@@ -51,12 +51,17 @@ use nsp_db::{Pool, ServerConfigRepo, SsRepo, SsTrafficRepo, SsTrafficSample, SsT
 use nsp_netctl::{DesiredClass, Direction, FilterSpec, TcOwner};
 use nsp_split_driver::{apply_so_mark, NoopMarker, SplitMarker};
 use rand::{rngs::OsRng, RngCore};
+use secrecy::{ExposeSecret, SecretString};
 use shadowsocks_service::{
     config::{Config as SsServiceConfig, ConfigType, ServerInstanceConfig},
     net::{FlowStat, MonProxyStream},
     server::{context::ServiceContext, ServerBuilder},
     shadowsocks::{
-        config::{Mode, ServerAddr, ServerConfig, ServerUser, ServerUserManager},
+        config::{
+            Mode, ReplayAttackPolicy, ServerAddr, ServerConfig, ServerType, ServerUser,
+            ServerUserManager,
+        },
+        context::{Context, SharedContext},
         crypto::CipherKind,
         net::{AcceptOpts, UdpSocket as SsUdpSocket},
         relay::{
@@ -80,7 +85,7 @@ use uuid::Uuid;
 use crate::{
     error::SsError,
     shaper::{InProcessShaperRegistry, PortLimiter, ShaperBackend, TcManagerHandle},
-    url::{build_ss_qr_png, build_ss_url, ClientConfig},
+    url::{build_legacy_ss_url, build_ss_qr_png, build_ss_url, ClientConfig},
     METRIC_SS_ACTIVE_USERS, METRIC_SS_RX_BYTES, METRIC_SS_TX_BYTES,
 };
 
@@ -143,6 +148,7 @@ pub struct SsDriverConfig {
     pub port_range: PortRange,
     pub public_host: String,
     pub method: CipherKind,
+    pub managed: bool,
     pub debounce: Duration,
     pub ingress_devs: Vec<String>,
     pub wan_interface: Option<String>,
@@ -178,6 +184,7 @@ impl SsDriverConfig {
             port_range: PortRange::default(),
             public_host,
             method,
+            managed: false,
             debounce: Duration::from_millis(debounce_ms),
             ingress_devs: Vec::new(),
             wan_interface: None,
@@ -191,7 +198,7 @@ impl SsDriverConfig {
             .domain
             .clone()
             .unwrap_or_else(|| config.shadowsocks.bind.to_string());
-        Self::new(
+        let mut driver = Self::new(
             config.shadowsocks.bind,
             config.shadowsocks.port,
             domain,
@@ -199,7 +206,9 @@ impl SsDriverConfig {
         )
         .with_port_range(config.shadowsocks.port_range)
         .with_ingress_devs(config.shadowsocks.ingress_devs.clone())
-        .with_wan_interface(config.wireguard.wan_interface.clone())
+        .with_wan_interface(config.wireguard.wan_interface.clone());
+        driver.managed = config.control.enabled;
+        driver
     }
 
     pub fn with_port_range(mut self, port_range: PortRange) -> Self {
@@ -263,14 +272,59 @@ pub struct SsSlotSnapshot {
 /// keys out of the UI; the `ss://` URL embeds the same PSKs as base64
 /// per the SIP002/SIP022 specs. `server_psk_hex` is the shared uPSK
 /// (same for every user of this server); `psk_hex` is the per-user
-/// iPSK.
+/// iPSK. For legacy AEAD, `psk_hex` encodes the imported password bytes
+/// and `server_psk_hex` is empty.
 #[derive(Debug, Clone)]
 pub struct SsClientMaterial {
+    pub method: String,
     pub id: String,
     pub name: String,
     pub psk_hex: String,
     pub server_psk_hex: String,
     pub url: String,
+}
+
+/// One imported key on a dedicated listener.
+#[derive(Clone, Debug)]
+pub struct LegacyUserSpec {
+    pub user_id: String,
+    pub name: String,
+    pub port: u16,
+    pub method: String,
+    pub password: SecretString,
+    pub rate_kbps: u32,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SlotAuth {
+    Eih {
+        server_psk: [u8; PSK_LEN],
+        users: Vec<(String, [u8; PSK_LEN])>,
+    },
+    Legacy {
+        method: CipherKind,
+        user_id: String,
+        password: String,
+    },
+}
+
+impl fmt::Debug for SlotAuth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Eih { users, .. } => f
+                .debug_struct("Eih")
+                .field("users", &users.len())
+                .finish_non_exhaustive(),
+            Self::Legacy {
+                method, user_id, ..
+            } => f
+                .debug_struct("Legacy")
+                .field("method", method)
+                .field("user_id", user_id)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// Listing entry; does NOT include PSK material.
@@ -301,6 +355,8 @@ struct Inner {
     wan_interface: Option<String>,
     tc_manager: Option<TcManagerHandle>,
     method: CipherKind,
+    managed: bool,
+    legacy_context: SharedContext,
     debounce: Duration,
     lifecycle: Mutex<()>,
     state: RwLock<RunState>,
@@ -362,11 +418,7 @@ struct AppliedSlotState {
     port: u16,
     disable_udp_for_marker: bool,
     rate_kbps: u32,
-    server_psk: [u8; PSK_LEN],
-    /// Sorted by `(identity, psk)` so equality compares two stable
-    /// representations of the same set without depending on DB row
-    /// order.
-    users: Vec<(String, [u8; PSK_LEN])>,
+    auth: SlotAuth,
 }
 
 impl AppliedSlotState {
@@ -374,8 +426,7 @@ impl AppliedSlotState {
         self.bind == other.bind
             && self.port == other.port
             && self.disable_udp_for_marker == other.disable_udp_for_marker
-            && self.server_psk == other.server_psk
-            && self.users == other.users
+            && self.auth == other.auth
     }
 }
 
@@ -385,8 +436,7 @@ struct SlotDesired {
     bind: IpAddr,
     disable_udp_for_marker: bool,
     rate_kbps: u32,
-    server_psk: [u8; PSK_LEN],
-    users: Vec<(String, [u8; PSK_LEN])>,
+    auth: SlotAuth,
 }
 
 type DesiredSlots = BTreeMap<u16, SlotDesired>;
@@ -399,8 +449,7 @@ impl SlotDesired {
             port: self.port,
             disable_udp_for_marker: self.disable_udp_for_marker,
             rate_kbps: self.rate_kbps,
-            server_psk: self.server_psk,
-            users: self.users.clone(),
+            auth: self.auth.clone(),
         }
     }
 }
@@ -544,7 +593,7 @@ fn slot_shaper_backend_name(shaper: &ShaperBackend, rate_kbps: u32) -> &'static 
     }
 }
 
-/// Embedded Shadowsocks 2022 driver.
+/// Embedded Shadowsocks driver.
 ///
 /// Clone-cheap: backed by an `Arc<Inner>`.
 #[derive(Clone)]
@@ -572,6 +621,8 @@ impl SsDriver {
         master_key: Arc<MasterKey>,
         marker: Arc<dyn SplitMarker>,
     ) -> Self {
+        let mut legacy_context = Context::new(ServerType::Server);
+        legacy_context.set_replay_attack_policy(ReplayAttackPolicy::Reject);
         let inner = Arc::new(Inner {
             db,
             master_key,
@@ -585,6 +636,8 @@ impl SsDriver {
             wan_interface: config.wan_interface,
             tc_manager: config.tc_manager,
             method: config.method,
+            managed: config.managed,
+            legacy_context: Arc::new(legacy_context),
             debounce: config.debounce,
             lifecycle: Mutex::new(()),
             state: RwLock::new(RunState::default()),
@@ -802,9 +855,10 @@ impl SsDriver {
             if !slot.users.iter().any(|user| user.user_id == user_id) {
                 continue;
             }
-            let keys: Vec<_> = slot
-                .applied
-                .users
+            let SlotAuth::Eih { users, .. } = &mut slot.applied.auth else {
+                continue;
+            };
+            let keys: Vec<_> = users
                 .iter()
                 .filter(|(identity, _)| identity == user_id)
                 .map(|(_, key)| key.to_vec())
@@ -817,9 +871,7 @@ impl SsDriver {
             }
             slot.managed_sessions.restart_udp().await?;
             slot.users.retain(|user| user.user_id != user_id);
-            slot.applied
-                .users
-                .retain(|(identity, _)| identity != user_id);
+            users.retain(|(identity, _)| identity != user_id);
         }
         let active_users = refresh_run_state_after_diff(&mut state, false);
         emit_active_user_gauges(&state, std::iter::empty());
@@ -1055,12 +1107,135 @@ impl SsDriver {
         })?;
         tracing::info!(target: "nsp::ss", user_id = %id, "ss add_user");
         Ok(SsClientMaterial {
+            method: self.inner.method.to_string(),
             id,
             name: name.to_owned(),
             psk_hex: hex::encode(psk),
             server_psk_hex: hex::encode(server_psk),
             url,
         })
+    }
+
+    /// Validate a dedicated port for both imports and admin mutations.
+    pub async fn validate_user_port(&self, user_id: &str, port: u16) -> Result<(), SsError> {
+        let listen = self.inner.listen.read().await.clone();
+        if port == 0 || port < self.inner.port_range.low || port > self.inner.port_range.high {
+            return Err(SsError::Invalid(
+                "port outside shadowsocks.port_range".into(),
+            ));
+        }
+        if port == listen.port {
+            return Err(SsError::Invalid(
+                "use null to share the default port".into(),
+            ));
+        }
+        let repo = SsRepo::new(&self.inner.db);
+        if repo.get_port(user_id).await? == Some(port) {
+            return Ok(());
+        }
+        if repo.port_in_use(port).await? {
+            return Err(nsp_db::DbError::Invalid("ss port already in use".into()).into());
+        }
+        validate_port_bind(listen.bind, port)?;
+        Ok(())
+    }
+
+    /// Import a batch atomically, then apply once. Unchanged credentials retain their ciphertext.
+    pub async fn apply_legacy_users(&self, specs: &[LegacyUserSpec]) -> Result<(), SsError> {
+        if self.inner.managed {
+            return Err(SsError::Invalid(
+                "legacy SS keys are forbidden in managed mode".into(),
+            ));
+        }
+        let ids: BTreeSet<_> = specs.iter().map(|spec| spec.user_id.as_str()).collect();
+        if ids.len() != specs.len() {
+            return Err(SsError::Invalid("duplicate SS user in batch".into()));
+        }
+        let mut guards = Vec::with_capacity(ids.len());
+        for id in ids {
+            guards.push(self.lock_user_mutation(id).await);
+        }
+        let mut ports = BTreeSet::new();
+        for spec in specs {
+            validate_name(&spec.name)?;
+            legacy_method(&spec.method)?;
+            if spec.user_id.is_empty() || !ports.insert(spec.port) {
+                return Err(SsError::Invalid(
+                    "duplicate port or empty SS user ID".into(),
+                ));
+            }
+            self.validate_user_port(&spec.user_id, spec.port).await?;
+        }
+        let dk = self.inner.master_key.data_key();
+        let mut tx = self
+            .inner
+            .db
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(nsp_db::DbError::from)?;
+        for spec in specs {
+            let old: Option<Vec<u8>> =
+                sqlx::query_scalar("SELECT psk_enc FROM ss_credentials WHERE user_id = ?")
+                    .bind(&spec.user_id)
+                    .fetch_optional(&mut *tx)
+                    .await
+                    .map_err(nsp_db::DbError::from)?;
+            let password = spec.password.expose_secret().as_bytes();
+            let enc = match old {
+                Some(enc) if dk.open(&enc)? == password => enc,
+                _ => dk.seal(password)?,
+            };
+            sqlx::query(
+                "INSERT INTO users(id,name,created_at,source,expires_at)
+                 VALUES(?,?,unixepoch(),'local',?)
+                 ON CONFLICT(id) DO UPDATE SET name=excluded.name, expires_at=excluded.expires_at",
+            )
+            .bind(&spec.user_id)
+            .bind(&spec.name)
+            .bind(spec.expires_at)
+            .execute(&mut *tx)
+            .await
+            .map_err(nsp_db::DbError::from)?;
+            SsRepo::upsert_legacy_in(
+                &mut tx,
+                &spec.user_id,
+                &spec.method,
+                &enc,
+                spec.port,
+                spec.rate_kbps,
+            )
+            .await?;
+        }
+        tx.commit().await.map_err(nsp_db::DbError::from)?;
+        self.sync_from_db().await?;
+        self.notify_reconciler().await;
+        Ok(())
+    }
+
+    /// Delete a batch of SS users atomically, including their credentials; absent IDs are harmless.
+    pub async fn remove_users(&self, ids: &[String]) -> Result<(), SsError> {
+        let mut guards = Vec::new();
+        let ids: BTreeSet<_> = ids.iter().collect();
+        for id in &ids {
+            guards.push(self.lock_user_mutation(id).await);
+        }
+        let mut tx = self
+            .inner
+            .db
+            .begin_with("BEGIN IMMEDIATE")
+            .await
+            .map_err(nsp_db::DbError::from)?;
+        for id in ids {
+            sqlx::query("DELETE FROM users WHERE id = ?")
+                .bind(id)
+                .execute(&mut *tx)
+                .await
+                .map_err(nsp_db::DbError::from)?;
+        }
+        tx.commit().await.map_err(nsp_db::DbError::from)?;
+        self.sync_from_db().await?;
+        self.notify_reconciler().await;
+        Ok(())
     }
 
     pub async fn remove_user(&self, id: &str) -> Result<(), SsError> {
@@ -1090,6 +1265,12 @@ impl SsDriver {
         let dk = self.inner.master_key.data_key();
         let enc = dk.seal(&psk)?;
         let repo = SsRepo::new(&self.inner.db);
+        let row = repo.get_user(id).await?.ok_or(SsError::NotFound)?;
+        if row.method != "2022-blake3-aes-128-gcm" {
+            return Err(SsError::Invalid(
+                "legacy SS passwords cannot be rotated".into(),
+            ));
+        }
         let updated = repo.update_psk(id, &enc).await?;
         if !updated {
             return Err(SsError::NotFound);
@@ -1125,6 +1306,24 @@ impl SsDriver {
         let row = repo.get_user(id).await?.ok_or(SsError::NotFound)?;
         let dk = self.inner.master_key.data_key();
         let plain = dk.open(&row.psk_enc)?;
+        if row.method != "2022-blake3-aes-128-gcm" {
+            let password = std::str::from_utf8(&plain)
+                .map_err(|_| SsError::Config("legacy SS password is not UTF-8".into()))?;
+            let listen = self.inner.listen.read().await;
+            let port = row
+                .port
+                .ok_or_else(|| SsError::Config("legacy SS key requires a port".into()))?;
+            let url =
+                build_legacy_ss_url(&row.name, &listen.public_host, port, &row.method, password)?;
+            return Ok(SsClientMaterial {
+                method: row.method,
+                id: row.id,
+                name: row.name,
+                psk_hex: hex::encode(&plain),
+                server_psk_hex: String::new(),
+                url,
+            });
+        }
         let user_psk = psk_array(&plain, "user_psk")?;
         let server_psk = self.server_psk().await?;
         self.client_material_for_row(row, user_psk, server_psk)
@@ -1148,6 +1347,7 @@ impl SsDriver {
             user_psk: &user_psk,
         })?;
         Ok(SsClientMaterial {
+            method: row.method,
             id: row.id,
             name: row.name,
             psk_hex: hex::encode(user_psk),
@@ -1532,6 +1732,15 @@ async fn do_swap_with_previous_listen(
     let dk = inner.master_key.data_key();
     let repo = SsRepo::new(&inner.db);
     let rows = repo.list_with_ports().await?;
+    if inner.managed
+        && rows
+            .iter()
+            .any(|row| row.method != "2022-blake3-aes-128-gcm")
+    {
+        return Err(SsError::Invalid(
+            "legacy SS keys are forbidden in managed mode".into(),
+        ));
+    }
     let listen = inner.listen.read().await.clone();
     let disable_udp_for_marker = inner.marker.may_mark_outbound();
     let (desired, desired_active_users) =
@@ -1562,7 +1771,7 @@ async fn do_swap_with_previous_listen(
         let desired_slot = desired.get(&port).expect("desired port exists");
         let active_users = desired_active_users.get(&port).cloned().unwrap_or_default();
         let slot = match Box::pin(spawn_slot(
-            inner.method,
+            inner,
             &state.shaper,
             desired_slot,
             active_users,
@@ -1664,7 +1873,7 @@ async fn do_swap_with_previous_listen(
 
         let active_users = desired_active_users.get(&port).cloned().unwrap_or_default();
         match Box::pin(spawn_slot(
-            inner.method,
+            inner,
             &state.shaper,
             desired_slot,
             active_users,
@@ -1686,7 +1895,7 @@ async fn do_swap_with_previous_listen(
                     "ss slot rebuild failed; restoring previous slot"
                 );
                 match Box::pin(restore_previous_server(
-                    inner.method,
+                    inner,
                     &state.shaper,
                     previous,
                     previous_users,
@@ -1795,23 +2004,50 @@ fn build_desired_slots(
     for row in rows {
         let port = effective_user_port(&row, listen);
         let plain = dk.open(&row.psk_enc)?;
-        let psk = psk_array(&plain, &row.name)?;
+        let legacy = row.method != "2022-blake3-aes-128-gcm";
+        if legacy && (row.port.is_none() || port == listen.port || desired.contains_key(&port)) {
+            return Err(SsError::Invalid(format!(
+                "legacy SS key {} requires an exclusive port",
+                row.id
+            )));
+        }
+        let auth = if legacy {
+            SlotAuth::Legacy {
+                method: legacy_method(&row.method)?,
+                user_id: row.id.clone(),
+                password: String::from_utf8(plain)
+                    .map_err(|_| SsError::Config("legacy SS password is not UTF-8".into()))?,
+            }
+        } else {
+            SlotAuth::Eih {
+                server_psk,
+                users: vec![(row.id.clone(), psk_array(&plain, &row.name)?)],
+            }
+        };
         let rate_kbps = row.rate_kbps;
         let id = row.id;
         let name = row.name;
 
-        let slot = desired.entry(port).or_insert_with(|| SlotDesired {
-            port,
-            bind: listen.bind,
-            disable_udp_for_marker,
-            rate_kbps,
-            server_psk,
-            users: Vec::new(),
-        });
-        if !slot.users.is_empty() {
-            slot.rate_kbps = merge_shared_slot_rate(slot.rate_kbps, rate_kbps);
+        if let Some(slot) = desired.get_mut(&port) {
+            match (&mut slot.auth, auth) {
+                (SlotAuth::Eih { users, .. }, SlotAuth::Eih { users: next, .. }) => {
+                    slot.rate_kbps = merge_shared_slot_rate(slot.rate_kbps, rate_kbps);
+                    users.extend(next);
+                }
+                _ => return Err(SsError::Invalid(format!("SS port {port} is not exclusive"))),
+            }
+        } else {
+            desired.insert(
+                port,
+                SlotDesired {
+                    port,
+                    bind: listen.bind,
+                    disable_udp_for_marker,
+                    rate_kbps,
+                    auth,
+                },
+            );
         }
-        slot.users.push((id.clone(), psk));
         active_users.entry(port).or_default().push(ActiveUser {
             user_id: id,
             user_name: Arc::from(name.as_str()),
@@ -1819,8 +2055,9 @@ fn build_desired_slots(
     }
 
     for slot in desired.values_mut() {
-        slot.users
-            .sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        if let SlotAuth::Eih { users, .. } = &mut slot.auth {
+            users.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        }
     }
     if desired.is_empty() {
         desired.insert(
@@ -1830,8 +2067,10 @@ fn build_desired_slots(
                 bind: listen.bind,
                 disable_udp_for_marker,
                 rate_kbps: 0,
-                server_psk,
-                users: Vec::new(),
+                auth: SlotAuth::Eih {
+                    server_psk,
+                    users: Vec::new(),
+                },
             },
         );
     }
@@ -2127,7 +2366,7 @@ fn effective_user_port(row: &nsp_db::SsUserRow, listen: &Listen) -> u16 {
 }
 
 async fn restore_previous_server(
-    method: CipherKind,
+    inner: &Inner,
     shaper: &ShaperBackend,
     previous: AppliedSlotState,
     previous_user_set: Vec<ActiveUser>,
@@ -2138,11 +2377,10 @@ async fn restore_previous_server(
         bind: previous.bind,
         disable_udp_for_marker: marker.may_mark_outbound(),
         rate_kbps: previous.rate_kbps,
-        server_psk: previous.server_psk,
-        users: previous.users,
+        auth: previous.auth,
     };
     Box::pin(spawn_slot(
-        method,
+        inner,
         shaper,
         &desired,
         previous_user_set,
@@ -2152,21 +2390,21 @@ async fn restore_previous_server(
 }
 
 async fn spawn_slot(
-    method: CipherKind,
+    inner: &Inner,
     shaper: &ShaperBackend,
     desired: &SlotDesired,
     users: Vec<ActiveUser>,
     marker: Arc<dyn SplitMarker>,
 ) -> Result<ServerSlot, SsError> {
     let limiter = slot_in_process_limiter(shaper, desired);
-    let config = build_service_config(
-        desired.bind,
-        desired.port,
-        method,
-        &desired.server_psk,
-        desired.users.clone(),
-    )?;
-    let spawned = Box::pin(spawn_server_from_config(config, marker, limiter)).await?;
+    let config = build_service_config(desired.bind, desired.port, inner.method, &desired.auth)?;
+    let spawned = Box::pin(spawn_server_from_config(
+        config,
+        marker,
+        limiter,
+        inner.legacy_context.clone(),
+    ))
+    .await?;
     Ok(ServerSlot {
         managed_sessions: spawned.managed_sessions,
         port: desired.port,
@@ -2240,8 +2478,10 @@ async fn spawn_server_from_config(
     config: SsServiceConfig,
     marker: Arc<dyn SplitMarker>,
     limiter: Option<PortLimiter>,
+    legacy_context: SharedContext,
 ) -> Result<SpawnedServer, SsError> {
-    let (flow_stat, server) = build_single_server_with_retry(config, marker, limiter).await?;
+    let (flow_stat, server) =
+        build_single_server_with_retry(config, marker, limiter, legacy_context).await?;
     let managed_sessions = server.managed_sessions.clone();
     let cancel = CancellationToken::new();
     let child = cancel.clone();
@@ -2264,7 +2504,9 @@ async fn spawn_server_from_config(
     config: SsServiceConfig,
     _marker: Arc<dyn SplitMarker>,
     limiter: Option<PortLimiter>,
+    legacy_context: SharedContext,
 ) -> Result<SpawnedServer, SsError> {
+    let _ = legacy_context;
     tests::spawn_server_from_config(config, limiter).await
 }
 
@@ -2402,6 +2644,7 @@ struct MarkedTcpServer {
     context: Arc<ServiceContext>,
     svr_cfg: ServerConfig,
     listener: ProxyListener,
+    crypto_context: SharedContext,
     marker: Arc<dyn SplitMarker>,
     limiter: Option<PortLimiter>,
 }
@@ -2415,14 +2658,16 @@ impl MarkedTcpServer {
         marker: Arc<dyn SplitMarker>,
         limiter: Option<PortLimiter>,
         managed_sessions: Arc<ManagedSsSessions>,
+        crypto_context: SharedContext,
     ) -> io::Result<Self> {
         let listener =
-            ProxyListener::bind_with_opts(context.context(), &svr_cfg, accept_opts).await?;
+            ProxyListener::bind_with_opts(crypto_context.clone(), &svr_cfg, accept_opts).await?;
         Ok(Self {
             managed_sessions,
             context,
             svr_cfg,
             listener,
+            crypto_context,
             marker,
             limiter,
         })
@@ -2450,7 +2695,7 @@ impl MarkedTcpServer {
             let local_stream =
                 MonProxyStream::from_stream(RatedStream::new(local_stream, limiter), flow_stat);
             let local_stream = ProxyServerStream::from_stream_with_user_manager(
-                self.context.context(),
+                self.crypto_context.clone(),
                 local_stream,
                 self.svr_cfg.method(),
                 self.svr_cfg.key(),
@@ -3016,6 +3261,7 @@ async fn build_single_server_with_marker(
     config: SsServiceConfig,
     marker: Arc<dyn SplitMarker>,
     limiter: Option<PortLimiter>,
+    legacy_context: SharedContext,
 ) -> io::Result<(SlotFlowStat, MarkedServer)> {
     debug_assert_eq!(config.config_type, ConfigType::Server);
     let inst = config.server.into_iter().next().ok_or_else(|| {
@@ -3044,6 +3290,11 @@ async fn build_single_server_with_marker(
                 marker.clone(),
                 limiter.clone(),
                 managed_sessions.clone(),
+                if svr_cfg.user_manager().is_none() {
+                    legacy_context
+                } else {
+                    context.context()
+                },
             )
             .await?,
         ))
@@ -3127,6 +3378,7 @@ async fn build_single_server_with_retry(
     config: SsServiceConfig,
     marker: Arc<dyn SplitMarker>,
     limiter: Option<PortLimiter>,
+    legacy_context: SharedContext,
 ) -> Result<(SlotFlowStat, MarkedServer), SsError> {
     let svr_cfg = config
         .server
@@ -3142,7 +3394,14 @@ async fn build_single_server_with_retry(
         attempt_cfg
             .server
             .push(ServerInstanceConfig::with_server_config(svr_cfg.clone()));
-        match build_single_server_with_marker(attempt_cfg, marker.clone(), limiter.clone()).await {
+        match build_single_server_with_marker(
+            attempt_cfg,
+            marker.clone(),
+            limiter.clone(),
+            legacy_context.clone(),
+        )
+        .await
+        {
             Ok(pair) => {
                 if attempt > 0 {
                     tracing::info!(
@@ -3251,22 +3510,39 @@ fn build_service_config(
     bind: IpAddr,
     port: u16,
     method: CipherKind,
-    server_psk: &[u8; PSK_LEN],
-    users: Vec<(String, [u8; PSK_LEN])>,
+    auth: &SlotAuth,
 ) -> Result<SsServiceConfig, SsError> {
     let addr = SocketAddr::new(bind, port);
-    let password = B64.encode(server_psk);
-    let mut sc = ServerConfig::new(addr, password, method)
-        .map_err(|e| SsError::Config(format!("server config: {e}")))?;
-    let mut mgr = ServerUserManager::new();
-    for (name, psk) in users {
-        mgr.add_user(ServerUser::new(name, psk.to_vec()));
+    let mut sc = match auth {
+        SlotAuth::Eih { server_psk, .. } => ServerConfig::new(addr, B64.encode(server_psk), method),
+        SlotAuth::Legacy {
+            method, password, ..
+        } => ServerConfig::new(addr, password, *method),
     }
-    sc.set_user_manager(mgr);
+    .map_err(|e| SsError::Config(format!("server config: {e}")))?;
+    if let SlotAuth::Eih { users, .. } = auth {
+        let mut mgr = ServerUserManager::new();
+        for (name, psk) in users {
+            mgr.add_user(ServerUser::new(name.clone(), psk.to_vec()));
+        }
+        sc.set_user_manager(mgr);
+    }
     let inst = ServerInstanceConfig::with_server_config(sc);
     let mut cfg = SsServiceConfig::new(ConfigType::Server);
     cfg.server.push(inst);
     Ok(cfg)
+}
+
+fn legacy_method(method: &str) -> Result<CipherKind, SsError> {
+    if !matches!(
+        method,
+        "chacha20-ietf-poly1305" | "aes-128-gcm" | "aes-256-gcm"
+    ) {
+        return Err(SsError::Invalid("unsupported legacy SS method".into()));
+    }
+    method
+        .parse()
+        .map_err(|_| SsError::Config("legacy SS cipher unavailable".into()))
 }
 
 fn psk_array(slice: &[u8], label: &str) -> Result<[u8; PSK_LEN], SsError> {
@@ -3870,6 +4146,101 @@ mod tests {
         let driver = SsDriver::new(config, pool, Arc::new(MasterKey::disabled()));
         driver.start().await.expect("start driver");
         (driver, dir)
+    }
+
+    #[tokio::test]
+    async fn legacy_slots_and_idempotent_batches() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let (driver, _dir) = start_probe_driver(
+            probe_config(Arc::new(ProbeTcManager::default())).with_port_range(PortRange {
+                low: 10000,
+                high: 19999,
+            }),
+        )
+        .await;
+        let mut specs = vec![LegacyUserSpec {
+            user_id: "legacy".into(),
+            name: "legacy".into(),
+            port: 11001,
+            method: "chacha20-ietf-poly1305".into(),
+            password: SecretString::from("0123456789abcdef0123456789abcdef"),
+            rate_kbps: 0,
+            expires_at: None,
+        }];
+        driver.add_user("modern", None).await.unwrap();
+        let mut other = specs[0].clone();
+        other.user_id = "other".into();
+        other.name = "other".into();
+        other.port = 11002;
+        specs.push(other);
+        driver.apply_legacy_users(&specs).await.unwrap();
+        let calls = spawn_call_count(11001);
+        let other_calls = spawn_call_count(11002);
+
+        driver.apply_legacy_users(&specs).await.unwrap();
+        assert_eq!(spawn_call_count(11001), calls);
+        let state = driver.inner.state.read().await;
+        let slot = &state.slots[&11001];
+        let cfg = build_service_config(
+            slot.applied.bind,
+            11001,
+            driver.inner.method,
+            &slot.applied.auth,
+        )
+        .unwrap();
+        assert!(cfg.server[0].config.user_manager().is_none());
+        drop(state);
+        driver.revoke_managed_sessions("legacy").await.unwrap();
+        assert!(driver.rotate_user("legacy").await.is_err());
+        let row = SsRepo::new(&driver.inner.db)
+            .get_user("legacy")
+            .await
+            .unwrap()
+            .unwrap();
+        let dk = driver.inner.master_key.data_key();
+        let listen = driver.inner.listen.read().await.clone();
+        let mut duplicate = row.clone();
+        duplicate.id = "other".into();
+        assert!(build_desired_slots(
+            vec![row.clone(), duplicate],
+            &dk,
+            &listen,
+            [0; PSK_LEN],
+            false
+        )
+        .is_err());
+        let mut missing_port = row.clone();
+        missing_port.port = None;
+        assert!(
+            build_desired_slots(vec![missing_port], &dk, &listen, [0; PSK_LEN], false).is_err()
+        );
+        specs[0].password = SecretString::from("changed");
+        driver.apply_legacy_users(&specs).await.unwrap();
+        assert_eq!(spawn_call_count(11001), calls + 1);
+        assert_eq!(spawn_call_count(11002), other_calls);
+        sqlx::query("UPDATE users SET ss_enabled=0 WHERE id='legacy'")
+            .execute(&driver.inner.db)
+            .await
+            .unwrap();
+        driver
+            .remove_users(&["legacy".into(), "absent".into()])
+            .await
+            .unwrap();
+        driver.remove_users(&["legacy".into()]).await.unwrap();
+        assert!(nsp_db::UsersRepo::new(&driver.inner.db)
+            .get("legacy")
+            .await
+            .unwrap()
+            .is_none());
+        driver.stop().await.unwrap();
+    }
+
+    fn eih_users(slot: &AppliedSlotState) -> &[(String, [u8; PSK_LEN])] {
+        let SlotAuth::Eih { users, .. } = &slot.auth else {
+            panic!("expected EIH slot");
+        };
+        users
     }
 
     fn probe_config(tc_manager: Arc<ProbeTcManager>) -> SsDriverConfig {
@@ -4627,7 +4998,10 @@ mod tests {
         assert_eq!(tc_manager.applies(), initial_applies);
         let state = driver.inner.state.read().await;
         let slot = state.slots.get(&4523).expect("previous slot remains");
-        assert_eq!(slot.applied.users, vec![("u1".to_owned(), [1u8; PSK_LEN])]);
+        assert_eq!(
+            eih_users(&slot.applied),
+            vec![("u1".to_owned(), [1u8; PSK_LEN])]
+        );
         assert_eq!(slot.users[0].user_name.as_ref(), "alice");
         drop(state);
         driver.stop().await.expect("stop");
@@ -4797,8 +5171,10 @@ mod tests {
                 bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                 disable_udp_for_marker: true,
                 rate_kbps: 512,
-                server_psk: [9u8; PSK_LEN],
-                users: Vec::new(),
+                auth: SlotAuth::Eih {
+                    server_psk: [9u8; PSK_LEN],
+                    users: Vec::new(),
+                },
             },
         );
 
@@ -4833,8 +5209,10 @@ mod tests {
                     bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                     disable_udp_for_marker: false,
                     rate_kbps: 64,
-                    server_psk: [9u8; PSK_LEN],
-                    users: Vec::new(),
+                    auth: SlotAuth::Eih {
+                        server_psk: [9u8; PSK_LEN],
+                        users: Vec::new(),
+                    },
                 },
             );
         }
@@ -4864,8 +5242,10 @@ mod tests {
                     bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
                     disable_udp_for_marker: false,
                     rate_kbps: 64,
-                    server_psk: [9u8; PSK_LEN],
-                    users: Vec::new(),
+                    auth: SlotAuth::Eih {
+                        server_psk: [9u8; PSK_LEN],
+                        users: Vec::new(),
+                    },
                 },
             );
         }
@@ -5121,7 +5501,10 @@ mod tests {
         let state = driver.inner.state.read().await;
         let slot = state.slots.get(&4500).expect("restored slot");
         assert_eq!(slot.users[0].user_id, "u1");
-        assert_eq!(slot.applied.users, vec![("u1".to_owned(), [1u8; PSK_LEN])]);
+        assert_eq!(
+            eih_users(&slot.applied),
+            vec![("u1".to_owned(), [1u8; PSK_LEN])]
+        );
         assert_eq!(slot.users[0].user_name.as_ref(), "alice");
         drop(state);
         driver.stop().await.expect("stop");
@@ -5193,8 +5576,8 @@ mod tests {
             let slot = state.slots.get(&4434).expect("4434 slot");
             assert_eq!(slot.users.len(), 1);
             assert_eq!(slot.users[0].user_id, "u1");
-            assert_eq!(slot.applied.users.len(), 1);
-            assert_eq!(slot.applied.users[0].0, "u1");
+            assert_eq!(eih_users(&slot.applied).len(), 1);
+            assert_eq!(eih_users(&slot.applied)[0].0, "u1");
             assert_eq!(slot.users[0].user_name.as_ref(), "alice");
             assert_eq!(state.active_users, 1);
         }
@@ -5230,7 +5613,7 @@ mod tests {
             do_swap(&driver.inner).await.unwrap();
             let state = driver.inner.state.read().await;
             let slot = state.slots.get(&4434).unwrap();
-            assert_eq!(slot.applied.users, vec![("u1".into(), [1; PSK_LEN])]);
+            assert_eq!(eih_users(&slot.applied), vec![("u1".into(), [1; PSK_LEN])]);
             assert_eq!(slot.users[0].user_name.as_ref(), name);
             assert_eq!(slot.applied.rate_kbps, rate);
             drop(state);
@@ -5265,7 +5648,7 @@ mod tests {
             let slot = state.slots.get(&4433).expect("default slot");
             assert_eq!(slot.users.len(), 1);
             assert_eq!(slot.users[0].user_id, "u1");
-            assert_eq!(slot.applied.users[0].0, "u1");
+            assert_eq!(eih_users(&slot.applied)[0].0, "u1");
             assert_eq!(slot.users[0].user_name.as_ref(), "alice");
             assert_eq!(state.active_users, 1);
         }
@@ -5289,9 +5672,7 @@ mod tests {
         {
             let state = driver.inner.state.read().await;
             let slot = state.slots.get(&4434).expect("4434 slot");
-            let names = slot
-                .applied
-                .users
+            let names = eih_users(&slot.applied)
                 .iter()
                 .map(|(name, _)| name.as_str())
                 .collect::<Vec<_>>();
@@ -5303,8 +5684,8 @@ mod tests {
                     .collect::<Vec<_>>(),
                 vec!["alice", "bob"]
             );
-            assert_eq!(slot.applied.users[0].1, [1; PSK_LEN]);
-            assert_eq!(slot.applied.users[1].1, [2; PSK_LEN]);
+            assert_eq!(eih_users(&slot.applied)[0].1, [1; PSK_LEN]);
+            assert_eq!(eih_users(&slot.applied)[1].1, [2; PSK_LEN]);
             assert_eq!(state.active_users, 2);
             assert_eq!(state.last_rx, 0);
             assert_eq!(state.last_tx, 0);
@@ -5352,13 +5733,20 @@ mod tests {
             "127.0.0.1".parse().unwrap(),
             0,
             method,
-            &root,
-            vec![("alice".into(), alice_key), ("bob".into(), bob_key)],
+            &SlotAuth::Eih {
+                server_psk: root,
+                users: vec![("alice".into(), alice_key), ("bob".into(), bob_key)],
+            },
         )
         .unwrap();
-        let (_, server) = build_single_server_with_marker(cfg, Arc::new(NoopMarker), None)
-            .await
-            .unwrap();
+        let (_, server) = build_single_server_with_marker(
+            cfg,
+            Arc::new(NoopMarker),
+            None,
+            Context::new_shared(ServerType::Server),
+        )
+        .await
+        .unwrap();
         let tcp_addr = server.tcp.as_ref().unwrap().listener.local_addr().unwrap();
         let udp_addr = server
             .udp
@@ -5539,14 +5927,21 @@ mod tests {
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             0,
             method,
-            &psk,
-            Vec::new(),
+            &SlotAuth::Eih {
+                server_psk: psk,
+                users: Vec::new(),
+            },
         )
         .unwrap();
 
-        let (_flow, server) = build_single_server_with_marker(cfg, Arc::new(MarkingMarker), None)
-            .await
-            .unwrap();
+        let (_flow, server) = build_single_server_with_marker(
+            cfg,
+            Arc::new(MarkingMarker),
+            None,
+            Context::new_shared(ServerType::Server),
+        )
+        .await
+        .unwrap();
 
         assert!(server.tcp.is_some());
         assert!(server.udp.is_none());
@@ -5560,14 +5955,21 @@ mod tests {
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             0,
             method,
-            &psk,
-            Vec::new(),
+            &SlotAuth::Eih {
+                server_psk: psk,
+                users: Vec::new(),
+            },
         )
         .unwrap();
 
-        let (_flow, server) = build_single_server_with_marker(cfg, Arc::new(NoopMarker), None)
-            .await
-            .unwrap();
+        let (_flow, server) = build_single_server_with_marker(
+            cfg,
+            Arc::new(NoopMarker),
+            None,
+            Context::new_shared(ServerType::Server),
+        )
+        .await
+        .unwrap();
 
         assert!(server.tcp.is_some());
         assert!(server.udp.is_some());
@@ -5581,8 +5983,10 @@ mod tests {
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             0, // OS-assigned port; we only check it builds
             method,
-            &psk,
-            Vec::new(),
+            &SlotAuth::Eih {
+                server_psk: psk,
+                users: Vec::new(),
+            },
         )
         .unwrap();
         assert_eq!(cfg.server.len(), 1);
@@ -5605,8 +6009,10 @@ mod tests {
             std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
             0,
             method,
-            &psk,
-            users,
+            &SlotAuth::Eih {
+                server_psk: psk,
+                users,
+            },
         )
         .unwrap();
         assert_eq!(cfg.server.len(), 1);
