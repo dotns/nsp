@@ -1,5 +1,27 @@
 # Changelog
 
+## 2026-10-25 06:30 [completed]
+
+An `[upstream]` section makes nsp create and own a single-peer WireGuard
+client interface (kernel or userspace) for `split_tunnel.interface_default`.
+It is adopted in place across restarts and on every 30 s reconcile, so the
+session survives; only a new link or a changed key/port reconfigures the
+interface. Split policy tables now carry `unreachable default metric
+4294967295`, so traffic marked for a missing egress interface is dropped
+instead of leaving through the main table; this applies to every split node.
+Upstream health is exported as `nsp_upstream_*` metrics. See
+[20261025-0454-upstream-wg-tunnel](task/20261025-0454-upstream-wg-tunnel.md).
+
+## 2026-10-25 06:30 [completed]
+
+The Shadowsocks driver serves legacy AEAD keys (`chacha20-ietf-poly1305`,
+`aes-128-gcm`, `aes-256-gcm`) with imported passwords, each on its own
+dedicated port, next to the 2022 keys (migration 0024 adds
+`ss_credentials.method`). Imports go through the batch
+`apply_legacy_users`/`remove_users` calls; legacy keys get replay
+protection, SIP002 links, and are refused in managed mode. See
+[20261025-0454-ss-legacy-aead-keys](task/20261025-0454-ss-legacy-aead-keys.md).
+
 ## 2026-10-24 16:30 [completed]
 
 A DNS config apply (`PUT /api/dns`) works on kernels that report an existing

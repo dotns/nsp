@@ -1,6 +1,6 @@
 # 20261025-0454-upstream-wg-tunnel Run an upstream WireGuard client tunnel owned by nsp
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **owner**: main/2026-10-25
 - **createdAt**: 2026-10-25 04:54
@@ -29,3 +29,5 @@ Adding an nsp-owned upstream WireGuard tunnel
 Part of the newv outline (Shadowsocks) node migration; pilot host 124.71.35.6.
 
 Plan: [docs/plan/20261025-0507-upstream-wg-tunnel.md](../plan/20261025-0507-upstream-wg-tunnel.md).
+
+- complete: Implemented in d6bcd6c2 (BKD 18onm43v): [upstream] config, UpstreamTunnel with in-place adopt, fail-closed unreachable routes, reapply_routes, metrics; core/wg/split/nsp suites and clippy passed.
