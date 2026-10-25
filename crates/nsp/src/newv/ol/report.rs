@@ -152,7 +152,7 @@ impl Reporter {
         .await;
         let mut check_status = common::check_status(self.ss.is_running().await, dns, network);
         if let Some(upstream) = &self.upstream {
-            if !upstream.status().await.is_ok_and(|status| status.up) {
+            if !upstream.status().await.is_ok_and(|status| status.healthy()) {
                 check_status |= 4;
             }
         }

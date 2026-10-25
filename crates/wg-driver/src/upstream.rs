@@ -43,6 +43,17 @@ pub struct UpstreamStatus {
     pub endpoint: Option<SocketAddr>,
 }
 
+impl UpstreamStatus {
+    /// The tunnel carries traffic: the link is up and the peer completed a
+    /// handshake within the last 180 s (WireGuard rekeys every 120 s).
+    pub fn healthy(&self) -> bool {
+        self.up
+            && self
+                .last_handshake
+                .is_some_and(|age| age < Duration::from_secs(180))
+    }
+}
+
 #[derive(Default)]
 struct State {
     device: Option<Device<DefaultDeviceTransports>>,
@@ -415,6 +426,21 @@ async fn link_state(interface: &str) -> Result<Option<LinkState>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn healthy_needs_link_up_and_recent_handshake() {
+        let status = |up, age: Option<u64>| UpstreamStatus {
+            up,
+            last_handshake: age.map(Duration::from_secs),
+            rx_bytes: 0,
+            tx_bytes: 0,
+            endpoint: None,
+        };
+        assert!(status(true, Some(12)).healthy());
+        assert!(!status(true, None).healthy());
+        assert!(!status(true, Some(180)).healthy());
+        assert!(!status(false, Some(12)).healthy());
+    }
 
     #[test]
     fn strict_rp_filter_is_rejected() {

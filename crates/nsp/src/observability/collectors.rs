@@ -98,11 +98,7 @@ async fn refresh_once(
 
 fn refresh_upstream_status(iface: &str, status: &UpstreamStatus) {
     let labels = [("iface", iface.to_owned())];
-    let healthy = status.up
-        && status
-            .last_handshake
-            .is_some_and(|age| age < Duration::from_secs(180));
-    metrics::gauge!(METRIC_UPSTREAM_UP, &labels).set(if healthy { 1.0 } else { 0.0 });
+    metrics::gauge!(METRIC_UPSTREAM_UP, &labels).set(if status.healthy() { 1.0 } else { 0.0 });
     metrics::gauge!(METRIC_UPSTREAM_HANDSHAKE_AGE, &labels).set(
         status
             .last_handshake
