@@ -2864,6 +2864,7 @@ mod tests {
             manager.clone(),
             pool.clone(),
             None,
+            dir.path().join("split/cn-ipv4.cidr"),
         ));
         let policy = crate::managed_policy::start(
             true,

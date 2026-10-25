@@ -3,6 +3,7 @@
 use std::{
     mem,
     net::{IpAddr, Ipv4Addr},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         Arc, RwLock,
@@ -42,6 +43,9 @@ pub struct SplitDriver {
     dst_routes: Mutex<Option<dst_routes::DstRoutes>>,
     iptables: Arc<dyn IptablesManager>,
     source: Arc<dyn source::SourceFetcher>,
+    cache_path: PathBuf,
+    load_start_cache: AtomicBool,
+    refresh_pending: AtomicBool,
     marker: Arc<IpSetBackedMarker>,
     marker_state: Arc<IpSetBackedMarkerInner>,
     db: nsp_db::Pool,
@@ -289,6 +293,7 @@ impl SplitDriver {
         iptables: Arc<dyn IptablesManager>,
         db: nsp_db::Pool,
         wireguard_wan_interface: Option<String>,
+        cache_path: PathBuf,
     ) -> Self {
         let (marker, marker_state) = IpSetBackedMarker::new(cfg.mark_cn, cfg.mark_default);
         Self {
@@ -298,7 +303,10 @@ impl SplitDriver {
             dst_route_mgr: Arc::new(dst_routes::ShellDstRouteManager::new()),
             dst_routes: Mutex::new(None),
             iptables,
-            source: Arc::new(source::DefaultSourceFetcher::new()),
+            source: Arc::new(source::DefaultSourceFetcher::with_marker(marker.clone())),
+            cache_path,
+            load_start_cache: AtomicBool::new(false),
+            refresh_pending: AtomicBool::new(false),
             marker,
             marker_state,
             db,
@@ -373,6 +381,7 @@ impl SplitDriver {
 
         {
             let _guard = self.apply_lock.lock().await;
+            self.load_start_cache.store(true, Ordering::Release);
             self.apply_config_locked(&cfg, Some(wg_interface), SettingsApply::SeedIfAbsent)
                 .await?;
         }
@@ -396,6 +405,7 @@ impl SplitDriver {
         }
         {
             let _guard = self.apply_lock.lock().await;
+            self.load_start_cache.store(true, Ordering::Release);
             self.apply_config_locked(&cfg, None, SettingsApply::SeedIfAbsent)
                 .await?;
         }
@@ -619,13 +629,36 @@ impl SplitDriver {
     }
 
     async fn refresh_now_locked(&self, cfg: &SplitTunnelConfig) -> Result<SourceSnapshot> {
-        IpSetBackedMarker::probe_configured(
+        IpSetBackedMarker::configure(
             &self.marker_state,
+            cfg.mark_cn,
+            cfg.mark_default,
             cfg.mark_udp_relay,
             cfg.enabled,
             cfg.mark_outbound_proxies,
         )?;
         let snapshot = self.source.fetch(&source_from_config(&cfg.source)).await?;
+        source::write_cache(&self.cache_path, &snapshot).await?;
+        let prior = self.capture_applied_snapshot().await?;
+        let result = async {
+            self.apply_snapshot_locked(cfg, &snapshot).await?;
+            persist_state(&self.db, Some(&snapshot), false, None).await
+        }
+        .await;
+        if let Err(err) = result {
+            if let Err(restore_err) = self.restore_applied_snapshot(prior).await {
+                tracing::error!(error = %restore_err, "failed to restore split set after refresh failure");
+            }
+            return Err(err);
+        }
+        Ok(snapshot)
+    }
+
+    async fn apply_snapshot_locked(
+        &self,
+        cfg: &SplitTunnelConfig,
+        snapshot: &SourceSnapshot,
+    ) -> Result<()> {
         self.ipset_mgr
             .create(ipset::PRIMARY_SET_NAME, &IpSetCreateOpts::default())
             .await?;
@@ -654,8 +687,7 @@ impl SplitDriver {
         );
         self.entry_count
             .store(snapshot.cidrs.len(), Ordering::Release);
-        persist_state(&self.db, Some(&snapshot), false, None).await?;
-        Ok(snapshot)
+        Ok(())
     }
 
     async fn ensure_refresh_task(self: &Arc<Self>) {
@@ -755,7 +787,39 @@ impl SplitDriver {
         persist_rules(&self.db, desired_rules, desired_routes).await?;
         self.policy_mgr.ensure_rt_tables_file().await?;
         policy::reconcile(self.policy_mgr.as_ref(), desired_rules, desired_routes).await?;
-        self.refresh_now_locked(cfg).await?;
+        let cached = if self.load_start_cache.swap(false, Ordering::AcqRel) {
+            match source::read_cache(&self.cache_path).await {
+                Ok(snapshot) => Some(snapshot),
+                Err(source::SourceError::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                    None
+                }
+                Err(err) => {
+                    tracing::warn!(path = %self.cache_path.display(), error = %err, "ignoring invalid split cache");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(snapshot) = cached {
+            IpSetBackedMarker::probe_configured(
+                &self.marker_state,
+                cfg.mark_udp_relay,
+                cfg.enabled,
+                cfg.mark_outbound_proxies,
+            )?;
+            self.apply_snapshot_locked(cfg, &snapshot).await?;
+            persist_state(
+                &self.db,
+                Some(&snapshot),
+                true,
+                Some("cached set awaiting source refresh"),
+            )
+            .await?;
+            self.refresh_pending.store(true, Ordering::Release);
+        } else {
+            self.refresh_now_locked(cfg).await?;
+        }
 
         self.iptables
             .remove_by_source(IptablesSource::SplitDriver)
@@ -1057,21 +1121,33 @@ fn spawn_refresh_task(driver: Arc<SplitDriver>) -> JoinHandle<()> {
 
 fn spawn_refresh_task_with_period(driver: Arc<SplitDriver>, period: Duration) -> JoinHandle<()> {
     tokio::spawn(async move {
+        let mut delay = if driver.refresh_pending.swap(false, Ordering::AcqRel) {
+            Duration::ZERO
+        } else {
+            period
+        };
         loop {
+            #[cfg(test)]
+            {
+                *driver.refresh_task_period.write().unwrap() = Some(delay);
+            }
             tokio::select! {
                 _ = driver.cancel.cancelled() => break,
-                _ = tokio::time::sleep(period) => {
+                _ = tokio::time::sleep(delay) => {
                     if driver.cancel.is_cancelled() {
                         break;
                     }
-                    if let Err(err) = driver.refresh_now_for_task().await {
-                        let reason = err.to_string();
-                        tracing::warn!(
-                            target: "nsp::split::driver",
-                            error = %reason,
-                            "split source refresh failed"
-                        );
-                    }
+                    delay = match driver.refresh_now_for_task().await {
+                        Ok(_) => period,
+                        Err(err) => {
+                            tracing::warn!(
+                                target: "nsp::split::driver",
+                                error = %err,
+                                "split source refresh failed"
+                            );
+                            Duration::from_secs(300)
+                        }
+                    };
                 }
             }
         }
@@ -2012,6 +2088,7 @@ mod tests {
         active: AtomicUsize,
         max_active: AtomicUsize,
         delay_ms: AtomicU64,
+        fail: AtomicBool,
     }
 
     impl MockSourceFetcher {
@@ -2046,6 +2123,9 @@ mod tests {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
             self.active.fetch_sub(1, Ordering::SeqCst);
+            if self.fail.load(Ordering::SeqCst) {
+                return Err(source::SourceError::Http("offline".to_owned()));
+            }
             Ok(self.snapshot.clone())
         }
     }
@@ -2081,6 +2161,7 @@ mod tests {
             active: AtomicUsize::new(0),
             max_active: AtomicUsize::new(0),
             delay_ms: AtomicU64::new(0),
+            fail: AtomicBool::new(false),
         });
         let rollback_trace = Arc::new(StdMutex::new(Vec::new()));
         let (dir, db) = test_db().await;
@@ -2092,6 +2173,9 @@ mod tests {
             dst_routes: Mutex::new(None),
             iptables: iptables.clone(),
             source: source.clone(),
+            cache_path: dir.path().join("split/cn-ipv4.cidr"),
+            load_start_cache: AtomicBool::new(false),
+            refresh_pending: AtomicBool::new(false),
             marker,
             marker_state,
             db,
@@ -2121,6 +2205,172 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn successful_refresh_writes_cache() {
+        let parts = test_driver(reload_cfg(0x100, "cn0"), vec![cidr("1.0.1.0/24")]).await;
+        let snapshot = parts.driver.refresh_now().await.unwrap();
+        let body = tokio::fs::read_to_string(parts._dir.path().join("split/cn-ipv4.cidr"))
+            .await
+            .unwrap();
+        assert!(body.contains(&format!("fetched_at={}", snapshot.fetched_at)));
+        assert!(body.contains(&format!("content_hash={}", snapshot.content_hash)));
+        assert!(body.ends_with("1.0.1.0/24\n"));
+    }
+
+    #[tokio::test]
+    async fn startup_applies_cache_before_offline_background_refresh() {
+        let parts = test_driver(reload_cfg(0x100, "cn0"), vec![cidr("2.0.0.0/24")]).await;
+        let previous = test_driver(reload_cfg(0x100, "cn0"), vec![cidr("1.0.1.0/24")]).await;
+        previous.driver.start_without_wireguard().await.unwrap();
+        previous.driver.stop().await.unwrap();
+        let cache = parts._dir.path().join("split/cn-ipv4.cidr");
+        tokio::fs::create_dir_all(cache.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::copy(&previous.driver.cache_path, &cache)
+            .await
+            .unwrap();
+        parts.source.fail.store(true, Ordering::SeqCst);
+        parts.driver.start_without_wireguard().await.unwrap();
+        assert_eq!(
+            IpSetBackedMarker::snapshot(&parts.driver.marker_state).cidrs,
+            vec![cidr("1.0.1.0/24")]
+        );
+        assert_eq!(parts.source.calls(), 0);
+        parts.driver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn startup_without_cache_fails_offline_and_ignores_corrupt_cache() {
+        for contents in [
+            None,
+            Some("# fetched_at=123 content_hash=broken\ninvalid\n"),
+        ] {
+            let parts = test_driver(reload_cfg(0x100, "cn0"), vec![cidr("1.0.1.0/24")]).await;
+            if let Some(contents) = contents {
+                let cache = parts._dir.path().join("split/cn-ipv4.cidr");
+                tokio::fs::create_dir_all(cache.parent().unwrap())
+                    .await
+                    .unwrap();
+                tokio::fs::write(cache, contents).await.unwrap();
+            }
+            parts.source.fail.store(true, Ordering::SeqCst);
+            assert!(parts.driver.start_without_wireguard().await.is_err());
+            assert_eq!(parts.source.calls(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn background_failure_keeps_set_retries_and_recovers() {
+        let parts = test_driver(reload_cfg(0x100, "cn0"), vec![cidr("1.0.1.0/24")]).await;
+        parts.driver.start_without_wireguard().await.unwrap();
+        parts.driver.abort_refresh_task().await;
+        parts.source.fail.store(true, Ordering::SeqCst);
+        let before = IpSetBackedMarker::snapshot(&parts.driver.marker_state);
+        parts.driver.start_without_wireguard().await.unwrap();
+        let applied = parts.ipset.calls().len();
+        for _ in 0..1000 {
+            if *parts.driver.refresh_task_period.read().unwrap() == Some(Duration::from_secs(300)) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(
+            *parts.driver.refresh_task_period.read().unwrap(),
+            Some(Duration::from_secs(300))
+        );
+        let state: (bool, Option<String>) =
+            sqlx::query_as("SELECT degraded, degraded_reason FROM split_tunnel_state WHERE id = 1")
+                .fetch_one(&parts.driver.db)
+                .await
+                .unwrap();
+        assert!(state.0);
+        assert!(state.1.unwrap().contains("offline"));
+        assert_eq!(
+            IpSetBackedMarker::snapshot(&parts.driver.marker_state),
+            before
+        );
+        assert_eq!(parts.ipset.calls().len(), applied);
+        let calls = parts.source.calls();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(299)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(parts.source.calls(), calls);
+        parts.source.fail.store(false, Ordering::SeqCst);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::resume();
+        for _ in 0..1000 {
+            if *parts.driver.refresh_task_period.read().unwrap()
+                == Some(Duration::from_secs(86_400))
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert_eq!(parts.source.calls(), calls + 1);
+        assert_eq!(
+            *parts.driver.refresh_task_period.read().unwrap(),
+            Some(Duration::from_secs(86_400))
+        );
+        let state: (bool, Option<String>) =
+            sqlx::query_as("SELECT degraded, degraded_reason FROM split_tunnel_state WHERE id = 1")
+                .fetch_one(&parts.driver.db)
+                .await
+                .unwrap();
+        assert_eq!(state, (false, None));
+        parts.driver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn background_apply_failure_restores_applied_set() {
+        let parts = test_driver(reload_cfg(0x100, "cn0"), vec![cidr("1.0.1.0/24")]).await;
+        parts.driver.start_without_wireguard().await.unwrap();
+        parts.driver.abort_refresh_task().await;
+        parts
+            .driver
+            .apply_snapshot_locked(
+                &parts.driver.cfg_snapshot(),
+                &snapshot(vec![cidr("2.0.0.0/24")]),
+            )
+            .await
+            .unwrap();
+        let prior = IpSetBackedMarker::snapshot(&parts.driver.marker_state);
+        let routes = parts.driver.dst_routes.lock().await.clone();
+        sqlx::query(
+            "CREATE TRIGGER fail_refresh BEFORE UPDATE ON split_tunnel_state \
+            WHEN NEW.degraded = 0 BEGIN SELECT RAISE(ABORT, 'state write failed'); END",
+        )
+        .execute(&parts.driver.db)
+        .await
+        .unwrap();
+        assert!(parts.driver.refresh_now_for_task().await.is_err());
+        assert_eq!(
+            IpSetBackedMarker::snapshot(&parts.driver.marker_state),
+            prior
+        );
+        assert_eq!(*parts.driver.dst_routes.lock().await, routes);
+        let degraded: (bool,) =
+            sqlx::query_as("SELECT degraded FROM split_tunnel_state WHERE id = 1")
+                .fetch_one(&parts.driver.db)
+                .await
+                .unwrap();
+        assert!(degraded.0);
+        parts.driver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn settings_apply_does_not_substitute_cache_for_source() {
+        let parts = test_driver(reload_cfg(0x100, "cn0"), vec![cidr("1.0.1.0/24")]).await;
+        parts.driver.refresh_now().await.unwrap();
+        parts.source.fail.store(true, Ordering::SeqCst);
+        assert!(parts
+            .driver
+            .apply_settings(reload_cfg(0x200, "cn0"))
+            .await
+            .is_err());
+        assert_eq!(parts.source.calls(), 2);
+    }
+
     async fn test_db() -> (tempfile::TempDir, nsp_db::Pool) {
         let dir = tempfile::tempdir().unwrap();
         let db = nsp_db::open(&dir.path().join("test.db")).await.unwrap();
@@ -2129,9 +2379,18 @@ mod tests {
 
     fn snapshot(cidrs: Vec<Ipv4Network>) -> SourceSnapshot {
         SourceSnapshot {
-            cidrs,
-            content_hash: "blake3:test".to_owned(),
+            content_hash: format!(
+                "blake3:{}",
+                blake3::hash(
+                    cidrs
+                        .iter()
+                        .map(|cidr| format!("{cidr}\n"))
+                        .collect::<String>()
+                        .as_bytes()
+                )
+            ),
             fetched_at: 123,
+            cidrs,
         }
     }
 
