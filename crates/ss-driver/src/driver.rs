@@ -141,6 +141,7 @@ const REBIND_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 /// Static parameters the driver needs at construction time.
 #[derive(Clone)]
 pub struct SsDriverConfig {
+    pub outline_metrics: Option<crate::OutlineMetrics>,
     pub limit_upload: bool,
     pub dns_server: Option<SocketAddr>,
     pub bind: IpAddr,
@@ -158,6 +159,7 @@ pub struct SsDriverConfig {
 impl fmt::Debug for SsDriverConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("SsDriverConfig")
+            .field("outline_compat", &self.outline_metrics.is_some())
             .field("bind", &self.bind)
             .field("port", &self.port)
             .field("port_range", &self.port_range)
@@ -179,6 +181,7 @@ impl SsDriverConfig {
             .parse()
             .expect("builtin cipher name must parse");
         Self {
+            outline_metrics: None,
             limit_upload: true,
             dns_server: None,
             bind,
@@ -393,6 +396,7 @@ impl Default for SlotRuntime {
 }
 
 struct Inner {
+    outline_metrics: Option<crate::OutlineMetrics>,
     activity: ClientActivity,
     limit_upload: bool,
     dns_server: Option<SocketAddr>,
@@ -678,6 +682,7 @@ impl SsDriver {
         let mut legacy_context = Context::new(ServerType::Server);
         legacy_context.set_replay_attack_policy(ReplayAttackPolicy::Reject);
         let inner = Arc::new(Inner {
+            outline_metrics: config.outline_metrics,
             activity: ClientActivity::default(),
             limit_upload: config.limit_upload,
             dns_server: config.dns_server,
@@ -3673,6 +3678,9 @@ async fn flush_ss_traffic(inner: &Arc<Inner>) {
         if delta_tx > 0 {
             emit_ss_traffic_counter(METRIC_SS_TX_BYTES, user.user_name.as_ref(), port, delta_tx);
         }
+        if let Some(metrics) = &inner.outline_metrics {
+            metrics.record(&user.user_id, delta_rx, delta_tx);
+        }
         if let Err(err) = repo.record(&user.user_id, delta_rx, delta_tx, now).await {
             tracing::warn!(
                 target: "nsp::ss",
@@ -4846,6 +4854,7 @@ mod tests {
     #[derive(Default)]
     struct CapturedMetrics {
         counters: Mutex<Vec<CapturedKey>>,
+        counter_values: Mutex<Vec<(CapturedKey, u64)>>,
         gauge_sets: Mutex<Vec<(CapturedKey, f64)>>,
     }
 
@@ -4896,8 +4905,11 @@ mod tests {
             _metadata: &metrics::Metadata<'_>,
         ) -> metrics::Counter {
             let key = CapturedKey::from_key(key);
-            self.captured.counters.lock().unwrap().push(key);
-            metrics::Counter::noop()
+            self.captured.counters.lock().unwrap().push(key.clone());
+            metrics::Counter::from_arc(Arc::new(CapturedCounter {
+                key,
+                captured: self.captured.clone(),
+            }))
         }
 
         fn register_gauge(
@@ -4918,6 +4930,97 @@ mod tests {
         ) -> metrics::Histogram {
             metrics::Histogram::noop()
         }
+    }
+
+    struct CapturedCounter {
+        key: CapturedKey,
+        captured: Arc<CapturedMetrics>,
+    }
+
+    impl metrics::CounterFn for CapturedCounter {
+        fn increment(&self, value: u64) {
+            self.captured
+                .counter_values
+                .lock()
+                .unwrap()
+                .push((self.key.clone(), value));
+        }
+
+        fn absolute(&self, _value: u64) {
+            panic!("traffic counters must increment");
+        }
+    }
+
+    #[tokio::test]
+    async fn outline_metrics_follow_single_user_flush_deltas() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let (recorder, captured) = CapturingRecorder::new();
+        let mut cfg = SsDriverConfig::new("127.0.0.1".parse().unwrap(), 4499, "test".into(), 0);
+        cfg.outline_metrics = Some(crate::OutlineMetrics::new(Arc::new(recorder)));
+        let (driver, _dir) = test_driver_with_config(cfg).await;
+        create_ss_user(&driver, "user-123", "alice", 1, Some(4500)).await;
+        do_swap(&driver.inner).await.unwrap();
+        let flow = driver.inner.state.read().await.slots[&4500].flow_stat.parts[0].clone();
+        flow.incr_rx(7);
+        flow.incr_tx(11);
+        flush_ss_traffic(&driver.inner).await;
+        flush_ss_traffic(&driver.inner).await;
+        flow.incr_rx(13);
+        flow.incr_tx(19);
+        flush_ss_traffic(&driver.inner).await;
+        {
+            let values = captured.counter_values.lock().unwrap();
+            assert_eq!(values.len(), 4, "unchanged watermarks must not emit twice");
+            for (key, _) in values.iter() {
+                assert_eq!(key.name, crate::METRIC_OUTLINE_DATA_BYTES);
+                assert_eq!(key.labels.len(), 2);
+                assert!(key.has_label("access_key", "user-123"));
+            }
+            for (dir, expected) in [("c>p", 20), ("c<p", 30)] {
+                assert_eq!(
+                    values
+                        .iter()
+                        .filter(|(key, _)| key.has_label("dir", dir))
+                        .map(|(_, value)| value)
+                        .sum::<u64>(),
+                    expected
+                );
+            }
+        }
+        driver
+            .inner
+            .state
+            .write()
+            .await
+            .slots
+            .get_mut(&4500)
+            .unwrap()
+            .users
+            .push(ActiveUser {
+                user_id: "second".into(),
+                user_name: "bob".into(),
+            });
+        flow.incr_rx(100);
+        flush_ss_traffic(&driver.inner).await;
+        driver
+            .inner
+            .state
+            .write()
+            .await
+            .slots
+            .get_mut(&4500)
+            .unwrap()
+            .users
+            .pop();
+        flush_ss_traffic(&driver.inner).await;
+        assert_eq!(captured.counter_values.lock().unwrap().len(), 4);
+        driver.stop().await.unwrap();
+        assert!(
+            SsDriverConfig::new("127.0.0.1".parse().unwrap(), 4499, "test".into(), 0)
+                .outline_metrics
+                .is_none()
+        );
     }
 
     struct CapturedGauge {
