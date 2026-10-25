@@ -15,6 +15,7 @@ use nsp_quic_tun::server::{GatewayPolicy, GatewayPolicyHandle};
 use nsp_quic_tun::{HelloRateLimits, ModeOverride, ServerArgs, TunnelLimits};
 use nsp_split_driver::SplitDriver;
 use nsp_ss_driver::SsDriver;
+use nsp_wg_driver::upstream::UpstreamTunnel;
 use nsp_wg_driver::{SqlitePskResolver, WgDriver};
 use tokio::signal;
 use tokio::sync::mpsc;
@@ -130,6 +131,7 @@ pub async fn serve(
     pool: Pool,
     ss: Option<SsDriver>,
     split: Option<Arc<SplitDriver>>,
+    upstream: Option<Arc<UpstreamTunnel>>,
     wg: Option<WgDriver>,
     proxy: Option<ProxyDriver>,
     obfuscation: Option<ObfuscationGateway>,
@@ -154,7 +156,17 @@ pub async fn serve(
     tracing::info!(%addr, kind = acceptor.kind(), protocol = acceptor.protocol(), "listening");
     let result = crate::tls::serve(addr, acceptor, handle, router).await;
 
-    shutdown_runtime(background, pool, ss, split, wg, proxy, obfuscation).await;
+    shutdown_runtime(
+        background,
+        pool,
+        ss,
+        split,
+        upstream,
+        wg,
+        proxy,
+        obfuscation,
+    )
+    .await;
     result
 }
 
@@ -164,11 +176,13 @@ pub async fn serve(
 /// — the operator administers the node exclusively through the
 /// reverse-API control center, so the local admin port isn't even
 /// bound (one less attack surface).
+#[allow(clippy::too_many_arguments)]
 pub async fn wait_for_shutdown_signal(
     background: Vec<JoinHandle<()>>,
     pool: Pool,
     ss: Option<SsDriver>,
     split: Option<Arc<SplitDriver>>,
+    upstream: Option<Arc<UpstreamTunnel>>,
     wg: Option<WgDriver>,
     proxy: Option<ProxyDriver>,
     obfuscation: Option<ObfuscationGateway>,
@@ -182,7 +196,17 @@ pub async fn wait_for_shutdown_signal(
     } else {
         tracing::info!("shutdown signal received; tearing down headless node");
     }
-    shutdown_runtime(background, pool, ss, split, wg, proxy, obfuscation).await;
+    shutdown_runtime(
+        background,
+        pool,
+        ss,
+        split,
+        upstream,
+        wg,
+        proxy,
+        obfuscation,
+    )
+    .await;
     Ok(())
 }
 
@@ -272,11 +296,13 @@ fn mode_override(mode: ObfuscationMode) -> ModeOverride {
 /// listeners, backups, the expiry sweep, the control client) stop first,
 /// so none of them is still serving when the pool closes; then the
 /// drivers; then the pool.
+#[allow(clippy::too_many_arguments)]
 async fn shutdown_runtime(
     background: Vec<JoinHandle<()>>,
     pool: Pool,
     ss: Option<SsDriver>,
     split: Option<Arc<SplitDriver>>,
+    upstream: Option<Arc<UpstreamTunnel>>,
     wg: Option<WgDriver>,
     proxy: Option<ProxyDriver>,
     obfuscation: Option<RunningObfuscationGateway>,
@@ -302,6 +328,11 @@ async fn shutdown_runtime(
     if let Some(split) = split {
         if let Err(err) = split.stop().await {
             tracing::warn!(?err, "split shutdown");
+        }
+    }
+    if let Some(upstream) = upstream {
+        if let Err(err) = upstream.shutdown().await {
+            tracing::warn!(?err, "upstream shutdown");
         }
     }
     if let Some(wg) = wg {
@@ -365,7 +396,7 @@ mod tests {
         };
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-        shutdown_runtime(vec![task], pool.clone(), None, None, None, None, None).await;
+        shutdown_runtime(vec![task], pool.clone(), None, None, None, None, None, None).await;
 
         assert!(pool.is_closed());
         // Give a task that survived the teardown a chance to hit the pool.

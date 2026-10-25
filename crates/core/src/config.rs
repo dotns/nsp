@@ -35,6 +35,9 @@ pub struct ProxyConfig {
     /// WireGuard data plane (stub in M1).
     #[serde(default)]
     pub wireguard: WireguardConfig,
+    /// Owned upstream WireGuard client tunnel.
+    #[serde(default)]
+    pub upstream: UpstreamConfig,
     /// QUIC/TLS obfuscation gateway in front of WireGuard.
     #[serde(default)]
     pub obfuscation: ObfuscationConfig,
@@ -78,6 +81,7 @@ struct ProxyConfigUnchecked {
     security: SecurityConfig,
     shadowsocks: ShadowsocksConfig,
     wireguard: WireguardConfig,
+    upstream: UpstreamConfig,
     obfuscation: ObfuscationConfig,
     split_tunnel: SplitTunnelConfig,
     dns: DnsConfig,
@@ -99,6 +103,7 @@ impl From<ProxyConfigUnchecked> for ProxyConfig {
             security: value.security,
             shadowsocks: value.shadowsocks,
             wireguard: value.wireguard,
+            upstream: value.upstream,
             obfuscation: value.obfuscation,
             split_tunnel: value.split_tunnel,
             dns: value.dns,
@@ -127,9 +132,33 @@ impl<'de> Deserialize<'de> for ProxyConfig {
 impl ProxyConfig {
     pub fn validate(&self) -> Result<(), String> {
         self.wireguard.validate()?;
+        self.validate_upstream()?;
         self.obfuscation.validate()?;
         self.split_tunnel.validate()?;
         self.validate_newv()
+    }
+
+    /// Check again after environment, CLI and persisted split settings overrides.
+    pub fn validate_upstream(&self) -> Result<(), String> {
+        let upstream = &self.upstream;
+        if !upstream.enabled {
+            if self.split_tunnel.interface_default.trim() == upstream.interface {
+                return Err("split_tunnel.interface_default requires upstream.enabled".into());
+            }
+            return Ok(());
+        }
+        upstream.validate()?;
+        if upstream.interface == self.wireguard.interface
+            || upstream.interface == self.split_tunnel.interface_cn.trim()
+        {
+            return Err(
+                "upstream.interface clashes with wireguard or split_tunnel.interface_cn".into(),
+            );
+        }
+        if upstream.listen_port != 0 && upstream.listen_port == self.wireguard.port {
+            return Err("upstream.listen_port clashes with wireguard.port".into());
+        }
+        Ok(())
     }
 
     /// Checks the `[newv]` section against the rest of the configuration.
@@ -656,6 +685,110 @@ impl WireguardConfig {
         }
         Ok(())
     }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct UpstreamConfig {
+    pub enabled: bool,
+    pub interface: String,
+    pub backend: String,
+    #[serde(deserialize_with = "de_opt_secret", serialize_with = "ser_opt_secret")]
+    pub private_key: Option<SecretString>,
+    pub address: String,
+    pub listen_port: u16,
+    pub mtu: u32,
+    pub peer: UpstreamPeerConfig,
+}
+
+impl Default for UpstreamConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            interface: "btun0".into(),
+            backend: "auto".into(),
+            private_key: None,
+            address: "23.123.123.2/30".into(),
+            listen_port: 20387,
+            mtu: 1420,
+            peer: UpstreamPeerConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default)]
+pub struct UpstreamPeerConfig {
+    pub public_key: String,
+    pub endpoint: SocketAddr,
+    pub persistent_keepalive: u16,
+}
+
+impl Default for UpstreamPeerConfig {
+    fn default() -> Self {
+        Self {
+            public_key: String::new(),
+            endpoint: SocketAddr::from(([10, 177, 100, 148], 30387)),
+            persistent_keepalive: 30,
+        }
+    }
+}
+
+impl UpstreamConfig {
+    pub fn private_key_bytes(&self) -> Result<[u8; 32], String> {
+        decode_upstream_key(
+            self.private_key
+                .as_ref()
+                .map(|key| key.expose_secret())
+                .unwrap_or(""),
+            "upstream.private_key",
+        )
+    }
+
+    pub fn peer_key_bytes(&self) -> Result<[u8; 32], String> {
+        decode_upstream_key(&self.peer.public_key, "upstream.peer.public_key")
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        self.private_key_bytes()?;
+        self.peer_key_bytes()?;
+        let address: ipnetwork::Ipv4Network = self
+            .address
+            .parse()
+            .map_err(|_| "upstream.address must be an IPv4 host/prefix")?;
+        if address.prefix() < 31
+            && (address.ip() == address.network() || address.ip() == address.broadcast())
+        {
+            return Err("upstream.address must be a host address, not network or broadcast".into());
+        }
+        if !(1280..=1500).contains(&self.mtu) {
+            return Err("upstream.mtu must be between 1280 and 1500".into());
+        }
+        let name = &self.interface;
+        if name.is_empty()
+            || name.len() > 15
+            || matches!(name.as_str(), "." | "..")
+            || name
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || matches!(b, 0 | b'/' | b':'))
+        {
+            return Err("upstream.interface must be a valid interface name".into());
+        }
+        if !matches!(self.backend.as_str(), "auto" | "kernel" | "userspace") {
+            return Err("upstream.backend must be auto, kernel or userspace".into());
+        }
+        Ok(())
+    }
+}
+
+fn decode_upstream_key(value: &str, field: &str) -> Result<[u8; 32], String> {
+    use base64::Engine as _;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(value.trim())
+        .map_err(|_| format!("{field} must be base64 of 32 bytes"))?;
+    bytes
+        .try_into()
+        .map_err(|_| format!("{field} must be 32 bytes"))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize, clap::ValueEnum)]
@@ -1250,6 +1383,74 @@ mod tests {
 
     fn parse_port_range(value: &str) -> Result<PortRange, serde_json::Error> {
         serde_json::from_str(&format!("{value:?}"))
+    }
+
+    fn upstream_config() -> ProxyConfig {
+        use base64::Engine as _;
+        let mut cfg = ProxyConfig::default();
+        cfg.upstream.enabled = true;
+        cfg.upstream.private_key = Some(SecretString::from(
+            base64::engine::general_purpose::STANDARD.encode([1u8; 32]),
+        ));
+        cfg.upstream.peer.public_key = base64::engine::general_purpose::STANDARD.encode([2u8; 32]);
+        cfg
+    }
+
+    #[test]
+    fn upstream_rejects_bad_keys_and_non_host_addresses() {
+        let cfg = upstream_config();
+        cfg.validate().unwrap();
+        for key in ["", "AAAA", "not base64"] {
+            let mut bad = cfg.clone();
+            bad.upstream.private_key = Some(SecretString::from(key));
+            assert!(bad.validate().is_err());
+            let mut bad = cfg.clone();
+            bad.upstream.peer.public_key = key.into();
+            assert!(bad.validate().is_err());
+        }
+        for address in ["23.123.123.0/30", "23.123.123.3/30", "bad"] {
+            let mut bad = cfg.clone();
+            bad.upstream.address = address.into();
+            assert!(bad.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn upstream_rejects_clashes_and_invalid_parameters() {
+        let cfg = upstream_config();
+        for iface in [
+            cfg.wireguard.interface.as_str(),
+            "",
+            "too-long-interface",
+            "bad/name",
+            "bad name",
+            ".",
+        ] {
+            let mut bad = cfg.clone();
+            bad.upstream.interface = iface.into();
+            assert!(bad.validate().is_err());
+        }
+        let mut bad = cfg.clone();
+        bad.split_tunnel.interface_cn = bad.upstream.interface.clone();
+        assert!(bad.validate().is_err());
+        let mut bad = cfg.clone();
+        bad.upstream.listen_port = bad.wireguard.port;
+        assert!(bad.validate().is_err());
+        for mtu in [1279, 1501] {
+            let mut bad = cfg.clone();
+            bad.upstream.mtu = mtu;
+            assert!(bad.validate().is_err());
+        }
+        let mut random = cfg;
+        random.upstream.listen_port = 0;
+        random.validate().unwrap();
+    }
+
+    #[test]
+    fn upstream_disabled_cannot_be_split_default() {
+        let mut cfg = ProxyConfig::default();
+        cfg.split_tunnel.interface_default = "btun0".into();
+        assert!(cfg.validate().unwrap_err().contains("upstream"));
     }
 
     #[test]

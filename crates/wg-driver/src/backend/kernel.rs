@@ -391,7 +391,7 @@ pub(super) async fn ip_addr_remove(interface: String, addr: Ipv4Addr, prefix: u8
 
 /// Give `interface` the address `addr/prefix`. Idempotent: `replace` keeps
 /// an address the interface already holds instead of failing on it.
-pub(super) async fn ip_addr_add(interface: String, addr: Ipv4Addr, prefix: u8) -> Result<()> {
+pub(crate) async fn ip_addr_add(interface: String, addr: Ipv4Addr, prefix: u8) -> Result<()> {
     let cidr = format!("{addr}/{prefix}");
     let cmd_cidr = cidr.clone();
     let cmd_interface = interface.clone();
@@ -441,7 +441,7 @@ pub(super) async fn move_interface_address(
 }
 
 /// Set the MTU of `interface` and bring it up.
-pub(super) async fn ip_link_set_up(interface: String, mtu: u32) -> Result<()> {
+pub(crate) async fn ip_link_set_up(interface: String, mtu: u32) -> Result<()> {
     let cmd_interface = interface.clone();
     let output = blocking(move || {
         Command::new("ip")
@@ -464,7 +464,7 @@ pub(super) async fn ip_link_set_up(interface: String, mtu: u32) -> Result<()> {
     )))
 }
 
-async fn blocking<F, T, E>(work: F) -> std::result::Result<T, E>
+pub(crate) async fn blocking<F, T, E>(work: F) -> std::result::Result<T, E>
 where
     F: FnOnce() -> std::result::Result<T, E> + Send + 'static,
     T: Send + 'static,
@@ -511,7 +511,7 @@ fn host_ip_for_subnet(subnet: Ipv4Network) -> std::net::Ipv4Addr {
     }
 }
 
-fn has_cap_net_admin() -> Option<bool> {
+pub(crate) fn has_cap_net_admin() -> Option<bool> {
     const CAP_NET_ADMIN_BIT: u64 = 1 << 12;
     let data = std::fs::read_to_string("/proc/self/status").ok()?;
     for line in data.lines() {

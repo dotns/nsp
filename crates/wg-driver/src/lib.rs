@@ -37,6 +37,7 @@ pub mod model;
 pub mod quic_psk;
 pub mod tc_desired;
 pub mod traffic;
+pub mod upstream;
 
 pub(crate) mod serde_base64_pubkey_opt {
     use base64::{engine::general_purpose::STANDARD as B64, Engine as _};

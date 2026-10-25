@@ -84,6 +84,8 @@ pub struct DesiredRoute {
     pub gateway: Option<IpAddr>,
     /// Output interface.
     pub dev: String,
+    /// Route priority; absent is the ordinary default priority.
+    pub metric: Option<u32>,
 }
 
 /// Counts of policy-routing changes applied by `reconcile`.
@@ -143,7 +145,16 @@ pub async fn reconcile<M: PolicyManager + ?Sized>(
     }
 
     let live_rules = mgr.list_nsp_rules().await?;
+    let live_routes = mgr.list_nsp_routes().await?;
     let mut report = ReconcileReport::default();
+    let mut routes: Vec<_> = desired_routes.iter().collect();
+    routes.sort_by_key(|route| route.kind.as_deref() != Some("unreachable"));
+    for route in routes {
+        if !live_routes.contains(route) {
+            mgr.add_route(route.clone()).await?;
+            report.added_routes += 1;
+        }
+    }
 
     for rule in desired_rules {
         if !live_rules.contains(rule) {
@@ -158,13 +169,6 @@ pub async fn reconcile<M: PolicyManager + ?Sized>(
         }
     }
 
-    let live_routes = mgr.list_nsp_routes().await?;
-    for route in desired_routes {
-        if !live_routes.contains(route) {
-            mgr.add_route(route.clone()).await?;
-            report.added_routes += 1;
-        }
-    }
     for route in live_routes {
         if !desired_routes.contains(&route) && !desired_routes_replaces(&route, desired_routes) {
             mgr.del_route(route).await?;
@@ -366,6 +370,9 @@ fn route_args(verb: &str, route: &DesiredRoute) -> Vec<String> {
         args.push("dev".to_owned());
         args.push(route.dev.clone());
     }
+    if let Some(metric) = route.metric {
+        args.extend(["metric".to_owned(), metric.to_string()]);
+    }
     args.extend(["table".to_owned(), route.table.to_owned()]);
     args
 }
@@ -415,9 +422,11 @@ fn validate_table(table: &str) -> Result<&'static str, PolicyError> {
 }
 
 fn desired_routes_replaces(route: &DesiredRoute, desired_routes: &[DesiredRoute]) -> bool {
-    desired_routes
-        .iter()
-        .any(|desired| desired.table == route.table && desired.dst == route.dst)
+    desired_routes.iter().any(|desired| {
+        desired.table == route.table
+            && desired.dst == route.dst
+            && desired.metric.unwrap_or(0) == route.metric.unwrap_or(0)
+    })
 }
 
 fn map_spawn_error(err: std::io::Error) -> PolicyError {
@@ -508,6 +517,7 @@ fn parse_routes_json(output: &str) -> Result<Vec<DesiredRoute>, PolicyError> {
         &[
             ("table", SnapshotField::Table),
             ("type", SnapshotField::Text),
+            ("metric", SnapshotField::Unsigned),
             ("dst", SnapshotField::Text),
             ("dev", SnapshotField::Text),
             ("gateway", SnapshotField::Address),
@@ -540,6 +550,10 @@ fn parse_routes_json(output: &str) -> Result<Vec<DesiredRoute>, PolicyError> {
             dst,
             gateway,
             dev,
+            metric: row
+                .get("metric")
+                .and_then(json_unsigned)
+                .filter(|metric| *metric != 0),
         });
     }
     Ok(routes)
@@ -866,6 +880,7 @@ mod tests {
         let desired = vec![DesiredRoute {
             table: TABLE_NSP_CN,
             kind: None,
+            metric: None,
             dst: "default".to_owned(),
             gateway: None,
             dev: "eth0".to_owned(),
@@ -1199,6 +1214,7 @@ mod tests {
         let desired_routes = [DesiredRoute {
             table: TABLE_NSP_CN,
             kind: None,
+            metric: None,
             dst: "default".to_owned(),
             gateway: None,
             dev: "eth0".to_owned(),
@@ -1359,10 +1375,46 @@ mod tests {
         }
     }
 
+    #[test]
+    fn unreachable_metric_round_trips_and_has_distinct_identity() {
+        let fallback = DesiredRoute {
+            table: TABLE_NSP_DEFAULT,
+            kind: Some("unreachable".into()),
+            dst: "default".into(),
+            gateway: None,
+            dev: String::new(),
+            metric: Some(u32::MAX),
+        };
+        let parsed = parse_routes_json(
+            r#"[{"table":201,"type":"unreachable","dst":"default","metric":4294967295}]"#,
+        )
+        .unwrap();
+        assert_eq!(parsed, vec![fallback.clone()]);
+        assert_eq!(
+            route_args("replace", &fallback),
+            strings([
+                "route",
+                "replace",
+                "unreachable",
+                "default",
+                "metric",
+                "4294967295",
+                "table",
+                "nsp_default"
+            ])
+        );
+        let ordinary = DesiredRoute {
+            table: TABLE_NSP_DEFAULT,
+            ..route("default")
+        };
+        assert!(!desired_routes_replaces(&fallback, &[ordinary]));
+    }
+
     fn route(dst: &str) -> DesiredRoute {
         DesiredRoute {
             table: TABLE_NSP_CN,
             kind: None,
+            metric: None,
             dst: dst.to_owned(),
             gateway: None,
             dev: "eth0".to_owned(),
@@ -1525,6 +1577,7 @@ mod tests {
         let desired = [DesiredRoute {
             table: TABLE_NSP_DEFAULT,
             kind: None,
+            metric: None,
             dst: "default".to_owned(),
             gateway: Some("192.0.2.2".parse().unwrap()),
             dev: "eth1".to_owned(),
@@ -2046,6 +2099,7 @@ mod tests {
         let stale_route = DesiredRoute {
             table: TABLE_NSP_DEFAULT,
             kind: None,
+            metric: None,
             dst: "198.51.100.0/24".to_owned(),
             dev: "eth1".to_owned(),
             gateway: None,

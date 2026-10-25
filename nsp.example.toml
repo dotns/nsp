@@ -64,11 +64,28 @@ backend = "kernel"
 # Per-peer rate limit is set via API: PUT /api/users/{id}/wg/rate body {kbps: N} (0..=1_000_000; 0 = unlimited).
 # Same kernel-tc + ifb requirement as Shadowsocks rate caps (see [shadowsocks].ingress_devs comment). Userspace WG backend does NOT install rate caps.
 
+# Optional nsp-owned WireGuard client used by split_tunnel.interface_default.
+# Split routing owns the routes; the peer always accepts 0.0.0.0/0.
+[upstream]
+enabled = false
+interface = "btun0"
+backend = "auto"                 # kernel | userspace | auto
+private_key = ""                 # Prefer NSP_UPSTREAM_PRIVATE_KEY.
+address = "23.123.123.2/30"
+listen_port = 20387              # 0 selects a random port.
+mtu = 1420
+
+[upstream.peer]
+public_key = ""                  # Base64 of the remote peer's 32-byte key.
+endpoint = "10.177.100.148:30387"  # Fixed IP socket address; no DNS lookup.
+persistent_keepalive = 30
+
 [split_tunnel]
 # Off by default. Enabling adds policy-routing tables, ip rules in
 # the 30000..30099 priority band, and a CN-CIDR ipset that re-marks
 # tunnelled-client packets at mangle PREROUTING for fwmark-based route
 # selection. Both interfaces below must be UP before enabling.
+# Missing egress links fail closed via unreachable defaults in both split tables.
 enabled = false
 
 # Egress interface for destinations in the CN ipset.
