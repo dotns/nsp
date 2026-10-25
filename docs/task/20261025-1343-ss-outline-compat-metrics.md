@@ -1,6 +1,6 @@
 # 20261025-1343-ss-outline-compat-metrics Export outline-compatible shadowsocks_data_bytes metrics
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **owner**: main/2026-10-25
 - **createdAt**: 2026-10-25 13:43
@@ -31,3 +31,5 @@ Adding outline-compatible Prometheus metrics
 Follow-up from the newv outline migration ([[project-newv-outline-nodes]]).
 
 Plan: [docs/plan/20261025-1343-ss-outline-compat-metrics.md](../plan/20261025-1343-ss-outline-compat-metrics.md).
+
+- complete: Implemented in 67cfbb11 (BKD sbgz9u7s): shadowsocks_data_bytes{access_key,dir=c<p/c>p} on an allowlist-gated listener, c<p=tx c>p=rx per the old app; nsp-core/ss-driver/nsp suites pass. Dir semantics to confirm on the live central Prometheus after pilot redeploy.
