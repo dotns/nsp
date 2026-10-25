@@ -45,7 +45,10 @@ pub(super) fn spawn(
             tokio::select! {
                 _ = pull.tick() => {
                     let result = async {
-                        let specs = api.node_info().await?.specs(&cfg.ol)?;
+                        let specs = api
+                            .node_info()
+                            .await?
+                            .specs(&cfg.ol, chrono::Utc::now().timestamp())?;
                         let plan = sync::plan_sync(&pool, &ss, specs).await?;
                         sync::apply_plan(&pool, &ss, plan).await
                     }.await;

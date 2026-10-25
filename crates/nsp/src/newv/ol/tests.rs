@@ -3,6 +3,8 @@ use nsp_core::config::NewvOlConfig;
 use secrecy::{ExposeSecret, SecretString};
 use serde_json::json;
 
+const NOW: i64 = 1_790_000_000;
+
 fn node(group: &str, line: &str, users: serde_json::Value) -> NodeInfo {
     serde_json::from_value(json!({
         "code":200,"msg":"ok","data":{
@@ -31,7 +33,7 @@ fn pilot_list_and_grouped_nodes_derive_rates_and_passwords() {
             json!({"GROUP2":[["test-226802",14519,1793429533]]})
         };
         let parsed = node(group, line, users);
-        let specs = parsed.specs(&cfg).unwrap();
+        let specs = parsed.specs(&cfg, NOW).unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].user_id, "newvol-test-226802");
         assert_eq!(specs[0].rate_kbps, rate * 1000);
@@ -45,6 +47,26 @@ fn pilot_list_and_grouped_nodes_derive_rates_and_passwords() {
             &password("test-secret", "test-226802", password_group, 14519)
         );
     }
+}
+
+#[test]
+fn expired_users_are_not_imported() {
+    let cfg = NewvOlConfig {
+        mgmt_secret: Some(SecretString::from("test-secret")),
+        ..Default::default()
+    };
+    let parsed = node(
+        "OLT221",
+        "CN2XX-US",
+        json!([["live", 14519, NOW + 1], ["expired", 14520, NOW]]),
+    );
+    let ids: Vec<_> = parsed
+        .specs(&cfg, NOW)
+        .unwrap()
+        .into_iter()
+        .map(|spec| spec.user_id)
+        .collect();
+    assert_eq!(ids, ["newvol-live"]);
 }
 
 #[test]
@@ -84,7 +106,7 @@ async fn sync_create_update_unchanged_move_keep_and_expire() {
         ..Default::default()
     };
     let specs = node("OLT221", "US", json!([["alice", 14519, 2000]]))
-        .specs(&cfg)
+        .specs(&cfg, 0)
         .unwrap();
     let plan = plan_sync(&pool, &driver, specs.clone()).await.unwrap();
     assert_eq!(plan.apply.len(), 1);
@@ -132,7 +154,7 @@ async fn sync_create_update_unchanged_move_keep_and_expire() {
         .await
         .unwrap();
     let moved = node("OLT221", "US", json!([["bob", 14519, 2000]]))
-        .specs(&cfg)
+        .specs(&cfg, 0)
         .unwrap();
     let plan = plan_sync(&pool, &driver, moved).await.unwrap();
     assert_eq!(plan.remove, vec!["newvol-alice"]);
@@ -265,7 +287,7 @@ async fn invalid_batch_preserves_existing_port_holder() {
         ..Default::default()
     };
     let original = node("OLT221", "US", json!([["alice", 14519, 2000]]))
-        .specs(&cfg)
+        .specs(&cfg, 0)
         .unwrap();
     driver.apply_legacy_users(&original).await.unwrap();
     for invalid in ["name", "method", "port", "rate"] {
@@ -274,7 +296,7 @@ async fn invalid_batch_preserves_existing_port_holder() {
             "US",
             json!([["bob", 14519, 2000], ["carol", 14520, 2000]]),
         )
-        .specs(&cfg)
+        .specs(&cfg, 0)
         .unwrap();
         match invalid {
             "name" => specs[1].name = "bad name".into(),
@@ -322,7 +344,7 @@ async fn sync_skips_non_ol_and_out_of_range_ports() {
         ..Default::default()
     };
     let mut local = node("OLT221", "US", json!([["local", 14519, 2000]]))
-        .specs(&cfg)
+        .specs(&cfg, 0)
         .unwrap();
     local[0].user_id = "local".into();
     driver.apply_legacy_users(&local).await.unwrap();
@@ -335,7 +357,7 @@ async fn sync_skips_non_ol_and_out_of_range_ports() {
             ["dave", 14000, 2000]
         ]),
     )
-    .specs(&cfg)
+    .specs(&cfg, 0)
     .unwrap();
     let plan = plan_sync(&pool, &driver, incoming).await.unwrap();
     assert!(plan.apply.is_empty() && plan.remove.is_empty());

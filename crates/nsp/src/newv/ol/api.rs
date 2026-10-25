@@ -39,7 +39,8 @@ enum Users {
 }
 
 impl NodeInfo {
-    pub(super) fn specs(self, cfg: &NewvOlConfig) -> anyhow::Result<Vec<LegacyUserSpec>> {
+    /// Users already expired at `now` are skipped, as the old node did.
+    pub(super) fn specs(self, cfg: &NewvOlConfig, now: i64) -> anyhow::Result<Vec<LegacyUserSpec>> {
         anyhow::ensure!(self.code == 200, "node_info returned code {}", self.code);
         let secret = cfg
             .mgmt_secret
@@ -56,6 +57,7 @@ impl NodeInfo {
             .flat_map(|(group, users)| {
                 users
                     .into_iter()
+                    .filter(move |(_, _, expires)| *expires > now)
                     .map(move |(id, port, expires)| LegacyUserSpec {
                         user_id: format!("newvol-{id}"),
                         password: password(secret.expose_secret(), &id, &group, port).into(),
