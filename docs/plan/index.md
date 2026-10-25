@@ -79,3 +79,4 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [-] [**20261025-0507-outline-node-migration Migrate newv outline nodes to nsp**](20261025-0507-outline-node-migration.md) `2026-10-25`
 - [x] [**20261025-1343-ss-lazy-tc-shaping Install Shadowsocks tc shaping lazily for active ports only**](plan/20261025-1343-ss-lazy-tc-shaping.md) `2026-10-25`
 - [x] [**20261025-1343-ss-outline-compat-metrics Export outline-compatible shadowsocks_data_bytes metrics**](plan/20261025-1343-ss-outline-compat-metrics.md) `2026-10-25`
+- [-] [**20261025-1700-split-cn-set-cache Start the split driver from a cached CN set**](20261025-1700-split-cn-set-cache.md) `2026-10-25`

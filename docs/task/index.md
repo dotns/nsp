@@ -116,3 +116,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [-] [**20261025-0454-outline-node-migration Migrate newv outline nodes to nsp**](20261025-0454-outline-node-migration.md) `P2`
 - [x] [**20261025-1343-ss-lazy-tc-shaping Install Shadowsocks tc shaping lazily for active ports only**](20261025-1343-ss-lazy-tc-shaping.md) `P1`
 - [x] [**20261025-1343-ss-outline-compat-metrics Export outline-compatible shadowsocks_data_bytes metrics**](20261025-1343-ss-outline-compat-metrics.md) `P1`
+- [-] [**20261025-1700-split-cn-set-cache Start the split driver from a cached CN set**](20261025-1700-split-cn-set-cache.md) `P1`
