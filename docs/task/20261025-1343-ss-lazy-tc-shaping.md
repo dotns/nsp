@@ -1,6 +1,6 @@
 # 20261025-1343-ss-lazy-tc-shaping Install Shadowsocks tc shaping lazily for active ports only
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **owner**: main/2026-10-25
 - **createdAt**: 2026-10-25 13:43
@@ -29,3 +29,5 @@ Making Shadowsocks tc shaping lazy
 Follow-up from the newv outline migration ([[project-newv-outline-nodes]]).
 
 Plan: [docs/plan/20261025-1343-ss-lazy-tc-shaping.md](../plan/20261025-1343-ss-lazy-tc-shaping.md).
+
+- complete: Implemented in cd96563b (BKD dhfllqzl): tc_active_only + tc_active_window_secs (1..=300), active-port filtering in the tc desired set, 15s refresh reusing the existing reconcile; in-process limiter unchanged; suites pass.

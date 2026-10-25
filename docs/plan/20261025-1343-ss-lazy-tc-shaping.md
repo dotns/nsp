@@ -1,6 +1,6 @@
 # 20261025-1343-ss-lazy-tc-shaping Install Shadowsocks tc shaping lazily for active ports only
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-10-25 13:43
 - **approvedAt**: 2026-10-25 13:50
 - **relatedTask**: 20261025-1343-ss-lazy-tc-shaping

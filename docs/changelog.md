@@ -1,5 +1,20 @@
 # Changelog
 
+## 2026-10-25 14:30 [completed]
+
+Two follow-ups from the outline migration. (1) Shadowsocks tc shaping can run
+lazily: `shadowsocks.tc_active_only` (with `tc_active_window_secs`, 1..=300)
+installs kernel tc classes only for ports active within the window and a 15 s
+refresh adds/removes them, so a node with far more rated keys than the 4096
+tc-port cap still starts as long as active ports stay under it; the in-process
+limiter is unchanged. (2) An outline-compatible metrics endpoint exports
+`shadowsocks_data_bytes{access_key,dir}` (`c<p`/`c>p`) on an allowlist-gated
+listener so the existing central Prometheus keeps scraping unchanged. Both are
+off by default. See
+[20261025-1343-ss-lazy-tc-shaping](task/20261025-1343-ss-lazy-tc-shaping.md)
+and
+[20261025-1343-ss-outline-compat-metrics](task/20261025-1343-ss-outline-compat-metrics.md).
+
 ## 2026-10-25 07:10 [completed]
 
 The newv module has an outline mode (`newv.mode = "ol"`, `[newv.ol]`): it
