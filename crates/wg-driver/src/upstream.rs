@@ -194,12 +194,18 @@ impl UpstreamTunnel {
         )
         .await
         .map_err(operation)?;
-        tokio::fs::write(
-            format!("/proc/sys/net/ipv4/conf/{}/rp_filter", self.interface()),
-            "2",
-        )
-        .await
-        .map_err(operation)?;
+        // /proc/sys is read-only in containers, so the host (or the container
+        // runtime's sysctls) provides a non-strict rp_filter; only check it.
+        let read = |name: String| async move {
+            tokio::fs::read_to_string(format!("/proc/sys/net/ipv4/conf/{name}/rp_filter"))
+                .await
+                .map_err(operation)
+        };
+        check_rp_filter(
+            self.interface(),
+            &read("all".to_owned()).await?,
+            &read(self.interface().to_owned()).await?,
+        )?;
         ip_link_set_up(self.config.interface.clone(), self.config.mtu)
             .await
             .map_err(operation)?;
@@ -274,6 +280,25 @@ impl UpstreamTunnel {
         }
         Ok(())
     }
+}
+
+/// Replies from the tunnel arrive on an interface the main table does not
+/// route back to, so strict reverse-path filtering drops them. The kernel
+/// applies max(conf/all, conf/<iface>): 0 off, 1 strict, 2 loose.
+fn check_rp_filter(interface: &str, all: &str, iface: &str) -> Result<()> {
+    let parse = |value: &str| {
+        value
+            .trim()
+            .parse::<u8>()
+            .map_err(|_| operation(format!("unreadable rp_filter value {value:?}")))
+    };
+    if parse(all)?.max(parse(iface)?) == 1 {
+        return Err(operation(format!(
+            "strict rp_filter on {interface} drops tunnel replies; set \
+             net.ipv4.conf.all.rp_filter to 2 (loose) or 0 on the host"
+        )));
+    }
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -390,6 +415,19 @@ async fn link_state(interface: &str) -> Result<Option<LinkState>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strict_rp_filter_is_rejected() {
+        // The kernel uses max(conf/all, conf/<iface>): 0 off, 1 strict, 2 loose.
+        assert!(check_rp_filter("btun0", "0\n", "0\n").is_ok());
+        assert!(check_rp_filter("btun0", "2\n", "0\n").is_ok());
+        assert!(check_rp_filter("btun0", "0\n", "2\n").is_ok());
+        assert!(check_rp_filter("btun0", "1\n", "2\n").is_ok());
+        let err = check_rp_filter("btun0", "1\n", "0\n").unwrap_err();
+        assert!(err.to_string().contains("rp_filter"), "{err}");
+        assert!(check_rp_filter("btun0", "0\n", "1").is_err());
+        assert!(check_rp_filter("btun0", "x", "0").is_err());
+    }
 
     fn config() -> UpstreamConfig {
         use base64::Engine as _;
