@@ -19,7 +19,11 @@ libc = "0.2"
 nsp-core = { path = "../core" }
 nsp-db = { path = "../db" }
 nsp-netctl = { path = "../netctl" }
-reqwest = { workspace = true, features = ["stream"] }
+http-body-util = "0.1.3"
+hyper = { workspace = true, features = ["client"] }
+hyper-util = { version = "0.1.20", features = ["tokio"] }
+tokio-rustls = { workspace = true }
+webpki-roots = { workspace = true }
 serde_json = { workspace = true }
 sqlx = { workspace = true }
 thiserror = { workspace = true }

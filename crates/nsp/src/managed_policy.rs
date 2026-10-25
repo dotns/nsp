@@ -970,6 +970,7 @@ pub(crate) mod tests {
             manager,
             pool.clone(),
             None,
+            dir.path().join("split/cn-ipv4.cidr"),
         ));
         let runtime = projector(
             pool.clone(),
@@ -1045,6 +1046,7 @@ pub(crate) mod tests {
             )),
             reopened.clone(),
             None,
+            dir.path().join("split/cn-ipv4.cidr"),
         ));
         first_split.hydrate_from_db().await.unwrap();
         assert_eq!(first_split.status_snapshot().config.mark_cn, 512);
@@ -1968,6 +1970,7 @@ pub(crate) mod tests {
             manager.clone(),
             pool.clone(),
             None,
+            dir.path().join("split/cn-ipv4.cidr"),
         ));
         assert!(start(
             false,

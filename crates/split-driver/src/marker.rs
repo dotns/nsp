@@ -208,6 +208,22 @@ impl IpSetBackedMarker {
         Ok(())
     }
 
+    pub(crate) fn source_mark_for(&self, dst: IpAddr) -> Option<u32> {
+        let guard = match self.inner.state.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !guard.enabled {
+            return None;
+        }
+        let is_cn = matches!(dst, IpAddr::V4(dst) if contains_ipv4(&guard.cidrs, dst));
+        Some(if is_cn {
+            guard.mark_cn
+        } else {
+            guard.mark_default
+        })
+    }
+
     pub fn clear(inner: &IpSetBackedMarkerInner) {
         update_state(inner, |state| {
             state.cidrs.clear();

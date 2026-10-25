@@ -288,6 +288,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
                 iptables_mgr,
                 pool.clone(),
                 config.wireguard.wan_interface.clone(),
+                config.storage.work_dir.join("split/cn-ipv4.cidr"),
             ));
             split_driver
                 .hydrate_from_db()

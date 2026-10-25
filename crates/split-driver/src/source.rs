@@ -1,20 +1,32 @@
 //! CN CIDR source fetching and parsing for split-tunnel routing.
 
 use std::{
-    net::Ipv4Addr,
+    net::{Ipv4Addr, SocketAddr},
+    os::fd::AsFd,
     path::{Path, PathBuf},
+    sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use async_trait::async_trait;
+use http_body_util::{BodyExt, Empty};
+use hyper::{body::Bytes, client::conn::http1, Request, Uri};
+use hyper_util::rt::TokioIo;
 use ipnetwork::Ipv4Network;
-use tokio::fs;
+use tokio::{
+    fs,
+    io::AsyncWriteExt,
+    net::TcpSocket,
+    time::{timeout, timeout_at, Instant},
+};
+use tokio_rustls::{rustls, TlsConnector};
+
+use crate::marker::{apply_so_mark, IpSetBackedMarker};
 
 /// APNIC delegated-stats URL. Override for testing only.
 pub const APNIC_DELEGATED_URL: &str = "https://ftp.apnic.net/stats/apnic/delegated-apnic-latest";
 const HTTP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const HTTP_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-const HTTP_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 
 /// One resolved source snapshot. Returned by `SourceFetcher::fetch`.
 #[derive(Debug, Clone)]
@@ -54,28 +66,135 @@ pub trait SourceFetcher: Send + Sync {
     async fn fetch(&self, source: &Source) -> Result<SourceSnapshot, SourceError>;
 }
 
-/// Production source fetcher backed by reqwest and tokio fs.
-#[derive(Debug, Clone)]
+/// Production source fetcher backed by Hyper and tokio fs.
+#[derive(Debug, Clone, Default)]
 pub struct DefaultSourceFetcher {
-    http: reqwest::Client,
+    marker: Option<Arc<IpSetBackedMarker>>,
 }
 
 impl DefaultSourceFetcher {
     pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn with_marker(marker: Arc<IpSetBackedMarker>) -> Self {
         Self {
-            http: reqwest::Client::builder()
-                .connect_timeout(HTTP_CONNECT_TIMEOUT)
-                .timeout(HTTP_REQUEST_TIMEOUT)
-                .tcp_keepalive(HTTP_TCP_KEEPALIVE)
-                .build()
-                .expect("split source HTTP client should build"),
+            marker: Some(marker),
         }
+    }
+
+    fn socket_for(
+        &self,
+        addr: SocketAddr,
+        hook: impl FnOnce(&TcpSocket, Option<u32>) -> std::io::Result<()>,
+    ) -> std::io::Result<TcpSocket> {
+        let socket = if addr.is_ipv4() {
+            TcpSocket::new_v4()?
+        } else {
+            TcpSocket::new_v6()?
+        };
+        let mark = self
+            .marker
+            .as_ref()
+            .and_then(|marker| marker.source_mark_for(addr.ip()));
+        hook(&socket, mark)?;
+        Ok(socket)
+    }
+
+    async fn fetch_url(&self, url: &str) -> Result<String, SourceError> {
+        timeout(HTTP_REQUEST_TIMEOUT, async {
+            let uri: Uri = url.parse().map_err(http_error)?;
+            let host = uri.host().ok_or_else(|| http_error("missing URL host"))?;
+            let tls = match uri.scheme_str() {
+                Some("https") => true,
+                Some("http") => false,
+                _ => return Err(http_error("unsupported URL scheme")),
+            };
+            let deadline = Instant::now() + HTTP_CONNECT_TIMEOUT;
+            let stream = timeout_at(deadline, async {
+                let addresses = tokio::net::lookup_host((
+                    host,
+                    uri.port_u16().unwrap_or(if tls { 443 } else { 80 }),
+                ))
+                .await?;
+                let mut last_error = std::io::Error::other("no addresses resolved");
+                for addr in addresses {
+                    let socket = self.socket_for(addr, |socket, mark| {
+                        if let Some(mark) = mark {
+                            apply_so_mark(socket.as_fd(), mark)?;
+                        }
+                        Ok(())
+                    })?;
+                    match socket.connect(addr).await {
+                        Ok(stream) => return Ok(stream),
+                        Err(err) => last_error = err,
+                    }
+                }
+                Err(last_error)
+            })
+            .await
+            .map_err(http_error)??;
+            if tls {
+                let mut roots = rustls::RootCertStore::empty();
+                roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                let config = rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth();
+                let connector = TlsConnector::from(Arc::new(config));
+                let name =
+                    rustls::pki_types::ServerName::try_from(host.to_owned()).map_err(http_error)?;
+                let stream = timeout_at(deadline, connector.connect(name, stream))
+                    .await
+                    .map_err(http_error)??;
+                request_body(stream, &uri).await
+            } else {
+                request_body(stream, &uri).await
+            }
+        })
+        .await
+        .map_err(http_error)?
     }
 }
 
-impl Default for DefaultSourceFetcher {
-    fn default() -> Self {
-        Self::new()
+async fn request_body(
+    stream: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    uri: &Uri,
+) -> Result<String, SourceError> {
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(http_error)?;
+    let request = Request::builder()
+        .uri(uri.path_and_query().map_or("/", |path| path.as_str()))
+        .header(
+            "Host",
+            uri.authority()
+                .ok_or_else(|| http_error("missing authority"))?
+                .as_str(),
+        )
+        .header("Connection", "close")
+        .body(Empty::<Bytes>::new())
+        .map_err(http_error)?;
+    let response = async {
+        let response = sender.send_request(request).await.map_err(http_error)?;
+        // APNIC serves 200 directly; redirects are intentionally not followed.
+        if !response.status().is_success() {
+            return Err(http_error(format!("HTTP status {}", response.status())));
+        }
+        let body = response
+            .into_body()
+            .collect()
+            .await
+            .map_err(http_error)?
+            .to_bytes();
+        String::from_utf8(body.to_vec()).map_err(http_error)
+    };
+    tokio::pin!(response);
+    tokio::select! {
+        result = &mut response => result,
+        result = connection => {
+            result.map_err(http_error)?;
+            response.await
+        }
     }
 }
 
@@ -89,17 +208,7 @@ impl SourceFetcher for DefaultSourceFetcher {
                     url = APNIC_DELEGATED_URL,
                     "fetching APNIC delegated stats"
                 );
-                let body = self
-                    .http
-                    .get(APNIC_DELEGATED_URL)
-                    .send()
-                    .await
-                    .map_err(http_error)?
-                    .error_for_status()
-                    .map_err(http_error)?
-                    .text()
-                    .await
-                    .map_err(http_error)?;
+                let body = self.fetch_url(APNIC_DELEGATED_URL).await?;
                 parse_apnic_delegated(&body)?
             }
             Source::File(path) => {
@@ -121,7 +230,7 @@ async fn read_file(path: &Path) -> Result<String, SourceError> {
     fs::read_to_string(path).await.map_err(SourceError::Io)
 }
 
-fn http_error(err: reqwest::Error) -> SourceError {
+fn http_error(err: impl std::fmt::Display) -> SourceError {
     SourceError::Http(err.to_string())
 }
 
@@ -166,8 +275,8 @@ fn parse_file_source(input: &str) -> Result<Vec<Ipv4Network>, SourceError> {
     if input
         .lines()
         .map(str::trim)
-        .find(|line| !line.is_empty() && !line.starts_with('#'))
-        .is_some_and(is_apnic_detect_line)
+        .find(|line| !should_skip_apnic_line(line))
+        .is_some_and(|line| line.starts_with("apnic|"))
     {
         return parse_apnic_delegated(input);
     }
@@ -196,11 +305,6 @@ fn should_skip_apnic_line(line: &str) -> bool {
         || line.starts_with('#')
         || line.chars().next().is_some_and(|ch| ch.is_ascii_digit())
         || line.ends_with("|summary")
-}
-
-fn is_apnic_detect_line(raw_line: &str) -> bool {
-    let line = raw_line.trim();
-    !line.is_empty() && !line.starts_with('#') && line.starts_with("apnic|CN|ipv4|")
 }
 
 fn range_to_cidrs(
@@ -295,6 +399,49 @@ fn serialize_cidrs(cidrs: &[Ipv4Network]) -> String {
     out
 }
 
+pub(crate) async fn write_cache(path: &Path, snapshot: &SourceSnapshot) -> Result<(), SourceError> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| parse_error(0, "cache path has no parent"))?;
+    fs::create_dir_all(parent).await?;
+    let temporary = path.with_extension("tmp");
+    let mut file = fs::File::create(&temporary).await?;
+    let body = format!(
+        "# fetched_at={} content_hash={}\n{}",
+        snapshot.fetched_at,
+        snapshot.content_hash,
+        serialize_cidrs(&snapshot.cidrs)
+    );
+    file.write_all(body.as_bytes()).await?;
+    file.flush().await?;
+    file.sync_all().await?;
+    fs::rename(&temporary, path).await?;
+    fs::File::open(parent).await?.sync_all().await?;
+    Ok(())
+}
+
+pub(crate) async fn read_cache(path: &Path) -> Result<SourceSnapshot, SourceError> {
+    let body = read_file(path).await?;
+    let (header, cidrs) = body
+        .split_once('\n')
+        .ok_or_else(|| parse_error(1, "missing cache header"))?;
+    let (fetched_at, hash) = header
+        .strip_prefix("# fetched_at=")
+        .and_then(|header| header.split_once(" content_hash="))
+        .ok_or_else(|| parse_error(1, "invalid cache header"))?;
+    let fetched_at = fetched_at
+        .parse::<i64>()
+        .ok()
+        .filter(|value| *value >= 0)
+        .ok_or_else(|| parse_error(1, "invalid fetched_at"))?;
+    let mut snapshot = snapshot_from_cidrs(parse_file_source(cidrs)?)?;
+    if snapshot.content_hash != hash {
+        return Err(parse_error(1, "cache content_hash mismatch"));
+    }
+    snapshot.fetched_at = fetched_at;
+    Ok(snapshot)
+}
+
 fn epoch_seconds() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -352,6 +499,88 @@ mod tests {
         RUSTLS_PROVIDER.call_once(|| {
             let _ = rustls::crypto::ring::default_provider().install_default();
         });
+    }
+
+    #[tokio::test]
+    async fn source_socket_marks_destination_before_connect() {
+        use crate::marker::IpSetBackedMarker;
+        let (marker, state) = IpSetBackedMarker::new_with_probe(0x100, 0x101, |_| Ok(()));
+        let fetcher = DefaultSourceFetcher::with_marker(marker);
+        for (enabled, cidrs, destination, expected) in [
+            (true, vec![], "1.0.1.1:443", Some(0x101)),
+            (true, vec![cidr("1.0.1.0/24")], "1.0.1.1:443", Some(0x100)),
+            (true, vec![cidr("1.0.1.0/24")], "8.8.8.8:443", Some(0x101)),
+            (true, vec![], "[::1]:443", Some(0x101)),
+            (false, vec![cidr("1.0.1.0/24")], "1.0.1.1:443", None),
+        ] {
+            IpSetBackedMarker::reload_configured(
+                &state, &cidrs, 0x100, 0x101, 0x102, enabled, false,
+            )
+            .unwrap();
+            let mut called = false;
+            fetcher
+                .socket_for(destination.parse().unwrap(), |socket, mark| {
+                    let stream = std::net::TcpStream::from(socket.as_fd().try_clone_to_owned()?);
+                    assert!(stream.peer_addr().is_err(), "mark must precede connect");
+                    assert_eq!(mark, expected);
+                    called = true;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(called);
+        }
+    }
+
+    #[tokio::test]
+    async fn http_body_and_non_success_status() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        for status in ["200 OK", "302 Found", "503 Unavailable"] {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = tokio::spawn(async move {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    let mut byte = [0; 1];
+                    stream.read_exact(&mut byte).await.unwrap();
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8_lossy(&request);
+                assert!(request.starts_with("GET /stats HTTP/1.1\r\n"));
+                assert!(request.to_lowercase().contains(&format!("host: {addr}")));
+                stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: 11\r\nConnection: close\r\n\r\n1.0.1.0/24\n").as_bytes()).await.unwrap();
+            });
+            let result = DefaultSourceFetcher::new()
+                .fetch_url(&format!("http://{addr}/stats"))
+                .await;
+            if status.starts_with("200") {
+                assert_eq!(result.unwrap(), "1.0.1.0/24\n");
+            } else {
+                assert!(result.is_err());
+            }
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cache_round_trip_rejects_corrupt_metadata_and_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("split/cn-ipv4.cidr");
+        let snapshot = snapshot_from_cidrs(vec![cidr("1.0.1.0/24")]).unwrap();
+        write_cache(&path, &snapshot).await.unwrap();
+        let loaded = read_cache(&path).await.unwrap();
+        assert_eq!(loaded.cidrs, snapshot.cidrs);
+        assert_eq!(loaded.fetched_at, snapshot.fetched_at);
+        assert_eq!(loaded.content_hash, snapshot.content_hash);
+        let original = fs::read_to_string(&path).await.unwrap();
+        for body in [
+            original.replace("1.0.1.0/24", "2.0.0.0/24"),
+            original.replace("fetched_at=", "invalid="),
+            "1.0.1.0/24\n".to_owned(),
+        ] {
+            fs::write(&path, body).await.unwrap();
+            assert!(read_cache(&path).await.is_err());
+        }
     }
 
     #[test]
@@ -458,6 +687,12 @@ apnic|CN|ipv4|10.0.0.0|256|20110415|allocated
         let cidrs = parse_file_source(input).expect("APNIC file format parses");
 
         assert_eq!(cidrs, vec![cidr("1.0.1.0/24")]);
+    }
+
+    #[test]
+    fn parse_file_detects_delegated_header_before_non_cn_records() {
+        let input = "# delegated stats\n\n2|apnic|20261025|89584|19830613|20261024|+1000\napnic|*|ipv4|*|58324|summary\napnic|JP|ipv4|1.0.0.0|256|20110414|allocated\napnic|CN|ipv4|1.0.1.0|256|20110414|allocated\n";
+        assert_eq!(parse_file_source(input).unwrap(), vec![cidr("1.0.1.0/24")]);
     }
 
     #[test]
