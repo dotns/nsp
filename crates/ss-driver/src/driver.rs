@@ -103,6 +103,7 @@ pub const DEFAULT_APPLY_DEBOUNCE_MS: u64 = 500;
 /// `shadowsocks-service` flow counter and persists hour-bucketed deltas
 /// to `ss_user_traffic_samples`. Mirrors `proxy-driver`'s 5 s window.
 const TRAFFIC_FLUSH_INTERVAL: Duration = Duration::from_secs(5);
+const TC_ACTIVITY_REFRESH_INTERVAL: Duration = Duration::from_secs(15);
 
 /// TCP keepalive upstream's `shadowsocks_service::server::run` applies
 /// when no explicit value is configured. nsp does not set a custom
@@ -142,6 +143,8 @@ const REBIND_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 #[derive(Clone)]
 pub struct SsDriverConfig {
     pub outline_metrics: Option<crate::OutlineMetrics>,
+    pub tc_active_only: bool,
+    pub tc_active_window_secs: u64,
     pub limit_upload: bool,
     pub dns_server: Option<SocketAddr>,
     pub bind: IpAddr,
@@ -182,6 +185,8 @@ impl SsDriverConfig {
             .expect("builtin cipher name must parse");
         Self {
             outline_metrics: None,
+            tc_active_only: false,
+            tc_active_window_secs: 120,
             limit_upload: true,
             dns_server: None,
             bind,
@@ -212,6 +217,8 @@ impl SsDriverConfig {
         .with_port_range(config.shadowsocks.port_range)
         .with_ingress_devs(config.shadowsocks.ingress_devs.clone())
         .with_wan_interface(config.wireguard.wan_interface.clone());
+        driver.tc_active_only = config.shadowsocks.tc_active_only;
+        driver.tc_active_window_secs = config.shadowsocks.tc_active_window_secs;
         driver.limit_upload = config.shadowsocks.limit_upload;
         driver.dns_server = config.shadowsocks.dns_server;
         driver.managed = config.control.enabled;
@@ -398,6 +405,7 @@ impl Default for SlotRuntime {
 struct Inner {
     outline_metrics: Option<crate::OutlineMetrics>,
     activity: ClientActivity,
+    tc_active_window: Option<Duration>,
     limit_upload: bool,
     dns_server: Option<SocketAddr>,
     db: Pool,
@@ -561,6 +569,7 @@ impl SlotFlowStat {
 }
 
 struct RunState {
+    tc_active_ports: Option<BTreeSet<u16>>,
     limit_upload: bool,
     server_psk: Option<[u8; PSK_LEN]>,
     slots: HashMap<u16, ServerSlot>,
@@ -582,6 +591,7 @@ struct RunState {
 impl Default for RunState {
     fn default() -> Self {
         Self {
+            tc_active_ports: None,
             limit_upload: true,
             server_psk: None,
             slots: HashMap::new(),
@@ -684,6 +694,9 @@ impl SsDriver {
         let inner = Arc::new(Inner {
             outline_metrics: config.outline_metrics,
             activity: ClientActivity::default(),
+            tc_active_window: config
+                .tc_active_only
+                .then(|| Duration::from_secs(config.tc_active_window_secs)),
             limit_upload: config.limit_upload,
             dns_server: config.dns_server,
             db,
@@ -703,6 +716,7 @@ impl SsDriver {
             debounce: config.debounce,
             lifecycle: Mutex::new(()),
             state: RwLock::new(RunState {
+                tc_active_ports: config.tc_active_only.then(BTreeSet::new),
                 limit_upload: config.limit_upload,
                 ..RunState::default()
             }),
@@ -1693,7 +1707,24 @@ impl SsDriver {
         };
         let inner = self.inner.clone();
         let handle = tokio::spawn(async move {
-            while let Some(first) = rx.recv().await {
+            let mut refresh = tokio::time::interval_at(
+                tokio::time::Instant::now() + TC_ACTIVITY_REFRESH_INTERVAL,
+                TC_ACTIVITY_REFRESH_INTERVAL,
+            );
+            refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                let first = tokio::select! {
+                    tick = rx.recv() => {
+                        let Some(tick) = tick else { break };
+                        tick
+                    }
+                    _ = refresh.tick(), if inner.tc_active_window.is_some() => {
+                        if let Err(err) = refresh_ss_tc_activity(&inner).await {
+                            tracing::warn!(target: "nsp::ss", error = %err, "ss tc activity refresh failed");
+                        }
+                        continue;
+                    }
+                };
                 let mut waiters: Vec<oneshot::Sender<Result<(), String>>> =
                     first.done.into_iter().collect();
                 let mut previous_listen = first.previous_listen;
@@ -2230,6 +2261,37 @@ struct SsTcSlotRate {
     udp_enabled: bool,
 }
 
+async fn refresh_ss_tc_activity(inner: &Inner) -> Result<(), SsError> {
+    let Some(window) = inner.tc_active_window else {
+        return Ok(());
+    };
+    let mut state = inner.state.write().await;
+    if !state.running || !matches!(state.shaper, ShaperBackend::Tc(_)) {
+        return Ok(());
+    }
+    let active_ports = inner
+        .activity
+        .snapshot(window)
+        .into_iter()
+        .map(|(_, port, _, _)| port)
+        .collect();
+    if state.tc_active_ports.as_ref() == Some(&active_ports) {
+        return Ok(());
+    }
+    let previous_ports = state.tc_active_ports.replace(active_ports);
+    let previous_ids = state.class_ids.clone();
+    let result = match build_current_ss_tc_shaping_plan(&mut state) {
+        Ok(Some(plan)) => apply_ss_shaping_plan(&plan).await,
+        Ok(None) => Ok(()),
+        Err(err) => Err(err),
+    };
+    if result.is_err() {
+        state.tc_active_ports = previous_ports;
+        state.class_ids = previous_ids;
+    }
+    result
+}
+
 fn build_precommit_ss_tc_shaping_plan(
     state: &mut RunState,
     desired: &DesiredSlots,
@@ -2264,6 +2326,7 @@ fn build_current_ss_tc_shaping_plan(
         &mut state.class_ids,
         slots,
         state.limit_upload,
+        state.tc_active_ports.as_ref(),
     )?;
     Ok(Some(SsShapingPlan {
         tc_manager: Some(tc_manager),
@@ -2348,6 +2411,7 @@ fn build_ss_tc_desired_set(
         &mut state.class_ids,
         slots,
         state.limit_upload,
+        state.tc_active_ports.as_ref(),
     )
 }
 
@@ -2356,6 +2420,7 @@ fn build_ss_tc_desired_set_for_rates<I>(
     class_ids: &mut SsClassIdAllocator,
     slots: I,
     limit_upload: bool,
+    active_ports: Option<&BTreeSet<u16>>,
 ) -> Result<Vec<DesiredClass>, SsError>
 where
     I: IntoIterator<Item = SsTcSlotRate>,
@@ -2363,6 +2428,7 @@ where
     let rated_slots = slots
         .into_iter()
         .filter(|slot| slot.rate_kbps > 0)
+        .filter(|slot| active_ports.is_none_or(|ports| ports.contains(&slot.port)))
         .collect::<Vec<_>>();
     let capacity = usize::try_from(TcOwner::SsDriver.ranges().capacity()).unwrap_or(usize::MAX);
     if rated_slots.len() > capacity {
@@ -2377,6 +2443,9 @@ where
     };
     let mut classes = Vec::with_capacity(rated_slots.len() * (1 + available_devs.len()) * 2);
     let mut next_class_ids = class_ids.clone();
+    if active_ports.is_some() {
+        next_class_ids.release_unreferenced(rated_slots.iter().map(|slot| slot.port));
+    }
 
     for slot in rated_slots {
         let port = slot.port;
@@ -4119,6 +4188,7 @@ mod tests {
             &mut SsClassIdAllocator::default(),
             [tc_slot(14519, 2000, true), tc_slot(14520, 8000, true)],
             false,
+            None,
         )
         .unwrap();
         assert_eq!(classes.len(), 4);
@@ -4149,6 +4219,7 @@ mod tests {
         remove_owner_error: Mutex<Option<String>>,
         probes: Mutex<Vec<String>>,
         applies: Mutex<Vec<(TcOwner, Vec<DesiredClass>)>>,
+        apply_notify: Notify,
         remove_owners: Mutex<Vec<TcOwner>>,
     }
 
@@ -4202,6 +4273,7 @@ mod tests {
                 return Err(NetctlError::Backend(error));
             }
             self.applies.lock().unwrap().push((owner, desired));
+            self.apply_notify.notify_one();
             Ok(())
         }
 
@@ -5702,6 +5774,217 @@ mod tests {
     }
 
     #[test]
+    fn tc_active_only_filters_ports_and_upload_classes() {
+        for limit_upload in [false, true] {
+            for active in [
+                None,
+                Some(BTreeSet::new()),
+                Some(BTreeSet::from([4504, 4506])),
+            ] {
+                let classes = build_ss_tc_desired_set_for_rates(
+                    &["eth0".into(), "eth1".into()],
+                    &mut SsClassIdAllocator::default(),
+                    [
+                        tc_slot(4504, 64, true),
+                        tc_slot(4505, 128, true),
+                        tc_slot(4506, 0, true),
+                    ],
+                    limit_upload,
+                    active.as_ref(),
+                )
+                .unwrap();
+                let ports: BTreeSet<_> = classes
+                    .iter()
+                    .map(|class| match class.filter {
+                        FilterSpec::TcpSrcPort(port)
+                        | FilterSpec::UdpSrcPort(port)
+                        | FilterSpec::TcpDstPort(port)
+                        | FilterSpec::UdpDstPort(port) => port,
+                        _ => panic!("unexpected filter"),
+                    })
+                    .collect();
+                let expected = match active {
+                    None => BTreeSet::from([4504, 4505]),
+                    Some(ref ports) if ports.is_empty() => BTreeSet::new(),
+                    Some(_) => BTreeSet::from([4504]),
+                };
+                assert_eq!(ports, expected);
+                assert_eq!(
+                    classes.len(),
+                    expected.len() * if limit_upload { 6 } else { 2 }
+                );
+                for dev in ["eth0", "eth1"] {
+                    assert_eq!(
+                        classes
+                            .iter()
+                            .filter(|class| class.class_dev == format!("nsp-ifb-{dev}"))
+                            .count(),
+                        if limit_upload { expected.len() * 2 } else { 0 }
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tc_active_only_capacity_and_allocator_churn() {
+        let slots: Vec<_> = (10000..15000).map(|port| tc_slot(port, 64, true)).collect();
+        let mut ids = SsClassIdAllocator::default();
+        for active in [(10000..10100).collect(), (14000..14100).collect()] {
+            let classes = build_ss_tc_desired_set_for_rates(
+                &["eth0".into()],
+                &mut ids,
+                slots.clone(),
+                false,
+                Some(&active),
+            )
+            .unwrap();
+            assert_eq!(classes.len(), 200);
+            assert_eq!(ids.by_port.len(), 100);
+            assert_eq!(ids.by_port.keys().copied().collect::<BTreeSet<_>>(), active);
+        }
+        for active in [None, Some((10000..15000).collect())] {
+            let before = ids.by_port.clone();
+            let error = build_ss_tc_desired_set_for_rates(
+                &["eth0".into()],
+                &mut ids,
+                slots.clone(),
+                false,
+                active.as_ref(),
+            )
+            .unwrap_err();
+            assert!(error.to_string().contains("owner range supports 4096"));
+            assert_eq!(ids.by_port, before);
+        }
+    }
+
+    #[tokio::test]
+    async fn tc_active_only_refresh_adds_removes_and_retries() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let manager = Arc::new(ProbeTcManager::default());
+        let mut proxy = ProxyConfig::default();
+        proxy.shadowsocks.tc_active_only = true;
+        proxy.shadowsocks.tc_active_window_secs = 300;
+        let config = SsDriverConfig::from_proxy_config(&proxy);
+        let (driver, _dir) = test_driver_with_config(config).await;
+        {
+            let mut state = driver.inner.state.write().await;
+            state.available_devs = vec!["eth0".into()];
+            state.shaper = ShaperBackend::Tc(manager.clone());
+        }
+        create_ss_user(&driver, "u1", "alice", 1, Some(4504)).await;
+        create_ss_user(&driver, "u2", "bob", 2, Some(4505)).await;
+        set_ss_rate(&driver, "u1", 64).await;
+        set_ss_rate(&driver, "u2", 128).await;
+        do_swap(&driver.inner).await.unwrap();
+        assert!(manager.applies().last().unwrap().1.is_empty());
+        let ip = "198.51.100.1".parse().unwrap();
+        let now = Instant::now();
+        driver
+            .inner
+            .activity
+            .record("u1", 4504, ip, now - Duration::from_secs(299));
+        driver
+            .inner
+            .activity
+            .record("u2", 4505, ip, now - Duration::from_secs(300));
+        manager.set_apply_error("retry refresh");
+        assert!(refresh_ss_tc_activity(&driver.inner).await.is_err());
+        assert!(driver.inner.state.read().await.class_ids.by_port.is_empty());
+        *manager.apply_error.lock().unwrap() = None;
+        refresh_ss_tc_activity(&driver.inner).await.unwrap();
+        let applies = manager.applies();
+        let active = &applies.last().unwrap().1;
+        assert_eq!(active.len(), 4);
+        assert!(active.iter().all(|class| matches!(
+            class.filter,
+            FilterSpec::TcpSrcPort(4504)
+                | FilterSpec::UdpSrcPort(4504)
+                | FilterSpec::TcpDstPort(4504)
+                | FilterSpec::UdpDstPort(4504)
+        )));
+        refresh_ss_tc_activity(&driver.inner).await.unwrap();
+        assert_eq!(manager.applies().len(), applies.len());
+        driver
+            .inner
+            .activity
+            .record("u1", 4504, ip, now - Duration::from_secs(300));
+        refresh_ss_tc_activity(&driver.inner).await.unwrap();
+        assert!(manager.applies().last().unwrap().1.is_empty());
+        assert!(driver.inner.state.read().await.class_ids.by_port.is_empty());
+        assert_eq!(spawn_call_count(4504), 1);
+        driver.stop().await.unwrap();
+        let count = manager.applies().len();
+        driver.inner.activity.record("u1", 4504, ip, Instant::now());
+        refresh_ss_tc_activity(&driver.inner).await.unwrap();
+        assert_eq!(manager.applies().len(), count);
+    }
+
+    #[tokio::test]
+    async fn tc_active_only_apply_loop_refreshes_every_fifteen_seconds() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let manager = Arc::new(ProbeTcManager::default());
+        let mut config = probe_config(manager.clone());
+        config.tc_active_only = true;
+        let (driver, _dir) = test_driver_with_config(config).await;
+        {
+            let mut state = driver.inner.state.write().await;
+            state.available_devs = vec!["eth0".into()];
+            state.shaper = ShaperBackend::Tc(manager.clone());
+        }
+        create_ss_user(&driver, "u1", "alice", 1, Some(4504)).await;
+        set_ss_rate(&driver, "u1", 64).await;
+        do_swap(&driver.inner).await.unwrap();
+        manager.apply_notify.notified().await;
+        tokio::time::pause();
+        driver.spawn_apply_loop().await.unwrap();
+        tokio::task::yield_now().await;
+        let count = manager.applies().len();
+        let ip = "198.51.100.1".parse().unwrap();
+        driver.inner.activity.record("u1", 4504, ip, Instant::now());
+        tokio::time::advance(Duration::from_secs(14)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(manager.applies().len(), count);
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::time::timeout(Duration::from_secs(1), manager.apply_notify.notified())
+            .await
+            .unwrap();
+        assert_eq!(manager.applies().len(), count + 1);
+        assert_eq!(manager.applies().last().unwrap().1.len(), 4);
+        driver
+            .inner
+            .activity
+            .record("u1", 4504, ip, Instant::now() - Duration::from_secs(120));
+        tokio::time::advance(Duration::from_secs(15)).await;
+        tokio::time::timeout(Duration::from_secs(1), manager.apply_notify.notified())
+            .await
+            .unwrap();
+        assert_eq!(manager.applies().len(), count + 2);
+        assert!(manager.applies().last().unwrap().1.is_empty());
+        driver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tc_active_only_in_process_shapes_idle_ports() {
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let mut config = probe_config(Arc::new(ProbeTcManager::default()));
+        config.tc_active_only = true;
+        let (driver, _dir) = test_driver_with_config(config).await;
+        create_ss_user(&driver, "u1", "alice", 1, Some(4504)).await;
+        set_ss_rate(&driver, "u1", 64).await;
+        do_swap(&driver.inner).await.unwrap();
+        refresh_ss_tc_activity(&driver.inner).await.unwrap();
+        let ShaperBackend::InProcess(registry) = driver.shaper_backend().await else {
+            panic!("expected in-process shaper");
+        };
+        assert_eq!(registry.get(4504).unwrap().rate_kbps(), 64);
+        driver.stop().await.unwrap();
+    }
+
+    #[test]
     fn tc_desired_set_keeps_udp_filters_when_relay_is_marked() {
         let tc_manager = Arc::new(ProbeTcManager::default());
         let mut state = RunState {
@@ -5828,6 +6111,7 @@ mod tests {
             &mut class_ids,
             [tc_slot(8529, 64, true)],
             true,
+            None,
         )
         .expect("initial desired set")[0]
             .class_id;
@@ -5837,6 +6121,7 @@ mod tests {
             &mut class_ids,
             Vec::<SsTcSlotRate>::new(),
             true,
+            None,
         )
         .expect("clear desired set");
         let second = build_ss_tc_desired_set_for_rates(
@@ -5844,6 +6129,7 @@ mod tests {
             &mut class_ids,
             [tc_slot(8529, 64, true)],
             true,
+            None,
         )
         .expect("readd desired set")[0]
             .class_id;
@@ -5865,6 +6151,7 @@ mod tests {
                 &mut class_ids,
                 [tc_slot(port, 64, true)],
                 true,
+                None,
             )
             .expect("rated desired set");
             let clear = build_ss_tc_desired_set_for_rates(
@@ -5872,6 +6159,7 @@ mod tests {
                 &mut class_ids,
                 Vec::<SsTcSlotRate>::new(),
                 true,
+                None,
             )
             .expect("clear desired set");
             assert!(clear.is_empty());
@@ -5885,6 +6173,7 @@ mod tests {
             &mut class_ids,
             [tc_slot(next_port, 64, true)],
             true,
+            None,
         )
         .expect("new rated port after allocator churn");
 

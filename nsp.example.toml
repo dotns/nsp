@@ -132,6 +132,11 @@ ingress_devs = []
 apply_debounce_ms = 500
 # Outline nodes use download-only shaping.
 limit_upload = true
+# Install kernel tc rules only for ports with recent TCP handshakes or UDP arrivals.
+# Refreshed every 15 seconds; the in-process shaper ignores this flag.
+tc_active_only = false
+# Valid range: 1..=300 seconds (activity retention limit).
+tc_active_window_secs = 120
 # Explicit resolver for all SS outbound domain lookups.
 # dns_server = "127.0.0.1:5353"
 # Standalone plaintext /metrics for Outline monitoring, independent of [metrics].
