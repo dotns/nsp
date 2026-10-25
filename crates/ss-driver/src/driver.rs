@@ -3748,7 +3748,7 @@ async fn flush_ss_traffic(inner: &Arc<Inner>) {
             emit_ss_traffic_counter(METRIC_SS_TX_BYTES, user.user_name.as_ref(), port, delta_tx);
         }
         if let Some(metrics) = &inner.outline_metrics {
-            metrics.record(&user.user_id, delta_rx, delta_tx);
+            metrics.record(&user.user_name, delta_rx, delta_tx);
         }
         if let Err(err) = repo.record(&user.user_id, delta_rx, delta_tx, now).await {
             tracing::warn!(
@@ -5047,7 +5047,7 @@ mod tests {
             for (key, _) in values.iter() {
                 assert_eq!(key.name, crate::METRIC_OUTLINE_DATA_BYTES);
                 assert_eq!(key.labels.len(), 2);
-                assert!(key.has_label("access_key", "user-123"));
+                assert!(key.has_label("access_key", "alice"));
             }
             for (dir, expected) in [("c>p", 20), ("c<p", 30)] {
                 assert_eq!(
