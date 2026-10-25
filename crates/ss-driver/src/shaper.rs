@@ -185,6 +185,7 @@ impl InProcessShaperRegistry {
 /// AsyncRead/AsyncWrite wrapper that awaits the limiter for each byte chunk
 /// before forwarding. Skips the await when `rate_kbps == 0` (unlimited).
 pub struct RatedStream<S> {
+    limit_upload: bool,
     inner: S,
     limiter: Option<PortLimiter>,
     read_permit: Option<PermitFuture>,
@@ -196,6 +197,7 @@ pub struct RatedStream<S> {
 impl<S> RatedStream<S> {
     pub fn new(inner: S, limiter: Option<PortLimiter>) -> Self {
         Self {
+            limit_upload: true,
             inner,
             limiter,
             read_permit: None,
@@ -203,6 +205,11 @@ impl<S> RatedStream<S> {
             read_allowed: None,
             write_allowed: None,
         }
+    }
+
+    pub fn with_limit_upload(mut self, limit_upload: bool) -> Self {
+        self.limit_upload = limit_upload;
+        self
     }
 
     pub fn into_inner(self) -> S {
@@ -220,7 +227,7 @@ impl<S: AsyncRead + Unpin> AsyncRead for RatedStream<S> {
     ) -> Poll<std::io::Result<()>> {
         let this = self.get_mut();
         let requested = buf.remaining();
-        if requested == 0 {
+        if requested == 0 || !this.limit_upload {
             return Pin::new(&mut this.inner).poll_read(cx, buf);
         }
 
@@ -464,6 +471,25 @@ mod tests {
         io::{duplex, sink, AsyncReadExt, AsyncWriteExt},
         task::JoinSet,
     };
+
+    #[tokio::test]
+    async fn download_only_stream_leaves_upload_unshaped() {
+        let (a, mut b) = duplex(65536);
+        let mut stream = RatedStream::new(a, Some(PortLimiter::new(1))).with_limit_upload(false);
+        b.write_all(&[0; 8192]).await.unwrap();
+        tokio::time::timeout(
+            Duration::from_millis(100),
+            stream.read_exact(&mut [0; 8192]),
+        )
+        .await
+        .expect("upload must not wait for a token")
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), stream.write_all(&[0; 8192]))
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn port_limiter_install_then_get_round_trips() {

@@ -175,3 +175,75 @@ APIKEY: <line_api_key>
 | 8 | None of `net_probes` answers within 1.5 s; never set when the list is empty |
 
 A failed report is logged and retried on the next tick.
+
+## OL mode
+
+Set `newv.mode = "ol"` to replace the Outline management container.
+OL requires Shadowsocks, `newv.route_id` (host:port), `newv.line_api_key`
+and the OL API URL and management secret. WireGuard and `verify_key` are
+not required. The default mode remains `"wg"`; managed control is
+incompatible with either mode.
+
+```toml
+[shadowsocks]
+enabled = true
+bind = "0.0.0.0"
+port = 11000
+port_range = "11000-19999"
+limit_upload = false
+dns_server = "127.0.0.1:5353"
+
+[newv]
+enabled = true
+mode = "ol"
+route_id = "203.0.113.10:10001"
+# Set NSP_NEWV_LINE_API_KEY.
+
+[newv.ol]
+api_url = "https://line.example"
+# Set NSP_NEWV_OL_MGMT_SECRET.
+rate_mbps = 2
+vip_rate_mbps = 8
+limited_rate_mbps = 1
+bandwidth_interface = "" # Default-route interface.
+sync_interval_secs = 30
+```
+
+Every 30 s, `GET /v3/api/ol/node_info?host=<host>` with the `APIKEY`
+header imports list or group-dictionary users as `newvol-<id>`.
+Each dedicated port serves `chacha20-ietf-poly1305` with password
+`md5_hex(MGMT_SECRET + id + group + port)`. The group is the node group
+for a list, or the dictionary key for grouped users. VIP lines use 8
+Mbit/s; EXPIRE_OLT/LIMIT_OLT groups use 1 Mbit/s, overriding VIP.
+Missing users remain until expiry; a 60 s sweep deletes expired OL users
+and frees their ports. A port owned by another OL user moves to the new
+holder; non-OL and out-of-range ports are skipped. The default shared
+listener port cannot host an imported key. A password change rebuilds
+that slot and closes its connections.
+
+OL sends `PUT /v3/api/ol/line_info` every 10 s and posts
+`traffic_info` and `online_client_ip` under the same prefix every 120 s.
+All requests carry `APIKEY`. Line status uses SS health (bit 1), DNS
+(bit 2), configured upstream tunnel state (bit 4), and network probes
+(bit 8). Load is the 15-minute average divided by CPU count; bandwidth
+is the selected public interface's transmit rate. Online count is distinct
+(user, client IP) activity within 120 s. TCP activity records authenticated
+handshakes; UDP arrivals are recorded before authentication. Activity is
+retained for at most 300 s.
+
+Traffic reports contain per-user increments: `transmit` is download
+(to client), `receive` is upload. The first report establishes a baseline;
+reset counters count from zero. Only non-zero increments are reported.
+Totals can lag by 5 s; slot rebuilds or deletions can lose unflushed bytes.
+
+`limit_upload = false` keeps download shaping while leaving upload
+unlimited, for both tc and the in-process shaper. Point `dns_server` at
+the nsp DNS forwarder with explicit loopback binds (for example
+`primary_bind = "127.0.0.1"`, `secondary_bind = "127.0.0.2"`,
+`port = 5353`). Configure primary DoT upstreams
+`tls://122.9.201.129` and `tls://116.63.80.186` with the private CA,
+server name, client certificate and key described above. This avoids the
+host resolver for SS outbound names. Split routing and proxy marking work
+without server-side WireGuard; only WG-ingress mangle rules are skipped.
+The management host's old `docker exec ... sync_user_info()` is replaced
+by the periodic pull.

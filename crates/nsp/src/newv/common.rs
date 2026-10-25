@@ -9,6 +9,7 @@ use secrecy::{ExposeSecret, SecretString};
 use serde::Serialize;
 
 #[cfg(test)]
+#[path = "report/tests.rs"]
 mod tests;
 
 /// The line status goes out every 10 s.
@@ -194,4 +195,29 @@ pub(crate) async fn net_probe(
         }
     }
     false
+}
+
+pub(crate) fn http_client() -> reqwest::Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+}
+
+pub(crate) fn load(cpu_count: usize) -> f64 {
+    std::fs::read_to_string("/proc/loadavg")
+        .ok()
+        .and_then(|s| parse_loadavg(&s))
+        .unwrap_or(0.0)
+        / cpu_count.max(1) as f64
+}
+
+pub(crate) async fn dns_server(dns: Option<&dns_driver::DnsDriver>) -> Option<SocketAddr> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let mut addr = dns?.listener_addresses().await.first()?.udp;
+    match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => addr.set_ip(Ipv4Addr::LOCALHOST.into()),
+        IpAddr::V6(ip) if ip.is_unspecified() => addr.set_ip(Ipv6Addr::LOCALHOST.into()),
+        _ => {}
+    }
+    Some(addr)
 }
