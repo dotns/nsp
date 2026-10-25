@@ -63,7 +63,7 @@ use shadowsocks_service::{
         },
         context::{Context, SharedContext},
         crypto::CipherKind,
-        net::{AcceptOpts, UdpSocket as SsUdpSocket},
+        net::{AcceptOpts, ConnectOpts, UdpSocket as SsUdpSocket},
         relay::{
             socks5::Address,
             tcprelay::{
@@ -116,8 +116,6 @@ const MAX_UDP_PROXY_ASSOCIATIONS: usize = 4096;
 #[cfg(test)]
 const MAX_UDP_PROXY_ASSOCIATIONS: usize = 32;
 const UDP_PROXY_SEND_CHANNEL_SIZE: usize = 1024;
-const UDP_DISABLED_BY_SPLIT_MARKER_REASON: &str =
-    "UDP disabled because split outbound marking is available and the embedded UDP relay cannot apply per-destination SO_MARK";
 
 /// Bounded retry budget for the post-cancel rebind in `do_swap`. The
 /// upstream `Server::run()` spawns the TCP accept task via
@@ -416,7 +414,7 @@ pub(crate) struct ActiveUser {
 struct AppliedSlotState {
     bind: IpAddr,
     port: u16,
-    disable_udp_for_marker: bool,
+    udp_relay_mark: Option<u32>,
     rate_kbps: u32,
     auth: SlotAuth,
 }
@@ -425,7 +423,7 @@ impl AppliedSlotState {
     fn same_runtime_except_rate(&self, other: &Self) -> bool {
         self.bind == other.bind
             && self.port == other.port
-            && self.disable_udp_for_marker == other.disable_udp_for_marker
+            && self.udp_relay_mark == other.udp_relay_mark
             && self.auth == other.auth
     }
 }
@@ -434,7 +432,7 @@ impl AppliedSlotState {
 struct SlotDesired {
     port: u16,
     bind: IpAddr,
-    disable_udp_for_marker: bool,
+    udp_relay_mark: Option<u32>,
     rate_kbps: u32,
     auth: SlotAuth,
 }
@@ -447,7 +445,7 @@ impl SlotDesired {
         AppliedSlotState {
             bind: self.bind,
             port: self.port,
-            disable_udp_for_marker: self.disable_udp_for_marker,
+            udp_relay_mark: self.udp_relay_mark,
             rate_kbps: self.rate_kbps,
             auth: self.auth.clone(),
         }
@@ -1377,12 +1375,8 @@ impl SsDriver {
             reload_count: self.inner.metrics.reload_count.load(Ordering::Relaxed),
             last_swap_ms: self.inner.metrics.last_swap_ms.load(Ordering::Relaxed),
             slots,
-            udp_enabled: !self.inner.marker.may_mark_outbound(),
-            udp_disabled_reason: self
-                .inner
-                .marker
-                .may_mark_outbound()
-                .then(|| UDP_DISABLED_BY_SPLIT_MARKER_REASON.to_owned()),
+            udp_enabled: true,
+            udp_disabled_reason: None,
         }
     }
 
@@ -1666,9 +1660,6 @@ impl SsDriver {
         let inner = self.inner.clone();
         let handle = tokio::spawn(async move {
             loop {
-                if changes.changed().await.is_err() {
-                    break;
-                }
                 let tx = { inner.apply_ch.read().await.tx.clone() };
                 if tx
                     .send(ApplyTick {
@@ -1677,6 +1668,9 @@ impl SsDriver {
                     })
                     .is_err()
                 {
+                    break;
+                }
+                if changes.changed().await.is_err() {
                     break;
                 }
             }
@@ -1742,9 +1736,9 @@ async fn do_swap_with_previous_listen(
         ));
     }
     let listen = inner.listen.read().await.clone();
-    let disable_udp_for_marker = inner.marker.may_mark_outbound();
+    let udp_relay_mark = inner.marker.udp_relay_mark();
     let (desired, desired_active_users) =
-        build_desired_slots(rows, &dk, &listen, server_psk, disable_udp_for_marker)?;
+        build_desired_slots(rows, &dk, &listen, server_psk, udp_relay_mark)?;
     let desired_user_count = desired_active_users
         .values()
         .map(|users| users.len() as u64)
@@ -1996,7 +1990,7 @@ fn build_desired_slots(
     dk: &nsp_core::crypto::DataKey,
     listen: &Listen,
     server_psk: [u8; PSK_LEN],
-    disable_udp_for_marker: bool,
+    udp_relay_mark: Option<u32>,
 ) -> Result<(DesiredSlots, ActiveUsersByPort), SsError> {
     let mut desired: DesiredSlots = BTreeMap::new();
     let mut active_users: ActiveUsersByPort = BTreeMap::new();
@@ -2042,7 +2036,7 @@ fn build_desired_slots(
                 SlotDesired {
                     port,
                     bind: listen.bind,
-                    disable_udp_for_marker,
+                    udp_relay_mark,
                     rate_kbps,
                     auth,
                 },
@@ -2065,7 +2059,7 @@ fn build_desired_slots(
             SlotDesired {
                 port: listen.port,
                 bind: listen.bind,
-                disable_udp_for_marker,
+                udp_relay_mark,
                 rate_kbps: 0,
                 auth: SlotAuth::Eih {
                     server_psk,
@@ -2170,7 +2164,7 @@ fn build_current_ss_tc_shaping_plan(
         .map(|slot| SsTcSlotRate {
             port: slot.port,
             rate_kbps: slot.applied.rate_kbps,
-            udp_enabled: !slot.applied.disable_udp_for_marker,
+            udp_enabled: true,
         })
         .collect::<Vec<_>>();
     let tc_desired =
@@ -2250,7 +2244,7 @@ fn build_ss_tc_desired_set(
         .map(|slot| SsTcSlotRate {
             port: slot.port,
             rate_kbps: slot.rate_kbps,
-            udp_enabled: !slot.disable_udp_for_marker,
+            udp_enabled: true,
         })
         .collect::<Vec<_>>();
     build_ss_tc_desired_set_for_rates(&state.available_devs, &mut state.class_ids, slots)
@@ -2375,7 +2369,7 @@ async fn restore_previous_server(
     let desired = SlotDesired {
         port: previous.port,
         bind: previous.bind,
-        disable_udp_for_marker: marker.may_mark_outbound(),
+        udp_relay_mark: marker.udp_relay_mark(),
         rate_kbps: previous.rate_kbps,
         auth: previous.auth,
     };
@@ -2389,6 +2383,21 @@ async fn restore_previous_server(
     .await
 }
 
+struct SlotMarker {
+    outbound: Arc<dyn SplitMarker>,
+    udp_relay_mark: Option<u32>,
+}
+
+impl SplitMarker for SlotMarker {
+    fn mark_for(&self, dst: IpAddr) -> Option<u32> {
+        self.outbound.mark_for(dst)
+    }
+
+    fn udp_relay_mark(&self) -> Option<u32> {
+        self.udp_relay_mark
+    }
+}
+
 async fn spawn_slot(
     inner: &Inner,
     shaper: &ShaperBackend,
@@ -2400,7 +2409,10 @@ async fn spawn_slot(
     let config = build_service_config(desired.bind, desired.port, inner.method, &desired.auth)?;
     let spawned = Box::pin(spawn_server_from_config(
         config,
-        marker,
+        Arc::new(SlotMarker {
+            outbound: marker,
+            udp_relay_mark: desired.udp_relay_mark,
+        }),
         limiter,
         inner.legacy_context.clone(),
     ))
@@ -2750,6 +2762,7 @@ struct MarkedUdpServer {
     proxy: MarkedUdpProxy,
     config: ServerConfig,
     accept_opts: AcceptOpts,
+    connect_opts: ConnectOpts,
     updates: mpsc::Receiver<UdpUpdate>,
     flow: Arc<std::sync::Mutex<UdpFlowStat>>,
 }
@@ -2769,6 +2782,7 @@ impl MarkedUdpServer {
                     config.set_user_manager((*update.manager).clone());
                     let mut builder = ServerBuilder::new(config);
                     builder.set_accept_opts(self.accept_opts.clone());
+                    builder.set_connect_opts(self.connect_opts.clone());
                     let flow = builder.flow_stat();
                     let server = match builder.build().await {
                         Ok(server) => server,
@@ -3278,7 +3292,7 @@ async fn build_single_server_with_marker(
     let context = Arc::new(ServiceContext::new());
     let flow_stat = context.flow_stat();
     let mode = svr_cfg.mode();
-    let disable_udp_for_marker = marker.may_mark_outbound();
+    let udp_relay_mark = marker.udp_relay_mark();
     let managed_sessions = Arc::new(ManagedSsSessions::from_config(&svr_cfg));
 
     let tcp = if mode.enable_tcp() {
@@ -3304,19 +3318,19 @@ async fn build_single_server_with_marker(
 
     let parts = vec![flow_stat];
     let mut udp_flow = None;
-    let udp = if mode.enable_udp() && disable_udp_for_marker {
-        tracing::info!(
-            target: "nsp::ss",
-            "ss udp listener disabled because split outbound marking is available and the embedded UDP relay cannot apply per-destination SO_MARK"
-        );
-        None
-    } else if mode.enable_udp() {
+    let udp = if mode.enable_udp() {
         let public_addr = server_config_socket_addr(&svr_cfg)?;
         let mut udp_svr_cfg = svr_cfg.clone();
         udp_svr_cfg.set_mode(Mode::UdpOnly);
         udp_svr_cfg.set_addr(loopback_any(public_addr));
         let mut builder = ServerBuilder::new(udp_svr_cfg.clone());
         builder.set_accept_opts(accept_opts.clone());
+        let connect_opts = ConnectOpts {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            fwmark: udp_relay_mark,
+            ..ConnectOpts::default()
+        };
+        builder.set_connect_opts(connect_opts.clone());
         let udp_flow_stat = builder.flow_stat();
         let upstream = builder.build().await?;
         let upstream_addr = upstream
@@ -3344,6 +3358,7 @@ async fn build_single_server_with_marker(
             proxy,
             config: udp_svr_cfg,
             accept_opts,
+            connect_opts,
             updates: receiver,
             flow,
         }))
@@ -4149,6 +4164,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn relay_mark_watcher_rebuilds_slot_on_mark_change() {
+        struct WatchedMarker(tokio::sync::watch::Sender<Option<u32>>);
+        impl SplitMarker for WatchedMarker {
+            fn mark_for(&self, _: IpAddr) -> Option<u32> {
+                None
+            }
+            fn udp_relay_mark(&self) -> Option<u32> {
+                *self.0.borrow()
+            }
+            fn subscribe_udp_mode_changes(
+                &self,
+            ) -> Option<tokio::sync::watch::Receiver<Option<u32>>> {
+                Some(self.0.subscribe())
+            }
+        }
+        let _guard = spawn_server_mock_lock().lock().await;
+        reset_spawn_server_mock();
+        let dir = tempfile::tempdir().unwrap();
+        let db = nsp_db::open(&dir.path().join("test.db")).await.unwrap();
+        let (tx, _) = tokio::sync::watch::channel(Some(0x102));
+        let marker = Arc::new(WatchedMarker(tx));
+        let driver = SsDriver::with_marker(
+            probe_config(Arc::new(ProbeTcManager::default())),
+            db,
+            Arc::new(MasterKey::disabled()),
+            marker.clone(),
+        );
+        driver.start().await.unwrap();
+        let calls = spawn_call_count(4500);
+        marker.0.send_replace(Some(0x302));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                if driver.inner.state.read().await.slots[&4500]
+                    .applied
+                    .udp_relay_mark
+                    == Some(0x302)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(spawn_call_count(4500), calls + 1);
+        assert!(driver.status().await.udp_enabled);
+        driver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn legacy_slots_and_idempotent_batches() {
         let _guard = spawn_server_mock_lock().lock().await;
         reset_spawn_server_mock();
@@ -4207,14 +4272,12 @@ mod tests {
             &dk,
             &listen,
             [0; PSK_LEN],
-            false
+            None
         )
         .is_err());
         let mut missing_port = row.clone();
         missing_port.port = None;
-        assert!(
-            build_desired_slots(vec![missing_port], &dk, &listen, [0; PSK_LEN], false).is_err()
-        );
+        assert!(build_desired_slots(vec![missing_port], &dk, &listen, [0; PSK_LEN], None).is_err());
         specs[0].password = SecretString::from("changed");
         driver.apply_legacy_users(&specs).await.unwrap();
         assert_eq!(spawn_call_count(11001), calls + 1);
@@ -5156,7 +5219,7 @@ mod tests {
     }
 
     #[test]
-    fn tc_desired_set_omits_udp_filters_when_udp_disabled() {
+    fn tc_desired_set_keeps_udp_filters_when_relay_is_marked() {
         let tc_manager = Arc::new(ProbeTcManager::default());
         let mut state = RunState {
             available_devs: vec!["eth0".to_owned()],
@@ -5169,7 +5232,7 @@ mod tests {
             SlotDesired {
                 port: 4507,
                 bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                disable_udp_for_marker: true,
+                udp_relay_mark: Some(0x102),
                 rate_kbps: 512,
                 auth: SlotAuth::Eih {
                     server_psk: [9u8; PSK_LEN],
@@ -5185,7 +5248,12 @@ mod tests {
                 .iter()
                 .map(|class| &class.filter)
                 .collect::<Vec<_>>(),
-            vec![&FilterSpec::TcpSrcPort(4507), &FilterSpec::TcpDstPort(4507)]
+            vec![
+                &FilterSpec::TcpSrcPort(4507),
+                &FilterSpec::UdpSrcPort(4507),
+                &FilterSpec::TcpDstPort(4507),
+                &FilterSpec::UdpDstPort(4507)
+            ]
         );
     }
 
@@ -5207,7 +5275,7 @@ mod tests {
                 SlotDesired {
                     port,
                     bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                    disable_udp_for_marker: false,
+                    udp_relay_mark: None,
                     rate_kbps: 64,
                     auth: SlotAuth::Eih {
                         server_psk: [9u8; PSK_LEN],
@@ -5240,7 +5308,7 @@ mod tests {
                 SlotDesired {
                     port,
                     bind: std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                    disable_udp_for_marker: false,
+                    udp_relay_mark: None,
                     rate_kbps: 64,
                     auth: SlotAuth::Eih {
                         server_psk: [9u8; PSK_LEN],
@@ -5912,10 +5980,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn marked_server_disables_udp_when_marker_can_mark() {
+    async fn marked_server_keeps_udp_and_sets_relay_fwmark() {
         struct MarkingMarker;
 
         impl SplitMarker for MarkingMarker {
+            fn udp_relay_mark(&self) -> Option<u32> {
+                Some(0x102)
+            }
+
             fn mark_for(&self, _dst: IpAddr) -> Option<u32> {
                 Some(0x100)
             }
@@ -5944,7 +6016,42 @@ mod tests {
         .unwrap();
 
         assert!(server.tcp.is_some());
-        assert!(server.udp.is_none());
+        assert_eq!(
+            server.udp.as_ref().unwrap().connect_opts.fwmark,
+            Some(0x102)
+        );
+    }
+
+    #[tokio::test]
+    async fn legacy_udp_relay_carries_split_mark() {
+        let marker = Arc::new(SlotMarker {
+            outbound: Arc::new(NoopMarker),
+            udp_relay_mark: Some(0x302),
+        });
+        let method = "chacha20-ietf-poly1305".parse().unwrap();
+        let cfg = build_service_config(
+            "127.0.0.1".parse().unwrap(),
+            0,
+            method,
+            &SlotAuth::Legacy {
+                method,
+                user_id: "legacy".into(),
+                password: "test-password".into(),
+            },
+        )
+        .unwrap();
+        let (_, server) = build_single_server_with_marker(
+            cfg,
+            marker,
+            None,
+            Context::new_shared(ServerType::Server),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            server.udp.as_ref().unwrap().connect_opts.fwmark,
+            Some(0x302)
+        );
     }
 
     #[tokio::test]

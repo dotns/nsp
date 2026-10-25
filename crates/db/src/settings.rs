@@ -146,10 +146,10 @@ impl<'a> SettingsRepo<'a> {
         if updated.rows_affected() != 1 {
             return Err(crate::DbError::Invalid("DNS settings row missing".into()));
         }
-        sqlx::query("INSERT INTO split_tunnel_settings(id, enabled, interface_cn, interface_default, source_kind, source_value, refresh_interval_secs, mark_outbound_proxies, mark_cn, mark_default, initialized, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, strftime('%s','now')) ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, interface_cn = excluded.interface_cn, interface_default = excluded.interface_default, source_kind = excluded.source_kind, source_value = excluded.source_value, refresh_interval_secs = excluded.refresh_interval_secs, mark_outbound_proxies = excluded.mark_outbound_proxies, mark_cn = excluded.mark_cn, mark_default = excluded.mark_default, initialized = 1, updated_at = excluded.updated_at")
+        sqlx::query("INSERT INTO split_tunnel_settings(id, enabled, interface_cn, interface_default, source_kind, source_value, refresh_interval_secs, mark_outbound_proxies, mark_cn, mark_default, mark_udp_relay, initialized, updated_at) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, strftime('%s','now')) ON CONFLICT(id) DO UPDATE SET enabled = excluded.enabled, interface_cn = excluded.interface_cn, interface_default = excluded.interface_default, source_kind = excluded.source_kind, source_value = excluded.source_value, refresh_interval_secs = excluded.refresh_interval_secs, mark_outbound_proxies = excluded.mark_outbound_proxies, mark_cn = excluded.mark_cn, mark_default = excluded.mark_default, mark_udp_relay = excluded.mark_udp_relay, initialized = 1, updated_at = excluded.updated_at")
             .bind(i64::from(split.enabled)).bind(&split.interface_cn).bind(&split.interface_default)
             .bind(source_kind).bind(source_value).bind(interval).bind(i64::from(split.mark_outbound_proxies))
-            .bind(i64::from(split.mark_cn)).bind(i64::from(split.mark_default)).execute(&mut *tx).await?;
+            .bind(i64::from(split.mark_cn)).bind(i64::from(split.mark_default)).bind(i64::from(split.mark_udp_relay)).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -377,6 +377,46 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let pool = open(&dir.path().join("t.db")).await.unwrap();
         (dir, pool)
+    }
+
+    #[tokio::test]
+    async fn split_udp_relay_mark_migration_default() {
+        let (_dir, pool) = test_pool().await;
+        sqlx::query("INSERT INTO split_tunnel_settings (id, updated_at) VALUES (1, 0) ON CONFLICT DO NOTHING")
+            .execute(&pool).await.unwrap();
+        let mark: i64 =
+            sqlx::query_scalar("SELECT mark_udp_relay FROM split_tunnel_settings WHERE id = 1")
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(mark, 258);
+    }
+
+    #[tokio::test]
+    async fn managed_split_udp_relay_mark_round_trip() {
+        let (_dir, pool) = test_pool().await;
+        let policy = nsp_core::managed::ManagedSettings::try_from(serde_json::json!({
+            "domain": null, "wg_subnet": null,
+            "dns": {"enabled": false, "primary_upstreams": [], "secondary_upstreams": [], "query_timeout_ms": null},
+            "split_tunnel": {"enabled": null, "source": null, "refresh_interval_secs": null, "mark_outbound_proxies": null, "mark_cn": null, "mark_default": null},
+            "quic": {"enabled": false, "mode": "auto", "max_conns": 1024, "idle_timeout_secs": 60, "max_streams_per_conn": 32, "hello_rate_per_ip_per_min": 30, "hello_rate_global_per_min": 300}
+        })).unwrap();
+        let repo = SettingsRepo::new(&pool);
+        for mark in [0x302, 0x402] {
+            let split = nsp_core::config::SplitTunnelConfig {
+                mark_udp_relay: mark,
+                ..Default::default()
+            };
+            repo.save_effective_managed_policy(&policy, &Default::default(), &split)
+                .await
+                .unwrap();
+            let stored: i64 =
+                sqlx::query_scalar("SELECT mark_udp_relay FROM split_tunnel_settings WHERE id = 1")
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+            assert_eq!(stored, i64::from(mark));
+        }
     }
 
     #[tokio::test]

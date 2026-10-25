@@ -38,6 +38,7 @@ struct SplitTunnelStatusResponse {
     refresh_interval_secs: u64,
     mark_cn: u32,
     mark_default: u32,
+    mark_udp_relay: u32,
     ipset: Option<IpSetStatus>,
     mark_outbound_proxies: bool,
     userspace_wg_mangle_skipped: bool,
@@ -106,6 +107,7 @@ async fn get_status(
         refresh_interval_secs: settings.refresh_interval_secs,
         mark_cn: settings.mark_cn,
         mark_default: settings.mark_default,
+        mark_udp_relay: settings.mark_udp_relay,
         ipset,
         mark_outbound_proxies: settings.mark_outbound_proxies,
         userspace_wg_mangle_skipped: runtime.userspace_wg_mangle_skipped,
@@ -379,6 +381,7 @@ mod tests {
             mark_outbound_proxies: true,
             mark_cn: 256,
             mark_default: 257,
+            mark_udp_relay: 0x102,
         }
     }
 
@@ -441,6 +444,7 @@ mod tests {
         assert_eq!(body["refresh_interval_secs"], 3600);
         assert_eq!(body["mark_cn"], 256);
         assert_eq!(body["mark_default"], 257);
+        assert_eq!(body["mark_udp_relay"], 258);
         assert_eq!(body["ipset"]["name"], PRIMARY_SET_NAME);
         assert_eq!(body["ipset"]["entries"], 9123);
         assert_eq!(body["ipset"]["content_hash"], "blake3:abc");
@@ -464,6 +468,7 @@ mod tests {
             mark_outbound_proxies: false,
             mark_cn: 0x400,
             mark_default: 0x401,
+            mark_udp_relay: 0x402,
         };
         let driver = MockSplitDriver::new(
             SplitStatus {
@@ -486,6 +491,7 @@ mod tests {
         assert_eq!(body["mark_outbound_proxies"], false);
         assert_eq!(body["mark_cn"], 0x400);
         assert_eq!(body["mark_default"], 0x401);
+        assert_eq!(body["mark_udp_relay"], 0x402);
         assert!(body["ipset"].is_null());
         assert!(load_settings_record_from_db(&db)
             .await
@@ -640,6 +646,7 @@ mod tests {
             mark_outbound_proxies: true,
             mark_cn: 0x100,
             mark_default: 0x101,
+            mark_udp_relay: 0x102,
         };
         save_settings_to_db(&db, &old)
             .await
@@ -656,6 +663,7 @@ mod tests {
             mark_outbound_proxies: true,
             mark_cn: 0x200,
             mark_default: 0x201,
+            mark_udp_relay: 0x102,
         };
         let body = serde_json::to_string(&new).expect("serialize config");
 

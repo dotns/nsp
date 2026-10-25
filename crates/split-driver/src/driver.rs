@@ -10,6 +10,9 @@ use std::{
     time::Duration,
 };
 
+#[path = "dst_routes.rs"]
+mod dst_routes;
+
 use async_trait::async_trait;
 use nsp_core::config::{SplitTunnelConfig, SplitTunnelSource};
 use nsp_netctl::{
@@ -35,6 +38,8 @@ pub struct SplitDriver {
     cfg: RwLock<SplitTunnelConfig>,
     ipset_mgr: Arc<dyn ipset::IpSetManager>,
     policy_mgr: Arc<dyn policy::PolicyManager>,
+    dst_route_mgr: Arc<dyn dst_routes::DstRouteManager>,
+    dst_routes: Mutex<Option<dst_routes::DstRoutes>>,
     iptables: Arc<dyn IptablesManager>,
     source: Arc<dyn source::SourceFetcher>,
     marker: Arc<IpSetBackedMarker>,
@@ -79,6 +84,7 @@ struct AppliedSnapshot {
     marker: marker::IpSetBackedMarkerSnapshot,
     policy_rules: Vec<DesiredRule>,
     policy_routes: Vec<DesiredRoute>,
+    dst_routes: Option<dst_routes::DstRoutes>,
     iptables_rules: Vec<StoredRule>,
     entry_count: usize,
     userspace_wg_mangle_skipped: bool,
@@ -191,9 +197,10 @@ impl ReloadTransaction {
             &self.driver.marker_state,
             cfg.mark_cn,
             cfg.mark_default,
+            cfg.mark_udp_relay,
             cfg.enabled,
             cfg.mark_outbound_proxies,
-        );
+        )?;
         self.driver.remove_runtime_state_once_locked().await
     }
 
@@ -288,6 +295,8 @@ impl SplitDriver {
             cfg: RwLock::new(cfg),
             ipset_mgr: Arc::new(ipset::ShellIpSetManager::new()),
             policy_mgr: Arc::new(policy::ShellPolicyManager::new()),
+            dst_route_mgr: Arc::new(dst_routes::ShellDstRouteManager::new()),
+            dst_routes: Mutex::new(None),
             iptables,
             source: Arc::new(source::DefaultSourceFetcher::new()),
             marker,
@@ -408,6 +417,11 @@ impl SplitDriver {
         if let Err(err) = policy::reconcile(self.policy_mgr.as_ref(), &[], &[]).await {
             first_error.get_or_insert_with(|| err.into());
         }
+        if let Err(err) = self.dst_route_mgr.rebuild(None).await {
+            first_error.get_or_insert_with(|| err.into());
+        } else {
+            *self.dst_routes.lock().await = None;
+        }
         if let Err(err) =
             destroy_ipset_if_present(self.ipset_mgr.as_ref(), ipset::PRIMARY_SET_NAME).await
         {
@@ -457,9 +471,10 @@ impl SplitDriver {
                     &self.marker_state,
                     cfg.mark_cn,
                     cfg.mark_default,
+                    cfg.mark_udp_relay,
                     false,
                     cfg.mark_outbound_proxies,
-                );
+                )?;
                 self.replace_cfg(cfg);
                 return Ok(());
             }
@@ -581,13 +596,20 @@ impl SplitDriver {
             &self.marker_state,
             record.config.mark_cn,
             record.config.mark_default,
+            record.config.mark_udp_relay,
             false,
             record.config.mark_outbound_proxies,
-        );
+        )?;
         Ok(true)
     }
 
     async fn refresh_now_locked(&self, cfg: &SplitTunnelConfig) -> Result<SourceSnapshot> {
+        IpSetBackedMarker::probe_configured(
+            &self.marker_state,
+            cfg.mark_udp_relay,
+            cfg.enabled,
+            cfg.mark_outbound_proxies,
+        )?;
         let snapshot = self.source.fetch(&source_from_config(&cfg.source)).await?;
         self.ipset_mgr
             .create(ipset::PRIMARY_SET_NAME, &IpSetCreateOpts::default())
@@ -599,11 +621,19 @@ impl SplitDriver {
             &IpSetCreateOpts::default(),
         )
         .await?;
-        IpSetBackedMarker::reload_configured(
+        let routes = dst_routes::DstRoutes {
+            cidrs: snapshot.cidrs.clone(),
+            dev: cfg.interface_cn.trim().to_owned(),
+            gateway: route_gateway_for_dev(&read_main_default_routes(), cfg.interface_cn.trim()),
+        };
+        self.dst_route_mgr.rebuild(Some(&routes)).await?;
+        *self.dst_routes.lock().await = Some(routes);
+        IpSetBackedMarker::reload_prechecked(
             &self.marker_state,
             &snapshot.cidrs,
             cfg.mark_cn,
             cfg.mark_default,
+            cfg.mark_udp_relay,
             cfg.enabled,
             cfg.mark_outbound_proxies,
         );
@@ -757,6 +787,11 @@ impl SplitDriver {
         if let Err(err) = policy::reconcile(self.policy_mgr.as_ref(), &[], &[]).await {
             first_error.get_or_insert_with(|| err.into());
         }
+        if let Err(err) = self.dst_route_mgr.rebuild(None).await {
+            first_error.get_or_insert_with(|| err.into());
+        } else {
+            *self.dst_routes.lock().await = None;
+        }
         if let Err(err) =
             destroy_ipset_if_present(self.ipset_mgr.as_ref(), ipset::PRIMARY_SET_NAME).await
         {
@@ -793,6 +828,7 @@ impl SplitDriver {
             marker: IpSetBackedMarker::snapshot(&self.marker_state),
             policy_rules: self.policy_mgr.list_nsp_rules().await?,
             policy_routes: self.policy_mgr.list_nsp_routes().await?,
+            dst_routes: self.dst_routes.lock().await.clone(),
             iptables_rules: self
                 .iptables
                 .list(ListFilter {
@@ -808,6 +844,15 @@ impl SplitDriver {
         let mut first_error = None;
         if let Err(err) = self.restore_iptables_rules(&snapshot.iptables_rules).await {
             first_error.get_or_insert(err);
+        }
+        if let Err(err) = self
+            .dst_route_mgr
+            .rebuild(snapshot.dst_routes.as_ref())
+            .await
+        {
+            first_error.get_or_insert_with(|| err.into());
+        } else {
+            *self.dst_routes.lock().await = snapshot.dst_routes.clone();
         }
         if let Err(err) = self.restore_marker_ipset(&snapshot).await {
             first_error.get_or_insert(err);
@@ -1044,6 +1089,18 @@ fn desired_rules(cfg: &SplitTunnelConfig) -> Vec<DesiredRule> {
             fwmark_mask: u32::MAX,
             table: policy::TABLE_NSP_DEFAULT,
         },
+        DesiredRule {
+            priority: policy::RULE_PRIORITY_BAND_MIN + 2,
+            fwmark: cfg.mark_udp_relay,
+            fwmark_mask: u32::MAX,
+            table: policy::TABLE_NSP_CN_DST,
+        },
+        DesiredRule {
+            priority: policy::RULE_PRIORITY_BAND_MIN + 3,
+            fwmark: cfg.mark_udp_relay,
+            fwmark_mask: u32::MAX,
+            table: policy::TABLE_NSP_DEFAULT,
+        },
     ]
 }
 
@@ -1246,12 +1303,13 @@ pub async fn load_settings_record_from_db(
             i64,
             i64,
             i64,
+            i64,
         ),
     >(
         r"
         SELECT
             enabled, interface_cn, interface_default, source_kind, source_value,
-            refresh_interval_secs, mark_outbound_proxies, mark_cn, mark_default,
+            refresh_interval_secs, mark_outbound_proxies, mark_cn, mark_default, mark_udp_relay,
             initialized, updated_at
         FROM split_tunnel_settings
         WHERE id = 1
@@ -1270,6 +1328,7 @@ pub async fn load_settings_record_from_db(
         mark_outbound_proxies,
         mark_cn,
         mark_default,
+        mark_udp_relay,
         initialized,
         updated_at,
     )) = row
@@ -1277,7 +1336,7 @@ pub async fn load_settings_record_from_db(
         return Ok(None);
     };
 
-    Ok(Some(SplitTunnelSettingsRecord {
+    let record = SplitTunnelSettingsRecord {
         config: SplitTunnelConfig {
             enabled: enabled != 0,
             interface_cn,
@@ -1293,10 +1352,18 @@ pub async fn load_settings_record_from_db(
             mark_default: mark_default.try_into().map_err(|_| {
                 SplitError::InvalidConfig("split_tunnel.mark_default overflow".to_owned())
             })?,
+            mark_udp_relay: mark_udp_relay.try_into().map_err(|_| {
+                SplitError::InvalidConfig("split_tunnel.mark_udp_relay overflow".to_owned())
+            })?,
         },
         initialized: initialized != 0,
         updated_at,
-    }))
+    };
+    record
+        .config
+        .validate()
+        .map_err(SplitError::InvalidConfig)?;
+    Ok(Some(record))
 }
 
 pub async fn save_settings_to_db(db: &nsp_db::Pool, cfg: &SplitTunnelConfig) -> Result<()> {
@@ -1360,10 +1427,10 @@ async fn persist_settings_at(
         r"
         INSERT INTO split_tunnel_settings (
             id, enabled, interface_cn, interface_default, source_kind, source_value,
-            refresh_interval_secs, mark_outbound_proxies, mark_cn, mark_default,
+            refresh_interval_secs, mark_outbound_proxies, mark_cn, mark_default, mark_udp_relay,
             initialized, updated_at
         )
-        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             enabled = excluded.enabled,
             interface_cn = excluded.interface_cn,
@@ -1374,6 +1441,7 @@ async fn persist_settings_at(
             mark_outbound_proxies = excluded.mark_outbound_proxies,
             mark_cn = excluded.mark_cn,
             mark_default = excluded.mark_default,
+            mark_udp_relay = excluded.mark_udp_relay,
             initialized = excluded.initialized,
             updated_at = excluded.updated_at
         ",
@@ -1387,6 +1455,7 @@ async fn persist_settings_at(
     .bind(bool_i64(cfg.mark_outbound_proxies))
     .bind(cfg.mark_cn as i64)
     .bind(cfg.mark_default as i64)
+    .bind(cfg.mark_udp_relay as i64)
     .bind(bool_i64(initialized))
     .bind(updated_at)
     .execute(db)
@@ -1426,7 +1495,7 @@ async fn persist_rules(
             VALUES (?, 'rule', ?, ?, ?, ?, ?)
             ",
         )
-        .bind(format!("rule-{}", rule.table))
+        .bind(format!("rule-{}", rule.priority))
         .bind(rule.priority as i64)
         .bind(rule.fwmark as i64)
         .bind(rule.table)
@@ -1719,6 +1788,22 @@ mod tests {
     }
 
     #[derive(Default)]
+    struct MockDstRouteManager {
+        calls: StdMutex<Vec<Option<dst_routes::DstRoutes>>>,
+    }
+
+    #[async_trait]
+    impl dst_routes::DstRouteManager for MockDstRouteManager {
+        async fn rebuild(
+            &self,
+            routes: Option<&dst_routes::DstRoutes>,
+        ) -> std::result::Result<(), policy::PolicyError> {
+            self.calls.lock().unwrap().push(routes.cloned());
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
     struct MockPolicyManager {
         route_reader: Option<policy::ShellPolicyManager>,
         calls: StdMutex<Vec<PolicyCall>>,
@@ -1959,6 +2044,7 @@ mod tests {
         driver: Arc<SplitDriver>,
         ipset: Arc<MockIpSetManager>,
         policy: Arc<MockPolicyManager>,
+        dst_routes: Arc<MockDstRouteManager>,
         iptables: Arc<MockIptablesManager>,
         source: Arc<MockSourceFetcher>,
         rollback_trace: Arc<StdMutex<Vec<&'static str>>>,
@@ -1975,8 +2061,10 @@ mod tests {
         cfg.source = SplitTunnelSource::File(PathBuf::from("/tmp/cn.txt"));
         let ipset = Arc::new(MockIpSetManager::default());
         let policy = Arc::new(MockPolicyManager::default());
+        let dst_routes = Arc::new(MockDstRouteManager::default());
         let iptables = Arc::new(MockIptablesManager::default());
-        let (marker, marker_state) = IpSetBackedMarker::new(cfg.mark_cn, cfg.mark_default);
+        let (marker, marker_state) =
+            IpSetBackedMarker::new_with_probe(cfg.mark_cn, cfg.mark_default, |_| Ok(()));
         let source = Arc::new(MockSourceFetcher {
             snapshot: snapshot(cidrs),
             calls: AtomicUsize::new(0),
@@ -1990,6 +2078,8 @@ mod tests {
             cfg: RwLock::new(cfg),
             ipset_mgr: ipset.clone(),
             policy_mgr: policy.clone(),
+            dst_route_mgr: dst_routes.clone(),
+            dst_routes: Mutex::new(None),
             iptables: iptables.clone(),
             source: source.clone(),
             marker,
@@ -2014,6 +2104,7 @@ mod tests {
             driver,
             ipset,
             policy,
+            dst_routes,
             iptables,
             source,
             rollback_trace,
@@ -2048,6 +2139,7 @@ mod tests {
             mark_outbound_proxies: true,
             mark_cn,
             mark_default: mark_cn + 1,
+            mark_udp_relay: mark_cn + 2,
         }
     }
 
@@ -2159,7 +2251,15 @@ mod tests {
         let prior = parts.driver.capture_applied_snapshot().await.unwrap();
         let marker = prior.marker.clone();
         install_isolated_ipset_path(&mut parts);
-        IpSetBackedMarker::configure(&parts.driver.marker_state, 0x200, 0x201, false, false);
+        IpSetBackedMarker::configure(
+            &parts.driver.marker_state,
+            0x200,
+            0x201,
+            0x202,
+            false,
+            false,
+        )
+        .unwrap();
         let mut transaction = ReloadTransaction {
             driver: parts.driver.clone(),
             rollback: vec![ReloadRollback::Runtime(prior)],
@@ -2297,7 +2397,15 @@ esac
         let prior = parts.driver.capture_applied_snapshot().await.unwrap();
         let expected_marker = prior.marker.clone();
         install_cold_route_reader(&mut parts);
-        IpSetBackedMarker::configure(&parts.driver.marker_state, 0x200, 0x201, false, false);
+        IpSetBackedMarker::configure(
+            &parts.driver.marker_state,
+            0x200,
+            0x201,
+            0x202,
+            false,
+            false,
+        )
+        .unwrap();
         let mut transaction = ReloadTransaction {
             driver: parts.driver.clone(),
             rollback: vec![ReloadRollback::Runtime(prior)],
@@ -2574,6 +2682,7 @@ esac
             mark_outbound_proxies: true,
             mark_cn: 0x200,
             mark_default: 0x201,
+            mark_udp_relay: 0x202,
         };
         save_settings_to_db(&parts.driver.db, &cfg).await.unwrap();
 
@@ -2612,6 +2721,7 @@ esac
             mark_outbound_proxies: true,
             mark_cn: 0x200,
             mark_default: 0x201,
+            mark_udp_relay: 0x202,
         };
         save_settings_to_db(&parts.driver.db, &cfg).await.unwrap();
 
@@ -2684,6 +2794,16 @@ esac
         assert!(err.to_string().contains("mock register failure"));
         assert_eq!(rollback_trace(&parts), vec!["runtime"]);
         assert_eq!(parts.driver.cfg_snapshot().mark_cn, old_cfg.mark_cn);
+        let calls = parts.dst_routes.calls.lock().unwrap();
+        assert_eq!(calls[calls.len() - 2].as_ref().unwrap().dev, "cn1");
+        assert_eq!(
+            calls.last().unwrap().as_ref().unwrap().dev,
+            old_cfg.interface_cn
+        );
+        assert_eq!(
+            parts.driver.marker_handle().udp_relay_mark(),
+            Some(old_cfg.mark_udp_relay)
+        );
     }
 
     #[tokio::test]
@@ -3001,6 +3121,7 @@ esac
             mark_outbound_proxies: true,
             mark_cn: 0x300,
             mark_default: 0x301,
+            mark_udp_relay: 0x302,
         };
         save_settings_to_db(&parts.driver.db, &stored)
             .await
@@ -3034,6 +3155,7 @@ esac
             mark_outbound_proxies: false,
             mark_cn: 0x300,
             mark_default: 0x301,
+            mark_udp_relay: 0x302,
         };
         save_settings_to_db(&db, &stored).await.unwrap();
 
@@ -3058,6 +3180,7 @@ esac
             mark_outbound_proxies: false,
             mark_cn: 0x400,
             mark_default: 0x401,
+            mark_udp_relay: 0x402,
         };
 
         let effective = load_effective_settings_from_db(&db, &toml).await.unwrap();
@@ -3225,6 +3348,97 @@ esac
             .iter()
             .find(|route| route.table == table)
             .expect("route table should be present")
+    }
+
+    #[tokio::test]
+    async fn relay_probe_failure_rejects_reload_and_restores_previous_runtime() {
+        let mut parts = test_driver(reload_cfg(0x100, "cn0"), vec![cidr("1.0.1.0/24")]).await;
+        let (marker, state) = IpSetBackedMarker::new_with_probe(0x100, 0x101, |mark| {
+            if mark == 0x102 {
+                Ok(())
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            }
+        });
+        let driver = Arc::get_mut(&mut parts.driver).unwrap();
+        driver.marker = marker;
+        driver.marker_state = state;
+        parts.driver.start("wg0").await.unwrap();
+        let err = parts
+            .driver
+            .clone()
+            .apply_settings(reload_cfg(0x200, "cn1"))
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, SplitError::Io(ref err) if err.kind() == std::io::ErrorKind::PermissionDenied)
+        );
+        assert_eq!(parts.driver.marker_handle().udp_relay_mark(), Some(0x102));
+        assert_eq!(parts.driver.cfg_snapshot().mark_udp_relay, 0x102);
+        assert_eq!(
+            parts
+                .dst_routes
+                .calls
+                .lock()
+                .unwrap()
+                .last()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .dev,
+            "cn0"
+        );
+        parts.driver.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_rebuilds_destination_routes_and_stop_flushes() {
+        let parts = test_driver(reload_cfg(0x100, "cn0"), vec![cidr("1.0.1.0/24")]).await;
+        parts.driver.refresh_now().await.unwrap();
+        let calls = parts.dst_routes.calls.lock().unwrap().clone();
+        assert_eq!(calls.len(), 1);
+        let routes = calls[0].as_ref().unwrap();
+        assert_eq!(routes.cidrs, vec![cidr("1.0.1.0/24")]);
+        assert_eq!(routes.dev, "cn0");
+        parts.driver.refresh_now().await.unwrap();
+        parts.driver.stop().await.unwrap();
+        let calls = parts.dst_routes.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[2].is_none());
+    }
+
+    #[tokio::test]
+    async fn relay_mark_settings_round_trip_and_collision_rejected() {
+        let (_dir, db) = test_db().await;
+        let mut cfg = reload_cfg(0x100, "cn0");
+        cfg.mark_udp_relay = 0x302;
+        save_settings_to_db(&db, &cfg).await.unwrap();
+        assert_eq!(
+            load_settings_from_db(&db).await.unwrap().mark_udp_relay,
+            0x302
+        );
+        sqlx::query("UPDATE split_tunnel_settings SET mark_udp_relay = mark_cn")
+            .execute(&db)
+            .await
+            .unwrap();
+        assert!(load_settings_from_db(&db).await.is_err());
+    }
+
+    #[test]
+    fn relay_rules_follow_tcp_rules_in_priority_order() {
+        let rules = desired_rules(&SplitTunnelConfig::default());
+        assert_eq!(
+            rules
+                .iter()
+                .map(|r| (r.priority, r.fwmark, r.table))
+                .collect::<Vec<_>>(),
+            vec![
+                (30000, 256, "nsp_cn"),
+                (30001, 257, "nsp_default"),
+                (30002, 258, "nsp_cn_dst"),
+                (30003, 258, "nsp_default")
+            ]
+        );
     }
 
     #[test]
