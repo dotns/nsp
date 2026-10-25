@@ -1,6 +1,6 @@
 # 20261025-1343-ss-outline-compat-metrics Export outline-compatible shadowsocks_data_bytes metrics
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-10-25 13:43
 - **approvedAt**: 2026-10-25 13:50
 - **relatedTask**: 20261025-1343-ss-outline-compat-metrics
