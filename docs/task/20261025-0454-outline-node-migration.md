@@ -28,3 +28,12 @@ Migrating newv outline nodes
 Part of the newv outline (Shadowsocks) node migration; pilot host 124.71.35.6.
 
 Plan: [docs/plan/20261025-0507-outline-node-migration.md](../plan/20261025-0507-outline-node-migration.md).
+
+2026-10-25 pilot on 124.71.35.6: first cutover (09:22 UTC) failed at start
+(read-only /proc/sys for rp_filter) and was rolled back after ~3.5 min.
+Local preflight in a sibling container then found and fixed three more
+start-up defects (APNIC summary lines, ipset missing from the image,
+tunnel health ignoring the handshake). Second cutover 11:07 UTC succeeded:
+100 keys active, foreign egress 156.146.53.88, CN egress 124.71.35.6, clean
+DNS via the DoT resolvers, no report warnings. The upstream tunnel needed
+~90 s for its first handshake (tk follow-up).
