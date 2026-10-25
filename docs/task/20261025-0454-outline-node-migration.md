@@ -37,3 +37,12 @@ tunnel health ignoring the handshake). Second cutover 11:07 UTC succeeded:
 100 keys active, foreign egress 156.146.53.88, CN egress 124.71.35.6, clean
 DNS via the DoT resolvers, no report warnings. The upstream tunnel needed
 ~90 s for its first handshake (tk follow-up).
+
+2026-10-25 16:03 UTC pilot redeploy with tc_active_only and outline_compat
+(nsp 1b7d9818, deploy c06fc98): down ~9.5 min because the split driver's
+APNIC download from Guangzhou timed out and is fatal at start; restored by
+switching the split source to a local CIDR file (tk #685, #686, #687). The
+central outline Prometheus target 10.27.30.237:40387 is up again with
+access_key = backend key id. migrate-ol's conntrack cleanup was a no-op
+(port ranges are not matched by conntrack 1.4.8) and caused the ~90 s
+tunnel handshake delay of the first cutover; fixed in deploy a7452ea.
