@@ -501,6 +501,10 @@ struct ShadowsocksConfigDef {
     #[serde(default = "default_true")]
     limit_upload: bool,
     #[serde(default)]
+    tc_active_only: bool,
+    #[serde(default = "default_ss_tc_active_window_secs")]
+    tc_active_window_secs: u64,
+    #[serde(default)]
     dns_server: Option<SocketAddr>,
     enabled: bool,
     bind: IpAddr,
@@ -522,6 +526,8 @@ struct ShadowsocksConfigDef {
 #[derive(Debug, Clone, Serialize)]
 pub struct ShadowsocksConfig {
     pub limit_upload: bool,
+    pub tc_active_only: bool,
+    pub tc_active_window_secs: u64,
     pub dns_server: Option<SocketAddr>,
     pub enabled: bool,
     pub bind: IpAddr,
@@ -547,11 +553,18 @@ impl<'de> Deserialize<'de> for ShadowsocksConfig {
         D: serde::Deserializer<'de>,
     {
         let cfg = ShadowsocksConfigDef::deserialize(deserializer)?;
+        if !(1..=300).contains(&cfg.tc_active_window_secs) {
+            return Err(serde::de::Error::custom(
+                "shadowsocks tc_active_window_secs must be in 1..=300",
+            ));
+        }
         let cfg = Self {
             outline_compat: cfg.outline_compat,
             metrics_listen: cfg.metrics_listen,
             metrics_allow_from: cfg.metrics_allow_from,
             limit_upload: cfg.limit_upload,
+            tc_active_only: cfg.tc_active_only,
+            tc_active_window_secs: cfg.tc_active_window_secs,
             dns_server: cfg.dns_server,
             enabled: cfg.enabled,
             bind: cfg.bind,
@@ -574,6 +587,8 @@ impl Default for ShadowsocksConfig {
             metrics_listen: None,
             metrics_allow_from: Vec::new(),
             limit_upload: true,
+            tc_active_only: false,
+            tc_active_window_secs: default_ss_tc_active_window_secs(),
             dns_server: None,
             enabled: false,
             bind: IpAddr::from([0, 0, 0, 0]),
@@ -604,6 +619,10 @@ impl ShadowsocksConfig {
 
 fn default_true() -> bool {
     true
+}
+
+fn default_ss_tc_active_window_secs() -> u64 {
+    120
 }
 
 fn default_ss_apply_debounce_ms() -> u64 {
@@ -1979,6 +1998,39 @@ mgmt_secret = "test-secret"
             cfg.tls.acme.directory_url.as_deref(),
             Some("https://pebble:14000/dir")
         );
+    }
+
+    #[test]
+    fn shadowsocks_tc_active_defaults_and_window_validation() {
+        let defaults = ShadowsocksConfig::default();
+        assert!(!defaults.tc_active_only);
+        assert_eq!(defaults.tc_active_window_secs, 120);
+        let old = decode_config(
+            r#"[shadowsocks]
+            enabled = false
+            bind = "0.0.0.0"
+            port = 4433"#,
+        )
+        .unwrap();
+        assert!(!old.shadowsocks.tc_active_only);
+        assert_eq!(old.shadowsocks.tc_active_window_secs, 120);
+        for enabled in [false, true] {
+            for window in [0, 1, 120, 300, 301] {
+                let result = decode_config(&format!(
+                    "[shadowsocks]\nenabled = false\nbind = \"0.0.0.0\"\nport = 4433\ntc_active_only = {enabled}\ntc_active_window_secs = {window}"
+                ));
+                if (1..=300).contains(&window) {
+                    let cfg = result.unwrap();
+                    assert_eq!(cfg.shadowsocks.tc_active_only, enabled);
+                    assert_eq!(cfg.shadowsocks.tc_active_window_secs, window);
+                } else {
+                    assert!(result
+                        .unwrap_err()
+                        .to_string()
+                        .contains("tc_active_window_secs"));
+                }
+            }
+        }
     }
 
     #[test]
