@@ -336,6 +336,13 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
         fig = fig.merge(Toml::file(&args.config));
     }
 
+    // Extraction validates cross-section rules (Outline metrics and newv OL
+    // need Shadowsocks), so merge the Shadowsocks switch before it.
+    if let Some(enabled) = args.shadowsocks_enabled {
+        fig = fig.merge(Serialized::defaults(serde_json::json!({
+            "shadowsocks": { "enabled": enabled }
+        })));
+    }
     // The enabled upstream is validated during extraction, so merge its secret first.
     if let Some(key) = &args.upstream_private_key {
         fig = fig.merge(Serialized::defaults(serde_json::json!({
@@ -725,6 +732,34 @@ api_url = "https://example.com"
         let cfg = load_config(&cli.serve).unwrap();
         assert!(cfg.newv.ol.mgmt_secret.is_some());
         assert!(cfg.newv.line_api_key.is_some());
+    }
+
+    #[test]
+    fn shadowsocks_enable_override_is_merged_before_outline_validation() {
+        // Deployments enable Shadowsocks through NSP_SS and keep the Outline
+        // metrics settings in the TOML file.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("outline.toml");
+        std::fs::write(
+            &path,
+            r#"
+[shadowsocks]
+outline_compat = true
+metrics_listen = "0.0.0.0:40387"
+"#,
+        )
+        .unwrap();
+        let cli = Cli::try_parse_from([
+            "nsp",
+            "--config",
+            path.to_str().unwrap(),
+            "--shadowsocks-enabled",
+            "true",
+        ])
+        .unwrap();
+        let cfg = load_config(&cli.serve).unwrap();
+        assert!(cfg.shadowsocks.enabled);
+        assert!(cfg.shadowsocks.outline_compat);
     }
 
     #[test]
