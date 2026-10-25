@@ -873,6 +873,9 @@ pub struct SplitTunnelConfig {
     /// fwmark used for default-routed packets.
     #[serde(default = "default_split_tunnel_mark_default")]
     pub mark_default: u32,
+    /// fwmark used by UDP relays for destination-based routing.
+    #[serde(default = "default_split_tunnel_mark_udp_relay")]
+    pub mark_udp_relay: u32,
 }
 
 impl Default for SplitTunnelConfig {
@@ -886,6 +889,7 @@ impl Default for SplitTunnelConfig {
             mark_outbound_proxies: default_split_tunnel_mark_outbound_proxies(),
             mark_cn: default_split_tunnel_mark_cn(),
             mark_default: default_split_tunnel_mark_default(),
+            mark_udp_relay: default_split_tunnel_mark_udp_relay(),
         }
     }
 }
@@ -907,6 +911,15 @@ impl SplitTunnelConfig {
         if self.mark_cn == self.mark_default {
             return Err(
                 "split_tunnel.mark_cn and split_tunnel.mark_default must be distinct".to_owned(),
+            );
+        }
+        if self.mark_udp_relay == 0 {
+            return Err("split_tunnel.mark_udp_relay must be non-zero".to_owned());
+        }
+        if self.mark_udp_relay == self.mark_cn || self.mark_udp_relay == self.mark_default {
+            return Err(
+                "split_tunnel.mark_udp_relay must be distinct from mark_cn and mark_default"
+                    .to_owned(),
             );
         }
         if self.refresh_interval_secs < 60 {
@@ -933,6 +946,10 @@ fn default_split_tunnel_mark_outbound_proxies() -> bool {
 
 fn default_split_tunnel_mark_cn() -> u32 {
     0x100
+}
+
+fn default_split_tunnel_mark_udp_relay() -> u32 {
+    0x102
 }
 
 fn default_split_tunnel_mark_default() -> u32 {
@@ -1451,6 +1468,18 @@ mod tests {
         let mut cfg = ProxyConfig::default();
         cfg.split_tunnel.interface_default = "btun0".into();
         assert!(cfg.validate().unwrap_err().contains("upstream"));
+    }
+
+    #[test]
+    fn split_udp_relay_mark_defaults_and_rejects_collisions() {
+        let value = serde_json::to_value(SplitTunnelConfig::default()).unwrap();
+        assert_eq!(value["mark_udp_relay"], 258);
+        for mark in [0, 256, 257] {
+            let mut value = value.clone();
+            value["mark_udp_relay"] = mark.into();
+            let cfg: SplitTunnelConfig = serde_json::from_value(value).unwrap();
+            assert!(cfg.validate().is_err());
+        }
     }
 
     #[test]

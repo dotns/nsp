@@ -18,11 +18,15 @@ use tokio::sync::watch;
 pub trait SplitMarker: Send + Sync {
     fn mark_for(&self, dst: IpAddr) -> Option<u32>;
 
+    fn udp_relay_mark(&self) -> Option<u32> {
+        None
+    }
+
     fn may_mark_outbound(&self) -> bool {
         true
     }
 
-    fn subscribe_udp_mode_changes(&self) -> Option<watch::Receiver<bool>> {
+    fn subscribe_udp_mode_changes(&self) -> Option<watch::Receiver<Option<u32>>> {
         None
     }
 }
@@ -46,15 +50,17 @@ impl SplitMarker for NoopMarker {
 #[derive(Debug)]
 pub struct IpSetBackedMarkerInner {
     state: RwLock<IpSetBackedMarkerState>,
-    udp_mode_tx: watch::Sender<bool>,
+    udp_mode_tx: watch::Sender<Option<u32>>,
+    probe: fn(u32) -> std::io::Result<()>,
 }
 
 impl Default for IpSetBackedMarkerInner {
     fn default() -> Self {
-        let (udp_mode_tx, _) = watch::channel(false);
+        let (udp_mode_tx, _) = watch::channel(None);
         Self {
             state: RwLock::new(IpSetBackedMarkerState::default()),
             udp_mode_tx,
+            probe: probe_udp_mark,
         }
     }
 }
@@ -64,6 +70,7 @@ struct IpSetBackedMarkerState {
     cidrs: HashSet<Ipv4Network>,
     mark_cn: u32,
     mark_default: u32,
+    mark_udp_relay: u32,
     enabled: bool,
     mark_outbound_proxies: bool,
 }
@@ -73,6 +80,7 @@ pub struct IpSetBackedMarkerSnapshot {
     pub cidrs: Vec<Ipv4Network>,
     pub mark_cn: u32,
     pub mark_default: u32,
+    pub mark_udp_relay: u32,
     pub enabled: bool,
     pub mark_outbound_proxies: bool,
 }
@@ -89,15 +97,25 @@ pub struct IpSetBackedMarker {
 
 impl IpSetBackedMarker {
     pub fn new(mark_cn: u32, mark_default: u32) -> (Arc<Self>, Arc<IpSetBackedMarkerInner>) {
-        let (udp_mode_tx, _) = watch::channel(false);
+        Self::new_with_probe(mark_cn, mark_default, probe_udp_mark)
+    }
+
+    pub(crate) fn new_with_probe(
+        mark_cn: u32,
+        mark_default: u32,
+        probe: fn(u32) -> std::io::Result<()>,
+    ) -> (Arc<Self>, Arc<IpSetBackedMarkerInner>) {
+        let (udp_mode_tx, _) = watch::channel(None);
         let inner = Arc::new(IpSetBackedMarkerInner {
             state: RwLock::new(IpSetBackedMarkerState {
                 mark_cn,
                 mark_default,
+                mark_udp_relay: nsp_core::config::SplitTunnelConfig::default().mark_udp_relay,
                 mark_outbound_proxies: true,
                 ..IpSetBackedMarkerState::default()
             }),
             udp_mode_tx,
+            probe,
         });
         let marker = Arc::new(Self {
             inner: inner.clone(),
@@ -105,12 +123,29 @@ impl IpSetBackedMarker {
         (marker, inner)
     }
 
-    pub fn reload(inner: &IpSetBackedMarkerInner, cidrs: &[Ipv4Network]) {
-        update_state(inner, |state| {
-            state.cidrs = cidrs.iter().copied().collect();
-            state.enabled = true;
-            state.mark_outbound_proxies = true;
-        });
+    pub fn reload(inner: &IpSetBackedMarkerInner, cidrs: &[Ipv4Network]) -> std::io::Result<()> {
+        let snapshot = Self::snapshot(inner);
+        Self::reload_configured(
+            inner,
+            cidrs,
+            snapshot.mark_cn,
+            snapshot.mark_default,
+            snapshot.mark_udp_relay,
+            true,
+            true,
+        )
+    }
+
+    pub(crate) fn probe_configured(
+        inner: &IpSetBackedMarkerInner,
+        mark_udp_relay: u32,
+        enabled: bool,
+        mark_outbound_proxies: bool,
+    ) -> std::io::Result<()> {
+        if enabled && mark_outbound_proxies {
+            (inner.probe)(mark_udp_relay)?;
+        }
+        Ok(())
     }
 
     pub fn reload_configured(
@@ -118,6 +153,29 @@ impl IpSetBackedMarker {
         cidrs: &[Ipv4Network],
         mark_cn: u32,
         mark_default: u32,
+        mark_udp_relay: u32,
+        enabled: bool,
+        mark_outbound_proxies: bool,
+    ) -> std::io::Result<()> {
+        Self::probe_configured(inner, mark_udp_relay, enabled, mark_outbound_proxies)?;
+        Self::reload_prechecked(
+            inner,
+            cidrs,
+            mark_cn,
+            mark_default,
+            mark_udp_relay,
+            enabled,
+            mark_outbound_proxies,
+        );
+        Ok(())
+    }
+
+    pub(crate) fn reload_prechecked(
+        inner: &IpSetBackedMarkerInner,
+        cidrs: &[Ipv4Network],
+        mark_cn: u32,
+        mark_default: u32,
+        mark_udp_relay: u32,
         enabled: bool,
         mark_outbound_proxies: bool,
     ) {
@@ -125,6 +183,7 @@ impl IpSetBackedMarker {
             state.cidrs = cidrs.iter().copied().collect();
             state.mark_cn = mark_cn;
             state.mark_default = mark_default;
+            state.mark_udp_relay = mark_udp_relay;
             state.enabled = enabled;
             state.mark_outbound_proxies = mark_outbound_proxies;
         });
@@ -134,15 +193,19 @@ impl IpSetBackedMarker {
         inner: &IpSetBackedMarkerInner,
         mark_cn: u32,
         mark_default: u32,
+        mark_udp_relay: u32,
         enabled: bool,
         mark_outbound_proxies: bool,
-    ) {
+    ) -> std::io::Result<()> {
+        Self::probe_configured(inner, mark_udp_relay, enabled, mark_outbound_proxies)?;
         update_state(inner, |state| {
             state.mark_cn = mark_cn;
             state.mark_default = mark_default;
+            state.mark_udp_relay = mark_udp_relay;
             state.enabled = enabled;
             state.mark_outbound_proxies = mark_outbound_proxies;
         });
+        Ok(())
     }
 
     pub fn clear(inner: &IpSetBackedMarkerInner) {
@@ -161,6 +224,7 @@ impl IpSetBackedMarker {
             cidrs: guard.cidrs.iter().copied().collect(),
             mark_cn: guard.mark_cn,
             mark_default: guard.mark_default,
+            mark_udp_relay: guard.mark_udp_relay,
             enabled: guard.enabled,
             mark_outbound_proxies: guard.mark_outbound_proxies,
         }
@@ -171,6 +235,7 @@ impl IpSetBackedMarker {
             state.cidrs = snapshot.cidrs.iter().copied().collect();
             state.mark_cn = snapshot.mark_cn;
             state.mark_default = snapshot.mark_default;
+            state.mark_udp_relay = snapshot.mark_udp_relay;
             state.enabled = snapshot.enabled;
             state.mark_outbound_proxies = snapshot.mark_outbound_proxies;
         });
@@ -206,24 +271,50 @@ impl SplitMarker for IpSetBackedMarker {
         guard.enabled && guard.mark_outbound_proxies
     }
 
-    fn subscribe_udp_mode_changes(&self) -> Option<watch::Receiver<bool>> {
+    fn udp_relay_mark(&self) -> Option<u32> {
+        let guard = match self.inner.state.read() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        relay_mark(&guard)
+    }
+
+    fn subscribe_udp_mode_changes(&self) -> Option<watch::Receiver<Option<u32>>> {
         Some(self.inner.udp_mode_tx.subscribe())
     }
 }
 
+fn relay_mark(state: &IpSetBackedMarkerState) -> Option<u32> {
+    (state.enabled && state.mark_outbound_proxies).then_some(state.mark_udp_relay)
+}
+
 fn update_state(inner: &IpSetBackedMarkerInner, update: impl FnOnce(&mut IpSetBackedMarkerState)) {
-    let (before, after) = {
-        let mut guard = match inner.state.write() {
-            Ok(guard) => guard,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        let before = guard.enabled && guard.mark_outbound_proxies;
-        update(&mut guard);
-        let after = guard.enabled && guard.mark_outbound_proxies;
-        (before, after)
+    let mut guard = match inner.state.write() {
+        Ok(guard) => guard,
+        Err(poisoned) => poisoned.into_inner(),
     };
+    let before = relay_mark(&guard);
+    update(&mut guard);
+    let after = relay_mark(&guard);
     if before != after {
-        let _ = inner.udp_mode_tx.send(after);
+        inner.udp_mode_tx.send_replace(after);
+    }
+}
+
+fn probe_udp_mark(mark: u32) -> std::io::Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsFd;
+        let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))?;
+        apply_so_mark(socket.as_fd(), mark)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = mark;
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "UDP relay marking requires Linux",
+        ))
     }
 }
 
@@ -293,6 +384,38 @@ mod tests {
     }
 
     #[test]
+    fn relay_probe_failure_preserves_inactive_and_active_state() {
+        fn probe(mark: u32) -> std::io::Result<()> {
+            if mark == 0x102 {
+                Ok(())
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied))
+            }
+        }
+        let (marker, inner) = IpSetBackedMarker::new_with_probe(0x100, 0x101, probe);
+        assert!(IpSetBackedMarker::configure(&inner, 0x100, 0x101, 0x302, true, true).is_err());
+        assert!(!marker.may_mark_outbound());
+        assert_eq!(marker.udp_relay_mark(), None);
+        IpSetBackedMarker::configure(&inner, 0x100, 0x101, 0x102, true, true).unwrap();
+        assert!(
+            IpSetBackedMarker::reload_configured(&inner, &[], 0x200, 0x201, 0x302, true, true)
+                .is_err()
+        );
+        assert_eq!(marker.udp_relay_mark(), Some(0x102));
+        assert_eq!(marker.mark_for("8.8.8.8".parse().unwrap()), Some(0x101));
+    }
+
+    #[tokio::test]
+    async fn relay_mark_change_notifies_without_enable_toggle() {
+        let (marker, inner) = IpSetBackedMarker::new_with_probe(0x100, 0x101, |_| Ok(()));
+        IpSetBackedMarker::configure(&inner, 0x100, 0x101, 0x102, true, true).unwrap();
+        let mut changes = marker.subscribe_udp_mode_changes().unwrap();
+        IpSetBackedMarker::configure(&inner, 0x100, 0x101, 0x302, true, true).unwrap();
+        assert!(changes.has_changed().unwrap());
+        assert_eq!(*changes.borrow_and_update(), Some(0x302));
+    }
+
+    #[test]
     fn noop_marker_returns_none() {
         let ip = IpAddr::V4("1.2.3.4".parse().unwrap());
         assert_eq!(NoopMarker.mark_for(ip), None);
@@ -313,7 +436,7 @@ mod tests {
 
     #[test]
     fn ip_set_backed_marker_membership() {
-        let (marker, inner) = IpSetBackedMarker::new(0x100, 0x101);
+        let (marker, inner) = IpSetBackedMarker::new_with_probe(0x100, 0x101, |_| Ok(()));
         assert_eq!(
             marker.mark_for(IpAddr::V4("1.2.3.4".parse().unwrap())),
             None
@@ -326,7 +449,8 @@ mod tests {
                 "10.0.0.0/8".parse().unwrap(),
                 "203.0.113.8/32".parse().unwrap(),
             ],
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             marker.mark_for(IpAddr::V4("1.2.3.4".parse().unwrap())),
@@ -345,15 +469,17 @@ mod tests {
 
     #[test]
     fn ip_set_backed_marker_reloads_marks_without_replacing_handle() {
-        let (marker, inner) = IpSetBackedMarker::new(0x100, 0x101);
+        let (marker, inner) = IpSetBackedMarker::new_with_probe(0x100, 0x101, |_| Ok(()));
         IpSetBackedMarker::reload_configured(
             &inner,
             &["1.2.3.0/24".parse().unwrap()],
             0x200,
             0x201,
+            0x202,
             true,
             true,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             marker.mark_for(IpAddr::V4("1.2.3.4".parse().unwrap())),
@@ -367,15 +493,17 @@ mod tests {
 
     #[test]
     fn ip_set_backed_marker_returns_none_when_disabled() {
-        let (marker, inner) = IpSetBackedMarker::new(0x100, 0x101);
+        let (marker, inner) = IpSetBackedMarker::new_with_probe(0x100, 0x101, |_| Ok(()));
         IpSetBackedMarker::reload_configured(
             &inner,
             &["1.2.3.0/24".parse().unwrap()],
             0x100,
             0x101,
+            0x102,
             false,
             true,
-        );
+        )
+        .unwrap();
 
         assert_eq!(
             marker.mark_for(IpAddr::V4("1.2.3.4".parse().unwrap())),
@@ -389,8 +517,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn ip_set_backed_marker_reload_is_atomic() {
-        let (marker, inner) = IpSetBackedMarker::new(0x100, 0x101);
-        IpSetBackedMarker::reload(&inner, &["1.2.3.0/24".parse().unwrap()]);
+        let (marker, inner) = IpSetBackedMarker::new_with_probe(0x100, 0x101, |_| Ok(()));
+        IpSetBackedMarker::reload(&inner, &["1.2.3.0/24".parse().unwrap()]).unwrap();
 
         let mut tasks = Vec::new();
         for _ in 0..50 {
@@ -403,7 +531,7 @@ mod tests {
             }));
         }
 
-        IpSetBackedMarker::reload(&inner, &["8.8.8.0/24".parse().unwrap()]);
+        IpSetBackedMarker::reload(&inner, &["8.8.8.0/24".parse().unwrap()]).unwrap();
         for task in tasks {
             task.await.unwrap();
         }
@@ -411,8 +539,8 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn ip_set_backed_marker_reload_does_not_block_lookups() {
-        let (marker, inner) = IpSetBackedMarker::new(0x100, 0x101);
-        IpSetBackedMarker::reload(&inner, &["1.2.3.0/24".parse().unwrap()]);
+        let (marker, inner) = IpSetBackedMarker::new_with_probe(0x100, 0x101, |_| Ok(()));
+        IpSetBackedMarker::reload(&inner, &["1.2.3.0/24".parse().unwrap()]).unwrap();
         let barrier = Arc::new(tokio::sync::Barrier::new(101));
         let mut tasks = Vec::new();
 
@@ -440,7 +568,7 @@ mod tests {
                     } else {
                         vec!["1.2.3.0/24".parse().unwrap()]
                     };
-                    IpSetBackedMarker::reload(&inner, &cidrs);
+                    IpSetBackedMarker::reload(&inner, &cidrs).unwrap();
                     tokio::task::yield_now().await;
                 }
             }
@@ -458,8 +586,8 @@ mod tests {
 
     #[test]
     fn ip_set_backed_marker_returns_none_for_non_v4_dst() {
-        let (marker, inner) = IpSetBackedMarker::new(0x100, 0x101);
-        IpSetBackedMarker::reload(&inner, &["1.2.3.0/24".parse().unwrap()]);
+        let (marker, inner) = IpSetBackedMarker::new_with_probe(0x100, 0x101, |_| Ok(()));
+        IpSetBackedMarker::reload(&inner, &["1.2.3.0/24".parse().unwrap()]).unwrap();
 
         assert_eq!(
             marker.mark_for(IpAddr::V6("2001:db8::1".parse().unwrap())),
@@ -469,24 +597,24 @@ mod tests {
 
     #[tokio::test]
     async fn ip_set_backed_marker_may_mark_outbound_reflects_current_flags() {
-        let (marker, inner) = IpSetBackedMarker::new(0x100, 0x101);
+        let (marker, inner) = IpSetBackedMarker::new_with_probe(0x100, 0x101, |_| Ok(()));
         let mut changes = marker.subscribe_udp_mode_changes().unwrap();
 
-        IpSetBackedMarker::configure(&inner, 0x100, 0x101, false, true);
+        IpSetBackedMarker::configure(&inner, 0x100, 0x101, 0x102, false, true).unwrap();
         assert!(!marker.may_mark_outbound());
 
-        IpSetBackedMarker::configure(&inner, 0x100, 0x101, true, false);
+        IpSetBackedMarker::configure(&inner, 0x100, 0x101, 0x102, true, false).unwrap();
         assert!(!marker.may_mark_outbound());
 
-        IpSetBackedMarker::configure(&inner, 0x100, 0x101, true, true);
+        IpSetBackedMarker::configure(&inner, 0x100, 0x101, 0x102, true, true).unwrap();
         changes.changed().await.unwrap();
         assert!(marker.may_mark_outbound());
-        assert!(*changes.borrow());
+        assert_eq!(*changes.borrow(), Some(0x102));
 
-        IpSetBackedMarker::configure(&inner, 0x100, 0x101, true, false);
+        IpSetBackedMarker::configure(&inner, 0x100, 0x101, 0x102, true, false).unwrap();
         changes.changed().await.unwrap();
         assert!(!marker.may_mark_outbound());
-        assert!(!*changes.borrow());
+        assert_eq!(*changes.borrow(), None);
     }
 
     #[cfg(target_os = "linux")]

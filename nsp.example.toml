@@ -111,6 +111,8 @@ mark_outbound_proxies = true
 # common operator bands; override if your firewall already uses 0x100/0x101.
 mark_cn = 0x100
 mark_default = 0x101
+# UDP relay sockets use destination-based split routing.
+mark_udp_relay = 0x102
 
 # Per-user rate limit is set via API: `PUT /api/users/{id}/ss/rate` body `{kbps:N}` (0..=1_000_000; 0 = unlimited).
 # rate_kbps applies to TCP only in v1; UDP relay bypasses the cap (see SS-005).

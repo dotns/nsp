@@ -26,13 +26,17 @@ pub const TABLE_NSP_DEFAULT: &str = "nsp_default";
 pub const TABLE_ID_NSP_CN: u32 = 200;
 /// Numeric table ID for `TABLE_NSP_DEFAULT`.
 pub const TABLE_ID_NSP_DEFAULT: u32 = 201;
+/// Routing table containing only China-region destination prefixes.
+pub const TABLE_NSP_CN_DST: &str = "nsp_cn_dst";
+/// Numeric table ID for destination-based relay routing.
+pub const TABLE_ID_NSP_CN_DST: u32 = 202;
 
 /// Path of the rt_tables drop-in nsp owns. Operator may pre-create it;
 /// `ensure_rt_tables_file` writes/overwrites only when content differs.
 pub const RT_TABLES_PATH: &str = "/etc/iproute2/rt_tables.d/nsp.conf";
 
 const DEFAULT_IP_PATH: &str = "/sbin/ip";
-const RT_TABLES_CONTENT: &str = "200 nsp_cn\n201 nsp_default\n";
+const RT_TABLES_CONTENT: &str = "200 nsp_cn\n201 nsp_default\n202 nsp_cn_dst\n";
 
 /// Errors returned by the policy-routing manager.
 #[derive(Debug, thiserror::Error)]
@@ -104,7 +108,7 @@ pub struct ReconcileReport {
 /// Manager for `ip rule` and `ip route table` state used by split routing.
 #[async_trait]
 pub trait PolicyManager: Send + Sync {
-    /// Idempotently install both nsp table entries in `RT_TABLES_PATH`.
+    /// Idempotently install the nsp table entries in `RT_TABLES_PATH`.
     ///
     /// Returns `true` when the file was modified.
     async fn ensure_rt_tables_file(&self) -> Result<bool, PolicyError>;
@@ -417,6 +421,7 @@ fn validate_table(table: &str) -> Result<&'static str, PolicyError> {
     match table {
         TABLE_NSP_CN => Ok(TABLE_NSP_CN),
         TABLE_NSP_DEFAULT => Ok(TABLE_NSP_DEFAULT),
+        TABLE_NSP_CN_DST => Ok(TABLE_NSP_CN_DST),
         _ => Err(PolicyError::UnknownTable(table.to_owned())),
     }
 }
@@ -494,7 +499,7 @@ fn parse_rules_json(output: &str) -> Result<Vec<DesiredRule>, PolicyError> {
             continue;
         };
         let Some(table) =
-            json_scalar_field(&row, "table").and_then(|value| table_from_text(&value))
+            json_scalar_field(&row, "table").and_then(|value| rule_table_from_text(&value))
         else {
             continue;
         };
@@ -652,6 +657,14 @@ fn json_string_field(object: &serde_json::Value, key: &str) -> Result<Option<Str
             })
         })
         .transpose()
+}
+
+fn rule_table_from_text(value: &str) -> Option<&'static str> {
+    if value == TABLE_NSP_CN_DST || value.parse::<u32>().ok() == Some(TABLE_ID_NSP_CN_DST) {
+        Some(TABLE_NSP_CN_DST)
+    } else {
+        table_from_text(value)
+    }
 }
 
 fn table_from_text(value: &str) -> Option<&'static str> {
@@ -944,6 +957,16 @@ mod tests {
             failures.is_empty(),
             "legitimate operator routes blocked owned policy convergence: {failures:#?}"
         );
+    }
+
+    #[test]
+    fn relay_rules_are_owned_but_destination_routes_are_not_reconciled() {
+        let rules = parse_rules_json(r#"[{"priority":30002,"fwmark":258,"table":202},{"priority":30003,"fwmark":258,"table":"nsp_default"}]"#).unwrap();
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].table, TABLE_NSP_CN_DST);
+        let routes = parse_routes_json(r#"[{"table":202,"dst":"1.0.1.0/24","dev":"cn0"},{"table":"nsp_cn_dst","dst":"2.0.0.0/8","dev":"cn0"}]"#).unwrap();
+        assert!(routes.is_empty());
+        assert!(validate_rule(rules[0]).is_ok());
     }
 
     #[test]
@@ -1628,11 +1651,11 @@ mod tests {
                 .is_empty()
         );
         assert!(
-            parse_rules_json(r#"[{"priority":30000,"fwmark":256,"table":202}]"#)
+            parse_rules_json(r#"[{"priority":30000,"fwmark":256,"table":203}]"#)
                 .unwrap()
                 .is_empty()
         );
-        assert!(parse_routes_json(r#"[{"table":202},{"table":"operator"}]"#)
+        assert!(parse_routes_json(r#"[{"table":203},{"table":"operator"}]"#)
             .unwrap()
             .is_empty());
     }
@@ -1803,7 +1826,7 @@ mod tests {
             {"priority":30002,"table":200},
             {"priority":30002,"fwmark":"0x100","table":null},
             {"priority":30002,"fwmark":"0x100"},
-            {"priority":30002,"fwmark":"0x100","table":202},
+            {"priority":30002,"fwmark":"0x100","table":203},
             {"priority":30002,"fwmark":"0x100","table":"unowned"}
         ]"#,
         )
@@ -1813,7 +1836,7 @@ mod tests {
         assert_eq!(rules[1].priority, 30001);
         assert_eq!(rules[1].fwmark, 257);
         assert_eq!(rules[1].table, TABLE_NSP_DEFAULT);
-        let routes = parse_routes_json(r#"[{"table":200},{"table":"nsp_default"},{},{"table":null},{"table":202},{"table":"unowned"}]"#).unwrap();
+        let routes = parse_routes_json(r#"[{"table":200},{"table":"nsp_default"},{},{"table":null},{"table":203},{"table":"unowned"}]"#).unwrap();
         assert_eq!(routes.len(), 2);
         assert_eq!(routes[0].table, TABLE_NSP_CN);
         assert_eq!(routes[1].table, TABLE_NSP_DEFAULT);
@@ -1828,7 +1851,7 @@ mod tests {
                 {"priority":30000,"fwmark":256,"table":200},
                 {"pref":30001,"fwmark":"0x101","table":"nsp_default"},
                 {"priority":null,"pref":30002,"fwmark":"0x100","table":200},
-                {"priority":30004,"fwmark":"0x100","table":202},
+                {"priority":30004,"fwmark":"0x100","table":203},
                 {"metadata":{"priority":30005,"fwmark":"0x100","table":200}}
             ]"#,
         )
