@@ -1,6 +1,6 @@
 # 20261025-0507-newv-outline-mode Serve newv outline nodes from the Shadowsocks driver
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-10-25 05:07
 - **approvedAt**: 2026-10-25 05:35
 - **relatedTask**: 20261025-0454-newv-outline-mode
@@ -178,3 +178,9 @@ ss-driver activity/limit_upload/resolver ~200, tests ~400, docs ~60.
   without WireGuard: ipset, policy rules/routes and the marker run, only the
   WG-ingress mangle rules are skipped, and `reapply_routes()` works on such
   nodes.
+- 2026-10-25 coordinator clarifications during implementation: the shaper
+  keeps its existing IFB capability probe; `limit_upload = false` only means
+  no ingress/IFB shaping rules and no in-process upload limit. Every spec is
+  validated before any old OL port holder is removed. Users whose
+  `expire_time` has already passed are skipped on import, as the old node
+  did.

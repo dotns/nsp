@@ -75,5 +75,5 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20261025-0507-ss-legacy-aead-keys Serve legacy AEAD Shadowsocks keys with imported passwords**](20261025-0507-ss-legacy-aead-keys.md) `2026-10-25`
 - [x] [**20261025-0507-ss-udp-split-marking Keep Shadowsocks UDP working under split-tunnel marking**](20261025-0507-ss-udp-split-marking.md) `2026-10-25`
 - [x] [**20261025-0507-upstream-wg-tunnel Run an upstream WireGuard client tunnel owned by nsp**](20261025-0507-upstream-wg-tunnel.md) `2026-10-25`
-- [-] [**20261025-0507-newv-outline-mode Serve newv outline nodes from the Shadowsocks driver**](20261025-0507-newv-outline-mode.md) `2026-10-25`
+- [x] [**20261025-0507-newv-outline-mode Serve newv outline nodes from the Shadowsocks driver**](20261025-0507-newv-outline-mode.md) `2026-10-25`
 - [-] [**20261025-0507-outline-node-migration Migrate newv outline nodes to nsp**](20261025-0507-outline-node-migration.md) `2026-10-25`

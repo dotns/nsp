@@ -112,5 +112,5 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261025-0454-ss-legacy-aead-keys Serve legacy AEAD Shadowsocks keys with imported passwords**](20261025-0454-ss-legacy-aead-keys.md) `P1`
 - [x] [**20261025-0454-ss-udp-split-marking Keep Shadowsocks UDP working under split-tunnel marking**](20261025-0454-ss-udp-split-marking.md) `P1`
 - [x] [**20261025-0454-upstream-wg-tunnel Run an upstream WireGuard client tunnel owned by nsp**](20261025-0454-upstream-wg-tunnel.md) `P1`
-- [-] [**20261025-0454-newv-outline-mode Serve newv outline nodes from the Shadowsocks driver**](20261025-0454-newv-outline-mode.md) `P1`
+- [x] [**20261025-0454-newv-outline-mode Serve newv outline nodes from the Shadowsocks driver**](20261025-0454-newv-outline-mode.md) `P1`
 - [-] [**20261025-0454-outline-node-migration Migrate newv outline nodes to nsp**](20261025-0454-outline-node-migration.md) `P2`
