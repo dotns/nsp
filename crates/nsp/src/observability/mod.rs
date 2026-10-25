@@ -26,7 +26,7 @@ use nsp_quic_tun::{
     MetricsSink,
 };
 use nsp_ss_driver::SsDriver;
-use nsp_wg_driver::WgDriver;
+use nsp_wg_driver::{upstream::UpstreamTunnel, WgDriver};
 use secrecy::SecretString;
 use tokio::task::JoinHandle;
 
@@ -74,12 +74,14 @@ impl Observability {
         pool: Pool,
         ss: Option<SsDriver>,
         wg: Option<WgDriver>,
+        upstream: Option<Arc<UpstreamTunnel>>,
         obfuscation_enabled: bool,
     ) -> anyhow::Result<()> {
         if self._refresher.is_some() {
             return Err(anyhow!("metrics refresher already running"));
         }
-        let handle = collectors::spawn_refresher(self.refresh, pool, ss, wg, obfuscation_enabled);
+        let handle =
+            collectors::spawn_refresher(self.refresh, pool, ss, wg, upstream, obfuscation_enabled);
         self._refresher = Some(handle);
         Ok(())
     }
@@ -103,11 +105,32 @@ impl MetricsAuth {
     }
 }
 
+pub const METRIC_UPSTREAM_UP: &str = "nsp_upstream_up";
+pub const METRIC_UPSTREAM_HANDSHAKE_AGE: &str = "nsp_upstream_last_handshake_age_seconds";
+pub const METRIC_UPSTREAM_RX: &str = "nsp_upstream_rx_bytes_total";
+pub const METRIC_UPSTREAM_TX: &str = "nsp_upstream_tx_bytes_total";
+
 /// Register all static metric descriptions. Must be called after the
 /// recorder is installed.
 fn describe_all(obfuscation_enabled: bool) {
     use metrics::{describe_counter, describe_gauge, Unit};
 
+    describe_gauge!(
+        METRIC_UPSTREAM_UP,
+        Unit::Count,
+        "Upstream link has a handshake younger than 180 seconds."
+    );
+    describe_gauge!(
+        METRIC_UPSTREAM_HANDSHAKE_AGE,
+        Unit::Seconds,
+        "Age of the upstream handshake; infinity when unknown."
+    );
+    describe_counter!(METRIC_UPSTREAM_RX, Unit::Bytes, "Upstream received bytes.");
+    describe_counter!(
+        METRIC_UPSTREAM_TX,
+        Unit::Bytes,
+        "Upstream transmitted bytes."
+    );
     describe_counter!(
         METRIC_HTTP_REQUESTS,
         Unit::Count,

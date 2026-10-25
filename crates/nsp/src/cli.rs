@@ -141,6 +141,10 @@ pub struct ServeArgs {
     #[arg(long, env = "NSP_WG_PRIVATE_KEY")]
     pub wireguard_private_key: Option<String>,
 
+    /// Override the upstream tunnel private key (base64 of 32 bytes).
+    #[arg(long, env = "NSP_UPSTREAM_PRIVATE_KEY", hide_env_values = true)]
+    pub upstream_private_key: Option<String>,
+
     /// Override `wireguard.tcp_mss`.
     #[arg(long, env = "NSP_WG_TCP_MSS")]
     pub wireguard_tcp_mss: Option<u16>,
@@ -328,6 +332,12 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
         fig = fig.merge(Toml::file(&args.config));
     }
 
+    // The enabled upstream is validated during extraction, so merge its secret first.
+    if let Some(key) = &args.upstream_private_key {
+        fig = fig.merge(Serialized::defaults(serde_json::json!({
+            "upstream": { "private_key": key }
+        })));
+    }
     let mut cfg: ProxyConfig = fig.extract().context("extract config")?;
 
     if let Some(ref listen) = args.listen {
@@ -532,6 +542,7 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
         cfg.wireguard.dns_redirect = Some(ip);
     }
     cfg.wireguard.validate().map_err(anyhow::Error::msg)?;
+    cfg.validate_upstream().map_err(anyhow::Error::msg)?;
     cfg.validate_newv().map_err(anyhow::Error::msg)?;
     cfg.shadowsocks
         .validate_port_in_range()
@@ -557,6 +568,34 @@ fn apply_listen(cfg: &mut ProxyConfig, listen: &str) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upstream_key_override_precedes_validation_and_port_is_rechecked() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nsp.toml");
+        let key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        std::fs::write(
+            &path,
+            format!("[upstream]\nenabled = true\n[upstream.peer]\npublic_key = '{key}'\n"),
+        )
+        .unwrap();
+        let cli = Cli::try_parse_from([
+            "nsp",
+            "--config",
+            path.to_str().unwrap(),
+            "--upstream-private-key",
+            key,
+        ])
+        .unwrap();
+        let cfg = load_config(&cli.serve).unwrap();
+        assert_eq!(cfg.upstream.private_key_bytes().unwrap(), [1; 32]);
+        let mut args = cli.serve;
+        args.wireguard_port = Some(cfg.upstream.listen_port);
+        assert!(load_config(&args)
+            .unwrap_err()
+            .to_string()
+            .contains("clashes"));
+    }
 
     #[test]
     fn removed_control_cli_options_are_rejected() {

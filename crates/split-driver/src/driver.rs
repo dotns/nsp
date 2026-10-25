@@ -329,6 +329,18 @@ impl SplitDriver {
         }
     }
 
+    /// Restore routes dropped by the kernel when an egress link disappeared.
+    pub async fn reapply_routes(&self) -> Result<()> {
+        let _guard = self.apply_lock.lock().await;
+        let cfg = self.cfg_snapshot();
+        if !cfg.enabled || self.cancel.is_cancelled() || self.wg_interface_snapshot().is_none() {
+            return Ok(());
+        }
+        let routes = desired_routes(&cfg, self.wireguard_wan_interface.as_deref())?;
+        policy::reconcile(self.policy_mgr.as_ref(), &desired_rules(&cfg), &routes).await?;
+        Ok(())
+    }
+
     /// Start assuming the kernel WireGuard backend. Tests and callers that
     /// know the WG backend can use `start_with_kernel_wg_backend`.
     pub async fn start(self: &Arc<Self>, wg_interface: &str) -> Result<()> {
@@ -1066,6 +1078,7 @@ fn desired_routes_with_main_defaults(
         DesiredRoute {
             table: policy::TABLE_NSP_CN,
             kind: None,
+            metric: None,
             dst: "default".to_owned(),
             gateway: cn_gateway,
             dev: cn_dev,
@@ -1073,11 +1086,25 @@ fn desired_routes_with_main_defaults(
         DesiredRoute {
             table: policy::TABLE_NSP_DEFAULT,
             kind: None,
+            metric: None,
             dst: "default".to_owned(),
             gateway: default_gateway,
             dev: default_dev,
         },
+        unreachable_default(policy::TABLE_NSP_CN),
+        unreachable_default(policy::TABLE_NSP_DEFAULT),
     ])
+}
+
+fn unreachable_default(table: &'static str) -> DesiredRoute {
+    DesiredRoute {
+        table,
+        kind: Some("unreachable".into()),
+        dst: "default".into(),
+        gateway: None,
+        dev: String::new(),
+        metric: Some(u32::MAX),
+    }
 }
 
 fn resolve_interface_default(
@@ -1409,7 +1436,8 @@ async fn persist_rules(
         .await?;
     }
 
-    for route in routes {
+    // The fixed unreachable defaults are regenerated with every split config.
+    for route in routes.iter().filter(|route| route.kind.is_none()) {
         sqlx::query(
             r"
             INSERT INTO split_tunnel_rules (
@@ -3141,6 +3169,47 @@ esac
             .await
             .unwrap();
         writes.0
+    }
+
+    #[test]
+    fn split_routes_always_include_unreachable_defaults() {
+        let routes =
+            desired_routes_with_main_defaults(&route_cfg("cn0", "btun0"), None, &[]).unwrap();
+        for table in [policy::TABLE_NSP_CN, policy::TABLE_NSP_DEFAULT] {
+            assert!(routes.iter().any(|r| r.table == table
+                && r.kind.as_deref() == Some("unreachable")
+                && r.dst == "default"
+                && r.metric == Some(u32::MAX)
+                && r.dev.is_empty()
+                && r.gateway.is_none()));
+        }
+    }
+
+    #[tokio::test]
+    async fn reapply_routes_restores_lost_default() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            vec![],
+        )
+        .await;
+        parts.driver.start("wg0").await.unwrap();
+        let expected = parts.policy.routes.lock().unwrap().clone();
+        parts
+            .policy
+            .routes
+            .lock()
+            .unwrap()
+            .retain(|r| r.kind.is_some());
+        parts.driver.reapply_routes().await.unwrap();
+        let actual = parts.policy.routes.lock().unwrap().clone();
+        assert_eq!(actual.len(), expected.len());
+        assert!(expected.iter().all(|r| actual.contains(r)));
+        parts.driver.stop().await.unwrap();
+        parts.driver.reapply_routes().await.unwrap();
+        assert!(parts.policy.routes.lock().unwrap().is_empty());
     }
 
     fn route_cfg(interface_cn: &str, interface_default: &str) -> SplitTunnelConfig {

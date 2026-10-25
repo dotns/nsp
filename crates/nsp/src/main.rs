@@ -40,10 +40,39 @@ use nsp_split_driver::{
     driver::load_effective_settings_from_db, IpSetBackedMarker, SplitDriver, SplitMarker,
 };
 use nsp_ss_driver::{SsDriver, SsDriverConfig};
+use nsp_wg_driver::upstream::UpstreamTunnel;
 use nsp_wg_driver::{BackendKind, SqlitePskResolver, WgConfig, WgDriver};
 use secrecy::{ExposeSecret, SecretString};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+struct UpstreamReconcile {
+    tunnel: Arc<UpstreamTunnel>,
+    split: Option<Arc<SplitDriver>>,
+    routes_pending: tokio::sync::Mutex<bool>,
+}
+
+#[async_trait::async_trait]
+impl ReconcileTarget for UpstreamReconcile {
+    fn name(&self) -> &'static str {
+        "upstream"
+    }
+
+    async fn sync_from_db(&self) -> Result<(), String> {
+        let mut pending = self.routes_pending.lock().await;
+        *pending |= self.tunnel.ensure().await.map_err(|err| err.to_string())?;
+        if *pending {
+            if let Some(split) = &self.split {
+                split
+                    .reapply_routes()
+                    .await
+                    .map_err(|err| err.to_string())?;
+            }
+            *pending = false;
+        }
+        Ok(())
+    }
+}
 
 fn ss_driver_config_from_proxy_config(
     config: &ProxyConfig,
@@ -169,6 +198,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         .split_tunnel
         .validate()
         .map_err(|err| anyhow!("validate split_tunnel_settings: {err}"))?;
+    config.validate_upstream().map_err(anyhow::Error::msg)?;
 
     // Probe for the `iptables` binary. When present, construct the unified
     // rule manager and reconcile any persisted rules that may be missing
@@ -236,6 +266,14 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         Some(wg)
     } else {
         tracing::info!("wireguard driver disabled by config");
+        None
+    };
+
+    let upstream = if config.upstream.enabled {
+        let tunnel = Arc::new(UpstreamTunnel::new(config.upstream.clone())?);
+        tunnel.ensure().await.context("start upstream tunnel")?;
+        Some(tunnel)
+    } else {
         None
     };
 
@@ -433,6 +471,13 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
     if let Some(p) = proxy_driver.clone() {
         reconcile_targets.push(Arc::new(p) as Arc<dyn ReconcileTarget>);
     }
+    if let Some(tunnel) = upstream.clone() {
+        reconcile_targets.push(Arc::new(UpstreamReconcile {
+            tunnel,
+            split: split_driver.clone(),
+            routes_pending: tokio::sync::Mutex::new(false),
+        }));
+    }
     let (reconciler, reconciler_task) =
         spawn_reconciler(reconcile_targets, ReconcilerConfig::default());
     let notify = reconciler.notify_handle();
@@ -459,6 +504,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             pool.clone(),
             ss_driver.clone(),
             wg.clone(),
+            upstream.clone(),
             config.tls.enabled || config.obfuscation.enabled,
         )
         .context("spawn metrics refresher")?;
@@ -676,6 +722,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             pool,
             ss_driver,
             split_driver,
+            upstream,
             wg,
             proxy_driver,
             obfuscation_gateway,
@@ -697,6 +744,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
             pool,
             ss_driver,
             split_driver,
+            upstream,
             wg,
             proxy_driver,
             obfuscation_gateway,
