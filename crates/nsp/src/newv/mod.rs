@@ -8,6 +8,8 @@ mod push;
 mod test_support;
 mod wg;
 
+pub(crate) use push::source_allowed;
+
 use dns_driver::DnsDriver;
 use nsp_core::{
     config::{NewvMode, ProxyConfig},

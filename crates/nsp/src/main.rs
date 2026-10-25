@@ -16,6 +16,7 @@ mod managed_policy;
 pub mod managed_users;
 mod newv;
 mod observability;
+mod outline_metrics;
 mod server;
 mod tls;
 mod tracing_init;
@@ -199,6 +200,9 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         .validate()
         .map_err(|err| anyhow!("validate split_tunnel_settings: {err}"))?;
     config.validate_upstream().map_err(anyhow::Error::msg)?;
+    config
+        .validate_outline_metrics()
+        .map_err(anyhow::Error::msg)?;
 
     // Probe for the `iptables` binary. When present, construct the unified
     // rule manager and reconcile any persisted rules that may be missing
@@ -405,8 +409,12 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         app_state = app_state.with_dns_driver(dns);
     }
 
+    let outline_exporter = outline_metrics::Exporter::new(&config.shadowsocks);
     let ss_driver: Option<SsDriver> = if config.shadowsocks.enabled {
-        let ss_cfg = ss_driver_config_from_proxy_config(&config, tc_manager);
+        let mut ss_cfg = ss_driver_config_from_proxy_config(&config, tc_manager);
+        ss_cfg.outline_metrics = outline_exporter
+            .as_ref()
+            .map(|exporter| exporter.metrics.clone());
         let ss = SsDriver::with_marker(
             ss_cfg,
             pool.clone(),
@@ -678,6 +686,11 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         None
     };
 
+    let outline_metrics_task = match &outline_exporter {
+        Some(exporter) => Some(exporter.serve(&config.shadowsocks).await?),
+        None => None,
+    };
+
     // Stopped before the drivers and the pool on shutdown, so none of them
     // still serves once the pool is closed.
     let background: Vec<_> = std::iter::once(reconciler_task)
@@ -685,6 +698,7 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         .chain(expiry_task)
         .chain(control_task)
         .chain(newv_tasks)
+        .chain(outline_metrics_task)
         .collect();
     let result = if bind_listener {
         // Build the router only when we'll actually bind a

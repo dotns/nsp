@@ -135,7 +135,42 @@ impl ProxyConfig {
         self.validate_upstream()?;
         self.obfuscation.validate()?;
         self.split_tunnel.validate()?;
+        self.validate_outline_metrics()?;
         self.validate_newv()
+    }
+
+    /// Validate the standalone Outline metrics listener after config overrides.
+    pub fn validate_outline_metrics(&self) -> Result<(), String> {
+        let ss = &self.shadowsocks;
+        if !ss.outline_compat {
+            return Ok(());
+        }
+        if !ss.enabled {
+            return Err("shadowsocks.outline_compat requires shadowsocks.enabled".into());
+        }
+        let addr = ss
+            .metrics_listen
+            .ok_or("shadowsocks.outline_compat requires shadowsocks.metrics_listen")?;
+        let port = addr.port();
+        if port == 0
+            || (ss.port_range.low..=ss.port_range.high).contains(&port)
+            || port == ss.port
+            || port == self.http.listen.port()
+            || port == self.wireguard.port
+            || port == self.upstream.listen_port
+            || (self.newv.enabled
+                && self.newv.mode == NewvMode::Wg
+                && (port == self.newv.listen.port()
+                    || self
+                        .newv
+                        .metrics_listen
+                        .is_some_and(|addr| addr.port() == port)))
+        {
+            return Err(
+                "shadowsocks.metrics_listen requires a nonzero, non-conflicting port".into(),
+            );
+        }
+        Ok(())
     }
 
     /// Check again after environment, CLI and persisted split settings overrides.
@@ -476,6 +511,12 @@ struct ShadowsocksConfigDef {
     ingress_devs: Vec<String>,
     #[serde(default = "default_ss_apply_debounce_ms")]
     apply_debounce_ms: u64,
+    #[serde(default)]
+    outline_compat: bool,
+    #[serde(default)]
+    metrics_listen: Option<SocketAddr>,
+    #[serde(default)]
+    metrics_allow_from: Vec<IpNetwork>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -492,6 +533,12 @@ pub struct ShadowsocksConfig {
     /// Debounce window (ms) for coalescing apply bursts.
     #[serde(default = "default_ss_apply_debounce_ms")]
     pub apply_debounce_ms: u64,
+    #[serde(default)]
+    pub outline_compat: bool,
+    #[serde(default)]
+    pub metrics_listen: Option<SocketAddr>,
+    #[serde(default)]
+    pub metrics_allow_from: Vec<IpNetwork>,
 }
 
 impl<'de> Deserialize<'de> for ShadowsocksConfig {
@@ -501,6 +548,9 @@ impl<'de> Deserialize<'de> for ShadowsocksConfig {
     {
         let cfg = ShadowsocksConfigDef::deserialize(deserializer)?;
         let cfg = Self {
+            outline_compat: cfg.outline_compat,
+            metrics_listen: cfg.metrics_listen,
+            metrics_allow_from: cfg.metrics_allow_from,
             limit_upload: cfg.limit_upload,
             dns_server: cfg.dns_server,
             enabled: cfg.enabled,
@@ -520,6 +570,9 @@ impl<'de> Deserialize<'de> for ShadowsocksConfig {
 impl Default for ShadowsocksConfig {
     fn default() -> Self {
         Self {
+            outline_compat: false,
+            metrics_listen: None,
+            metrics_allow_from: Vec::new(),
             limit_upload: true,
             dns_server: None,
             enabled: false,
@@ -1490,6 +1543,86 @@ mod tests {
         providers::{Format, Serialized, Toml},
         Figment,
     };
+
+    fn outline_config() -> ProxyConfig {
+        let mut cfg = ProxyConfig::default();
+        cfg.shadowsocks.enabled = true;
+        cfg.shadowsocks.outline_compat = true;
+        cfg.shadowsocks.metrics_listen = Some("0.0.0.0:40387".parse().unwrap());
+        cfg.shadowsocks.metrics_allow_from = vec!["10.0.0.0/8".parse().unwrap()];
+        cfg
+    }
+
+    #[test]
+    fn outline_metrics_config_defaults_and_roundtrip() {
+        let defaults = ProxyConfig::default();
+        assert!(!defaults.shadowsocks.outline_compat);
+        assert!(defaults.shadowsocks.metrics_listen.is_none());
+        assert!(defaults.shadowsocks.metrics_allow_from.is_empty());
+        let cfg = outline_config();
+        let decoded: ProxyConfig =
+            serde_json::from_str(&serde_json::to_string(&cfg).unwrap()).unwrap();
+        assert!(decoded.shadowsocks.outline_compat);
+        assert_eq!(
+            decoded.shadowsocks.metrics_listen,
+            cfg.shadowsocks.metrics_listen
+        );
+        assert_eq!(
+            decoded.shadowsocks.metrics_allow_from,
+            cfg.shadowsocks.metrics_allow_from
+        );
+    }
+
+    #[test]
+    fn outline_metrics_rejects_missing_listener_and_disabled_driver() {
+        let mut cfg = outline_config();
+        cfg.shadowsocks.metrics_listen = None;
+        assert!(cfg.validate().unwrap_err().contains("metrics_listen"));
+        cfg.shadowsocks.metrics_listen = Some("0.0.0.0:40387".parse().unwrap());
+        cfg.shadowsocks.enabled = false;
+        assert!(cfg.validate().unwrap_err().contains("shadowsocks.enabled"));
+        cfg.shadowsocks.outline_compat = false;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn outline_metrics_rejects_port_collisions() {
+        let mut cfg = outline_config();
+        cfg.upstream.enabled = true;
+        cfg.upstream.listen_port = 51821;
+        cfg.newv.enabled = true;
+        cfg.newv.metrics_listen = Some("0.0.0.0:9586".parse().unwrap());
+        for port in [
+            0,
+            cfg.shadowsocks.port,
+            cfg.shadowsocks.port_range.high,
+            cfg.http.listen.port(),
+            cfg.wireguard.port,
+            cfg.upstream.listen_port,
+            cfg.newv.listen.port(),
+            9586,
+        ] {
+            cfg.shadowsocks.metrics_listen = Some(([0, 0, 0, 0], port).into());
+            assert!(
+                cfg.validate_outline_metrics().is_err(),
+                "accepted port {port}"
+            );
+        }
+        cfg.shadowsocks.metrics_listen = Some("0.0.0.0:40387".parse().unwrap());
+        assert!(cfg.validate_outline_metrics().is_ok());
+    }
+
+    #[test]
+    fn outline_metrics_rejects_malformed_address_and_cidr() {
+        let text = serde_json::to_string(&outline_config()).unwrap();
+        assert!(
+            serde_json::from_str::<ProxyConfig>(&text.replace("0.0.0.0:40387", "bad")).is_err()
+        );
+        assert!(
+            serde_json::from_str::<ProxyConfig>(&text.replace("10.0.0.0/8", "10.0.0.0/99"))
+                .is_err()
+        );
+    }
 
     #[test]
     fn ol_validation_and_defaults() {

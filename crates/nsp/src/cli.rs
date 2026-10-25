@@ -555,6 +555,7 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
     cfg.wireguard.validate().map_err(anyhow::Error::msg)?;
     cfg.validate_upstream().map_err(anyhow::Error::msg)?;
     cfg.validate_newv().map_err(anyhow::Error::msg)?;
+    cfg.validate_outline_metrics().map_err(anyhow::Error::msg)?;
     cfg.shadowsocks
         .validate_port_in_range()
         .map_err(anyhow::Error::msg)?;
@@ -631,6 +632,32 @@ mod tests {
         let cli = Cli::try_parse_from(["nsp", "--config", path.to_str().unwrap()]).unwrap();
         let config = load_config(&cli.serve).unwrap();
         assert!(config.control.bootstrap_token.is_none());
+    }
+
+    #[test]
+    fn outline_metrics_collision_is_rechecked_after_cli_overrides() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nsp.toml");
+        std::fs::write(
+            &path,
+            r#"
+[shadowsocks]
+enabled = true
+outline_compat = true
+metrics_listen = "0.0.0.0:40387"
+"#,
+        )
+        .unwrap();
+        let cli = Cli::try_parse_from([
+            "nsp",
+            "--config",
+            path.to_str().unwrap(),
+            "--listen",
+            "40387",
+        ])
+        .unwrap();
+        let error = load_config(&cli.serve).unwrap_err();
+        assert!(error.to_string().contains("metrics_listen"), "{error}");
     }
 
     #[test]

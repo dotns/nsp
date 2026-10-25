@@ -134,6 +134,14 @@ apply_debounce_ms = 500
 limit_upload = true
 # Explicit resolver for all SS outbound domain lookups.
 # dns_server = "127.0.0.1:5353"
+# Standalone plaintext /metrics for Outline monitoring, independent of [metrics].
+# Only single-user ports are attributed; access_key is the user id.
+# Server transmit maps to c<p; receive maps to c>p.
+outline_compat = false
+# Required when enabled; must not overlap any SS port or other listener.
+# metrics_listen = "0.0.0.0:40387"
+# Empty allows all sources, matching the newv metrics listener.
+metrics_allow_from = []
 
 [proxy]
 # Off by default — exposing SOCKS5 / HTTP CONNECT on a public interface
