@@ -1,6 +1,6 @@
 # 20261025-0507-ss-udp-split-marking Keep Shadowsocks UDP working under split-tunnel marking
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-10-25 05:07
 - **approvedAt**: 2026-10-25 05:35
 - **relatedTask**: 20261025-0454-ss-udp-split-marking
@@ -101,4 +101,8 @@ marker.rs ~30, config ~30, ss-driver ~-60/+40, tests ~250.
 
 ## Annotations
 
-(none)
+- 2026-10-25 coordinator clarifications during implementation: the split
+  driver owns a one-time UDP SO_MARK probe before it publishes an active
+  marker (failure rejects the apply or reload, no fallback); the mark is
+  persisted like the other marks (migration 0025, settings save/load, API
+  status field).
