@@ -1,6 +1,6 @@
 # 20261025-1700-split-cn-set-cache Start the split driver from a cached CN set
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-10-25 17:00
 - **approvedAt**: 2026-10-25 17:03
 - **relatedTask**: 20261025-1700-split-cn-set-cache

@@ -1,6 +1,6 @@
 # 20261025-1700-split-cn-set-cache Start the split driver from a cached CN set
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **owner**: main/2026-10-25
 - **createdAt**: 2026-10-25 17:00
@@ -37,3 +37,5 @@ Caching the split CN set
 Follow-up from the outline pilot; tk #685, #686.
 
 Plan: [docs/plan/20261025-1700-split-cn-set-cache.md](../plan/20261025-1700-split-cn-set-cache.md).
+
+- complete: Implemented in 0db4dd16 (BKD et2iis2q): source fetch over a marked socket (hyper http1 + tokio-rustls, reqwest dropped from split-driver), CN set cached at <work_dir>/split/cn-ipv4.cidr with cache-first start and 5-min degraded retry, APNIC detection skips version/summary lines. Preflight: cache written on success, no-cache start fails, cached start succeeds with the fetch SYN leaving via btun0.
