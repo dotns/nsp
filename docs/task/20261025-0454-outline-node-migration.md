@@ -46,3 +46,9 @@ central outline Prometheus target 10.27.30.237:40387 is up again with
 access_key = backend key id. migrate-ol's conntrack cleanup was a no-op
 (port ranges are not matched by conntrack 1.4.8) and caused the ~90 s
 tunnel handshake delay of the first cutover; fixed in deploy a7452ea.
+
+2026-10-25 19:41 UTC pilot redeploy (nsp cb26502e): split source back to
+auto, cache seeded under /var/lib/nsp-ol/split; nsp started from the cache
+and refreshed APNIC through the tunnel about 5 s later (no degraded state).
+Restart took seconds instead of the 9.5 min of the 15:53 redeploy. Central
+Prometheus target up at 19:42:24.
