@@ -1478,7 +1478,7 @@ impl<'a> SsRepo<'a> {
     /// Fetch a single user row joined with its SS credential.
     pub async fn get_user(&self, id: &str) -> crate::Result<Option<SsUserRow>> {
         let row: Option<SsUserTuple> = sqlx::query_as(
-            "SELECT u.id, u.name, c.psk_enc, u.created_at, u.note, c.port, c.rate_kbps
+            "SELECT u.id, u.name, c.psk_enc, u.created_at, u.note, c.port, c.rate_kbps, c.method
              FROM users u
              INNER JOIN ss_credentials c ON c.user_id = u.id
              WHERE u.id = ? AND u.ss_enabled = 1
@@ -1501,7 +1501,7 @@ impl<'a> SsRepo<'a> {
     /// listener is still in use.
     pub async fn list_with_ports(&self) -> crate::Result<Vec<SsUserRow>> {
         let rows: Vec<SsUserTuple> = sqlx::query_as(
-            "SELECT u.id, u.name, c.psk_enc, u.created_at, u.note, c.port, c.rate_kbps
+            "SELECT u.id, u.name, c.psk_enc, u.created_at, u.note, c.port, c.rate_kbps, c.method
              FROM users u
              INNER JOIN ss_credentials c ON c.user_id = u.id
              WHERE u.ss_enabled = 1
@@ -1531,7 +1531,8 @@ impl<'a> SsRepo<'a> {
             "INSERT INTO ss_credentials(user_id, psk_enc, updated_at, port, rate_kbps) VALUES (?, ?, ?, NULL, 0)
              ON CONFLICT(user_id) DO UPDATE SET
                 psk_enc = excluded.psk_enc,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at,
+                method = excluded.method",
         )
         .bind(user_id)
         .bind(psk_enc)
@@ -1543,6 +1544,66 @@ impl<'a> SsRepo<'a> {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
+        Ok(())
+    }
+
+    /// Store an imported legacy password and enable SS atomically.
+    pub async fn upsert_legacy(
+        &self,
+        user_id: &str,
+        method: &str,
+        psk_enc: &[u8],
+        port: u16,
+        rate_kbps: u32,
+    ) -> crate::Result<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        Self::upsert_legacy_in(&mut tx, user_id, method, psk_enc, port, rate_kbps).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    /// Join a caller-owned import transaction; plaintext passwords never enter the repository.
+    pub async fn upsert_legacy_in(
+        conn: &mut sqlx::SqliteConnection,
+        user_id: &str,
+        method: &str,
+        psk_enc: &[u8],
+        port: u16,
+        rate_kbps: u32,
+    ) -> crate::Result<()> {
+        if !matches!(
+            method,
+            "chacha20-ietf-poly1305" | "aes-128-gcm" | "aes-256-gcm"
+        ) {
+            return Err(crate::DbError::Invalid(
+                "unsupported legacy SS method".into(),
+            ));
+        }
+        let port = ss_port_to_db(port)?;
+        let rate = ss_rate_to_db(rate_kbps)?;
+        let result = sqlx::query("UPDATE users SET ss_enabled = 1 WHERE id = ?")
+            .bind(user_id)
+            .execute(&mut *conn)
+            .await?;
+        if result.rows_affected() == 0 {
+            return Err(crate::DbError::NotFound);
+        }
+        sqlx::query(
+            "INSERT INTO ss_credentials(user_id, method, psk_enc, port, rate_kbps, updated_at)
+             VALUES (?, ?, ?, ?, ?, unixepoch())
+             ON CONFLICT(user_id) DO UPDATE SET method=excluded.method,
+                 psk_enc=excluded.psk_enc, port=excluded.port, rate_kbps=excluded.rate_kbps,
+                 updated_at=excluded.updated_at
+             WHERE method != excluded.method OR psk_enc != excluded.psk_enc
+                 OR port IS NOT excluded.port OR rate_kbps != excluded.rate_kbps",
+        )
+        .bind(user_id)
+        .bind(method)
+        .bind(psk_enc)
+        .bind(port)
+        .bind(rate)
+        .execute(&mut *conn)
+        .await?;
         Ok(())
     }
 
@@ -1653,11 +1714,13 @@ type SsUserTuple = (
     Option<String>,
     Option<i64>,
     i64,
+    String,
 );
 
 fn ss_user_row_from_tuple(t: SsUserTuple) -> crate::Result<SsUserRow> {
-    let (id, name, psk_enc, created_at, note, port, rate_kbps) = t;
+    let (id, name, psk_enc, created_at, note, port, rate_kbps, method) = t;
     Ok(SsUserRow {
+        method,
         id,
         name,
         psk_enc,
@@ -1708,6 +1771,7 @@ fn ss_rate_to_db(rate_kbps: u32) -> crate::Result<i64> {
 /// decrypt the blob at the edge so the DB layer never sees plaintext keys.
 #[derive(Debug, Clone)]
 pub struct SsUserRow {
+    pub method: String,
     pub id: String,
     pub name: String,
     pub psk_enc: Vec<u8>,
@@ -2689,6 +2753,53 @@ mod tests {
         })
         .await?;
         Ok(acc)
+    }
+
+    #[tokio::test]
+    async fn ss_legacy_method_constraints_and_reset() {
+        let (_dir, pool) = pool().await;
+        let ss = SsRepo::new(&pool);
+        UsersRepo::new(&pool)
+            .create("legacy", "legacy", None, None)
+            .await
+            .unwrap();
+        ss.enable_user("legacy", b"sealed").await.unwrap();
+        let method: String = sqlx::query_scalar("SELECT method FROM ss_credentials")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert_eq!(method, "2022-blake3-aes-128-gcm");
+        for (method, port, error) in [
+            ("aes-192-gcm", Some(11001), "CHECK"),
+            ("chacha20-ietf-poly1305", None, "legacy"),
+        ] {
+            let err = sqlx::query("UPDATE ss_credentials SET method = ?, port = ?")
+                .bind(method)
+                .bind(port)
+                .execute(&pool)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains(error), "{err}");
+        }
+        sqlx::query("DELETE FROM ss_credentials")
+            .execute(&pool)
+            .await
+            .unwrap();
+        let err = sqlx::query("INSERT INTO ss_credentials(user_id,psk_enc,updated_at,method) VALUES('legacy',X'00',0,'aes-128-gcm')")
+            .execute(&pool).await.unwrap_err();
+        assert!(err.to_string().contains("legacy"), "{err}");
+        ss.upsert_legacy("legacy", "aes-256-gcm", b"sealed", 11001, 512)
+            .await
+            .unwrap();
+        let row = ss.get_user("legacy").await.unwrap().unwrap();
+        assert_eq!(row.method, "aes-256-gcm");
+        assert_eq!(row.rate_kbps, 512);
+        assert!(ss.set_port("legacy", None).await.is_err());
+        ss.enable_user("legacy", b"new-sealed").await.unwrap();
+        assert_eq!(
+            ss.get_user("legacy").await.unwrap().unwrap().method,
+            "2022-blake3-aes-128-gcm"
+        );
     }
 
     #[tokio::test]

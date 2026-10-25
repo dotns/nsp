@@ -1,4 +1,4 @@
-//! Live Shadowsocks 2022 driver for nsp.
+//! Live Shadowsocks driver for nsp.
 //!
 //! Embeds `shadowsocks-service` as a library, owns an in-process
 //! `tokio::task` running a `Server::run()` future built from a
@@ -17,8 +17,8 @@ pub mod url;
 
 pub use counting::{ByteObserver, CountingStream, TrafficCounters};
 pub use driver::{
-    validate_port_bind, SsClientMaterial, SsDriver, SsDriverConfig, SsSnapshot, SsUserListing,
-    DEFAULT_APPLY_DEBOUNCE_MS,
+    validate_port_bind, LegacyUserSpec, SsClientMaterial, SsDriver, SsDriverConfig, SsSnapshot,
+    SsUserListing, DEFAULT_APPLY_DEBOUNCE_MS,
 };
 pub use error::SsError;
 pub use shaper::{

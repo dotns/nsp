@@ -53,6 +53,21 @@ pub fn build_ss_url(cfg: &ClientConfig<'_>) -> Result<String, SsError> {
     ))
 }
 
+/// Render a legacy AEAD password using SIP002 base64url userinfo.
+pub fn build_legacy_ss_url(
+    name: &str,
+    host: &str,
+    port: u16,
+    method: &str,
+    password: &str,
+) -> Result<String, SsError> {
+    let userinfo =
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(format!("{method}:{password}"));
+    let host = render_host(host)?;
+    let name = utf8_percent_encode(name, NON_ALPHANUMERIC);
+    Ok(format!("ss://{userinfo}@{host}:{port}#{name}"))
+}
+
 /// Hosts in an `ss://` URL can be either IP or DNS. IPv6 literals must be
 /// wrapped in `[..]` per RFC 3986; IPv4 and DNS names are emitted as-is.
 fn render_host(host: &str) -> Result<String, SsError> {
@@ -117,6 +132,29 @@ fn compute_scale(module_count: usize, border: usize, target_px: usize) -> usize 
 mod tests {
     use super::*;
 
+    #[test]
+    fn legacy_url_golden_roundtrip() {
+        use shadowsocks_service::shadowsocks::config::ServerConfig;
+        let url = build_legacy_ss_url(
+            "key one",
+            "::1",
+            11001,
+            "chacha20-ietf-poly1305",
+            "0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        assert_eq!(url, "ss://Y2hhY2hhMjAtaWV0Zi1wb2x5MTMwNTowMTIzNDU2Nzg5YWJjZGVmMDEyMzQ1Njc4OWFiY2RlZg@[::1]:11001#key%20one");
+        let parsed = ServerConfig::from_url(&url).unwrap();
+        assert_eq!(parsed.password(), "0123456789abcdef0123456789abcdef");
+        assert_eq!(parsed.method().to_string(), "chacha20-ietf-poly1305");
+        for method in ["aes-128-gcm", "aes-256-gcm"] {
+            let url = build_legacy_ss_url("key", "example.com", 11002, method, "p:@/密").unwrap();
+            let parsed = ServerConfig::from_url(&url).unwrap();
+            assert_eq!(parsed.password(), "p:@/密");
+            assert_eq!(parsed.method().to_string(), method);
+        }
+    }
+
     fn aead2022_128() -> CipherKind {
         "2022-blake3-aes-128-gcm".parse().unwrap()
     }
@@ -158,8 +196,7 @@ mod tests {
     }
 
     /// Round-trip: build the URL, hand it back to shadowsocks-rust's own
-    /// parser, confirm the PSK bytes decode correctly. Covers all
-    /// shadowsocks-rust-based clients (Outline, ClashX-rs, v2rayN, …).
+    /// parser, confirm the PSK bytes decode correctly for SS-2022 clients.
     #[test]
     fn url_parses_back_with_shadowsocks_rust() {
         use shadowsocks_service::shadowsocks::config::ServerConfig;

@@ -17,7 +17,7 @@ use axum::{
     Json, Router,
 };
 use nsp_db::{AuditRepo, DbError, SsRepo};
-use nsp_ss_driver::{driver::SsSlotSnapshot, validate_port_bind, SsDriver, SsSnapshot};
+use nsp_ss_driver::{driver::SsSlotSnapshot, SsDriver, SsSnapshot};
 use serde::{de, Deserialize, Serialize};
 
 use crate::{error::ApiError, routes::require_auth, state::AppState};
@@ -191,10 +191,6 @@ enum PortApiError {
 }
 
 impl PortApiError {
-    fn bad_request(msg: &'static str) -> Self {
-        Self::BadRequest(msg.to_owned())
-    }
-
     fn conflict(msg: &'static str) -> Self {
         Self::Conflict(msg.to_owned())
     }
@@ -223,6 +219,7 @@ impl From<nsp_ss_driver::SsError> for PortApiError {
     fn from(err: nsp_ss_driver::SsError) -> Self {
         match err {
             nsp_ss_driver::SsError::NotFound => Self::NotFound,
+            nsp_ss_driver::SsError::Io(err) => map_port_bind_error(err),
             nsp_ss_driver::SsError::Invalid(msg) => Self::BadRequest(msg),
             nsp_ss_driver::SsError::Db(db) => Self::from(db),
             nsp_ss_driver::SsError::NotRunning | nsp_ss_driver::SsError::Apply(_) => {
@@ -259,48 +256,6 @@ impl IntoResponse for PortApiError {
     }
 }
 
-struct PortPolicy {
-    bind: std::net::IpAddr,
-    default_port: u16,
-    range: nsp_core::config::PortRange,
-}
-
-async fn port_policy(driver: &SsDriver) -> PortPolicy {
-    PortPolicy {
-        bind: driver.listen_bind().await,
-        default_port: driver.listen_port().await,
-        range: driver.port_range(),
-    }
-}
-
-fn validate_port_policy(port: u16, policy: &PortPolicy) -> Result<(), PortApiError> {
-    if port < policy.range.low || port > policy.range.high {
-        return Err(PortApiError::bad_request(
-            "port outside shadowsocks.port_range",
-        ));
-    }
-    if port == policy.default_port {
-        return Err(PortApiError::bad_request(
-            "use null to share the default port",
-        ));
-    }
-    Ok(())
-}
-
-async fn ensure_port_available_for_user(
-    repo: &SsRepo<'_>,
-    user_id: &str,
-    port: u16,
-) -> Result<(), PortApiError> {
-    if repo.get_port(user_id).await? == Some(port) {
-        return Ok(());
-    }
-    if repo.port_in_use(port).await? {
-        return Err(PortApiError::conflict("port already in use"));
-    }
-    Ok(())
-}
-
 async fn ensure_ss_user_exists(repo: &SsRepo<'_>, user_id: &str) -> Result<(), PortApiError> {
     if repo.get_user(user_id).await?.is_none() {
         return Err(PortApiError::NotFound);
@@ -314,10 +269,6 @@ fn map_port_bind_error(err: std::io::Error) -> PortApiError {
     } else {
         PortApiError::Unavailable(err.to_string())
     }
-}
-
-fn ensure_port_bindable(bind: std::net::IpAddr, port: u16) -> Result<(), PortApiError> {
-    validate_port_bind(bind, port).map_err(map_port_bind_error)
 }
 
 fn map_set_port_json_rejection(err: JsonRejection) -> PortApiError {
@@ -450,9 +401,18 @@ async fn put_user_port(
         PortApiError::Unavailable("shadowsocks driver not initialised".to_owned())
     })?;
     let _mutation_guard = d.lock_user_mutation(&id).await;
-    let policy = port_policy(d).await;
     let repo = SsRepo::new(&state.db);
     ensure_ss_user_exists(&repo, &id).await?;
+    if req.port.is_none()
+        && repo
+            .get_user(&id)
+            .await?
+            .is_some_and(|row| row.method != "2022-blake3-aes-128-gcm")
+    {
+        return Err(PortApiError::conflict(
+            "legacy SS keys require a dedicated port",
+        ));
+    }
     let old_port = repo.get_port(&id).await?;
     let current_rate = repo.get_rate(&id).await?.unwrap_or(0);
     if req.port.is_none() && current_rate > 0 {
@@ -469,11 +429,7 @@ async fn put_user_port(
         ));
     }
     if let Some(port) = req.port {
-        validate_port_policy(port, &policy)?;
-        if old_port != Some(port) {
-            ensure_port_available_for_user(&repo, &id, port).await?;
-            ensure_port_bindable(policy.bind, port)?;
-        }
+        d.validate_user_port(&id, port).await?;
     }
 
     if !repo.set_port(&id, req.port).await? {
@@ -551,16 +507,9 @@ async fn port_preflight(
     let d = state.ss_driver.as_ref().ok_or_else(|| {
         PortApiError::Unavailable("shadowsocks driver not initialised".to_owned())
     })?;
-    let policy = port_policy(d).await;
-    validate_port_policy(req.port, &policy)?;
     let repo = SsRepo::new(&state.db);
     ensure_ss_user_exists(&repo, &id).await?;
-    if repo.get_port(&id).await? == Some(req.port) {
-        // The same user's already-bound port can't be probed without false conflict.
-        return Ok(Json(PortPreflightResponse { ok: true }));
-    }
-    ensure_port_available_for_user(&repo, &id, req.port).await?;
-    ensure_port_bindable(policy.bind, req.port)?;
+    d.validate_user_port(&id, req.port).await?;
 
     Ok(Json(PortPreflightResponse { ok: true }))
 }
@@ -878,6 +827,28 @@ mod tests {
                 .set_port(id, Some(port))
                 .await
                 .expect("set port"));
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_port_clear_and_rotation_return_conflict() {
+        let (_dir, state) = test_state().await;
+        create_ss_user_with_port(&state, "legacy", "legacy", 1, Some(4500)).await;
+        sqlx::query("UPDATE ss_credentials SET method='aes-128-gcm' WHERE user_id='legacy'")
+            .execute(&state.db)
+            .await
+            .unwrap();
+        let bearer = token(&state);
+        for (method, path, body) in [
+            (
+                Method::PUT,
+                "/api/users/legacy/ss/port",
+                Some(r#"{"port":null}"#),
+            ),
+            (Method::POST, "/api/users/legacy/ss/rotate", None),
+        ] {
+            let response = send(state.clone(), method, path, Some(&bearer), body).await;
+            assert_eq!(response.status(), StatusCode::CONFLICT);
         }
     }
 
