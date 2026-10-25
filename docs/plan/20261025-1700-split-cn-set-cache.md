@@ -112,3 +112,9 @@ About 450 LOC: source.rs (~120 incl. the marked connector), driver.rs
 - 2026-10-25 owner: asked why the download was slow when it could leave
   through the upstream; measured 8x faster via the tunnel, so routing the
   fetch by split policy became item 0 and the timeout change was dropped.
+- 2026-10-25 coordinator, during implementation: reqwest 0.12.28 exposes no
+  socket hook (connector_layer cannot reach the socket before connect), so the
+  source fetch uses a direct hyper http1 client over a tokio TcpSocket marked
+  with the existing marker.rs helper, TLS via tokio-rustls + webpki-roots as in
+  dns-driver. Only crates already in Cargo.lock become direct dependencies; no
+  new packages.
