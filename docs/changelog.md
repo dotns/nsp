@@ -1,5 +1,19 @@
 # Changelog
 
+## 2026-10-25 17:30 [completed]
+
+The split driver's own CN-set download now follows split routing: its socket
+carries the split mark for the destination (APNIC is non-CN, so it leaves
+through `interface_default`, e.g. the upstream tunnel). On a Guangzhou node
+the file took 38 s direct and 5 s through the tunnel. The fetch uses a direct
+hyper HTTP/1.1 client over a marked socket because reqwest exposes no socket
+hook. The last good CN set is cached at `<work_dir>/split/cn-ipv4.cidr`; a
+start with a valid cache applies it immediately and refreshes in the
+background, and a failed refresh keeps the applied set and retries every
+5 minutes. A file source holding the raw APNIC delegated file is detected
+again. See
+[20261025-1700-split-cn-set-cache](task/20261025-1700-split-cn-set-cache.md).
+
 ## 2026-10-25 14:30 [completed]
 
 Two follow-ups from the outline migration. (1) Shadowsocks tc shaping can run
