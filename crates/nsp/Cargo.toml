@@ -35,6 +35,8 @@ figment = { workspace = true }
 futures = { workspace = true }
 hyper = { workspace = true }
 metrics = { workspace = true }
+# Reuse the locked 0.10 digest API for the Outline password contract.
+md-5 = "0.10.6"
 metrics-exporter-prometheus = { workspace = true }
 hex = { workspace = true }
 hickory-proto = { workspace = true }

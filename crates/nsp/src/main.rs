@@ -299,9 +299,10 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
                     .await
                     .context("start split driver")?;
             } else if config.split_tunnel.enabled {
-                tracing::warn!(
-                    "split tunnel enabled but wireguard is disabled; split driver will not start"
-                );
+                split_driver
+                    .start_without_wireguard()
+                    .await
+                    .context("start split driver")?;
             }
             (Some(split_driver), split_marker)
         } else if config.split_tunnel.enabled {
@@ -636,18 +637,17 @@ async fn run_serve(args: cli::ServeArgs) -> anyhow::Result<()> {
         .transpose()
         .context("start managed control client")?;
 
-    let newv_tasks = match wg.clone() {
-        Some(wg) => newv::spawn(
-            &config,
-            pool.clone(),
-            wg,
-            dns_driver.clone(),
-            state.reconciler.clone(),
-        )
-        .await
-        .context("start the newv module")?,
-        None => Vec::new(),
-    };
+    let newv_tasks = newv::spawn(
+        &config,
+        pool.clone(),
+        wg.clone(),
+        ss_driver.clone(),
+        dns_driver.clone(),
+        upstream.clone(),
+        state.reconciler.clone(),
+    )
+    .await
+    .context("start the newv module")?;
 
     if let (Some(bundle), Some(wg_driver)) = (tls_bundle.as_ref(), wg.as_ref()) {
         server::publish_quic_certificate_metadata(

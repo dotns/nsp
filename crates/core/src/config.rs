@@ -171,6 +171,26 @@ impl ProxyConfig {
         if self.control.enabled {
             return Err("newv.enabled cannot be combined with control.enabled".to_owned());
         }
+        if newv.mode == NewvMode::Ol {
+            if !self.shadowsocks.enabled {
+                return Err("newv.mode ol requires shadowsocks.enabled".into());
+            }
+            if newv.route_id.as_deref().is_none_or(|id| {
+                id.rsplit_once(':').is_none_or(|(host, port)| {
+                    host.is_empty() || port.parse::<u16>().map_or(true, |p| p == 0)
+                })
+            }) {
+                return Err("newv.mode ol requires newv.route_id in host:port form".into());
+            }
+            if newv
+                .line_api_key
+                .as_ref()
+                .is_none_or(|s| s.expose_secret().is_empty())
+            {
+                return Err("newv.mode ol requires newv.line_api_key".into());
+            }
+            return newv.ol.validate();
+        }
         if !self.wireguard.enabled {
             return Err("newv.enabled requires wireguard.enabled".to_owned());
         }
@@ -443,6 +463,10 @@ fn parse_port_range_component(name: &str, component: &str) -> Result<u16, String
 
 #[derive(Debug, Clone, Deserialize)]
 struct ShadowsocksConfigDef {
+    #[serde(default = "default_true")]
+    limit_upload: bool,
+    #[serde(default)]
+    dns_server: Option<SocketAddr>,
     enabled: bool,
     bind: IpAddr,
     port: u16,
@@ -456,6 +480,8 @@ struct ShadowsocksConfigDef {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ShadowsocksConfig {
+    pub limit_upload: bool,
+    pub dns_server: Option<SocketAddr>,
     pub enabled: bool,
     pub bind: IpAddr,
     pub port: u16,
@@ -475,6 +501,8 @@ impl<'de> Deserialize<'de> for ShadowsocksConfig {
     {
         let cfg = ShadowsocksConfigDef::deserialize(deserializer)?;
         let cfg = Self {
+            limit_upload: cfg.limit_upload,
+            dns_server: cfg.dns_server,
             enabled: cfg.enabled,
             bind: cfg.bind,
             port: cfg.port,
@@ -492,6 +520,8 @@ impl<'de> Deserialize<'de> for ShadowsocksConfig {
 impl Default for ShadowsocksConfig {
     fn default() -> Self {
         Self {
+            limit_upload: true,
+            dns_server: None,
             enabled: false,
             bind: IpAddr::from([0, 0, 0, 0]),
             port: 4433,
@@ -517,6 +547,10 @@ impl ShadowsocksConfig {
     pub fn validate_port_range(&self) -> Result<(), String> {
         self.validate_port_in_range()
     }
+}
+
+fn default_true() -> bool {
+    true
 }
 
 fn default_ss_apply_debounce_ms() -> u64 {
@@ -1273,11 +1307,75 @@ fn default_control_status_interval_secs() -> u64 {
     60
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum NewvMode {
+    #[default]
+    Wg,
+    Ol,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NewvOlConfig {
+    pub api_url: String,
+    #[serde(deserialize_with = "de_opt_secret", serialize_with = "ser_opt_secret")]
+    pub mgmt_secret: Option<SecretString>,
+    pub rate_mbps: u32,
+    pub vip_rate_mbps: u32,
+    pub limited_rate_mbps: u32,
+    pub bandwidth_interface: String,
+    pub sync_interval_secs: u64,
+}
+
+impl Default for NewvOlConfig {
+    fn default() -> Self {
+        Self {
+            api_url: String::new(),
+            mgmt_secret: None,
+            rate_mbps: 2,
+            vip_rate_mbps: 8,
+            limited_rate_mbps: 1,
+            bandwidth_interface: String::new(),
+            sync_interval_secs: 30,
+        }
+    }
+}
+
+impl NewvOlConfig {
+    fn validate(&self) -> Result<(), String> {
+        if !(self.api_url.starts_with("http://") || self.api_url.starts_with("https://"))
+            || self.api_url.split("://").nth(1).is_none_or(str::is_empty)
+        {
+            return Err("newv.ol.api_url requires an HTTP(S) URL".into());
+        }
+        if self
+            .mgmt_secret
+            .as_ref()
+            .is_none_or(|s| s.expose_secret().is_empty())
+        {
+            return Err("newv.ol.mgmt_secret is required".into());
+        }
+        if self.sync_interval_secs == 0 {
+            return Err("newv.ol.sync_interval_secs must be positive".into());
+        }
+        if [self.rate_mbps, self.vip_rate_mbps, self.limited_rate_mbps]
+            .iter()
+            .any(|r| *r == 0 || *r > 1000)
+        {
+            return Err("newv.ol rates must be between 1 and 1000 Mbit/s".into());
+        }
+        Ok(())
+    }
+}
+
 /// newv node contract: the reports a newv central backend expects from a
 /// WireGuard node. Standalone nodes only; see `docs/newv.md`.
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NewvConfig {
+    pub mode: NewvMode,
+    pub ol: NewvOlConfig,
     pub enabled: bool,
     /// Line id sent in both reports. Defaults to
     /// `<http.domain>:<wireguard.port>`.
@@ -1315,6 +1413,8 @@ pub struct NewvConfig {
 impl Default for NewvConfig {
     fn default() -> Self {
         Self {
+            mode: NewvMode::Wg,
+            ol: NewvOlConfig::default(),
             enabled: false,
             route_id: None,
             report_url: None,
@@ -1390,6 +1490,44 @@ mod tests {
         providers::{Format, Serialized, Toml},
         Figment,
     };
+
+    #[test]
+    fn ol_validation_and_defaults() {
+        let old = decode_config("").unwrap();
+        assert_eq!(old.newv.mode, NewvMode::Wg);
+        assert!(old.shadowsocks.limit_upload);
+        assert!(old.shadowsocks.dns_server.is_none());
+        let base = r#"
+[shadowsocks]
+enabled = true
+[newv]
+enabled = true
+mode = "ol"
+route_id = "192.0.2.1:10001"
+line_api_key = "test-key"
+[newv.ol]
+api_url = "https://example.test"
+mgmt_secret = "test-secret"
+"#;
+        let cfg = decode_config(base).unwrap();
+        assert!(!cfg.wireguard.enabled);
+        assert_eq!(cfg.newv.ol.rate_mbps, 2);
+        assert_eq!(cfg.newv.ol.vip_rate_mbps, 8);
+        assert_eq!(cfg.newv.ol.limited_rate_mbps, 1);
+        assert_eq!(cfg.newv.ol.sync_interval_secs, 30);
+        for (old, new) in [
+            ("enabled = true", "enabled = false"),
+            ("mode = \"ol\"", "mode = \"invalid\""),
+            ("192.0.2.1:10001", ""),
+            ("test-key", ""),
+            ("test-secret", ""),
+            ("https://example.test", ""),
+        ] {
+            assert!(decode_config(&base.replacen(old, new, 1)).is_err(), "{old}");
+        }
+        assert!(decode_config(&format!("{base}sync_interval_secs = 0\n")).is_err());
+        assert!(decode_config(&format!("{base}[control]\nenabled = true\n")).is_err());
+    }
 
     fn decode_config(toml: &str) -> Result<ProxyConfig, Box<figment::Error>> {
         Figment::from(Serialized::defaults(ProxyConfig::default()))

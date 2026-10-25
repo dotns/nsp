@@ -130,6 +130,10 @@ port_range = "4433-4633"
 ingress_devs = []
 # Debounce window (ms) for coalescing Shadowsocks apply bursts.
 apply_debounce_ms = 500
+# Outline nodes use download-only shaping.
+limit_upload = true
+# Explicit resolver for all SS outbound domain lookups.
+# dns_server = "127.0.0.1:5353"
 
 [proxy]
 # Off by default — exposing SOCKS5 / HTTP CONNECT on a public interface
@@ -188,9 +192,10 @@ timeout_secs = 10
 status_interval_secs = 60
 
 # newv node contract (docs/newv.md): send the reports a newv central backend
-# expects from a WireGuard node. Standalone nodes only; needs WireGuard.
+# expects from a WireGuard or Outline node. Standalone nodes only.
 [newv]
 enabled = false
+mode = "wg" # "ol" requires Shadowsocks instead of WireGuard
 # Peer pushes from the backend: listener, shared key (or NSP_NEWV_VERIFY_KEY)
 # and the backend's addresses.
 listen = "0.0.0.0:45996"
@@ -212,6 +217,16 @@ peer_rate_kbps = 30000
 dns_probe_name = "google.com"
 # URLs probed for the network status bit; set when none answers.
 net_probes = []
+
+[newv.ol]
+# Required in OL mode, together with newv.route_id and newv.line_api_key.
+api_url = ""
+# mgmt_secret = "" # Prefer NSP_NEWV_OL_MGMT_SECRET.
+rate_mbps = 2
+vip_rate_mbps = 8
+limited_rate_mbps = 1
+bandwidth_interface = "" # Empty selects the default-route interface.
+sync_interval_secs = 30
 
 # Built-in DNS forwarder. Two listen IPs route to two independent upstream
 # groups so peers can pick a primary/secondary resolver pair. See

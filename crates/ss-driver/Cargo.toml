@@ -41,6 +41,7 @@ uuid = { workspace = true }
 
 shadowsocks-service = { version = "~1.25.0", default-features = false, features = [
     "server",
+    "hickory-dns",
     "aead-cipher-2022",
     "aead-cipher",
     "security-replay-attack-detect",

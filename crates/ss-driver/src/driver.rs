@@ -141,6 +141,8 @@ const REBIND_RETRY_BACKOFF: Duration = Duration::from_millis(100);
 /// Static parameters the driver needs at construction time.
 #[derive(Clone)]
 pub struct SsDriverConfig {
+    pub limit_upload: bool,
+    pub dns_server: Option<SocketAddr>,
     pub bind: IpAddr,
     pub port: u16,
     pub port_range: PortRange,
@@ -177,6 +179,8 @@ impl SsDriverConfig {
             .parse()
             .expect("builtin cipher name must parse");
         Self {
+            limit_upload: true,
+            dns_server: None,
             bind,
             port,
             port_range: PortRange::default(),
@@ -205,6 +209,8 @@ impl SsDriverConfig {
         .with_port_range(config.shadowsocks.port_range)
         .with_ingress_devs(config.shadowsocks.ingress_devs.clone())
         .with_wan_interface(config.wireguard.wan_interface.clone());
+        driver.limit_upload = config.shadowsocks.limit_upload;
+        driver.dns_server = config.shadowsocks.dns_server;
         driver.managed = config.control.enabled;
         driver
     }
@@ -341,7 +347,55 @@ struct Listen {
     public_host: String,
 }
 
+type ActivityEntries = HashMap<(String, u16, IpAddr), Instant>;
+
+#[derive(Clone, Default)]
+struct ClientActivity(Arc<std::sync::Mutex<ActivityEntries>>);
+
+impl ClientActivity {
+    fn record(&self, user: &str, port: u16, ip: IpAddr, at: Instant) {
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|_, seen| at.saturating_duration_since(*seen) < Duration::from_secs(300));
+        entries.insert((user.to_owned(), port, ip), at);
+    }
+
+    fn snapshot(&self, window: Duration) -> Vec<(String, u16, IpAddr, Instant)> {
+        let now = Instant::now();
+        let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|_, seen| now.saturating_duration_since(*seen) < Duration::from_secs(300));
+        entries
+            .iter()
+            .filter(|(_, seen)| now.saturating_duration_since(**seen) < window)
+            .map(|((user, port, ip), seen)| (user.clone(), *port, *ip, *seen))
+            .collect()
+    }
+}
+
+#[derive(Clone)]
+struct SlotRuntime {
+    activity: ClientActivity,
+    user_id: Option<String>,
+    port: u16,
+    limit_upload: bool,
+    dns_server: Option<SocketAddr>,
+}
+
+impl Default for SlotRuntime {
+    fn default() -> Self {
+        Self {
+            activity: ClientActivity::default(),
+            user_id: None,
+            port: 0,
+            limit_upload: true,
+            dns_server: None,
+        }
+    }
+}
+
 struct Inner {
+    activity: ClientActivity,
+    limit_upload: bool,
+    dns_server: Option<SocketAddr>,
     db: Pool,
     master_key: Arc<MasterKey>,
     /// Live listener settings. Guarded by an `RwLock` so
@@ -503,6 +557,7 @@ impl SlotFlowStat {
 }
 
 struct RunState {
+    limit_upload: bool,
     server_psk: Option<[u8; PSK_LEN]>,
     slots: HashMap<u16, ServerSlot>,
     retired_sessions: Vec<std::sync::Weak<ManagedSsSessions>>,
@@ -523,6 +578,7 @@ struct RunState {
 impl Default for RunState {
     fn default() -> Self {
         Self {
+            limit_upload: true,
             server_psk: None,
             slots: HashMap::new(),
             retired_sessions: Vec::new(),
@@ -622,6 +678,9 @@ impl SsDriver {
         let mut legacy_context = Context::new(ServerType::Server);
         legacy_context.set_replay_attack_policy(ReplayAttackPolicy::Reject);
         let inner = Arc::new(Inner {
+            activity: ClientActivity::default(),
+            limit_upload: config.limit_upload,
+            dns_server: config.dns_server,
             db,
             master_key,
             listen: RwLock::new(Listen {
@@ -638,7 +697,10 @@ impl SsDriver {
             legacy_context: Arc::new(legacy_context),
             debounce: config.debounce,
             lifecycle: Mutex::new(()),
-            state: RwLock::new(RunState::default()),
+            state: RwLock::new(RunState {
+                limit_upload: config.limit_upload,
+                ..RunState::default()
+            }),
             apply_ch: RwLock::new(ApplyChannel::fresh()),
             metrics: Metrics::default(),
             availability_cache: RwLock::new(None),
@@ -646,6 +708,11 @@ impl SsDriver {
             marker,
         });
         Self { inner }
+    }
+
+    /// Recent TCP handshakes and UDP arrivals; UDP is observed before authentication.
+    pub fn client_activity(&self, window: Duration) -> Vec<(String, u16, IpAddr, Instant)> {
+        self.inner.activity.snapshot(window)
     }
 
     pub async fn listen_port(&self) -> u16 {
@@ -1138,30 +1205,50 @@ impl SsDriver {
         Ok(())
     }
 
-    /// Import a batch atomically, then apply once. Unchanged credentials retain their ciphertext.
-    pub async fn apply_legacy_users(&self, specs: &[LegacyUserSpec]) -> Result<(), SsError> {
+    /// Validate an import batch without changing users or checking current port ownership.
+    /// Callers moving ports can preflight before deleting the previous holders.
+    pub async fn validate_legacy_users(&self, specs: &[LegacyUserSpec]) -> Result<(), SsError> {
         if self.inner.managed {
             return Err(SsError::Invalid(
                 "legacy SS keys are forbidden in managed mode".into(),
             ));
         }
-        let ids: BTreeSet<_> = specs.iter().map(|spec| spec.user_id.as_str()).collect();
-        if ids.len() != specs.len() {
-            return Err(SsError::Invalid("duplicate SS user in batch".into()));
-        }
-        let mut guards = Vec::with_capacity(ids.len());
-        for id in ids {
-            guards.push(self.lock_user_mutation(id).await);
-        }
+        let listen = self.inner.listen.read().await;
+        let mut ids = BTreeSet::new();
         let mut ports = BTreeSet::new();
         for spec in specs {
             validate_name(&spec.name)?;
             legacy_method(&spec.method)?;
-            if spec.user_id.is_empty() || !ports.insert(spec.port) {
+            if spec.user_id.is_empty() || !ids.insert(&spec.user_id) || !ports.insert(spec.port) {
                 return Err(SsError::Invalid(
-                    "duplicate port or empty SS user ID".into(),
+                    "duplicate SS user or port, or empty user ID".into(),
                 ));
             }
+            if spec.port == 0
+                || spec.port < self.inner.port_range.low
+                || spec.port > self.inner.port_range.high
+                || spec.port == listen.port
+            {
+                return Err(SsError::Invalid("invalid dedicated SS port".into()));
+            }
+            if spec.rate_kbps > 1_000_000 {
+                return Err(SsError::Invalid(
+                    "SS rate must be between 0 and 1000000 kbit/s".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Import a batch atomically, then apply once. Unchanged credentials retain their ciphertext.
+    pub async fn apply_legacy_users(&self, specs: &[LegacyUserSpec]) -> Result<(), SsError> {
+        self.validate_legacy_users(specs).await?;
+        let ids: BTreeSet<_> = specs.iter().map(|spec| spec.user_id.as_str()).collect();
+        let mut guards = Vec::with_capacity(ids.len());
+        for id in ids {
+            guards.push(self.lock_user_mutation(id).await);
+        }
+        for spec in specs {
             self.validate_user_port(&spec.user_id, spec.port).await?;
         }
         let dk = self.inner.master_key.data_key();
@@ -2167,8 +2254,12 @@ fn build_current_ss_tc_shaping_plan(
             udp_enabled: true,
         })
         .collect::<Vec<_>>();
-    let tc_desired =
-        build_ss_tc_desired_set_for_rates(&state.available_devs, &mut state.class_ids, slots)?;
+    let tc_desired = build_ss_tc_desired_set_for_rates(
+        &state.available_devs,
+        &mut state.class_ids,
+        slots,
+        state.limit_upload,
+    )?;
     Ok(Some(SsShapingPlan {
         tc_manager: Some(tc_manager),
         tc_desired,
@@ -2247,13 +2338,19 @@ fn build_ss_tc_desired_set(
             udp_enabled: true,
         })
         .collect::<Vec<_>>();
-    build_ss_tc_desired_set_for_rates(&state.available_devs, &mut state.class_ids, slots)
+    build_ss_tc_desired_set_for_rates(
+        &state.available_devs,
+        &mut state.class_ids,
+        slots,
+        state.limit_upload,
+    )
 }
 
 fn build_ss_tc_desired_set_for_rates<I>(
     available_devs: &[String],
     class_ids: &mut SsClassIdAllocator,
     slots: I,
+    limit_upload: bool,
 ) -> Result<Vec<DesiredClass>, SsError>
 where
     I: IntoIterator<Item = SsTcSlotRate>,
@@ -2298,7 +2395,7 @@ where
                 filter: FilterSpec::UdpSrcPort(port),
             });
         }
-        for ingress_dev in available_devs {
+        for ingress_dev in available_devs.iter().filter(|_| limit_upload) {
             classes.push(DesiredClass {
                 class_dev: format!("nsp-ifb-{ingress_dev}"),
                 redirect_from: Some(ingress_dev.clone()),
@@ -2415,6 +2512,13 @@ async fn spawn_slot(
         }),
         limiter,
         inner.legacy_context.clone(),
+        SlotRuntime {
+            activity: inner.activity.clone(),
+            user_id: (users.len() == 1).then(|| users[0].user_id.clone()),
+            port: desired.port,
+            limit_upload: inner.limit_upload,
+            dns_server: inner.dns_server,
+        },
     ))
     .await?;
     Ok(ServerSlot {
@@ -2491,9 +2595,10 @@ async fn spawn_server_from_config(
     marker: Arc<dyn SplitMarker>,
     limiter: Option<PortLimiter>,
     legacy_context: SharedContext,
+    runtime: SlotRuntime,
 ) -> Result<SpawnedServer, SsError> {
     let (flow_stat, server) =
-        build_single_server_with_retry(config, marker, limiter, legacy_context).await?;
+        build_single_server_with_retry(config, marker, limiter, legacy_context, runtime).await?;
     let managed_sessions = server.managed_sessions.clone();
     let cancel = CancellationToken::new();
     let child = cancel.clone();
@@ -2517,8 +2622,9 @@ async fn spawn_server_from_config(
     _marker: Arc<dyn SplitMarker>,
     limiter: Option<PortLimiter>,
     legacy_context: SharedContext,
+    runtime: SlotRuntime,
 ) -> Result<SpawnedServer, SsError> {
-    let _ = legacy_context;
+    let _ = (legacy_context, runtime);
     tests::spawn_server_from_config(config, limiter).await
 }
 
@@ -2657,6 +2763,7 @@ struct MarkedTcpServer {
     svr_cfg: ServerConfig,
     listener: ProxyListener,
     crypto_context: SharedContext,
+    runtime: SlotRuntime,
     marker: Arc<dyn SplitMarker>,
     limiter: Option<PortLimiter>,
 }
@@ -2680,6 +2787,7 @@ impl MarkedTcpServer {
             svr_cfg,
             listener,
             crypto_context,
+            runtime: SlotRuntime::default(),
             marker,
             limiter,
         })
@@ -2704,8 +2812,11 @@ impl MarkedTcpServer {
                     continue;
                 }
             };
-            let local_stream =
-                MonProxyStream::from_stream(RatedStream::new(local_stream, limiter), flow_stat);
+            let local_stream = MonProxyStream::from_stream(
+                RatedStream::new(local_stream, limiter)
+                    .with_limit_upload(self.runtime.limit_upload),
+                flow_stat,
+            );
             let local_stream = ProxyServerStream::from_stream_with_user_manager(
                 self.crypto_context.clone(),
                 local_stream,
@@ -2731,6 +2842,7 @@ impl MarkedTcpServer {
                 context: self.context.clone(),
                 method: self.svr_cfg.method(),
                 peer_addr,
+                runtime: self.runtime.clone(),
                 stream: local_stream,
                 timeout: self.svr_cfg.timeout(),
                 marker: self.marker.clone(),
@@ -2763,6 +2875,7 @@ struct MarkedUdpServer {
     config: ServerConfig,
     accept_opts: AcceptOpts,
     connect_opts: ConnectOpts,
+    dns_resolver: Option<Arc<shadowsocks_service::shadowsocks::dns_resolver::DnsResolver>>,
     updates: mpsc::Receiver<UdpUpdate>,
     flow: Arc<std::sync::Mutex<UdpFlowStat>>,
 }
@@ -2781,6 +2894,7 @@ impl MarkedUdpServer {
                     let mut config = self.config.clone();
                     config.set_user_manager((*update.manager).clone());
                     let mut builder = ServerBuilder::new(config);
+                    if let Some(resolver) = &self.dns_resolver { builder.set_dns_resolver(resolver.clone()); }
                     builder.set_accept_opts(self.accept_opts.clone());
                     builder.set_connect_opts(self.connect_opts.clone());
                     let flow = builder.flow_stat();
@@ -2824,6 +2938,7 @@ impl MarkedUdpServer {
 }
 
 struct MarkedUdpProxy {
+    runtime: SlotRuntime,
     listener: Arc<SsUdpSocket>,
     upstream_addr: SocketAddr,
     limiter: Option<PortLimiter>,
@@ -2847,6 +2962,7 @@ impl MarkedUdpProxy {
             "shadowsocks udp rate proxy listening"
         );
         Ok(Self {
+            runtime: SlotRuntime::default(),
             listener,
             upstream_addr,
             limiter,
@@ -2875,7 +2991,7 @@ impl MarkedUdpProxy {
                 }
                 packet = self.listener.recv_from(&mut buffer) => {
                     let (n, peer_addr) = packet?;
-                    if let Some(limiter) = self.limiter.as_ref() {
+                    if let Some(limiter) = self.limiter.as_ref().filter(|_| self.runtime.limit_upload) {
                         limiter.acquire_datagram(n).await;
                     }
                     self.send_to_upstream(peer_addr, buffer[..n].to_vec()).await?;
@@ -2885,6 +3001,11 @@ impl MarkedUdpProxy {
     }
 
     async fn send_to_upstream(&mut self, peer_addr: SocketAddr, data: Vec<u8>) -> io::Result<()> {
+        if let Some(user) = &self.runtime.user_id {
+            self.runtime
+                .activity
+                .record(user, self.runtime.port, peer_addr.ip(), Instant::now());
+        }
         if !self.associations.contains_key(&peer_addr) {
             if self.associations.len() >= MAX_UDP_PROXY_ASSOCIATIONS {
                 self.evict_lru_association();
@@ -3026,6 +3147,22 @@ impl MarkedUdpProxyAssociation {
     }
 }
 
+async fn custom_dns_resolver(
+    server: SocketAddr,
+) -> io::Result<shadowsocks_service::shadowsocks::dns_resolver::DnsResolver> {
+    use shadowsocks_service::{config::DnsConfig, shadowsocks::dns_resolver::DnsResolver};
+    let mut config = SsServiceConfig::new(ConfigType::Server);
+    config
+        .set_dns_formatted(&server.to_string())
+        .map_err(io::Error::other)?;
+    let DnsConfig::HickoryDns(dns) = config.dns else {
+        return Err(io::Error::other(
+            "custom DNS configuration did not select hickory",
+        ));
+    };
+    DnsResolver::hickory_resolver(dns, None, ConnectOpts::default()).await
+}
+
 fn loopback_any(addr: SocketAddr) -> SocketAddr {
     match addr {
         SocketAddr::V4(_) => SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0)),
@@ -3048,6 +3185,7 @@ struct MarkedTcpServerClient {
     context: Arc<ServiceContext>,
     method: CipherKind,
     peer_addr: SocketAddr,
+    runtime: SlotRuntime,
     stream: ProxyServerStream<MonProxyStream<RatedStream<TokioTcpStream>>>,
     managed_sessions: Arc<ManagedSsSessions>,
     timeout: Option<Duration>,
@@ -3101,6 +3239,14 @@ impl MarkedTcpServerClient {
         };
 
         if !self.managed_sessions.managed_authentication {
+            if let Some(user) = &self.runtime.user_id {
+                self.runtime.activity.record(
+                    user,
+                    self.runtime.port,
+                    self.peer_addr.ip(),
+                    Instant::now(),
+                );
+            }
             return self.relay(target_addr).await;
         }
         let key = self
@@ -3116,6 +3262,12 @@ impl MarkedTcpServerClient {
             let registration = sessions.tasks.token();
             (sessions, registration)
         };
+        self.runtime.activity.record(
+            sessions.user.name(),
+            self.runtime.port,
+            self.peer_addr.ip(),
+            Instant::now(),
+        );
         let result = tokio::select! {
             biased;
             _ = sessions.cancel.cancelled() => Ok(()),
@@ -3276,6 +3428,7 @@ async fn build_single_server_with_marker(
     marker: Arc<dyn SplitMarker>,
     limiter: Option<PortLimiter>,
     legacy_context: SharedContext,
+    runtime: SlotRuntime,
 ) -> io::Result<(SlotFlowStat, MarkedServer)> {
     debug_assert_eq!(config.config_type, ConfigType::Server);
     let inst = config.server.into_iter().next().ok_or_else(|| {
@@ -3289,29 +3442,37 @@ async fn build_single_server_with_marker(
     let mut accept_opts = AcceptOpts::default();
     accept_opts.tcp.keepalive = Some(SERVER_DEFAULT_KEEPALIVE);
 
-    let context = Arc::new(ServiceContext::new());
+    let dns_resolver = match runtime.dns_server {
+        Some(server) => Some(Arc::new(custom_dns_resolver(server).await?)),
+        None => None,
+    };
+    let mut context = ServiceContext::new();
+    if let Some(resolver) = &dns_resolver {
+        context.set_dns_resolver(resolver.clone());
+    }
+    let context = Arc::new(context);
     let flow_stat = context.flow_stat();
     let mode = svr_cfg.mode();
     let udp_relay_mark = marker.udp_relay_mark();
     let managed_sessions = Arc::new(ManagedSsSessions::from_config(&svr_cfg));
 
     let tcp = if mode.enable_tcp() {
-        Some(Box::new(
-            MarkedTcpServer::new(
-                context.clone(),
-                svr_cfg.clone(),
-                accept_opts.clone(),
-                marker.clone(),
-                limiter.clone(),
-                managed_sessions.clone(),
-                if svr_cfg.user_manager().is_none() {
-                    legacy_context
-                } else {
-                    context.context()
-                },
-            )
-            .await?,
-        ))
+        let mut tcp = MarkedTcpServer::new(
+            context.clone(),
+            svr_cfg.clone(),
+            accept_opts.clone(),
+            marker.clone(),
+            limiter.clone(),
+            managed_sessions.clone(),
+            if svr_cfg.user_manager().is_none() {
+                legacy_context
+            } else {
+                context.context()
+            },
+        )
+        .await?;
+        tcp.runtime = runtime.clone();
+        Some(Box::new(tcp))
     } else {
         None
     };
@@ -3324,6 +3485,9 @@ async fn build_single_server_with_marker(
         udp_svr_cfg.set_mode(Mode::UdpOnly);
         udp_svr_cfg.set_addr(loopback_any(public_addr));
         let mut builder = ServerBuilder::new(udp_svr_cfg.clone());
+        if let Some(resolver) = &dns_resolver {
+            builder.set_dns_resolver(resolver.clone());
+        }
         builder.set_accept_opts(accept_opts.clone());
         let connect_opts = ConnectOpts {
             #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -3337,7 +3501,7 @@ async fn build_single_server_with_marker(
             .udp_server()
             .ok_or_else(|| io::Error::other("ss udp upstream missing"))?
             .local_addr()?;
-        let proxy = MarkedUdpProxy::bind(
+        let mut proxy = MarkedUdpProxy::bind(
             public_addr,
             upstream_addr,
             accept_opts.clone(),
@@ -3345,6 +3509,7 @@ async fn build_single_server_with_marker(
             managed_sessions.tasks.clone(),
         )
         .await?;
+        proxy.runtime = runtime;
         let flow = Arc::new(std::sync::Mutex::new(UdpFlowStat {
             current: udp_flow_stat,
             retired_rx: 0,
@@ -3359,6 +3524,7 @@ async fn build_single_server_with_marker(
             config: udp_svr_cfg,
             accept_opts,
             connect_opts,
+            dns_resolver,
             updates: receiver,
             flow,
         }))
@@ -3394,6 +3560,7 @@ async fn build_single_server_with_retry(
     marker: Arc<dyn SplitMarker>,
     limiter: Option<PortLimiter>,
     legacy_context: SharedContext,
+    runtime: SlotRuntime,
 ) -> Result<(SlotFlowStat, MarkedServer), SsError> {
     let svr_cfg = config
         .server
@@ -3414,6 +3581,7 @@ async fn build_single_server_with_retry(
             marker.clone(),
             limiter.clone(),
             legacy_context.clone(),
+            runtime.clone(),
         )
         .await
         {
@@ -3747,6 +3915,216 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn client_activity_tracks_users_ports_and_prunes() {
+        let activity = ClientActivity::default();
+        let now = Instant::now();
+        let ip = "198.51.100.1".parse().unwrap();
+        activity.record("alice", 14001, ip, now - Duration::from_secs(301));
+        activity.record("bob", 14002, ip, now - Duration::from_secs(119));
+        activity.record("bob", 14002, ip, now);
+        let active = activity.snapshot(Duration::from_secs(120));
+        assert_eq!(active.len(), 1);
+        assert_eq!(
+            (&active[0].0, active[0].1, active[0].2),
+            (&"bob".to_owned(), 14002, ip)
+        );
+        assert_eq!(activity.snapshot(Duration::from_secs(600)).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn custom_dns_resolver_uses_configured_server() {
+        let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let method = "chacha20-ietf-poly1305".parse().unwrap();
+        let cfg = build_service_config(
+            "127.0.0.1".parse().unwrap(),
+            0,
+            method,
+            &SlotAuth::Legacy {
+                method,
+                user_id: "alice".into(),
+                password: "test-password".into(),
+            },
+        )
+        .unwrap();
+        let (_, server) = build_single_server_with_marker(
+            cfg,
+            Arc::new(NoopMarker),
+            None,
+            Context::new_shared(ServerType::Server),
+            SlotRuntime {
+                dns_server: Some(addr),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let context = server.tcp.as_ref().unwrap().context.clone();
+        assert!(std::ptr::eq(
+            context.dns_resolver(),
+            server
+                .udp
+                .as_ref()
+                .unwrap()
+                .dns_resolver
+                .as_ref()
+                .unwrap()
+                .as_ref()
+        ));
+        let query = tokio::spawn(async move {
+            context
+                .dns_resolver()
+                .resolve("outline.example.com", 443)
+                .await
+                .map(|r| r.collect::<Vec<_>>())
+        });
+        let mut buf = [0u8; 512];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(n > 12);
+        assert!(buf[..n].windows(7).any(|w| w == b"outline"));
+        query.abort();
+    }
+
+    #[tokio::test]
+    async fn legacy_tcp_activity_and_flow_directions() {
+        use shadowsocks_service::shadowsocks::relay::tcprelay::ProxyClientStream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let activity = ClientActivity::default();
+        let method = "chacha20-ietf-poly1305".parse().unwrap();
+        let cfg = build_service_config(
+            "127.0.0.1".parse().unwrap(),
+            0,
+            method,
+            &SlotAuth::Legacy {
+                method,
+                user_id: "alice".into(),
+                password: "test-password".into(),
+            },
+        )
+        .unwrap();
+        let (flow, server) = build_single_server_with_marker(
+            cfg,
+            Arc::new(NoopMarker),
+            None,
+            Context::new_shared(ServerType::Server),
+            SlotRuntime {
+                activity: activity.clone(),
+                user_id: Some("alice".into()),
+                port: 14519,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let addr = server.tcp.as_ref().unwrap().listener.local_addr().unwrap();
+        let sessions = server.managed_sessions.clone();
+        let server_task = tokio::spawn(server.run());
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let target_task = tokio::spawn(async move {
+            let (mut stream, _) = target.accept().await.unwrap();
+            let mut upload = [0; 4096];
+            stream.read_exact(&mut upload).await.unwrap();
+            assert_eq!(upload, [7; 4096]);
+            stream.write_all(&[9; 128]).await.unwrap();
+        });
+        let config = ServerConfig::new(addr, "test-password", method).unwrap();
+        let mut client = ProxyClientStream::connect(
+            Context::new_shared(ServerType::Local),
+            &config,
+            target_addr,
+        )
+        .await
+        .unwrap();
+        client.write_all(&[7; 4096]).await.unwrap();
+        let mut download = [0; 128];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut download))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(download, [9; 128]);
+        assert!(flow.rx() >= 4096 && flow.tx() >= 128 && flow.rx() > flow.tx());
+        let active = activity.snapshot(Duration::from_secs(120));
+        assert_eq!(active.len(), 1);
+        assert_eq!(
+            (&active[0].0, active[0].1, active[0].2),
+            (&"alice".to_owned(), 14519, "127.0.0.1".parse().unwrap())
+        );
+        target_task.await.unwrap();
+        server_task.abort();
+        let _ = server_task.await;
+        sessions.cancel.cancel();
+        sessions.tasks.close();
+        sessions.tasks.wait().await;
+    }
+
+    #[tokio::test]
+    async fn download_only_udp_records_activity_without_shaping_upload() {
+        let activity = ClientActivity::default();
+        let upstream = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mut proxy = MarkedUdpProxy::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            upstream.local_addr().unwrap(),
+            AcceptOpts::default(),
+            Some(PortLimiter::new(1)),
+            tokio_util::task::TaskTracker::new(),
+        )
+        .await
+        .unwrap();
+        let addr = proxy.listener.local_addr().unwrap();
+        proxy.runtime = SlotRuntime {
+            activity: activity.clone(),
+            user_id: Some("alice".into()),
+            port: 14519,
+            limit_upload: false,
+            ..Default::default()
+        };
+        let task = tokio::spawn(proxy.run());
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client.send_to(&[7; 8192], addr).await.unwrap();
+        let mut buf = [0; 8192];
+        let (n, peer) = tokio::time::timeout(Duration::from_secs(1), upstream.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(n, 8192);
+        assert_eq!(buf, [7; 8192]);
+        assert_eq!(activity.snapshot(Duration::from_secs(120)).len(), 1);
+        upstream.send_to(&[9; 8192], peer).await.unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), client.recv_from(&mut buf))
+                .await
+                .is_err()
+        );
+        task.abort();
+        let _ = task.await;
+    }
+
+    #[test]
+    fn download_only_tc_has_only_egress_filters() {
+        let classes = build_ss_tc_desired_set_for_rates(
+            &["eth0".into(), "eth1".into()],
+            &mut SsClassIdAllocator::default(),
+            [tc_slot(14519, 2000, true), tc_slot(14520, 8000, true)],
+            false,
+        )
+        .unwrap();
+        assert_eq!(classes.len(), 4);
+        assert!(classes
+            .iter()
+            .all(|class| class.direction == Direction::Egress
+                && class.class_dev == "eth0"
+                && class.redirect_from.is_none()
+                && matches!(
+                    class.filter,
+                    FilterSpec::TcpSrcPort(_) | FilterSpec::UdpSrcPort(_)
+                )));
+    }
+
     fn tc_slot(port: u16, rate_kbps: u32, udp_enabled: bool) -> SsTcSlotRate {
         SsTcSlotRate {
             port,
@@ -4024,6 +4402,7 @@ mod tests {
         let (tx, rx) = mpsc::channel::<Vec<u8>>(1);
         drop(rx);
         let mut proxy = MarkedUdpProxy {
+            runtime: SlotRuntime::default(),
             listener,
             upstream_addr,
             limiter: None,
@@ -4089,6 +4468,7 @@ mod tests {
             .expect("bind known peer");
         let known_peer_addr = known_peer.local_addr().expect("known peer addr");
         let mut proxy = MarkedUdpProxy {
+            runtime: SlotRuntime::default(),
             listener,
             upstream_addr,
             limiter: None,
@@ -5344,6 +5724,7 @@ mod tests {
             &available_devs,
             &mut class_ids,
             [tc_slot(8529, 64, true)],
+            true,
         )
         .expect("initial desired set")[0]
             .class_id;
@@ -5352,12 +5733,14 @@ mod tests {
             &available_devs,
             &mut class_ids,
             Vec::<SsTcSlotRate>::new(),
+            true,
         )
         .expect("clear desired set");
         let second = build_ss_tc_desired_set_for_rates(
             &available_devs,
             &mut class_ids,
             [tc_slot(8529, 64, true)],
+            true,
         )
         .expect("readd desired set")[0]
             .class_id;
@@ -5378,12 +5761,14 @@ mod tests {
                 &available_devs,
                 &mut class_ids,
                 [tc_slot(port, 64, true)],
+                true,
             )
             .expect("rated desired set");
             let clear = build_ss_tc_desired_set_for_rates(
                 &available_devs,
                 &mut class_ids,
                 Vec::<SsTcSlotRate>::new(),
+                true,
             )
             .expect("clear desired set");
             assert!(clear.is_empty());
@@ -5396,6 +5781,7 @@ mod tests {
             &available_devs,
             &mut class_ids,
             [tc_slot(next_port, 64, true)],
+            true,
         )
         .expect("new rated port after allocator churn");
 
@@ -5812,6 +6198,7 @@ mod tests {
             Arc::new(NoopMarker),
             None,
             Context::new_shared(ServerType::Server),
+            SlotRuntime::default(),
         )
         .await
         .unwrap();
@@ -6011,6 +6398,7 @@ mod tests {
             Arc::new(MarkingMarker),
             None,
             Context::new_shared(ServerType::Server),
+            SlotRuntime::default(),
         )
         .await
         .unwrap();
@@ -6045,6 +6433,7 @@ mod tests {
             marker,
             None,
             Context::new_shared(ServerType::Server),
+            SlotRuntime::default(),
         )
         .await
         .unwrap();
@@ -6074,6 +6463,7 @@ mod tests {
             Arc::new(NoopMarker),
             None,
             Context::new_shared(ServerType::Server),
+            SlotRuntime::default(),
         )
         .await
         .unwrap();

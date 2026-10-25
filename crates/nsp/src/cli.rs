@@ -318,6 +318,10 @@ pub struct ServeArgs {
     #[arg(long, env = "NSP_NEWV_LINE_API_KEY")]
     pub newv_line_api_key: Option<String>,
 
+    /// Override the Outline password derivation secret.
+    #[arg(long, env = "NSP_NEWV_OL_MGMT_SECRET")]
+    pub newv_ol_mgmt_secret: Option<String>,
+
     /// Override `newv.verify_key`, the shared key of the newv peer pushes.
     #[arg(long, env = "NSP_NEWV_VERIFY_KEY")]
     pub newv_verify_key: Option<String>,
@@ -336,6 +340,16 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
     if let Some(key) = &args.upstream_private_key {
         fig = fig.merge(Serialized::defaults(serde_json::json!({
             "upstream": { "private_key": key }
+        })));
+    }
+    if let Some(key) = &args.newv_ol_mgmt_secret {
+        fig = fig.merge(Serialized::defaults(serde_json::json!({
+            "newv": { "ol": { "mgmt_secret": key } }
+        })));
+    }
+    if let Some(key) = &args.newv_line_api_key {
+        fig = fig.merge(Serialized::defaults(serde_json::json!({
+            "newv": { "line_api_key": key }
         })));
     }
     let mut cfg: ProxyConfig = fig.extract().context("extract config")?;
@@ -526,9 +540,6 @@ pub fn load_config(args: &ServeArgs) -> anyhow::Result<ProxyConfig> {
     if let Some(enabled) = args.newv_enabled {
         cfg.newv.enabled = enabled;
     }
-    if let Some(ref key) = args.newv_line_api_key {
-        cfg.newv.line_api_key = Some(SecretString::from(key.clone()));
-    }
     if let Some(ref key) = args.newv_verify_key {
         cfg.newv.verify_key = Some(SecretString::from(key.clone()));
     }
@@ -654,6 +665,39 @@ mod tests {
                 .contains("shadowsocks port 4433 is outside port_range 5000-5099"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn ol_secrets_are_merged_before_enabled_config_validation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ol.toml");
+        std::fs::write(
+            &path,
+            r#"
+[shadowsocks]
+enabled = true
+[newv]
+enabled = true
+mode = "ol"
+route_id = "192.0.2.1:10001"
+[newv.ol]
+api_url = "https://example.com"
+"#,
+        )
+        .unwrap();
+        let cli = Cli::try_parse_from([
+            "nsp",
+            "--config",
+            path.to_str().unwrap(),
+            "--newv-ol-mgmt-secret",
+            "test-secret",
+            "--newv-line-api-key",
+            "test-key",
+        ])
+        .unwrap();
+        let cfg = load_config(&cli.serve).unwrap();
+        assert!(cfg.newv.ol.mgmt_secret.is_some());
+        assert!(cfg.newv.line_api_key.is_some());
     }
 
     #[test]

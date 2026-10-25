@@ -29,12 +29,12 @@ pub use shaper::{
 // importing nsp-db directly.
 pub use nsp_db::{SsTrafficSample, SsTrafficSummary};
 
-/// Prometheus counter — total bytes the SS server returned to clients,
+/// Prometheus counter — total bytes the SS server received from clients,
 /// labelled by `user` (the user's display name, matching WG / proxy
 /// convention) and listener `port`.
 pub const METRIC_SS_RX_BYTES: &str = "nsp_ss_rx_bytes_total";
 
-/// Prometheus counter — total bytes the SS server received from
+/// Prometheus counter — total bytes the SS server returned to
 /// clients, labelled by `user` and listener `port`.
 pub const METRIC_SS_TX_BYTES: &str = "nsp_ss_tx_bytes_total";
 

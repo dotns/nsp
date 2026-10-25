@@ -181,7 +181,7 @@ impl ReloadTransaction {
     async fn apply_enabled_runtime(
         &mut self,
         cfg: &SplitTunnelConfig,
-        wg_interface: &str,
+        wg_interface: Option<&str>,
         desired_rules: &[DesiredRule],
         desired_routes: &[DesiredRoute],
     ) -> Result<()> {
@@ -342,7 +342,7 @@ impl SplitDriver {
     pub async fn reapply_routes(&self) -> Result<()> {
         let _guard = self.apply_lock.lock().await;
         let cfg = self.cfg_snapshot();
-        if !cfg.enabled || self.cancel.is_cancelled() || self.wg_interface_snapshot().is_none() {
+        if !cfg.enabled || self.cancel.is_cancelled() {
             return Ok(());
         }
         let routes = desired_routes(&cfg, self.wireguard_wan_interface.as_deref())?;
@@ -384,6 +384,21 @@ impl SplitDriver {
             );
         }
 
+        self.ensure_refresh_task().await;
+        Ok(())
+    }
+
+    /// Start policy routing and proxy marking without server-side WireGuard.
+    pub async fn start_without_wireguard(self: &Arc<Self>) -> Result<()> {
+        let cfg = self.cfg_snapshot();
+        if !cfg.enabled {
+            return Ok(());
+        }
+        {
+            let _guard = self.apply_lock.lock().await;
+            self.apply_config_locked(&cfg, None, SettingsApply::SeedIfAbsent)
+                .await?;
+        }
         self.ensure_refresh_task().await;
         Ok(())
     }
@@ -711,15 +726,8 @@ impl SplitDriver {
         tx.stage_config(cfg.clone());
 
         let runtime_result = if cfg.enabled {
-            match wg_interface {
-                Some(wg_interface) => {
-                    tx.apply_enabled_runtime(cfg, wg_interface, &desired_rules, &desired_routes)
-                        .await
-                }
-                None => Err(SplitError::InvalidConfig(
-                    "split tunnel reload requires a wired wireguard interface".to_owned(),
-                )),
-            }
+            tx.apply_enabled_runtime(cfg, wg_interface, &desired_rules, &desired_routes)
+                .await
         } else {
             tx.apply_disabled_runtime(cfg).await
         };
@@ -740,7 +748,7 @@ impl SplitDriver {
     async fn apply_enabled_config_once_locked(
         &self,
         cfg: &SplitTunnelConfig,
-        wg_interface: &str,
+        wg_interface: Option<&str>,
         desired_rules: &[DesiredRule],
         desired_routes: &[DesiredRoute],
     ) -> Result<()> {
@@ -752,7 +760,9 @@ impl SplitDriver {
         self.iptables
             .remove_by_source(IptablesSource::SplitDriver)
             .await?;
-        if self.is_kernel_wg_backend.load(Ordering::Acquire) {
+        if let Some(wg_interface) =
+            wg_interface.filter(|_| self.is_kernel_wg_backend.load(Ordering::Acquire))
+        {
             let rules = mangle::build_wg_mangle_rules(&MangleInputs {
                 wg_interface,
                 ipset_name: ipset::PRIMARY_SET_NAME,
@@ -3306,6 +3316,41 @@ esac
                 && r.dev.is_empty()
                 && r.gateway.is_none()));
         }
+    }
+
+    #[tokio::test]
+    async fn split_without_wireguard_starts_and_restores_routes() {
+        let parts = test_driver(
+            SplitTunnelConfig {
+                enabled: true,
+                ..Default::default()
+            },
+            vec![cidr("1.2.3.0/24")],
+        )
+        .await;
+        parts.driver.start_without_wireguard().await.unwrap();
+        assert!(parts
+            .ipset
+            .calls()
+            .contains(&IpSetCall::Swap("nsp_cn".into(), "nsp_cn_new".into())));
+        assert!(!parts
+            .iptables
+            .calls()
+            .iter()
+            .any(|call| matches!(call, IptablesCall::Register(_, _))));
+        assert_eq!(
+            parts
+                .driver
+                .marker_handle()
+                .mark_for("1.2.3.4".parse().unwrap()),
+            Some(0x100)
+        );
+        let expected = parts.policy.routes.lock().unwrap().clone();
+        assert!(!expected.is_empty());
+        parts.policy.routes.lock().unwrap().clear();
+        parts.driver.reapply_routes().await.unwrap();
+        assert_eq!(parts.policy.routes.lock().unwrap().len(), expected.len());
+        parts.driver.stop().await.unwrap();
     }
 
     #[tokio::test]
