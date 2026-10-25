@@ -1,6 +1,6 @@
 # 20261025-0454-newv-outline-mode Serve newv outline nodes from the Shadowsocks driver
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **owner**: main/2026-10-25
 - **createdAt**: 2026-10-25 04:54
@@ -28,3 +28,5 @@ Adding the newv outline mode
 Part of the newv outline (Shadowsocks) node migration; pilot host 124.71.35.6.
 
 Plan: [docs/plan/20261025-0507-newv-outline-mode.md](../plan/20261025-0507-newv-outline-mode.md).
+
+- complete: Implemented in the feat(newv) commit (BKD nwxfz2y8) plus a fix skipping already-expired users; split now starts without WireGuard; combined suites (834 tests) and clippy passed.

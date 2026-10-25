@@ -1,5 +1,18 @@
 # Changelog
 
+## 2026-10-25 07:10 [completed]
+
+The newv module has an outline mode (`newv.mode = "ol"`, `[newv.ol]`): it
+pulls users from the line server's `/v3/api/ol/node_info` every 30 s,
+derives each key's password, serves the keys as legacy
+`chacha20-ietf-poly1305` keys on their dedicated ports with rate and
+expiry, and reports `line_info`, `traffic_info` and `online_client_ip` like
+the newv outline container. The Shadowsocks driver records client activity,
+can leave uploads unshaped (`shadowsocks.limit_upload = false`) and can
+resolve through a configured DNS server (`shadowsocks.dns_server`). The
+split driver now runs without server-side WireGuard. See
+[20261025-0454-newv-outline-mode](task/20261025-0454-newv-outline-mode.md).
+
 ## 2026-10-25 06:45 [completed]
 
 Shadowsocks UDP stays on while split-tunnel outbound marking is active. The
