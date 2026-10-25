@@ -1,6 +1,6 @@
 # 20261025-0454-ss-udp-split-marking Keep Shadowsocks UDP working under split-tunnel marking
 
-- **status**: in_progress
+- **status**: completed
 - **priority**: P1
 - **owner**: main/2026-10-25
 - **createdAt**: 2026-10-25 04:54
@@ -28,3 +28,5 @@ Restoring Shadowsocks UDP under split marking
 Part of the newv outline (Shadowsocks) node migration; pilot host 124.71.35.6.
 
 Plan: [docs/plan/20261025-0507-ss-udp-split-marking.md](../plan/20261025-0507-ss-udp-split-marking.md).
+
+- complete: Implemented in e5262573 (BKD 9wm13naz): mark_udp_relay (migration 0025), nsp_cn_dst batch routes, split-owned SO_MARK preflight, SS UDP kept under marking; combined suites passed after merging with the upstream tunnel.

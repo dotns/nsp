@@ -1,5 +1,16 @@
 # Changelog
 
+## 2026-10-25 06:45 [completed]
+
+Shadowsocks UDP stays on while split-tunnel outbound marking is active. The
+UDP relay's sockets carry one fixed mark (`split_tunnel.mark_udp_relay`,
+default 0x102, migration 0025) that is routed by destination: a new table
+`nsp_cn_dst` holds the CN prefixes via `interface_cn` (filled with
+`ip -batch`), and other destinations fall through to `nsp_default`. The
+split driver probes SO_MARK once before activating the marker and rejects
+the apply when it fails. See
+[20261025-0454-ss-udp-split-marking](task/20261025-0454-ss-udp-split-marking.md).
+
 ## 2026-10-25 06:30 [completed]
 
 An `[upstream]` section makes nsp create and own a single-peer WireGuard
