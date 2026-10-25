@@ -72,8 +72,8 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20261023-0258-tc-fq-codel-leaf Keep latency low when a rate-limited peer fills its cap**](20261023-0258-tc-fq-codel-leaf.md) `2026-10-23`
 - [x] [**20261023-1243-wg-lazy-no-eager-install Keep the lazy userspace backend lazy**](20261023-1243-wg-lazy-no-eager-install.md) `2026-10-23`
 - [x] [**20261024-1606-dns-fallback-upstreams Fall back to backup DNS upstreams while the main ones fail**](20261024-1606-dns-fallback-upstreams.md) `2026-10-24`
-- [-] [**20261025-0507-ss-legacy-aead-keys Serve legacy AEAD Shadowsocks keys with imported passwords**](20261025-0507-ss-legacy-aead-keys.md) `2026-10-25`
+- [x] [**20261025-0507-ss-legacy-aead-keys Serve legacy AEAD Shadowsocks keys with imported passwords**](20261025-0507-ss-legacy-aead-keys.md) `2026-10-25`
 - [-] [**20261025-0507-ss-udp-split-marking Keep Shadowsocks UDP working under split-tunnel marking**](20261025-0507-ss-udp-split-marking.md) `2026-10-25`
-- [-] [**20261025-0507-upstream-wg-tunnel Run an upstream WireGuard client tunnel owned by nsp**](20261025-0507-upstream-wg-tunnel.md) `2026-10-25`
+- [x] [**20261025-0507-upstream-wg-tunnel Run an upstream WireGuard client tunnel owned by nsp**](20261025-0507-upstream-wg-tunnel.md) `2026-10-25`
 - [-] [**20261025-0507-newv-outline-mode Serve newv outline nodes from the Shadowsocks driver**](20261025-0507-newv-outline-mode.md) `2026-10-25`
 - [-] [**20261025-0507-outline-node-migration Migrate newv outline nodes to nsp**](20261025-0507-outline-node-migration.md) `2026-10-25`

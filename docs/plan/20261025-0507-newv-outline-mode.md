@@ -170,3 +170,11 @@ ss-driver activity/limit_upload/resolver ~200, tests ~400, docs ~60.
 ## Annotations
 
 - 2026-10-25 owner: download-only shaping as a node-level switch (`shadowsocks.limit_upload`, default `true`; OL nodes set `false`) is accepted.
+- 2026-10-25 coordinator, scope addition: the split driver only starts when
+  the server-side WireGuard driver runs (`crates/nsp/src/main.rs`, "split
+  tunnel enabled but wireguard is disabled; split driver will not start"),
+  and `SplitDriver::reapply_routes()` returns early without a WG interface.
+  OL nodes have no `[wireguard]`, so this plan also makes split start
+  without WireGuard: ipset, policy rules/routes and the marker run, only the
+  WG-ingress mangle rules are skipped, and `reapply_routes()` works on such
+  nodes.

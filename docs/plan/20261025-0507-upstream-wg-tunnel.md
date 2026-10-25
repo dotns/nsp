@@ -1,6 +1,6 @@
 # 20261025-0507-upstream-wg-tunnel Run an upstream WireGuard client tunnel owned by nsp
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-10-25 05:07
 - **approvedAt**: 2026-10-25 05:35
 - **relatedTask**: 20261025-0454-upstream-wg-tunnel

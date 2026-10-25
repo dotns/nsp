@@ -109,8 +109,8 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261024-1604-dns-fallback-upstreams Fall back to backup DNS upstreams while the main ones fail**](20261024-1604-dns-fallback-upstreams.md) `P1`
 - [x] [**20261024-1604-userspace-wg-uapi Let wg show read the userspace WireGuard device**](20261024-1604-userspace-wg-uapi.md) `P2`
 - [x] [**20261024-1630-dns-apply-readd-secondary Let a DNS config apply re-add the secondary address**](20261024-1630-dns-apply-readd-secondary.md) `P1`
-- [-] [**20261025-0454-ss-legacy-aead-keys Serve legacy AEAD Shadowsocks keys with imported passwords**](20261025-0454-ss-legacy-aead-keys.md) `P1`
+- [x] [**20261025-0454-ss-legacy-aead-keys Serve legacy AEAD Shadowsocks keys with imported passwords**](20261025-0454-ss-legacy-aead-keys.md) `P1`
 - [-] [**20261025-0454-ss-udp-split-marking Keep Shadowsocks UDP working under split-tunnel marking**](20261025-0454-ss-udp-split-marking.md) `P1`
-- [-] [**20261025-0454-upstream-wg-tunnel Run an upstream WireGuard client tunnel owned by nsp**](20261025-0454-upstream-wg-tunnel.md) `P1`
+- [x] [**20261025-0454-upstream-wg-tunnel Run an upstream WireGuard client tunnel owned by nsp**](20261025-0454-upstream-wg-tunnel.md) `P1`
 - [-] [**20261025-0454-newv-outline-mode Serve newv outline nodes from the Shadowsocks driver**](20261025-0454-newv-outline-mode.md) `P1`
 - [-] [**20261025-0454-outline-node-migration Migrate newv outline nodes to nsp**](20261025-0454-outline-node-migration.md) `P2`

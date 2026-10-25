@@ -1,6 +1,6 @@
 # 20261025-0507-ss-legacy-aead-keys Serve legacy AEAD Shadowsocks keys with imported passwords
 
-- **status**: implementing
+- **status**: completed
 - **createdAt**: 2026-10-25 05:07
 - **approvedAt**: 2026-10-25 05:35
 - **relatedTask**: 20261025-0454-ss-legacy-aead-keys
