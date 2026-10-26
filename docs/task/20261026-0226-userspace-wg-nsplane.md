@@ -65,3 +65,11 @@ Moving the userspace WireGuard backend onto nsplane
   (03:32-03:35 UTC, ~100 Mbit/s each): container CPU per 100 Mbit/s 93-105%
   vs 139-155% on the control (136-146% on hk-19384 before), context
   switches 4.7-5.9k/s vs 8.8-9.3k/s. A peak comparison is pending.
+- 2026-10-26 07:00: rolled out to hk77 (6 instances), hk84 (15) and all
+  of hk-79 (25). hk-79 (3.4-3.7 Gbit/s): host CPU per 100 Mbit/s 1.28-1.32%
+  on nsplane (14:00-14:30 HKT) vs 1.60-1.75% on gotatun (12:00-13:20),
+  softirq -26%, user+system -20%, load 37-39 -> ~19, CPU PSI 17-21% -> ~6%;
+  active peers unchanged (~2550). hk77/hk84, whose instances carry many
+  slow flows, show no change at host level (packets rarely coalesce).
+  nsplane logged its per-peer timer events at warn/error (~7600 lines per
+  10 min on hk-79); fixed upstream in v0.19.2 (debug), now pinned.
