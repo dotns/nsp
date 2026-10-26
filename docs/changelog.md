@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-10-26 13:23 [completed]
+
+`wg.backend = "gotatun"` is no longer accepted: the userspace backend runs
+nsplane, so the old name is rejected like any unknown backend (use
+`userspace`). The phase 26 e2e comment now gives the real reason it skips
+under the userspace backend: peers are installed lazily, on the client's
+handshake. See [20261026-1321-drop-gotatun-remnants](task/20261026-1321-drop-gotatun-remnants.md).
+
 ## 2026-10-26 07:10 [completed]
 
 Release 0.2.0. The userspace WireGuard backend and the upstream client's

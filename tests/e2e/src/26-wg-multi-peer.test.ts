@@ -74,9 +74,10 @@ async function waitForMyPeers(
   );
 }
 
-// Phase 26 witnesses the kernel WireGuard control plane via `wg show`,
-// which cannot read a gotatun-managed userspace TUN ("Unable to access
-// interface: Not supported"). Skip the whole phase under the userspace
+// Phase 26 witnesses the WireGuard control plane via `wg show`. The
+// userspace backend installs a peer lazily, on its client's handshake, so
+// `wg show` there lists only peers that have handshaked and the peers
+// created here never appear. Skip the whole phase under the userspace
 // backend, mirroring phase 08.
 const USERSPACE_MODE = process.env["E2E_WG_BACKEND"] === "userspace";
 

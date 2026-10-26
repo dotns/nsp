@@ -50,7 +50,7 @@ impl BackendKind {
             // operators to omit the field from older toml files and
             // still pick up the new behaviour.
             "" | "kernel" | "kmod" => Ok(Self::Kernel),
-            "userspace" | "gotatun" | "user" => Ok(Self::Userspace),
+            "userspace" | "user" => Ok(Self::Userspace),
             "auto" => Ok(Self::Auto),
             other => Err(crate::error::WgError::Invalid(format!(
                 "unknown wireguard backend `{other}` (expected kernel|userspace|auto)"
@@ -302,5 +302,7 @@ mod tests {
         );
         assert_eq!(BackendKind::parse("auto").unwrap(), BackendKind::Auto);
         assert!(BackendKind::parse("xdp").is_err());
+        // The userspace backend runs nsplane; the old gotatun name is gone.
+        assert!(BackendKind::parse("gotatun").is_err());
     }
 }
