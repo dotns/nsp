@@ -45,7 +45,7 @@
     },
     {
       "phase": "21-wg-userspace",
-      "name": "ping over wg0 — gotatun carries real ICMP",
+      "name": "ping over wg0 — nsplane carries real ICMP",
       "reason": "depends on the kernel WG client the first sub-case fails to bring up in the containerised tester",
       "ticket": "docs/operations/coverage.md#quarantined-phases"
     },

@@ -8,7 +8,7 @@ hourly backups are built in.
 * **HTTP/S control plane** — JWT-auth'd REST API + embedded admin SPA.
 * **WireGuard driver** — IPAM, peer lifecycle, native netlink apply
   loop. Pluggable data plane: in-kernel `wireguard` module via
-  netlink (default) or in-process userspace (gotatun + TUN) fallback.
+  netlink (default) or in-process userspace (nsplane + TUN) fallback.
   Per-peer QUIC/TLS obfuscation can be enabled to carry WireGuard UDP
   through the `nsp-quic-tun` companion; see [`docs/api.md`](./docs/api.md)
   for the endpoint and profile reference.
@@ -213,10 +213,13 @@ selected by `wireguard.backend` (or `NSP_WG_BACKEND`):
   module loaded (Linux ≥ 5.6 ships it in-tree) and `CAP_NET_ADMIN`.
   Lowest CPU overhead — crypto runs in-kernel without copying packets
   to userspace.
-* `userspace` — runs `mullvad/gotatun` in-process and exposes a
-  `tun` device. Self-contained fallback when the kernel module is
-  unavailable. Requires `/dev/net/tun` and `CAP_NET_ADMIN`. `wg show`
-  reads the device through a read-only UAPI socket,
+* `userspace` — runs the [nsplane](https://github.com/dotns/nsplane)
+  WireGuard engine in-process and exposes a `tun` device, with TUN and
+  UDP segmentation offloads so packets cross both in batches. Peers are
+  installed when their handshake arrives and removed after 180 s idle.
+  Self-contained fallback when the kernel module is unavailable.
+  Requires `/dev/net/tun` and `CAP_NET_ADMIN`. `wg show` reads the
+  device through a read-only UAPI socket,
   `/var/run/wireguard/<interface>.sock` (root only); `wg set` is refused,
   as peers come from the database.
 * `auto` — pick `kernel` when its preconditions are met, otherwise

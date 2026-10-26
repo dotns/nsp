@@ -2,8 +2,8 @@
 //!
 //! Two implementations live behind the [`WgBackend`] trait:
 //!
-//! - [`userspace::UserspaceBackend`] — the original `gotatun` driver.
-//!   Creates a TUN device and runs WireGuard crypto in-process.
+//! - [`userspace::UserspaceBackend`] — the nsplane engine. Creates a
+//!   TUN device and runs WireGuard crypto in-process.
 //! - [`kernel::KernelBackend`] — drives the in-kernel `wireguard`
 //!   module by shelling out to `ip` and `wg` (the standard
 //!   `wireguard-tools` package).
@@ -28,13 +28,13 @@ mod uapi;
 pub mod userspace;
 
 pub use kernel::KernelBackend;
-pub use lazy::{LazyContext, LazyPeerUdpFactory, LazyPeerUdpRecv, PeerResolver, NEGATIVE_TTL};
+pub use lazy::{LazyContext, LazyTransport, PeerResolver, NEGATIVE_TTL};
 pub use userspace::UserspaceBackend;
 
 /// Selector for which data-plane implementation to construct.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
-    /// In-process WireGuard via `gotatun` + a `tun` device.
+    /// In-process WireGuard via the nsplane engine + a TUN device.
     Userspace,
     /// In-kernel `wireguard` module driven via `ip` / `wg`.
     Kernel,

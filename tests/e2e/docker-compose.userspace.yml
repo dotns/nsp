@@ -1,8 +1,8 @@
-# Overlay: WireGuard userspace backend (gotatun + TUN).
+# Overlay: WireGuard userspace backend (nsplane + TUN).
 #
 # Layered onto the base compose with `-f docker-compose.yml -f
-# docker-compose.gotatun.yml`. Forces nsp onto the userspace
-# WireGuard data plane so phase 21 can prove the gotatun-backed
+# docker-compose.userspace.yml`. Forces nsp onto the userspace
+# WireGuard data plane so phase 21 can prove the userspace
 # path carries real packets end-to-end.
 #
 # Container privileges:
@@ -14,7 +14,7 @@
 #     still required — there's no portable way to load a module
 #     from inside a userspace container).
 #   - The base compose already grants `cap_add: NET_ADMIN`, which
-#     is what gotatun needs to bring the TUN interface up. CAP_MKNOD
+#     is what nsp needs to bring the TUN interface up. CAP_MKNOD
 #     is granted by Docker's default capability set, so no extra
 #     `cap_add:` entry is needed for the device-node creation.
 #   - `E2E_WG_BACKEND=userspace` is surfaced to the tester so phase
@@ -35,7 +35,7 @@ services:
       NSP_WG_BACKEND: userspace
     # Allow the container to access major 10 minor 200 (the TUN
     # device). Combined with the entrypoint wrapper below, this is
-    # enough for gotatun to open /dev/net/tun without --privileged.
+    # enough for nsp to open /dev/net/tun without --privileged.
     device_cgroup_rules:
       - "c 10:200 rwm"
     # Wrap the upstream `tini -- nsp serve` entrypoint with a tiny

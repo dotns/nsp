@@ -1,4 +1,4 @@
-//! Linux network-namespace smoke test for the gotatun-backed driver.
+//! Linux network-namespace smoke test for the userspace (nsplane) driver.
 //!
 //! Runs only with `--features netns` on Linux AND when the calling process
 //! has `CAP_NET_ADMIN`. The test is `#[ignore]`d by default and run in CI via
@@ -68,7 +68,7 @@ async fn spawn_real_and_add_peer() {
     driver
         .spawn_real()
         .await
-        .expect("bring up gotatun Device on TUN");
+        .expect("bring up the userspace engine on TUN");
 
     let req = PeerCreate {
         public_key: None,
@@ -89,11 +89,11 @@ async fn spawn_real_and_add_peer() {
 }
 
 /// NSP-001 regression: stopping and immediately restarting the
-/// userspace driver must succeed even though gotatun's TUN-fd close
-/// is asynchronous. Before the fix the second `spawn_real` failed
-/// with EBUSY because the kernel still held the TUN slot from the
-/// previous device. Three back-to-back cycles guards against
-/// reintroductions that only show up after the first restart.
+/// userspace driver must succeed: `stop` returns only once the TUN fd
+/// and the socket are closed. A TUN slot still held from the previous
+/// device fails the next `spawn_real` with EBUSY. Three back-to-back
+/// cycles guard against reintroductions that only show up after the
+/// first restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn rapid_stop_start_cycle_releases_tun() {
@@ -266,4 +266,121 @@ async fn rate_caps_on_tun() {
         .await
         .expect("remove classes");
     driver.stop().await.expect("stop");
+}
+
+fn run(args: &[&str]) {
+    let status = Command::new(args[0])
+        .args(&args[1..])
+        .status()
+        .unwrap_or_else(|e| panic!("run {args:?}: {e}"));
+    assert!(status.success(), "{args:?}: {status}");
+}
+
+/// A kernel WireGuard peer in another network namespace reaches the
+/// userspace interface: its handshake installs it lazily, and pings,
+/// including full-size ones, cross the tunnel both ways.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn kernel_peer_reaches_the_userspace_interface() {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
+    use defguard_wireguard_rs::{
+        key::Key, net::IpAddrMask, peer::Peer, InterfaceConfiguration, Kernel, WGApi,
+        WireguardInterfaceApi,
+    };
+
+    if !has_cap_net_admin() {
+        eprintln!("skipping netns test: missing CAP_NET_ADMIN");
+        return;
+    }
+
+    let (driver, _guard) = build_driver(51834, "10.77.90.0/24").await;
+    driver.spawn_real().await.expect("spawn");
+    let server_key: [u8; 32] = B64
+        .decode(
+            driver
+                .status_view()
+                .await
+                .expect("status")
+                .server_public_key,
+        )
+        .expect("server key")
+        .try_into()
+        .expect("32-byte server key");
+    let client = x25519_dalek::StaticSecret::random();
+    let client_ip = Ipv4Addr::new(10, 77, 90, 2);
+    driver
+        .add_peer(PeerCreate {
+            public_key: Some(x25519_dalek::PublicKey::from(&client).to_bytes()),
+            name: Some("kernel-peer".into()),
+            ip: Some(client_ip),
+            endpoint: None,
+            keepalive: None,
+            preshared: false,
+        })
+        .await
+        .expect("add peer");
+    // Lazy mode: nothing is installed before the client's handshake.
+    assert!(driver
+        .list_peers()
+        .await
+        .expect("list")
+        .iter()
+        .all(|peer| peer.rx_bytes == 0));
+
+    // A WireGuard device keeps its socket in the namespace it was created
+    // in, so after the move its datagrams still reach the userspace port
+    // over this namespace's loopback.
+    let netns = "nspk834";
+    let _ = Command::new("ip").args(["netns", "del", netns]).status();
+    run(&["ip", "netns", "add", netns]);
+    let mut peer = Peer::new(Key::new(server_key));
+    peer.endpoint = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 51834)));
+    peer.allowed_ips = vec!["10.77.90.0/24".parse::<IpAddrMask>().expect("mask")];
+    let mut api = WGApi::<Kernel>::new("wgk834").expect("wg api");
+    api.create_interface().expect("create kernel peer");
+    api.configure_interface(&InterfaceConfiguration {
+        name: "wgk834".into(),
+        prvkey: B64.encode(client.to_bytes()),
+        addresses: Vec::new(),
+        port: 0,
+        peers: vec![peer],
+        mtu: Some(1420),
+        fwmark: None,
+    })
+    .expect("configure kernel peer");
+    run(&["ip", "link", "set", "wgk834", "netns", netns]);
+    run(&[
+        "ip",
+        "-n",
+        netns,
+        "addr",
+        "add",
+        "10.77.90.2/24",
+        "dev",
+        "wgk834",
+    ]);
+    run(&["ip", "-n", netns, "link", "set", "wgk834", "up"]);
+
+    // The first handshake installs the peer and is dropped; the kernel
+    // retries it after five seconds.
+    let ping = |extra: &[&str]| {
+        let mut args = vec!["netns", "exec", netns, "ping", "-c", "3", "-w", "20"];
+        args.extend_from_slice(extra);
+        args.push("10.77.90.1");
+        Command::new("ip").args(&args).status().expect("run ping")
+    };
+    let reached = ping(&[]);
+    // Full-size: 1420 MTU less the 20-byte IP and 8-byte ICMP headers.
+    let full_size = ping(&["-s", "1392", "-M", "do"]);
+    let stats = driver.list_peers().await.expect("list");
+    let _ = Command::new("ip").args(["netns", "del", netns]).status();
+    driver.stop().await.expect("stop");
+
+    assert!(reached.success(), "ping over the tunnel failed");
+    assert!(full_size.success(), "full-size ping over the tunnel failed");
+    let peer = stats
+        .iter()
+        .find(|peer| peer.allowed_ip == client_ip)
+        .expect("peer listed");
+    assert!(peer.rx_bytes > 0 && peer.tx_bytes > 0, "{peer:?}");
 }

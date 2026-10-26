@@ -29,7 +29,7 @@ const COMPOSE_FILE = join(E2E_DIR, "docker-compose.yml");
 const COMPOSE_CONTROL_OVERLAY = join(E2E_DIR, "docker-compose.control.yml");
 const COMPOSE_READONLY_OVERLAY = join(E2E_DIR, "docker-compose.readonly.yml");
 const COMPOSE_DISABLED_OVERLAY = join(E2E_DIR, "docker-compose.disabled.yml");
-const COMPOSE_GOTATUN_OVERLAY = join(E2E_DIR, "docker-compose.gotatun.yml");
+const COMPOSE_USERSPACE_OVERLAY = join(E2E_DIR, "docker-compose.userspace.yml");
 const COMPOSE_TLS_STATIC_OVERLAY = join(E2E_DIR, "docker-compose.tls-static.yml");
 const COMPOSE_TLS_SELFSIGN_OVERLAY = join(E2E_DIR, "docker-compose.tls-selfsign.yml");
 const COMPOSE_TLS_ACME_OVERLAY = join(E2E_DIR, "docker-compose.tls-acme.yml");
@@ -103,7 +103,7 @@ const MODES: Record<string, E2eMode> = {
   // A clean node enrolls before the managed scenarios run.
   managed: {
     tag: "managed",
-    composeFiles: [COMPOSE_FILE, COMPOSE_GOTATUN_OVERLAY, COMPOSE_QUIC_OVERLAY, COMPOSE_CONTROL_OVERLAY],
+    composeFiles: [COMPOSE_FILE, COMPOSE_USERSPACE_OVERLAY, COMPOSE_QUIC_OVERLAY, COMPOSE_CONTROL_OVERLAY],
     env: {
       NSP_CONTROL_INTERVAL_SECS: "30",
       NSP_CONTROL_STATUS_INTERVAL_SECS: "2",
@@ -135,13 +135,13 @@ const MODES: Record<string, E2eMode> = {
       E2E_API_MODE: "disabled",
     },
   },
-  // Userspace WG backend (gotatun + TUN). Forces nsp off the
+  // Userspace WG backend (nsplane + TUN). Forces nsp off the
   // kernel module so phase 21 can prove the userspace data plane
   // carries real packets, and so phase 7 (start-after-stop)
   // exercises the NSP-001 regression site.
   "wg-userspace": {
     tag: "wg-userspace",
-    composeFiles: [COMPOSE_FILE, COMPOSE_GOTATUN_OVERLAY],
+    composeFiles: [COMPOSE_FILE, COMPOSE_USERSPACE_OVERLAY],
     env: {
       E2E_WG_BACKEND: "userspace",
     },

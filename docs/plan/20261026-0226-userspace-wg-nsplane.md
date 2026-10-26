@@ -209,3 +209,6 @@ image tag, then roll out.
 - 2026-10-26: no coexistence: nsplane replaces gotatun under `userspace`
   (user); the upstream client moves too and gotatun leaves the workspace
   (user).
+- 2026-10-26: `00fc0e29` is the v0.19.1 tag object; the dependency pins
+  its commit `afae107e`. Steps 1-5 and 7 are implemented; the trial
+  (step 6) runs on hk-19384 (see the task notes).

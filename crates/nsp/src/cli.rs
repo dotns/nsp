@@ -133,7 +133,7 @@ pub struct ServeArgs {
     pub wireguard_interface: Option<String>,
 
     /// Override `wireguard.backend`. Accepted values: `userspace`,
-    /// `kernel`, `auto`. Defaults to `userspace`.
+    /// `kernel`, `auto`. Defaults to `kernel`.
     #[arg(long, env = "NSP_WG_BACKEND")]
     pub wireguard_backend: Option<String>,
 

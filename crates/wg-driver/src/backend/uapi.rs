@@ -13,8 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use gotatun::device::uapi::command::Get;
-use gotatun::device::uapi::UapiClient;
+use nsplane_uapi::Uapi;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::task::JoinHandle;
@@ -35,12 +34,18 @@ pub(crate) trait DeviceConfig: Send + Sync + 'static {
 }
 
 #[async_trait]
-impl DeviceConfig for UapiClient {
+impl DeviceConfig for Uapi {
     async fn get(&self) -> Option<String> {
-        self.send(Get::default())
-            .await
-            .ok()
-            .map(|response| response.to_string())
+        let mut request: &[u8] = b"get=1\n\n";
+        let mut reply = Vec::new();
+        // `false`: the engine is gone.
+        if !self.handle_request(&mut request, &mut reply).await.ok()? {
+            return None;
+        }
+        let mut config = String::from_utf8(reply).ok()?;
+        // The blank line that ends a response; `serve` writes its own.
+        config.pop();
+        Some(config)
     }
 }
 

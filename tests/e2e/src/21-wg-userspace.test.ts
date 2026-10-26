@@ -1,9 +1,9 @@
 // PHASE: 21-wg-userspace; OWNER: wg-userspace-suite; QUARANTINED: false; SINCE: pre-2026-05-22
-// Phase 21 — WireGuard userspace (gotatun + TUN) data plane.
+// Phase 21 — WireGuard userspace (nsplane + TUN) data plane.
 //
 // Conditional: self-skips when the runner has not selected the
 // `wg-userspace` overlay. The overlay layers
-// `docker-compose.gotatun.yml` over the base stack which sets
+// `docker-compose.userspace.yml` over the base stack which sets
 // `NSP_WG_BACKEND=userspace`, mounts /dev/net/tun, and surfaces
 // `E2E_WG_BACKEND=userspace` to the tester so we can gate this
 // file alongside `01-wg-control` (backend-aware) and
@@ -12,12 +12,12 @@
 // Scenarios:
 //   1. `/api/protocol/wg/status` reports the userspace backend up
 //      with the seeded subnet — proves the runtime selected the
-//      gotatun path and the TUN bring-up + initial peers succeeded.
+//      userspace path and the TUN bring-up + initial peers succeeded.
 //   2. Real ICMP packet over wg0: enable a WG user, attach a
 //      kernel-WG client peer inside the tester container, then
-//      `ping 10.99.99.1` through the tunnel. gotatun decrypts the
+//      `ping 10.99.99.1` through the tunnel. nsplane decrypts the
 //      ICMP echo on the nsp side, the host kernel replies, and
-//      gotatun re-encrypts the reply back to the tester.
+//      nsplane re-encrypts the reply back to the tester.
 //
 // TUN address assignment:
 //   The userspace backend assigns the gateway address to the TUN
@@ -44,7 +44,7 @@ const USERSPACE_MODE = process.env["E2E_WG_BACKEND"] === "userspace";
 // The kernel WG client these two sub-cases stand up inside the tester
 // hits the same containerised-netlink wall as phase 08 (`ip link add
 // wg0 type wireguard` is unavailable), so they are quarantined rather
-// than failed. The gotatun userspace data plane is still exercised by
+// than failed. The userspace data plane is still exercised by
 // the surrounding control-plane assertions; the packet-level proof is
 // deferred to a host with kernel WG netlink. See quarantine.json.
 const Q_CLIENT = quarantined(
@@ -53,7 +53,7 @@ const Q_CLIENT = quarantined(
 );
 const Q_PING = quarantined(
   "21-wg-userspace",
-  "ping over wg0 — gotatun carries real ICMP",
+  "ping over wg0 — nsplane carries real ICMP",
 );
 const WG_IF = "wgtest21";
 const NSP_WG_IF = "wg0";
@@ -141,7 +141,7 @@ afterAll(async () => {
 });
 
 describe.skipIf(!USERSPACE_MODE)(
-  "phase 21 — WG userspace data plane (gotatun + TUN)",
+  "phase 21 — WG userspace data plane (nsplane + TUN)",
   () => {
     test("availability reports userspace backend running", async () => {
       const wg = await client.ok<WgStatus>("GET", "/api/protocol/wg/status");

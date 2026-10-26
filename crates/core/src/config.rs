@@ -707,7 +707,7 @@ pub struct WireguardConfig {
     pub wan_interface: Option<String>,
     /// Data-plane backend selector: `kernel` (in-kernel `wireguard`
     /// module driven via netlink, **default**), `userspace` (in-process
-    /// gotatun + TUN), or `auto` (prefer kernel, fall back to
+    /// nsplane + TUN), or `auto` (prefer kernel, fall back to
     /// userspace when its preconditions are missing).
     #[serde(default = "default_wg_backend")]
     pub backend: String,
