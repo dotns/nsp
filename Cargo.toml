@@ -92,11 +92,11 @@ zeroize = { version = "1", features = ["zeroize_derive"] }
 
 # WireGuard.
 # Userspace data plane (TUN + in-process crypto) with TUN and UDP
-# segmentation offloads. Not on crates.io; pinned to the v0.19.1 release commit.
-nsplane = { git = "https://github.com/dotns/nsplane", rev = "afae107e6acfd24d3d25eb1a3626cf92cf48c8fd" }
-nsplane-noise = { git = "https://github.com/dotns/nsplane", rev = "afae107e6acfd24d3d25eb1a3626cf92cf48c8fd" }
-nsplane-tun = { git = "https://github.com/dotns/nsplane", rev = "afae107e6acfd24d3d25eb1a3626cf92cf48c8fd" }
-nsplane-uapi = { git = "https://github.com/dotns/nsplane", rev = "afae107e6acfd24d3d25eb1a3626cf92cf48c8fd" }
+# segmentation offloads. Not on crates.io; pinned to the v0.19.2 release commit.
+nsplane = { git = "https://github.com/dotns/nsplane", rev = "52eb983a98547706d971524a72c4b1f0ee53a4db" }
+nsplane-noise = { git = "https://github.com/dotns/nsplane", rev = "52eb983a98547706d971524a72c4b1f0ee53a4db" }
+nsplane-tun = { git = "https://github.com/dotns/nsplane", rev = "52eb983a98547706d971524a72c4b1f0ee53a4db" }
+nsplane-uapi = { git = "https://github.com/dotns/nsplane", rev = "52eb983a98547706d971524a72c4b1f0ee53a4db" }
 # Kernel data plane (in-kernel `wireguard` module via netlink + rtnetlink).
 defguard_wireguard_rs = { version = "0.9", default-features = false }
 ipnetwork = "0.21"
