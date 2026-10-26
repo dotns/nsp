@@ -80,3 +80,4 @@ Each plan is a single line linking to its detail file. All detailed information 
 - [x] [**20261025-1343-ss-lazy-tc-shaping Install Shadowsocks tc shaping lazily for active ports only**](plan/20261025-1343-ss-lazy-tc-shaping.md) `2026-10-25`
 - [x] [**20261025-1343-ss-outline-compat-metrics Export outline-compatible shadowsocks_data_bytes metrics**](plan/20261025-1343-ss-outline-compat-metrics.md) `2026-10-25`
 - [x] [**20261025-1700-split-cn-set-cache Start the split driver from a cached CN set**](20261025-1700-split-cn-set-cache.md) `2026-10-25`
+- [-] [**20261026-0226-userspace-wg-nsplane Run the userspace WireGuard backend on nsplane instead of gotatun**](20261026-0226-userspace-wg-nsplane.md) `2026-10-26`
