@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-10-26 07:10 [completed]
+
+Release 0.2.0. The userspace WireGuard backend and the upstream client's
+userspace path run on nsplane 0.19.2 instead of gotatun: TUN and UDP
+segmentation offloads, lazy peers as before, read-only UAPI for `wg show`.
+On hk-79 (3.5 Gbit/s) host CPU per 100 Mbit/s fell from 1.60-1.75% to
+1.28-1.32%. Also in this release: baseline iptables rules replaced rather
+than added at start. The rollout to the remaining hosts is tracked in
+[20261026-0226-userspace-wg-nsplane](task/20261026-0226-userspace-wg-nsplane.md).
+
 ## 2026-10-26 02:40 [completed]
 
 The WireGuard driver now replaces its baseline iptables rules at start
