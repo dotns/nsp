@@ -616,11 +616,6 @@ impl WgDriver {
         // matches the new subnet. Best-effort: failures are logged but
         // do not abort the reload.
         if *self.inner.started.read().await {
-            if let Some(mgr) = self.inner.iptables.read().await.clone() {
-                if let Err(err) = mgr.remove_by_source(Source::WgDriver).await {
-                    tracing::warn!(target: "nsp::wg", %err, "remove old baseline iptables rules");
-                }
-            }
             self.install_baseline_rules().await;
         }
         Ok(())
@@ -975,6 +970,11 @@ impl WgDriver {
                 )
                 .with_comment(format!("wg-driver {iface} dns redirect")),
             );
+        }
+        // Replace, not add: a run that exited without `stop` left its rows,
+        // which startup's reconcile has just reinstalled.
+        if let Err(err) = mgr.remove_by_source(Source::WgDriver).await {
+            tracing::warn!(target: "nsp::wg", %err, "remove old baseline iptables rules");
         }
         if let Err(err) = mgr
             .register(Source::WgDriver, rules, Default::default())
@@ -2937,7 +2937,8 @@ mod tests {
         assert!(driver.wg_tc_available().await);
     }
 
-    /// Records the rule specs the driver registers.
+    /// Records the rule specs the driver registers, as the persisted rule
+    /// set of its one source: `remove_by_source` drops them.
     #[derive(Default)]
     struct RecordingIptables {
         rules: tokio::sync::Mutex<Vec<nsp_netctl::RuleSpec>>,
@@ -2955,7 +2956,10 @@ mod tests {
             Ok(Vec::new())
         }
         async fn remove_by_source(&self, _source: nsp_netctl::Source) -> NetctlResult<usize> {
-            Ok(0)
+            let mut rules = self.rules.lock().await;
+            let removed = rules.len();
+            rules.clear();
+            Ok(removed)
         }
         async fn remove_user_rule(&self, _id: &str) -> NetctlResult<()> {
             Ok(())
@@ -3014,6 +3018,22 @@ mod tests {
             specs.contains(&("nat".into(), "PREROUTING".into(), dnat.into())),
             "{specs:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn baseline_rules_replace_those_a_previous_run_left() {
+        let (_dir, pool) = pool().await;
+        let driver = WgDriver::new(cfg(), pool, master_key(), None).with_tcp_mss(1300);
+        let recorder = Arc::new(RecordingIptables::default());
+        driver.set_iptables(recorder.clone()).await;
+
+        // A run that exited without `stop` leaves its persisted rules,
+        // which the next start finds before installing its own.
+        driver.install_baseline_rules().await;
+        let one_copy = recorder.rules.lock().await.len();
+        driver.install_baseline_rules().await;
+
+        assert_eq!(recorder.rules.lock().await.len(), one_copy);
     }
 
     #[tokio::test]

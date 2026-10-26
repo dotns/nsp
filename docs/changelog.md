@@ -1,5 +1,17 @@
 # Changelog
 
+## 2026-10-26 02:40 [completed]
+
+The WireGuard driver now replaces its baseline iptables rules at start
+instead of adding another copy. `install_baseline_rules` removes the
+`wg-driver` rows before registering, so rows left by a run that exited without
+`stop` (SIGKILL, crash, host reboot), which startup's reconcile reinstalls, no
+longer accumulate; the subnet reload goes through the same path. On hk-79 an
+instance carried eight copies of each FORWARD/TCPMSS rule, matched by
+interface name on every forwarded packet. Existing duplicates go away when an
+instance restarts on the new build. See
+[20261026-0220-wg-baseline-rule-dedupe](task/20261026-0220-wg-baseline-rule-dedupe.md).
+
 ## 2026-10-25 17:30 [completed]
 
 The split driver's own CN-set download now follows split routing: its socket
