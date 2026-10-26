@@ -10,9 +10,8 @@
 //!
 //! Two backends ship in-tree:
 //!
-//! - [`backend::UserspaceBackend`] — the original `mullvad/gotatun`
-//!   implementation. Creates a TUN device and runs WireGuard crypto
-//!   inside the process.
+//! - [`backend::UserspaceBackend`] — the nsplane engine. Creates a TUN
+//!   device and runs WireGuard crypto inside the process.
 //! - [`backend::KernelBackend`] — drives the in-kernel `wireguard`
 //!   module via `wg` and `ip` (the `wireguard-tools` package).
 //!
@@ -93,9 +92,6 @@ pub use model::{
 };
 pub use quic_psk::SqlitePskResolver;
 
-/// Backwards-compatible alias for the userspace gotatun transport stack.
-pub type Transports = backend::userspace::Transports;
-
 const SERVER_PRIVATE_KEY: &str = "wg_server_private_key";
 /// A peer with a handshake this recent counts as active and is shaped.
 const RATE_ACTIVE_SECS: u64 = 180;
@@ -123,7 +119,7 @@ pub struct WgConfig {
     /// `eth0`.
     pub wan_interface: Option<String>,
     /// Which data-plane to bring up: in-process userspace
-    /// (`gotatun`), in-kernel `wireguard` module, or auto-detect.
+    /// (nsplane), in-kernel `wireguard` module, or auto-detect.
     pub backend: BackendKind,
 }
 
@@ -272,7 +268,7 @@ impl WgDriver {
     /// [`WgDriver::spawn_real`] before issuing CRUD.
     ///
     /// The userspace backend is constructed in **lazy peer** mode: at
-    /// `spawn_real` time the gotatun device starts with no peers, and
+    /// `spawn_real` time the userspace engine starts with no peers, and
     /// inbound handshake inits trigger an indexed `wg_peers` lookup
     /// to install the peer on the fly. This keeps memory bounded
     /// even with hundreds of thousands of registered users — only the
@@ -3086,7 +3082,7 @@ mod tests {
 
     #[tokio::test]
     async fn spawn_real_runs_tc_probe_on_userspace_backend() {
-        // tc shapes on the gotatun TUN device as on the kernel device.
+        // tc shapes on the userspace TUN device as on the kernel device.
         let (_dir, pool) = pool().await;
         let mk = master_key();
         let backend = Arc::new(CannedBackend::new());

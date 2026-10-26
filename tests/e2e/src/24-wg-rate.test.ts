@@ -2,7 +2,7 @@
 // Phase 24 - WireGuard per-peer rate cap.
 //
 // Kernel-backend only: userspace WG deliberately does not install tc
-// shaping, so this phase self-skips under the gotatun overlay. The
+// shaping, so this phase self-skips under the userspace overlay. The
 // cap path enables one WG peer at 1000 kbps, brings up a tester-side
 // kernel WG client, then pushes traffic for more than five seconds
 // through the tunnel and asserts observed throughput is within +/-15%.

@@ -5,10 +5,10 @@ use defguard_wireguard_rs::{
     host::Host, key::Key, net::IpAddrMask, peer::Peer, InterfaceConfiguration, Kernel, WGApi,
     WireguardInterfaceApi,
 };
-use gotatun::device::{DefaultDeviceTransports, Device, Peer as UserspacePeer};
 use nsp_core::config::UpstreamConfig;
+use nsplane::{AllowedIp, Peer as UserspacePeer};
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
     sync::Arc,
     time::{Duration, SystemTime},
@@ -17,6 +17,7 @@ use tokio::sync::Mutex;
 use x25519_dalek::{PublicKey, StaticSecret};
 
 use crate::backend::kernel::{blocking, ip_addr_add, ip_link_set_up};
+use crate::backend::userspace::{endpoint_path, open_data_plane, Device};
 use crate::backend::{BackendKind, KernelBackend, WgBackend};
 
 #[derive(Debug, thiserror::Error)]
@@ -56,7 +57,7 @@ impl UpstreamStatus {
 
 #[derive(Default)]
 struct State {
-    device: Option<Device<DefaultDeviceTransports>>,
+    device: Option<Device>,
     routes_dirty: bool,
     stopped: bool,
 }
@@ -154,45 +155,52 @@ impl UpstreamTunnel {
                     device.stop().await;
                 }
             }
+            let peer = userspace_peer(&self.config)?;
             if let Some(device) = state.device.as_ref() {
-                let peer = userspace_peer(&self.config)?;
-                let key = peer.public_key;
-                device
-                    .write(async |live| {
-                        let peers = live.peers().await;
-                        for current in &peers {
-                            if current.peer.public_key != key {
-                                live.remove_peer(&current.peer.public_key).await;
-                            }
-                        }
-                        if !peers.iter().any(|current| {
-                            current.peer.public_key == key
-                                && current.peer.endpoint == peer.endpoint
-                                && current.peer.keepalive == peer.keepalive
-                                && current.peer.allowed_ips == peer.allowed_ips
-                        }) {
-                            live.add_or_update_peer(peer).await;
-                        }
-                    })
-                    .await
-                    .map_err(operation)?;
+                let peers = device.handle.peers().await.map_err(operation)?;
+                for current in &peers {
+                    if current.public_key != peer.public_key {
+                        device
+                            .handle
+                            .remove_peer(current.public_key)
+                            .await
+                            .map_err(operation)?;
+                    }
+                }
+                if !peers.iter().any(|current| {
+                    current.public_key == peer.public_key
+                        && current.path.map(|path| path.addr) == peer.path.map(|path| path.addr)
+                        && current.persistent_keepalive.unwrap_or(0)
+                            == peer.persistent_keepalive.unwrap_or(0)
+                        && current.allowed_ips == peer.allowed_ips
+                }) {
+                    device
+                        .handle
+                        .add_or_update_peer(peer)
+                        .await
+                        .map_err(operation)?;
+                }
             } else {
-                let tun = gotatun::tun::tun_async_device::TunDevice::from_name(self.interface())
+                // Like the kernel interface, the socket carries no fwmark.
+                let (tun, transport) = open_data_plane(self.interface(), self.config.listen_port)
                     .map_err(operation)?;
-                let device = gotatun::device::build()
-                    .with_default_udp()
-                    .with_ip(tun)
-                    .with_private_key(StaticSecret::from(
+                let (source, sink) = tun.split().map_err(operation)?;
+                let device = Device::start(
+                    source,
+                    sink,
+                    transport,
+                    StaticSecret::from(
                         self.config
                             .private_key_bytes()
                             .map_err(UpstreamError::Config)?,
-                    ))
-                    .with_listen_port(self.config.listen_port)
-                    .with_fwmark(0)
-                    .with_peer(userspace_peer(&self.config)?)
-                    .build()
-                    .await
-                    .map_err(operation)?;
+                    ),
+                    None,
+                )
+                .map_err(operation)?;
+                if let Err(err) = device.handle.add_or_update_peer(peer).await {
+                    device.stop().await;
+                    return Err(operation(err));
+                }
                 state.device = Some(device);
                 state.routes_dirty = true;
             }
@@ -233,17 +241,15 @@ impl UpstreamTunnel {
             .peer_key_bytes()
             .map_err(UpstreamError::Config)?;
         if let Some(device) = &state.device {
-            let peers = device.peers().await;
-            let peer = peers
-                .iter()
-                .find(|peer| peer.peer.public_key.to_bytes() == key);
+            let peers = device.handle.peers().await.map_err(operation)?;
+            let peer = peers.iter().find(|peer| peer.public_key.to_bytes() == key);
             return Ok(
                 peer.map_or_else(UpstreamStatus::default, |peer| UpstreamStatus {
                     up: link.up,
-                    last_handshake: peer.stats.last_handshake,
-                    rx_bytes: peer.stats.rx_bytes as u64,
-                    tx_bytes: peer.stats.tx_bytes as u64,
-                    endpoint: peer.peer.endpoint,
+                    last_handshake: peer.last_handshake,
+                    rx_bytes: peer.rx,
+                    tx_bytes: peer.tx,
+                    endpoint: peer.path.map(|path| path.addr),
                 }),
             );
         }
@@ -274,7 +280,7 @@ impl UpstreamTunnel {
         state.stopped = true;
         if let Some(device) = state.device.take() {
             device.stop().await;
-            // gotatun's Drop releases its final TUN reference in a spawned task.
+            // The kernel unregisters the TUN device after its last fd closes.
             tokio::time::timeout(Duration::from_secs(3), async {
                 while link_state(self.interface()).await?.is_some() {
                     tokio::time::sleep(Duration::from_millis(10)).await;
@@ -376,17 +382,18 @@ fn build_interface_config(cfg: &UpstreamConfig) -> Result<InterfaceConfiguration
 }
 
 fn userspace_peer(cfg: &UpstreamConfig) -> Result<UserspacePeer> {
-    let mut peer = UserspacePeer::new(PublicKey::from(
-        cfg.peer_key_bytes().map_err(UpstreamError::Config)?,
-    ))
-    .with_allowed_ip(
-        "0.0.0.0/0"
-            .parse::<ipnetwork::IpNetwork>()
-            .map_err(operation)?,
-    )
-    .with_endpoint(cfg.peer.endpoint);
-    peer.keepalive = Some(cfg.peer.persistent_keepalive);
-    Ok(peer)
+    Ok(UserspacePeer {
+        allowed_ips: vec![AllowedIp {
+            addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            cidr: 0,
+        }],
+        replace_allowed_ips: true,
+        persistent_keepalive: Some(cfg.peer.persistent_keepalive),
+        path: Some(endpoint_path(cfg.peer.endpoint)),
+        ..UserspacePeer::new(PublicKey::from(
+            cfg.peer_key_bytes().map_err(UpstreamError::Config)?,
+        ))
+    })
 }
 
 struct LinkState {
@@ -477,9 +484,15 @@ mod tests {
         assert_eq!(cfg.peers[0].persistent_keepalive_interval, Some(30));
         assert!(!include_str!("upstream.rs").contains(concat!("configure_peer", "_routing(")));
         let peer = userspace_peer(&config()).unwrap();
-        assert_eq!(peer.allowed_ips[0].to_string(), "0.0.0.0/0");
-        assert_eq!(peer.keepalive, Some(30));
-        assert_eq!(peer.endpoint, cfg.peers[0].endpoint);
+        assert_eq!(
+            peer.allowed_ips,
+            vec![AllowedIp {
+                addr: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                cidr: 0
+            }]
+        );
+        assert_eq!(peer.persistent_keepalive, Some(30));
+        assert_eq!(peer.path.map(|path| path.addr), cfg.peers[0].endpoint);
     }
 
     #[test]
@@ -549,6 +562,77 @@ mod tests {
         tunnel.shutdown().await.unwrap();
         assert!(link_state("nspuptest1").await.unwrap().is_none());
         assert!(tunnel.ensure().await.is_err());
+    }
+
+    /// The userspace upstream reaches a kernel WireGuard server: a device
+    /// keeps its socket in the namespace it was created in, so the server's
+    /// datagrams stay on this namespace's loopback while its interface
+    /// answers from another namespace.
+    #[tokio::test]
+    #[ignore = "requires CAP_NET_ADMIN, /dev/net/tun and the wireguard kernel module"]
+    async fn upstream_userspace_handshakes_with_a_kernel_server() {
+        if !crate::backend::kernel::has_cap_net_admin().unwrap_or(false) {
+            return;
+        }
+        let server = StaticSecret::from([5u8; 32]);
+        let mut cfg = config();
+        cfg.interface = "nspuptest2".into();
+        cfg.backend = "userspace".into();
+        cfg.listen_port = 0;
+        cfg.peer.public_key = B64.encode(PublicKey::from(&server).to_bytes());
+        cfg.peer.endpoint = "127.0.0.1:51899".parse().unwrap();
+        let client = PublicKey::from(&StaticSecret::from(cfg.private_key_bytes().unwrap()));
+
+        let netns = "nspup2";
+        let _ = ip(&["netns", "del", netns]).await;
+        ip(&["netns", "add", netns]).await.unwrap();
+        let mut peer = Peer::new(Key::new(client.to_bytes()));
+        peer.allowed_ips = vec![IpAddrMask::from_str("23.123.123.2/32").unwrap()];
+        let mut api = WGApi::<Kernel>::new("wgsup2").unwrap();
+        api.create_interface().unwrap();
+        api.configure_interface(&InterfaceConfiguration {
+            name: "wgsup2".into(),
+            prvkey: B64.encode(server.to_bytes()),
+            addresses: Vec::new(),
+            port: 51899,
+            peers: vec![peer],
+            mtu: Some(1420),
+            fwmark: None,
+        })
+        .unwrap();
+        ip(&["link", "set", "wgsup2", "netns", netns])
+            .await
+            .unwrap();
+        ip(&[
+            "-n",
+            netns,
+            "addr",
+            "add",
+            "23.123.123.1/30",
+            "dev",
+            "wgsup2",
+        ])
+        .await
+        .unwrap();
+        ip(&["-n", netns, "link", "set", "wgsup2", "up"])
+            .await
+            .unwrap();
+
+        let tunnel = UpstreamTunnel::new(cfg).unwrap();
+        tunnel.ensure().await.unwrap();
+        let ping = tokio::process::Command::new("ping")
+            .args(["-c", "3", "-w", "10", "23.123.123.1"])
+            .status()
+            .await
+            .unwrap();
+        let status = tunnel.status().await.unwrap();
+        tunnel.shutdown().await.unwrap();
+        let _ = ip(&["netns", "del", netns]).await;
+
+        assert!(ping.success(), "ping over the upstream tunnel failed");
+        assert!(status.healthy(), "{status:?}");
+        assert!(status.rx_bytes > 0 && status.tx_bytes > 0, "{status:?}");
+        assert_eq!(status.endpoint, "127.0.0.1:51899".parse().ok());
     }
 
     #[tokio::test]

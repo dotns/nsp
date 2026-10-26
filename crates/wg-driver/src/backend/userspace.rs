@@ -1,30 +1,35 @@
-//! Userspace backend backed by `mullvad/gotatun`.
+//! Userspace backend on the nsplane WireGuard engine.
 //!
-//! Owns a single `gotatun::device::Device` for the lifetime of the
-//! backend. The device handles all crypto + UDP I/O on a TUN
-//! interface created by gotatun itself; no `ip`/`wg` shelling out.
+//! Owns one engine for the lifetime of the interface: a TUN device with
+//! segmentation offloads (`IFF_VNET_HDR` with TSO and USO) is its packet
+//! source and sink, and a UDP socket with GRO and GSO its transport, so
+//! packets cross both in batches rather than one per system call. The
+//! engine configures neither: addresses, MTU and link state are set with
+//! `ip`, as for the kernel backend.
 //!
 //! Two modes are supported:
 //!
 //! - **Eager** ([`UserspaceBackend::new`]): every peer in
-//!   `BackendBringUp::initial_peers` is loaded into the device at
-//!   bring-up time. Equivalent to the original behaviour.
-//! - **Lazy** ([`UserspaceBackend::lazy`]): the device starts with no
+//!   `BackendBringUp::initial_peers` is loaded into the engine at
+//!   bring-up time.
+//! - **Lazy** ([`UserspaceBackend::lazy`]): the engine starts with no
 //!   peers; inbound handshake inits trigger a [`PeerResolver`] lookup
 //!   that installs the peer on the fly. See [`super::lazy`] for the
-//!   wrapper that drives this.
+//!   transport wrapper that drives this.
 
-use std::net::Ipv4Addr;
-use std::path::Path;
-use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
-use gotatun::device::uapi::UapiServer;
-use gotatun::device::{Device, DeviceTransports, Peer as GtPeer};
-use gotatun::udp::socket::UdpSocketFactory;
-use ipnetwork::{IpNetwork, Ipv4Network};
-use tokio::sync::{Mutex, RwLock};
+use ipnetwork::Ipv4Network;
+use nsplane::{
+    AllowedIp, Ecn, Engine, EngineBuilder, EngineError, EngineHandle, PacketSink, PacketSource,
+    Path, Peer, PeerStats, Transport, UdpTransport,
+};
+use nsplane_tun::{Tun, TunOptions};
+use nsplane_uapi::{Uapi, TRANSPORT_ID};
+use tokio::sync::RwLock;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 use x25519_dalek::{PublicKey, StaticSecret};
@@ -32,83 +37,48 @@ use x25519_dalek::{PublicKey, StaticSecret};
 use crate::error::{Result, WgError};
 
 use super::kernel::{ip_addr_add, ip_addr_remove, ip_link_set_up, move_interface_address};
-use super::lazy::{
-    peer_to_gotatun, AddPeerCallback, LazyContext, LazyPeerUdpFactory, PeerResolver,
-};
+use super::lazy::{AddPeerCallback, LazyContext, LazyTransport, PeerResolver};
 use super::uapi::UapiSocket;
 use super::{
     BackendAvailability, BackendBringUp, BackendKind, BackendPeer, BackendPeerStats, WgBackend,
 };
-
-/// Default eager-mode transport stack — kernel TUN + tokio UDP socket.
-pub type Transports = gotatun::device::DefaultDeviceTransports;
-
-/// Lazy-mode transport stack: the UDP factory is wrapped so we can
-/// peek at handshake inits before gotatun consumes them.
-pub type LazyTransports = (
-    LazyPeerUdpFactory<UdpSocketFactory>,
-    gotatun::tun::tun_async_device::TunDevice,
-    gotatun::tun::tun_async_device::TunDevice,
-);
 
 /// How often the eviction loop runs in lazy mode. The same tick also
 /// prunes the negative resolver cache.
 const EVICTION_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Idle threshold after which a lazily-installed peer is removed from
-/// the live device. Three minutes covers the WireGuard rekey window
+/// the live engine. Three minutes covers the WireGuard rekey window
 /// (REKEY_AFTER_TIME = 120s + REJECT_AFTER_TIME = 180s) — anything
 /// older has no live session and would re-handshake before data
 /// flows again, so dropping it is safe.
 const EVICTION_IDLE: Duration = Duration::from_secs(180);
 
-/// Upper bound on how long `create_tun` may spin while the kernel
-/// releases a TUN slot from a previous `down()`. gotatun's
-/// `Device: Drop` spawns its connection-teardown task on the tokio
-/// handle and returns immediately, so the actual `close(2)` of the
-/// underlying tun fd is reaped asynchronously. A rapid stop→start
-/// (the WG lifecycle endpoint contract) races that teardown and the
-/// kernel returns EBUSY until the fd is gone. Three seconds is well
-/// above the observed teardown latency on Linux and still fits inside
-/// the API-side `wg.running` poll budget.
-const TUN_OPEN_RETRY_TOTAL: Duration = Duration::from_secs(3);
-
-/// Poll step between `create_tun` retries — short enough that even
-/// a sub-50ms teardown is observed promptly without burning CPU.
-const TUN_OPEN_RETRY_STEP: Duration = Duration::from_millis(25);
-
-struct EvictionTask {
-    cancel: CancellationToken,
-    handle: JoinHandle<()>,
-}
-
-struct LazyState {
-    resolver: Arc<dyn PeerResolver>,
-    device: RwLock<Option<Arc<Device<LazyTransports>>>>,
-    ctx: RwLock<Option<Arc<LazyContext>>>,
-    eviction: Mutex<Option<EvictionTask>>,
-}
-
-enum Mode {
-    Eager {
-        device: RwLock<Option<Arc<Device<Transports>>>>,
-    },
-    Lazy(LazyState),
-}
+/// Interface MTU, matching the kernel WireGuard default: it leaves room for
+/// the tunnel overhead inside a 1500-byte path, so large packets are
+/// fragmented or refused before encryption, never after it.
+const INTERFACE_MTU: u32 = 1420;
 
 pub struct UserspaceBackend {
-    mode: Mode,
-    /// Name of the live TUN interface, kept for address changes.
-    interface: Mutex<Option<String>>,
-    /// Read-only UAPI socket of the live device, for `wg show`.
-    uapi: Mutex<Option<UapiSocket>>,
+    /// `Some` in lazy mode.
+    resolver: Option<Arc<dyn PeerResolver>>,
+    live: RwLock<Option<Live>>,
+}
+
+/// The engine of a live interface and what hangs off it.
+struct Live {
+    device: Device,
+    interface: String,
+    /// Read-only UAPI socket of the engine, for `wg show`.
+    _uapi: Option<UapiSocket>,
 }
 
 impl std::fmt::Debug for UserspaceBackend {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let kind = match &self.mode {
-            Mode::Eager { .. } => "eager",
-            Mode::Lazy(_) => "lazy",
+        let kind = if self.resolver.is_some() {
+            "lazy"
+        } else {
+            "eager"
         };
         f.debug_struct("UserspaceBackend")
             .field("mode", &kind)
@@ -127,11 +97,8 @@ impl UserspaceBackend {
     /// `BackendBringUp::initial_peers`.
     pub fn new() -> Self {
         Self {
-            mode: Mode::Eager {
-                device: RwLock::new(None),
-            },
-            interface: Mutex::new(None),
-            uapi: Mutex::new(None),
+            resolver: None,
+            live: RwLock::new(None),
         }
     }
 
@@ -141,24 +108,26 @@ impl UserspaceBackend {
     /// persistence on a per-pubkey basis.
     pub fn lazy(resolver: Arc<dyn PeerResolver>) -> Self {
         Self {
-            mode: Mode::Lazy(LazyState {
-                resolver,
-                device: RwLock::new(None),
-                ctx: RwLock::new(None),
-                eviction: Mutex::new(None),
-            }),
-            interface: Mutex::new(None),
-            uapi: Mutex::new(None),
+            resolver: Some(resolver),
+            live: RwLock::new(None),
         }
     }
 
     /// Snapshot of the live [`LazyContext`], if the backend is up in
     /// lazy mode. Useful for tests + status views.
     pub async fn lazy_context(&self) -> Option<Arc<LazyContext>> {
-        match &self.mode {
-            Mode::Lazy(state) => state.ctx.read().await.clone(),
-            _ => None,
-        }
+        self.live.read().await.as_ref()?.device.lazy.clone()
+    }
+
+    async fn interface(&self) -> Result<String> {
+        Ok(self
+            .live
+            .read()
+            .await
+            .as_ref()
+            .ok_or(WgError::NotStarted)?
+            .interface
+            .clone())
     }
 }
 
@@ -169,28 +138,51 @@ impl WgBackend for UserspaceBackend {
     }
 
     async fn up(&self, params: BackendBringUp) -> Result<()> {
-        if self.is_running().await {
+        let mut live = self.live.write().await;
+        if live.is_some() {
             return Ok(());
         }
-        let interface = params.interface.clone();
-        let subnet = params.subnet;
-        let (uapi_client, uapi_server) = UapiServer::new();
-        match &self.mode {
-            Mode::Eager { device: slot } => bring_up_eager(slot, params, uapi_server).await,
-            Mode::Lazy(state) => bring_up_lazy(state, params, uapi_server).await,
-        }?;
+        let interface = params.interface;
+        let (tun, transport) = open_data_plane(&interface, params.listen_port)?;
         // The TUN device is created bare: give it the gateway address and
         // raise the link, or the host neither answers nor routes for peers.
-        if let Err(err) = configure_link(&interface, subnet).await {
-            let _ = self.down().await;
-            return Err(err);
+        // Dropping `tun` on failure removes the device again.
+        configure_link(&interface, params.subnet).await?;
+        let (source, sink) = tun
+            .split()
+            .map_err(|e| userspace(format!("open tun `{interface}`: {e}")))?;
+        let port = transport.local_addr().port();
+        let device = Device::start(
+            source,
+            sink,
+            transport,
+            StaticSecret::from(params.server_private_key),
+            self.resolver.as_ref(),
+        )?;
+        if self.resolver.is_none() {
+            for peer in &params.initial_peers {
+                if let Err(err) = device.add_or_update_peer(peer).await {
+                    device.stop().await;
+                    return Err(err);
+                }
+            }
         }
-        match UapiSocket::bind(&interface, uapi_client) {
-            Ok(socket) => *self.uapi.lock().await = Some(socket),
+        let uapi = match UapiSocket::bind(
+            &interface,
+            Uapi::with_listen_port(device.handle.clone(), port),
+        ) {
+            Ok(socket) => Some(socket),
             // Only `wg show` depends on it; the tunnel works without.
-            Err(err) => tracing::warn!(%interface, %err, "wg: no UAPI socket for wg show"),
-        }
-        *self.interface.lock().await = Some(interface);
+            Err(err) => {
+                tracing::warn!(%interface, %err, "wg: no UAPI socket for wg show");
+                None
+            }
+        };
+        *live = Some(Live {
+            device,
+            interface,
+            _uapi: uapi,
+        });
         Ok(())
     }
 
@@ -199,99 +191,34 @@ impl WgBackend for UserspaceBackend {
         old: Option<Ipv4Network>,
         new: Option<Ipv4Network>,
     ) -> Result<()> {
-        let interface = self
-            .interface
-            .lock()
-            .await
-            .clone()
-            .ok_or(WgError::NotStarted)?;
-        move_interface_address(interface, old, new).await
+        move_interface_address(self.interface().await?, old, new).await
     }
 
     async fn down(&self) -> Result<()> {
-        *self.uapi.lock().await = None;
-        *self.interface.lock().await = None;
-        match &self.mode {
-            Mode::Eager { device } => {
-                *device.write().await = None;
-            }
-            Mode::Lazy(state) => {
-                if let Some(task) = state.eviction.lock().await.take() {
-                    task.cancel.cancel();
-                    let _ = task.handle.await;
-                }
-                *state.device.write().await = None;
-                *state.ctx.write().await = None;
-            }
+        // Stopped under the lock: an `up` waits until the interface name
+        // and the port are free again.
+        let mut live = self.live.write().await;
+        if let Some(live) = live.take() {
+            drop(live._uapi);
+            live.device.stop().await;
         }
         Ok(())
     }
 
     async fn is_running(&self) -> bool {
-        match &self.mode {
-            Mode::Eager { device } => device.read().await.is_some(),
-            Mode::Lazy(state) => state.device.read().await.is_some(),
-        }
+        self.live.read().await.is_some()
     }
 
     async fn add_or_update_peer(&self, peer: BackendPeer) -> Result<()> {
-        let gtp = peer_to_gotatun(&peer)?;
-        match &self.mode {
-            Mode::Eager { device } => {
-                let Some(device) = device.read().await.clone() else {
-                    return Err(WgError::NotStarted);
-                };
-                upsert_peer(&device, gtp, true).await?;
-            }
-            Mode::Lazy(state) => {
-                let Some(device) = state.device.read().await.clone() else {
-                    return Err(WgError::NotStarted);
-                };
-                let ctx = state.ctx.read().await.clone();
-                // A peer without an endpoint can receive nothing before its
-                // client's handshake, which installs it: installing it now
-                // would only feed the eviction loop.
-                let install = gtp.endpoint.is_some();
-                let outcome = upsert_peer(&device, gtp, install).await?;
-                if let Some(ctx) = ctx {
-                    match outcome {
-                        Upsert::Skipped => ctx.note_known(peer.public_key),
-                        Upsert::Installed | Upsert::Updated => ctx.note_installed(peer.public_key),
-                    }
-                }
-            }
-        }
-        Ok(())
+        let live = self.live.read().await;
+        let live = live.as_ref().ok_or(WgError::NotStarted)?;
+        live.device.add_or_update_peer(&peer).await
     }
 
     async fn remove_peer(&self, public_key: &[u8; 32]) -> Result<()> {
-        let pk = PublicKey::from(*public_key);
-        match &self.mode {
-            Mode::Eager { device } => {
-                let Some(device) = device.read().await.clone() else {
-                    return Err(WgError::NotStarted);
-                };
-                device
-                    .remove_peer(&pk)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| WgError::Gotatun(format!("remove peer: {e}")))?;
-            }
-            Mode::Lazy(state) => {
-                let Some(device) = state.device.read().await.clone() else {
-                    return Err(WgError::NotStarted);
-                };
-                device
-                    .remove_peer(&pk)
-                    .await
-                    .map(|_| ())
-                    .map_err(|e| WgError::Gotatun(format!("remove peer: {e}")))?;
-                if let Some(ctx) = state.ctx.read().await.as_ref() {
-                    ctx.forget_installed(public_key);
-                }
-            }
-        }
-        Ok(())
+        let live = self.live.read().await;
+        let live = live.as_ref().ok_or(WgError::NotStarted)?;
+        live.device.remove_peer(public_key).await
     }
 
     fn supports_secondary_address(&self) -> bool {
@@ -299,44 +226,23 @@ impl WgBackend for UserspaceBackend {
     }
 
     async fn add_secondary_address(&self, addr: Ipv4Addr, prefix: u8) -> Result<()> {
-        let interface = self
-            .interface
-            .lock()
-            .await
-            .clone()
-            .ok_or(WgError::NotStarted)?;
-        ip_addr_add(interface, addr, prefix).await
+        ip_addr_add(self.interface().await?, addr, prefix).await
     }
 
     async fn remove_secondary_address(&self, addr: Ipv4Addr, prefix: u8) -> Result<()> {
-        let interface = self
-            .interface
-            .lock()
-            .await
-            .clone()
-            .ok_or(WgError::NotStarted)?;
-        ip_addr_remove(interface, addr, prefix).await
+        ip_addr_remove(self.interface().await?, addr, prefix).await
     }
 
     async fn list_peer_stats(&self) -> Result<Vec<BackendPeerStats>> {
-        match &self.mode {
-            Mode::Eager { device } => {
-                let Some(device) = device.read().await.clone() else {
-                    return Ok(Vec::new());
-                };
-                Ok(snapshot_peers(device.peers().await))
-            }
-            Mode::Lazy(state) => {
-                let Some(device) = state.device.read().await.clone() else {
-                    return Ok(Vec::new());
-                };
-                Ok(snapshot_peers(device.peers().await))
-            }
+        let live = self.live.read().await;
+        match live.as_ref() {
+            Some(live) => live.device.peer_stats().await,
+            None => Ok(Vec::new()),
         }
     }
 
     fn availability(&self) -> BackendAvailability {
-        if !Path::new("/dev/net/tun").exists() {
+        if !std::path::Path::new("/dev/net/tun").exists() {
             return BackendAvailability::missing("tun device unavailable");
         }
         match has_cap_net_admin() {
@@ -346,130 +252,229 @@ impl WgBackend for UserspaceBackend {
     }
 
     fn eager_seed_peers(&self) -> bool {
-        matches!(self.mode, Mode::Eager { .. })
+        self.resolver.is_none()
     }
 }
-
-/// Interface MTU, matching the kernel WireGuard default: it leaves room for
-/// the tunnel overhead inside a 1500-byte path, so large packets are
-/// fragmented or refused before encryption, never after it.
-const INTERFACE_MTU: u32 = 1420;
 
 async fn configure_link(interface: &str, subnet: Option<Ipv4Network>) -> Result<()> {
     move_interface_address(interface.to_owned(), None, subnet).await?;
     ip_link_set_up(interface.to_owned(), INTERFACE_MTU).await
 }
 
-async fn bring_up_eager(
-    slot: &RwLock<Option<Arc<Device<Transports>>>>,
-    params: BackendBringUp,
-    uapi: UapiServer,
-) -> Result<()> {
-    if slot.read().await.is_some() {
-        return Ok(());
-    }
-    let static_secret = StaticSecret::from(params.server_private_key);
-    let tun = open_tun_retry(&params.interface).await?;
-    let mut builder = gotatun::device::build()
-        .with_default_udp()
-        .with_ip(tun)
-        .with_private_key(static_secret)
-        .with_listen_port(params.listen_port)
-        .with_uapi(uapi);
-
-    for peer in &params.initial_peers {
-        builder = builder.with_peer(peer_to_gotatun(peer)?);
-    }
-
-    let device = builder
-        .build()
-        .await
-        .map_err(|e| WgError::Gotatun(format!("build device: {e}")))?;
-    *slot.write().await = Some(Arc::new(device));
-    Ok(())
+fn userspace(message: String) -> WgError {
+    WgError::Userspace(message)
 }
 
-async fn bring_up_lazy(state: &LazyState, params: BackendBringUp, uapi: UapiServer) -> Result<()> {
-    if state.device.read().await.is_some() {
-        return Ok(());
-    }
-
-    let static_secret = StaticSecret::from(params.server_private_key);
-    let ctx = LazyContext::new(static_secret.clone(), Arc::clone(&state.resolver));
-
-    // Build the device with NO private key and NO peers — gotatun's
-    // `Connection::set_up` is only triggered inside the builder when
-    // peers are present, so we delay the connection start until
-    // `set_private_key` below trips Reconfigure::Yes.
-    let factory = LazyPeerUdpFactory::new(UdpSocketFactory, Arc::clone(&ctx));
-    let tun = open_tun_retry(&params.interface).await?;
-    let device = gotatun::device::build()
-        .with_udp(factory)
-        .with_ip(tun)
-        .with_listen_port(params.listen_port)
-        .with_uapi(uapi)
-        .build()
-        .await
-        .map_err(|e| WgError::Gotatun(format!("build device: {e}")))?;
-    let device = Arc::new(device);
-
-    // Install the device-backed installer on the context BEFORE the
-    // connection comes up, so the very first inbound packet that
-    // races a `set_private_key` already has a working installer.
-    //
-    // NSP-001: the installer holds a `Weak<Device>` rather than a
-    // strong `Arc<Device>` to break the strong reference cycle that
-    // otherwise pins the device alive forever:
-    //
-    //   Device --owns--> DeviceState
-    //     --owns--> LazyPeerUdpFactory / LazyPeerUdpRecv
-    //       --Arc<LazyContext>--> installer
-    //         --Arc<Device>-->  (back here)
-    //
-    // With a strong installer ref the strong count never reached zero
-    // on `down()`, gotatun's `Device::Drop` never fired, and the next
-    // `up()` got EBUSY on the still-open TUN slot.
-    let installer: Arc<dyn AddPeerCallback> = Arc::new(DeviceInstaller {
-        device: Arc::downgrade(&device),
-    });
-    ctx.install_add_peer(installer)?;
-
-    // Trigger Connection::set_up inside gotatun. Until this returns
-    // the device is built but inert.
-    device
-        .set_private_key(static_secret)
-        .await
-        .map_err(|e| WgError::Gotatun(format!("set private_key: {e}")))?;
-
-    *state.ctx.write().await = Some(Arc::clone(&ctx));
-    *state.device.write().await = Some(Arc::clone(&device));
-    spawn_eviction(state, &device, &ctx).await;
-    Ok(())
+fn engine_error(err: EngineError) -> WgError {
+    userspace(err.to_string())
 }
 
-async fn spawn_eviction(
-    state: &LazyState,
-    device: &Arc<Device<LazyTransports>>,
-    ctx: &Arc<LazyContext>,
-) {
-    let mut slot = state.eviction.lock().await;
-    if slot.is_some() {
-        return;
+/// Create the TUN device `interface` with segmentation offloads, and bind
+/// the UDP socket on `listen_port` (0 picks one) for IPv4 and, where the
+/// host has it, IPv6.
+pub(crate) fn open_data_plane(interface: &str, listen_port: u16) -> Result<(Tun, UdpTransport)> {
+    let tun = Tun::create_with(interface, TunOptions::new())
+        .map_err(|e| userspace(format!("create tun `{interface}`: {e}")))?;
+    let transport = UdpTransport::bind(
+        TRANSPORT_ID,
+        SocketAddr::from((Ipv6Addr::UNSPECIFIED, listen_port)),
+    )
+    .map_err(|e| userspace(format!("bind udp port {listen_port}: {e}")))?;
+    Ok((tun, transport))
+}
+
+/// The engine's description of `peer`. An update replaces the allowed IP,
+/// the preshared key and the keepalive, and keeps the endpoint when `peer`
+/// has none, as the kernel does.
+pub(crate) fn peer_config(peer: &BackendPeer) -> Peer {
+    Peer {
+        allowed_ips: vec![AllowedIp {
+            addr: IpAddr::V4(peer.allowed_ip),
+            cidr: 32,
+        }],
+        replace_allowed_ips: true,
+        // All zeros removes the key, 0 disables the keepalive.
+        preshared_key: Some(peer.preshared_key.unwrap_or([0; 32])),
+        persistent_keepalive: Some(peer.keepalive.unwrap_or(0)),
+        path: peer.endpoint.map(endpoint_path),
+        ..Peer::new(PublicKey::from(peer.public_key))
     }
+}
+
+/// The path to a peer's configured endpoint, over the UDP transport.
+pub(crate) fn endpoint_path(addr: SocketAddr) -> Path {
+    Path {
+        transport: TRANSPORT_ID,
+        addr,
+        ecn: Ecn::NotEct,
+    }
+}
+
+/// A running engine, with the lazy-peer machinery around it in lazy mode.
+pub(crate) struct Device {
+    engine: Engine,
+    pub(crate) handle: EngineHandle,
+    lazy: Option<Arc<LazyContext>>,
+    eviction: Option<EvictionTask>,
+}
+
+struct EvictionTask {
+    cancel: CancellationToken,
+    handle: JoinHandle<()>,
+}
+
+impl Device {
+    /// Start an engine with no peers on `source`, `sink` and `transport`;
+    /// with a resolver, peers are installed as their handshakes arrive.
+    pub(crate) fn start<Src: PacketSource, Snk: PacketSink, T: Transport>(
+        source: Src,
+        sink: Snk,
+        transport: T,
+        private_key: StaticSecret,
+        resolver: Option<&Arc<dyn PeerResolver>>,
+    ) -> Result<Self> {
+        let builder = EngineBuilder::new(source, sink).private_key(private_key.clone());
+        let lazy = resolver.map(|resolver| LazyContext::new(private_key, Arc::clone(resolver)));
+        let builder = match &lazy {
+            Some(ctx) => builder.transport(LazyTransport::new(transport, Arc::clone(ctx))),
+            None => builder.transport(transport),
+        };
+        let engine = builder
+            .build()
+            .map_err(|e| userspace(format!("start engine: {e}")))?;
+        let handle = engine.handle();
+        let eviction = match &lazy {
+            Some(ctx) => {
+                ctx.install_add_peer(Arc::new(EngineInstaller {
+                    handle: handle.clone(),
+                }))?;
+                Some(spawn_eviction(handle.clone(), Arc::clone(ctx)))
+            }
+            None => None,
+        };
+        Ok(Self {
+            engine,
+            handle,
+            lazy,
+            eviction,
+        })
+    }
+
+    /// Stop the engine. Every engine task is joined before this returns,
+    /// closing the TUN device and the socket.
+    pub(crate) async fn stop(self) {
+        if let Some(task) = self.eviction {
+            task.cancel.cancel();
+            let _ = task.handle.await;
+        }
+        let _ = self.handle.shutdown().await;
+        if let Err(err) = self.engine.wait().await {
+            tracing::warn!(target: "nsp::wg", %err, "userspace engine failed");
+        }
+    }
+
+    async fn add_or_update_peer(&self, peer: &BackendPeer) -> Result<()> {
+        let Some(ctx) = &self.lazy else {
+            upsert(&self.handle, peer, true).await?;
+            return Ok(());
+        };
+        // A peer without an endpoint can receive nothing before its
+        // client's handshake, which installs it: installing it now
+        // would only feed the eviction loop.
+        if upsert(&self.handle, peer, peer.endpoint.is_some()).await? {
+            ctx.note_installed(peer.public_key);
+        } else {
+            ctx.note_known(peer.public_key);
+        }
+        Ok(())
+    }
+
+    async fn remove_peer(&self, public_key: &[u8; 32]) -> Result<()> {
+        self.handle
+            .remove_peer(PublicKey::from(*public_key))
+            .await
+            .map_err(engine_error)?;
+        if let Some(ctx) = &self.lazy {
+            ctx.forget_installed(public_key);
+        }
+        Ok(())
+    }
+
+    async fn peer_stats(&self) -> Result<Vec<BackendPeerStats>> {
+        let peers = self.handle.peers().await.map_err(engine_error)?;
+        Ok(peers.into_iter().map(backend_stats).collect())
+    }
+}
+
+/// Update `peer` on the engine when the engine has it, or install it when
+/// `install` allows. Returns whether the engine has the peer now.
+async fn upsert(handle: &EngineHandle, peer: &BackendPeer, install: bool) -> Result<bool> {
+    let known = handle
+        .peer_id(PublicKey::from(peer.public_key))
+        .await
+        .map_err(engine_error)?
+        .is_some();
+    if !known && !install {
+        return Ok(false);
+    }
+    handle
+        .add_or_update_peer(peer_config(peer))
+        .await
+        .map_err(engine_error)?;
+    Ok(true)
+}
+
+fn backend_stats(peer: PeerStats) -> BackendPeerStats {
+    BackendPeerStats {
+        public_key: peer.public_key.to_bytes(),
+        allowed_ip: peer.allowed_ips.iter().find_map(|ip| match ip.addr {
+            IpAddr::V4(v4) => Some(v4),
+            IpAddr::V6(_) => None,
+        }),
+        preshared_key: peer.preshared_key,
+        rx_bytes: peer.rx,
+        tx_bytes: peer.tx,
+        last_handshake: peer.last_handshake,
+    }
+}
+
+/// Installs and removes lazily resolved peers on the engine. Once the
+/// engine has stopped, every call fails, so a handshake init that races a
+/// stop installs nothing.
+struct EngineInstaller {
+    handle: EngineHandle,
+}
+
+#[async_trait]
+impl AddPeerCallback for EngineInstaller {
+    async fn add(&self, peer: BackendPeer) -> Result<()> {
+        upsert(&self.handle, &peer, true).await.map(|_| ())
+    }
+
+    async fn remove(&self, public_key: [u8; 32]) -> Result<()> {
+        self.handle
+            .remove_peer(PublicKey::from(public_key))
+            .await
+            .map_err(engine_error)
+    }
+}
+
+fn spawn_eviction(handle: EngineHandle, ctx: Arc<LazyContext>) -> EvictionTask {
     let cancel = CancellationToken::new();
-    let device = Arc::clone(device);
-    let ctx = Arc::clone(ctx);
     let token = cancel.clone();
-    let handle = tokio::spawn(async move {
+    let task = tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = token.cancelled() => break,
                 _ = tokio::time::sleep(EVICTION_INTERVAL) => {}
             }
-            evict_idle(&device, &ctx).await;
+            evict_idle(&handle, &ctx).await;
         }
     });
-    *slot = Some(EvictionTask { cancel, handle });
+    EvictionTask {
+        cancel,
+        handle: task,
+    }
 }
 
 fn peer_idle_expired(last_handshake: Option<Duration>, installation_age: Option<Duration>) -> bool {
@@ -479,21 +484,24 @@ fn peer_idle_expired(last_handshake: Option<Duration>, installation_age: Option<
     }
 }
 
-async fn evict_idle(device: &Device<LazyTransports>, ctx: &Arc<LazyContext>) {
-    let stats = device.peers().await;
-    for ps in stats {
-        let idle_too_long = peer_idle_expired(
-            ps.stats.last_handshake,
-            ctx.installation_age(&ps.peer.public_key.to_bytes()),
-        );
-        if !idle_too_long {
+async fn evict_idle(handle: &EngineHandle, ctx: &Arc<LazyContext>) {
+    let peers = match handle.peers().await {
+        Ok(peers) => peers,
+        Err(err) => {
+            tracing::warn!(target: "nsp::wg::lazy", %err, "list peers for eviction failed");
+            return;
+        }
+    };
+    for peer in peers {
+        let key = peer.public_key.to_bytes();
+        if !peer_idle_expired(peer.last_handshake, ctx.installation_age(&key)) {
             continue;
         }
-        if let Err(err) = device.remove_peer(&ps.peer.public_key).await {
+        if let Err(err) = handle.remove_peer(peer.public_key).await {
             tracing::warn!(target: "nsp::wg::lazy", %err, "evict idle peer failed");
             continue;
         }
-        ctx.forget_installed(&ps.peer.public_key.to_bytes());
+        ctx.forget_installed(&key);
         tracing::debug!(
             target: "nsp::wg::lazy",
             "evicted idle peer (no handshake within {}s)",
@@ -508,166 +516,6 @@ async fn evict_idle(device: &Device<LazyTransports>, ctx: &Arc<LazyContext>) {
             "pruned expired negative-cache entries",
         );
     }
-}
-
-fn snapshot_peers(peers: Vec<gotatun::device::configure::PeerStats>) -> Vec<BackendPeerStats> {
-    peers
-        .into_iter()
-        .map(|ps| BackendPeerStats {
-            public_key: ps.peer.public_key.to_bytes(),
-            allowed_ip: ps.peer.allowed_ips.iter().find_map(|ip| match ip {
-                IpNetwork::V4(v4) => Some(v4.ip()),
-                IpNetwork::V6(_) => None,
-            }),
-            preshared_key: ps.peer.preshared_key,
-            rx_bytes: ps.stats.rx_bytes as u64,
-            tx_bytes: ps.stats.tx_bytes as u64,
-            last_handshake: ps.stats.last_handshake,
-        })
-        .collect()
-}
-
-/// Type-erased shim that hands a freshly-resolved peer to the live
-/// gotatun device.
-///
-/// Holds a [`Weak<Device>`] to break the reference cycle with
-/// [`LazyContext`]; see `bring_up_lazy` for the full rationale. The
-/// upgrade-and-call pattern in `add` means the installer becomes a
-/// no-op once the device has been torn down, which is exactly the
-/// desired behaviour: any handshake init that races a stop should
-/// silently drop on the wire rather than resurrect the device.
-struct DeviceInstaller {
-    device: Weak<Device<LazyTransports>>,
-}
-
-#[async_trait]
-impl AddPeerCallback for DeviceInstaller {
-    async fn add(&self, peer: BackendPeer) -> Result<()> {
-        let Some(device) = self.device.upgrade() else {
-            return Err(WgError::NotStarted);
-        };
-        upsert_peer(&device, peer_to_gotatun(&peer)?, true)
-            .await
-            .map(|_| ())
-    }
-
-    async fn remove(&self, public_key: [u8; 32]) -> Result<()> {
-        let Some(device) = self.device.upgrade() else {
-            return Err(WgError::NotStarted);
-        };
-        device
-            .remove_peer(&PublicKey::from(public_key))
-            .await
-            .map(|_| ())
-            .map_err(|e| WgError::Gotatun(format!("lazy remove_peer: {e}")))
-    }
-}
-
-/// What [`upsert_peer`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Upsert {
-    Updated,
-    Installed,
-    Skipped,
-}
-
-/// Update `peer` in place when the device has it, or install it when
-/// `install` allows. An update without an endpoint keeps the one the peer
-/// has, as the kernel does; gotatun's own update would clear it.
-async fn upsert_peer<T: DeviceTransports>(
-    device: &Device<T>,
-    peer: GtPeer,
-    install: bool,
-) -> Result<Upsert> {
-    let key = peer.public_key;
-    device
-        .write(async |device| {
-            let (endpoint, allowed_ips) = (peer.endpoint, peer.allowed_ips.clone());
-            let (preshared_key, keepalive) = (peer.preshared_key, peer.keepalive);
-            let updated = device
-                .modify_peer(&key, |current| {
-                    current.clear_allowed_ips();
-                    current.add_allowed_ips(allowed_ips);
-                    current.set_preshared_key(preshared_key);
-                    current.set_keepalive(keepalive);
-                    if endpoint.is_some() {
-                        current.set_endpoint(endpoint);
-                    }
-                })
-                .await;
-            if updated {
-                Upsert::Updated
-            } else if install {
-                device.add_peer(peer);
-                Upsert::Installed
-            } else {
-                Upsert::Skipped
-            }
-        })
-        .await
-        .map_err(|e| WgError::Gotatun(format!("add peer: {e}")))
-}
-
-/// Open a TUN device by name, retrying for [`TUN_OPEN_RETRY_TOTAL`] on
-/// kernel `EBUSY`. The previous `down()` may still be reaping the
-/// gotatun connection-teardown task (see [`super::userspace`] module
-/// docs); during that window the kernel keeps the named TUN slot
-/// busy. Any non-EBUSY error returns immediately.
-async fn open_tun_retry(interface: &str) -> Result<gotatun::tun::tun_async_device::TunDevice> {
-    let deadline = Instant::now() + TUN_OPEN_RETRY_TOTAL;
-    let mut attempts = 0_u32;
-    loop {
-        match gotatun::tun::tun_async_device::TunDevice::from_name(interface) {
-            Ok(tun) => {
-                if attempts > 0 {
-                    tracing::info!(
-                        target: "nsp::wg",
-                        iface = interface,
-                        attempts,
-                        "tun slot freed; opened after retry",
-                    );
-                }
-                return Ok(tun);
-            }
-            Err(err) => {
-                attempts += 1;
-                if Instant::now() < deadline && is_tun_busy(&err) {
-                    tracing::debug!(
-                        target: "nsp::wg",
-                        iface = interface,
-                        attempts,
-                        %err,
-                        "tun slot busy; retrying",
-                    );
-                    tokio::time::sleep(TUN_OPEN_RETRY_STEP).await;
-                    continue;
-                }
-                return Err(WgError::Gotatun(format!(
-                    "create tun `{interface}`: TUN device error: {err}"
-                )));
-            }
-        }
-    }
-}
-
-/// Whether the supplied tun-open error indicates the kernel is still
-/// holding the TUN slot from a recent close. Walks the `Error::source`
-/// chain looking for an [`std::io::Error`] with `raw_os_error() == EBUSY`
-/// (16 on Linux); falls back to a stringified `"resource busy"` match
-/// if the chain is interrupted by a non-downcastable wrapper.
-fn is_tun_busy(err: &gotatun::tun::tun_async_device::Error) -> bool {
-    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
-    while let Some(e) = cur {
-        if let Some(io) = e.downcast_ref::<std::io::Error>() {
-            // EBUSY on Linux. Hard-coded to keep this crate free of a
-            // libc direct dependency.
-            if io.raw_os_error() == Some(16) {
-                return true;
-            }
-        }
-        cur = e.source();
-    }
-    err.to_string().to_lowercase().contains("resource busy")
 }
 
 /// Read `/proc/self/status` and return whether `CAP_NET_ADMIN` (bit 12) is
@@ -688,6 +536,13 @@ fn has_cap_net_admin() -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::sync::Mutex as StdMutex;
+    use std::time::Instant;
+
+    use nsplane::{ChannelSink, ChannelSource, ChannelTransport, PacketBuf, PeerId};
+    use tokio::sync::mpsc;
+
     use super::*;
 
     #[test]
@@ -721,53 +576,238 @@ mod tests {
         }
     }
 
-    /// EBUSY io::Error wrapped through the tun-crate `Io` variant and
-    /// the gotatun-tun `OpenTun` wrapper must be classified as busy.
-    /// This is the exact chain create_tun produces on a fast restart.
     #[test]
     fn supports_secondary_addresses() {
         // The DNS forwarder binds its second address on the TUN device.
         assert!(UserspaceBackend::new().supports_secondary_address());
     }
 
-    #[test]
-    fn ebusy_chain_is_recognised_as_busy() {
-        let io_err = std::io::Error::from_raw_os_error(16);
-        let tun_err = tun::Error::Io(io_err);
-        let err = gotatun::tun::tun_async_device::Error::OpenTun(tun_err);
-        assert!(is_tun_busy(&err), "EBUSY chain should be classified busy");
+    #[derive(Debug, Default)]
+    struct Peers(StdMutex<HashMap<[u8; 32], BackendPeer>>);
+
+    #[async_trait]
+    impl PeerResolver for Peers {
+        async fn resolve(&self, public_key: [u8; 32]) -> Result<Option<BackendPeer>> {
+            Ok(self.0.lock().unwrap().get(&public_key).cloned())
+        }
     }
 
-    /// Permission-denied io::Error is *not* EBUSY — the retry loop
-    /// must surface it immediately. EACCES = 13 on Linux.
-    #[test]
-    fn eacces_chain_is_not_busy() {
-        let io_err = std::io::Error::from_raw_os_error(13);
-        let tun_err = tun::Error::Io(io_err);
-        let err = gotatun::tun::tun_async_device::Error::OpenTun(tun_err);
-        assert!(
-            !is_tun_busy(&err),
-            "EACCES must not trigger the busy-retry path",
+    const SERVER: &str = "192.0.2.1:51820";
+    const CLIENT: &str = "192.0.2.2:40000";
+    const SERVER_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
+    const CLIENT_IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
+
+    fn peer(key: [u8; 32], ip: Ipv4Addr, endpoint: Option<&str>) -> BackendPeer {
+        BackendPeer {
+            public_key: key,
+            allowed_ip: ip,
+            endpoint: endpoint.map(|e| e.parse().unwrap()),
+            keepalive: None,
+            preshared_key: None,
+        }
+    }
+
+    /// An IPv4 packet with an experimental protocol number; the engine
+    /// routes on the addresses only.
+    fn ipv4(src: Ipv4Addr, dst: Ipv4Addr) -> PacketBuf {
+        let mut packet = vec![0x45, 0, 0, 24, 0, 0, 0x40, 0, 64, 253, 0, 0];
+        packet.extend_from_slice(&src.octets());
+        packet.extend_from_slice(&dst.octets());
+        let mut sum: u32 = packet
+            .chunks(2)
+            .map(|w| u32::from(u16::from_be_bytes([w[0], w[1]])))
+            .sum();
+        while sum > 0xffff {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        packet[10..12].copy_from_slice(&(!(sum as u16)).to_be_bytes());
+        packet.extend_from_slice(b"ping");
+        PacketBuf::from_packet(&packet)
+    }
+
+    /// A device on in-memory I/O and the test ends of its source and sink.
+    struct Node {
+        device: Device,
+        input: mpsc::Sender<PacketBuf>,
+        output: mpsc::Receiver<(PeerId, PacketBuf)>,
+        _mtu: tokio::sync::watch::Sender<u16>,
+    }
+
+    fn node(
+        transport: ChannelTransport,
+        key: [u8; 32],
+        resolver: Option<&Arc<dyn PeerResolver>>,
+    ) -> Node {
+        let (source, input, mtu) = ChannelSource::new(64, 1420);
+        let (sink, output) = ChannelSink::new(64);
+        let device =
+            Device::start(source, sink, transport, StaticSecret::from(key), resolver).unwrap();
+        Node {
+            device,
+            input,
+            output,
+            _mtu: mtu,
+        }
+    }
+
+    fn link() -> (ChannelTransport, ChannelTransport) {
+        ChannelTransport::pair(
+            64,
+            (TRANSPORT_ID, SERVER.parse().unwrap()),
+            (TRANSPORT_ID, CLIENT.parse().unwrap()),
+        )
+    }
+
+    async fn wait_for(what: &str, mut done: impl AsyncFnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !done().await {
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn lazy_device_installs_a_known_client_on_its_handshake() {
+        let (server_key, client_key) = ([1; 32], [2; 32]);
+        let server_pub = PublicKey::from(&StaticSecret::from(server_key)).to_bytes();
+        let client_pub = PublicKey::from(&StaticSecret::from(client_key)).to_bytes();
+        let peers = Arc::new(Peers::default());
+        peers
+            .0
+            .lock()
+            .unwrap()
+            .insert(client_pub, peer(client_pub, CLIENT_IP, None));
+        let resolver: Arc<dyn PeerResolver> = peers;
+        let (server_end, client_end) = link();
+        let mut server = node(server_end, server_key, Some(&resolver));
+        let client = node(client_end, client_key, None);
+        client
+            .device
+            .add_or_update_peer(&BackendPeer {
+                keepalive: Some(25),
+                ..peer(server_pub, SERVER_IP, Some(SERVER))
+            })
+            .await
+            .unwrap();
+
+        // The first packet starts the handshake that installs the client.
+        client.input.send(ipv4(CLIENT_IP, SERVER_IP)).await.unwrap();
+        wait_for("the lazy install", async || {
+            !server.device.peer_stats().await.unwrap().is_empty()
+        })
+        .await;
+        let ctx = server.device.lazy.clone().unwrap();
+        assert_eq!(ctx.installed_keys(), vec![client_pub]);
+
+        // That handshake was dropped as unknown; the next one completes.
+        let id = client
+            .device
+            .handle
+            .peer_id(PublicKey::from(server_pub))
+            .await
+            .unwrap()
+            .unwrap();
+        client
+            .device
+            .handle
+            .force_handshake(id, None)
+            .await
+            .unwrap();
+        wait_for("a delivered packet", async || {
+            client.input.send(ipv4(CLIENT_IP, SERVER_IP)).await.unwrap();
+            tokio::time::timeout(Duration::from_millis(50), server.output.recv())
+                .await
+                .is_ok()
+        })
+        .await;
+        let stats = server.device.peer_stats().await.unwrap();
+        assert_eq!(stats[0].allowed_ip, Some(CLIENT_IP));
+        assert!(stats[0].last_handshake.is_some());
+        assert!(stats[0].rx_bytes > 0 && stats[0].tx_bytes > 0);
+
+        // Not idle: the eviction pass keeps it.
+        evict_idle(&server.device.handle, &ctx).await;
+        assert_eq!(server.device.peer_stats().await.unwrap().len(), 1);
+
+        server.device.stop().await;
+        client.device.stop().await;
+    }
+
+    #[tokio::test]
+    async fn lazy_device_installs_only_peers_it_can_reach() {
+        let resolver: Arc<dyn PeerResolver> = Arc::new(Peers::default());
+        let (server_end, _client_end) = link();
+        let server = node(server_end, [1; 32], Some(&resolver));
+        let device = &server.device;
+
+        // No endpoint: its client's handshake installs it.
+        device
+            .add_or_update_peer(&peer([3; 32], CLIENT_IP, None))
+            .await
+            .unwrap();
+        assert!(device.peer_stats().await.unwrap().is_empty());
+
+        // With an endpoint the server may have to start the handshake.
+        device
+            .add_or_update_peer(&peer([4; 32], CLIENT_IP, Some(CLIENT)))
+            .await
+            .unwrap();
+        let live: Vec<[u8; 32]> = device
+            .peer_stats()
+            .await
+            .unwrap()
+            .iter()
+            .map(|stat| stat.public_key)
+            .collect();
+        assert_eq!(live, vec![[4; 32]]);
+        assert_eq!(
+            device.lazy.as_ref().unwrap().installed_keys(),
+            vec![[4; 32]]
         );
+
+        // Removing a peer that was never installed succeeds.
+        device.remove_peer(&[3; 32]).await.unwrap();
+        device.remove_peer(&[4; 32]).await.unwrap();
+        assert!(device.peer_stats().await.unwrap().is_empty());
+        assert!(device.lazy.as_ref().unwrap().installed_keys().is_empty());
+        server.device.stop().await;
     }
 
-    /// Non-io tun error (string-wrapped) without an EBUSY source must
-    /// not be retried.
-    #[test]
-    fn non_io_error_is_not_busy() {
-        let tun_err = tun::Error::String("misc kernel weirdness".into());
-        let err = gotatun::tun::tun_async_device::Error::OpenTun(tun_err);
-        assert!(!is_tun_busy(&err));
-    }
-
-    /// Stringified-but-source-chain-broken errors still get recognised
-    /// via the fallback substring match — defends against future
-    /// wrapper layers that strip downcast access.
-    #[test]
-    fn stringified_busy_falls_back_to_substring_match() {
-        let tun_err = tun::Error::String("Resource busy (os error 16)".into());
-        let err = gotatun::tun::tun_async_device::Error::OpenTun(tun_err);
-        assert!(is_tun_busy(&err));
+    #[tokio::test]
+    async fn an_update_keeps_the_endpoint_and_replaces_the_rest() {
+        let resolver: Arc<dyn PeerResolver> = Arc::new(Peers::default());
+        for resolver in [None, Some(&resolver)] {
+            let (server_end, _client_end) = link();
+            let server = node(server_end, [1; 32], resolver);
+            let device = &server.device;
+            device
+                .add_or_update_peer(&BackendPeer {
+                    keepalive: Some(25),
+                    preshared_key: Some([9; 32]),
+                    ..peer([5; 32], Ipv4Addr::new(10, 77, 0, 4), Some(CLIENT))
+                })
+                .await
+                .unwrap();
+            // As the kernel does: no endpoint means keep the current one.
+            device
+                .add_or_update_peer(&peer([5; 32], Ipv4Addr::new(10, 77, 0, 5), None))
+                .await
+                .unwrap();
+            let peers = device.handle.peers().await.unwrap();
+            assert_eq!(peers.len(), 1);
+            let live = &peers[0];
+            assert_eq!(live.path.map(|path| path.addr), CLIENT.parse().ok());
+            assert_eq!(
+                live.allowed_ips
+                    .iter()
+                    .map(|ip| (ip.addr, ip.cidr))
+                    .collect::<Vec<_>>(),
+                vec![(IpAddr::V4(Ipv4Addr::new(10, 77, 0, 5)), 32)]
+            );
+            assert_eq!(live.preshared_key, None);
+            assert_eq!(live.persistent_keepalive, None);
+            server.device.stop().await;
+        }
     }
 }
 
@@ -777,16 +817,6 @@ mod tests {
 #[cfg(all(test, feature = "netns", target_os = "linux"))]
 mod netns_tests {
     use super::*;
-
-    #[derive(Debug)]
-    struct NoPeers;
-
-    #[async_trait]
-    impl PeerResolver for NoPeers {
-        async fn resolve(&self, _: [u8; 32]) -> Result<Option<BackendPeer>> {
-            Ok(None)
-        }
-    }
 
     fn is_root() -> bool {
         std::process::Command::new("id")
@@ -815,50 +845,6 @@ mod netns_tests {
         }
     }
 
-    impl UserspaceBackend {
-        async fn device_peers(&self) -> Vec<gotatun::device::configure::PeerStats> {
-            match &self.mode {
-                Mode::Eager { device } => device.read().await.clone().unwrap().peers().await,
-                Mode::Lazy(state) => state.device.read().await.clone().unwrap().peers().await,
-            }
-        }
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore]
-    async fn lazy_mode_installs_only_peers_it_can_reach() {
-        if !is_root() {
-            return;
-        }
-        let backend = UserspaceBackend::lazy(Arc::new(NoPeers));
-        backend.up(bring_up("wgl834", 51834)).await.unwrap();
-
-        // No endpoint: its client's handshake installs it.
-        backend
-            .add_or_update_peer(peer(1, "10.77.81.2", None))
-            .await
-            .unwrap();
-        assert!(backend.list_peer_stats().await.unwrap().is_empty());
-
-        // With an endpoint the server may have to start the handshake.
-        backend
-            .add_or_update_peer(peer(2, "10.77.81.3", Some("127.0.0.1:61000")))
-            .await
-            .unwrap();
-        let live: Vec<[u8; 32]> = backend
-            .list_peer_stats()
-            .await
-            .unwrap()
-            .iter()
-            .map(|stat| stat.public_key)
-            .collect();
-        assert_eq!(live, vec![[2; 32]]);
-
-        // Removing a peer that was never installed succeeds.
-        backend.remove_peer(&[1; 32]).await.unwrap();
-        backend.down().await.unwrap();
-    }
-
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[ignore]
     async fn wg_show_reads_the_device_through_its_uapi_socket() {
@@ -866,7 +852,6 @@ mod netns_tests {
         if !is_root() {
             return;
         }
-        // gotatun binds its socket at build time only when it has peers.
         let backend = UserspaceBackend::new();
         let mut params = bring_up("wgl837", 51837);
         params.initial_peers = vec![peer(4, "10.77.81.6", Some("127.0.0.1:61002"))];
@@ -905,42 +890,6 @@ mod netns_tests {
         assert_eq!(backend.list_peer_stats().await.unwrap().len(), 1);
 
         backend.down().await.unwrap();
-        assert!(!Path::new(path).exists());
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[ignore]
-    async fn an_update_without_an_endpoint_keeps_the_endpoint() {
-        if !is_root() {
-            return;
-        }
-        for (backend, interface, port) in [
-            (UserspaceBackend::new(), "wgl835", 51835),
-            (UserspaceBackend::lazy(Arc::new(NoPeers)), "wgl836", 51836),
-        ] {
-            backend.up(bring_up(interface, port)).await.unwrap();
-            backend
-                .add_or_update_peer(peer(3, "10.77.81.4", Some("127.0.0.1:61001")))
-                .await
-                .unwrap();
-            // As the kernel does: no endpoint means keep the current one.
-            backend
-                .add_or_update_peer(peer(3, "10.77.81.5", None))
-                .await
-                .unwrap();
-            let peers = backend.device_peers().await;
-            assert_eq!(peers.len(), 1, "{interface}");
-            assert_eq!(
-                peers[0].peer.endpoint,
-                Some("127.0.0.1:61001".parse().unwrap()),
-                "{interface}"
-            );
-            assert_eq!(
-                peers[0].peer.allowed_ips,
-                vec!["10.77.81.5/32".parse::<IpNetwork>().unwrap()],
-                "{interface}"
-            );
-            backend.down().await.unwrap();
-        }
+        assert!(!std::path::Path::new(path).exists());
     }
 }

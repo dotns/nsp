@@ -91,9 +91,12 @@ mime = "0.3"
 zeroize = { version = "1", features = ["zeroize_derive"] }
 
 # WireGuard.
-# Pinned to mullvad/gotatun main at 9fcc37b (Merge branch 'cookie-source-port').
-# Userspace data plane (TUN + in-process crypto).
-gotatun = { git = "https://github.com/mullvad/gotatun", rev = "9fcc37b2dc4315bcadb0c59d26b93793642710d2", default-features = false, features = ["ring", "tun", "device"] }
+# Userspace data plane (TUN + in-process crypto) with TUN and UDP
+# segmentation offloads. Not on crates.io; pinned to the v0.19.1 release commit.
+nsplane = { git = "https://github.com/dotns/nsplane", rev = "afae107e6acfd24d3d25eb1a3626cf92cf48c8fd" }
+nsplane-noise = { git = "https://github.com/dotns/nsplane", rev = "afae107e6acfd24d3d25eb1a3626cf92cf48c8fd" }
+nsplane-tun = { git = "https://github.com/dotns/nsplane", rev = "afae107e6acfd24d3d25eb1a3626cf92cf48c8fd" }
+nsplane-uapi = { git = "https://github.com/dotns/nsplane", rev = "afae107e6acfd24d3d25eb1a3626cf92cf48c8fd" }
 # Kernel data plane (in-kernel `wireguard` module via netlink + rtnetlink).
 defguard_wireguard_rs = { version = "0.9", default-features = false }
 ipnetwork = "0.21"

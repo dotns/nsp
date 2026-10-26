@@ -47,7 +47,7 @@ interface = "wg0"
 # Data-plane selector. `kernel` (default) drives the in-kernel
 # wireguard module directly via netlink — no `wg`/`ip` shelling out,
 # the lowest-overhead path. Requires the kernel module loaded and
-# CAP_NET_ADMIN. `userspace` runs the in-process gotatun + TUN
+# CAP_NET_ADMIN. `userspace` runs the in-process nsplane + TUN
 # implementation when the kernel module is unavailable. `auto` picks
 # `kernel` when its preconditions are met and otherwise falls back.
 backend = "kernel"
