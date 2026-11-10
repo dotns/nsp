@@ -103,8 +103,10 @@ later through `PUT /api/dns`.
 
 ## Peer pushes
 
-Plain HTTP on `newv.listen`. A source outside `allow_from` gets HTTP 403;
-everything else gets HTTP 200 with `{"code", "msg", "data": {}}`.
+Plain HTTP/1.1 on `newv.listen`. A source outside `allow_from` gets HTTP
+403; everything else gets HTTP 200 with `{"code", "msg", "data": {}}`. A
+connection that sends no complete request head for 30 s is closed, as on
+the metrics listener.
 
 | Request | Effect |
 |---|---|

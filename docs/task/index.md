@@ -1,6 +1,6 @@
 # nsp - Task List
 
-> Updated: 2026-10-30
+> Updated: 2026-11-10
 
 ## Usage
 
@@ -122,3 +122,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261026-1321-drop-gotatun-remnants Drop the gotatun remnants**](20261026-1321-drop-gotatun-remnants.md) `P3`
 
 - [x] [**20261030-1014-ol-vip-case Recognize VIP line types regardless of ASCII case**](20261030-1014-ol-vip-case.md) `P1`
+- [x] [**20261110-0255-http-idle-connection-timeout Close idle connections on the plain HTTP listeners**](20261110-0255-http-idle-connection-timeout.md) `P0`

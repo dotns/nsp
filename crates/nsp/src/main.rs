@@ -17,6 +17,7 @@ pub mod managed_users;
 mod newv;
 mod observability;
 mod outline_metrics;
+mod plain_http;
 mod server;
 mod tls;
 mod tracing_init;

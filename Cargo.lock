@@ -2861,6 +2861,7 @@ dependencies = [
  "hex",
  "hickory-proto",
  "hyper",
+ "hyper-util",
  "ipnetwork",
  "md-5 0.10.6",
  "metrics",

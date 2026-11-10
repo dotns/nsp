@@ -33,7 +33,8 @@ chrono = { workspace = true }
 clap = { workspace = true }
 figment = { workspace = true }
 futures = { workspace = true }
-hyper = { workspace = true }
+hyper = { workspace = true, features = ["server"] }
+hyper-util = { version = "0.1.20", features = ["service", "tokio"] }
 metrics = { workspace = true }
 # Reuse the locked 0.10 digest API for the Outline password contract.
 md-5 = "0.10.6"
