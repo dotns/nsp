@@ -1,6 +1,6 @@
 # nsp - Task List
 
-> Updated: 2026-10-08
+> Updated: 2026-10-30
 
 ## Usage
 
@@ -120,3 +120,5 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261026-0220-wg-baseline-rule-dedupe Replace the WG baseline iptables rules at start instead of adding another copy**](20261026-0220-wg-baseline-rule-dedupe.md) `P1`
 - [-] [**20261026-0226-userspace-wg-nsplane Run the userspace WireGuard backend on nsplane instead of gotatun**](20261026-0226-userspace-wg-nsplane.md) `P1`
 - [x] [**20261026-1321-drop-gotatun-remnants Drop the gotatun remnants**](20261026-1321-drop-gotatun-remnants.md) `P3`
+
+- [x] [**20261030-1014-ol-vip-case Recognize VIP line types regardless of ASCII case**](20261030-1014-ol-vip-case.md) `P1`

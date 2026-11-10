@@ -23,8 +23,12 @@ fn pilot_list_and_grouped_nodes_derive_rates_and_passwords() {
     for (group, line, rate) in [
         ("OLT221", "CN2XX-US", 2),
         ("OLT221", "vip-US", 8),
+        ("OLT221", "CN2XX-VIP", 8),
+        ("OLT221", "CN2XX-ViP", 8),
         ("EXPIRE_OLT221", "vip-US", 1),
+        ("EXPIRE_OLT221", "CN2XX-VIP", 1),
         ("LIMIT_OLT221", "US", 1),
+        ("LIMIT_OLT221", "CN2XX-ViP", 1),
         ("OLT221", "xx2cn", 2),
     ] {
         let users = if group.starts_with("OLT") && !line.contains("xx2cn") {
@@ -36,7 +40,7 @@ fn pilot_list_and_grouped_nodes_derive_rates_and_passwords() {
         let specs = parsed.specs(&cfg, NOW).unwrap();
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].user_id, "newvol-test-226802");
-        assert_eq!(specs[0].rate_kbps, rate * 1000);
+        assert_eq!(specs[0].rate_kbps, rate * 1000, "{group}: {line}");
         let password_group = if group.starts_with("OLT") && !line.contains("xx2cn") {
             group
         } else {

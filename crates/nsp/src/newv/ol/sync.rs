@@ -16,7 +16,7 @@ pub(super) fn password(mgmt: &str, id: &str, group: &str, port: u16) -> String {
 pub(super) fn rate_mbps(cfg: &NewvOlConfig, group: &str, linetype: &str) -> u32 {
     if group.starts_with("EXPIRE_OLT") || group.starts_with("LIMIT_OLT") {
         cfg.limited_rate_mbps
-    } else if linetype.contains("vip") {
+    } else if linetype.to_ascii_lowercase().contains("vip") {
         cfg.vip_rate_mbps
     } else {
         cfg.rate_mbps
