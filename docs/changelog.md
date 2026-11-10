@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-10-30 10:19 [BUG-P1]
+
+Outline VIP rate selection now ignores ASCII case in the backend line type.
+Uppercase `CN2XX-VIP` and mixed-case variants receive the configured VIP
+rate instead of the ordinary tier; expired and limited groups retain
+priority. Regression coverage exercises node-info parsing and credential
+preservation alongside the rate selection. Workspace Rust verification
+passed (1038 tests, 15 ignored).
+See [20261030-1014-ol-vip-case](task/20261030-1014-ol-vip-case.md).
+
 ## 2026-10-26 13:23 [completed]
 
 `wg.backend = "gotatun"` is no longer accepted: the userspace backend runs
