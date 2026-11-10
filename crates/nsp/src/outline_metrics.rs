@@ -53,15 +53,9 @@ impl Exporter {
         let listener = TcpListener::bind(addr)
             .await
             .with_context(|| format!("bind Outline metrics listener on {addr}"))?;
-        let app = self
-            .router(config.metrics_allow_from.clone())
-            .into_make_service_with_connect_info::<SocketAddr>();
+        let app = self.router(config.metrics_allow_from.clone());
         tracing::info!(%addr, "Outline metrics listener started");
-        Ok(tokio::spawn(async move {
-            if let Err(err) = axum::serve(listener, app).await {
-                tracing::error!(%err, "Outline metrics listener stopped");
-            }
-        }))
+        Ok(tokio::spawn(crate::plain_http::serve(listener, app)))
     }
 }
 

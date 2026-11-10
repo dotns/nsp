@@ -1,5 +1,15 @@
 # Changelog
 
+## 2026-11-10 03:20 [completed]
+
+The newv push and metrics listeners and the Outline metrics listener close
+a connection that has not sent a complete request head within 30 s, before
+its first request or between keep-alive requests. They ran on
+`axum::serve`, which never times a connection out: on the newv fleet the
+published push port collected about 10k silent connections a day, one
+process held 288k sockets, and 43.239.85.4 ran out of system file
+descriptors. See [20261110-0255-http-idle-connection-timeout](task/20261110-0255-http-idle-connection-timeout.md).
+
 ## 2026-10-30 10:19 [BUG-P1]
 
 Outline VIP rate selection now ignores ASCII case in the backend line type.

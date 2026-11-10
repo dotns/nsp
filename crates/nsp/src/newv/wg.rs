@@ -109,12 +109,7 @@ async fn serve(
         .await
         .with_context(|| format!("bind {what} listener on {addr}"))?;
     tracing::info!(%addr, "{what} listener started");
-    Ok(tokio::spawn(async move {
-        let app = app.into_make_service_with_connect_info::<SocketAddr>();
-        if let Err(err) = axum::serve(listener, app).await {
-            tracing::error!(%err, "{what} listener stopped");
-        }
-    }))
+    Ok(tokio::spawn(crate::plain_http::serve(listener, app)))
 }
 
 fn spawn_reports(
