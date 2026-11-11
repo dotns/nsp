@@ -1543,6 +1543,21 @@ impl WgDriver {
     }
 
     async fn allocate_user_peer_ip_locked(&self, requested: Option<Ipv4Addr>) -> Result<Ipv4Addr> {
+        match self.lease_user_peer_ip_locked(requested).await {
+            // IPAM caches the addresses of DB rows and live peers. Rows
+            // deleted outside the driver (expiry) keep their address
+            // until the next reconcile: converge now and ask again.
+            Err(WgError::Ipam(IpamError::AlreadyLeasedToPeer(_))) => {
+                if let Err(err) = self.sync_managed_from_db_locked().await {
+                    tracing::warn!(target: "nsp::wg", %err, "add_user_peer: reconcile before retrying a leased address");
+                }
+                self.lease_user_peer_ip_locked(requested).await
+            }
+            other => other,
+        }
+    }
+
+    async fn lease_user_peer_ip_locked(&self, requested: Option<Ipv4Addr>) -> Result<Ipv4Addr> {
         let mut ipam = self.inner.ipam.lock().await;
         let ipam = ipam.as_mut().ok_or_else(|| {
             WgError::Invalid("wg_subnet is unset; set a subnet before enabling WG for users".into())
@@ -3870,6 +3885,35 @@ mod tests {
 
         assert_eq!(rotated.public_key.as_bytes(), &caller_pub);
         assert!(secrets.private_key.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_requested_address_held_by_a_peer_is_still_refused() {
+        let (_dir, pool) = pool().await;
+        let driver = WgDriver::new(cfg(), pool.clone(), master_key(), None);
+        driver.prepare().await.unwrap();
+        let users = nsp_db::UsersRepo::new(&pool);
+        users.create("user-a", "a", None, None).await.unwrap();
+        users.create("user-b", "b", None, None).await.unwrap();
+        let (held, _) = driver
+            .add_user_peer("user-a", UserPeerCreate::default())
+            .await
+            .unwrap();
+
+        let err = driver
+            .add_user_peer(
+                "user-b",
+                UserPeerCreate {
+                    allowed_ip: Some(held.allowed_ip),
+                    ..UserPeerCreate::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, WgError::Ipam(IpamError::AlreadyLeasedToPeer(ip)) if ip == held.allowed_ip),
+            "{err}"
+        );
     }
 
     #[tokio::test]
