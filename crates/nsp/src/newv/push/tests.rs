@@ -386,3 +386,39 @@ async fn start_up_aligns_existing_module_peers_to_the_rate() {
     );
     assert_eq!(align_rates(&f.pool, &wg, 30_000).await.unwrap(), 0);
 }
+
+async fn expire_now(pool: &nsp_db::Pool, key: [u8; 32]) {
+    UsersRepo::new(pool)
+        .update_expires_at(&user_id(&key), Some(chrono::Utc::now().timestamp() - 5))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_renewal_after_expiry_gets_its_address_back_before_any_reconcile() {
+    let f = fixture(Vec::new()).await;
+    let key = [1u8; 32];
+    assert_eq!(code(&add(&f, key, "22.0.0.10/32", future()).await), OK);
+    expire_now(&f.pool, key).await;
+    // The expiry drops the peer row; the driver learns of it on the next
+    // reconcile, which has not run yet.
+    crate::expiry::run_once(&f.pool, None).await.unwrap();
+
+    assert_eq!(code(&add(&f, key, "22.0.0.10/32", future()).await), OK);
+    assert_eq!(live_ip(&f, key).await, Some(Ipv4Addr::new(22, 0, 0, 10)));
+}
+
+#[tokio::test]
+async fn a_new_key_takes_an_expired_address_before_any_reconcile() {
+    let f = fixture(Vec::new()).await;
+    let (old, new) = ([1u8; 32], [2u8; 32]);
+    assert_eq!(code(&add(&f, old, "22.0.0.10/32", future()).await), OK);
+    expire_now(&f.pool, old).await;
+    sweep_expired(&f.pool, chrono::Utc::now().timestamp())
+        .await
+        .unwrap();
+
+    assert_eq!(code(&add(&f, new, "22.0.0.10/32", future()).await), OK);
+    assert_eq!(live_ip(&f, new).await, Some(Ipv4Addr::new(22, 0, 0, 10)));
+    assert_eq!(live_ip(&f, old).await, None);
+}

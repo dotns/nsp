@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-11-11 04:30 [completed]
+
+A WireGuard user peer added on a requested address no longer fails with
+`address ... is already leased to a peer` when the address was freed by the
+expiry and the reconcile has not run yet: the driver converges with the
+database and asks again. On the newv fleet renewals pushed right after the
+expiry were refused this way and not retried, leaving the user without a peer
+on that node. See [20261111-0420-newv-renewal-address-leased](task/20261111-0420-newv-renewal-address-leased.md).
+
 ## 2026-11-10 03:20 [completed]
 
 The newv push and metrics listeners and the Outline metrics listener close
