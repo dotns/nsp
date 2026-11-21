@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-11-21 07:40 [completed]
+
+The Shadowsocks UDP relay lets the kernel fragment a datagram larger than
+the egress path instead of dropping it with `Message too large`. On the OL
+nodes 1402-byte QUIC initial packets did not fit btun0 (MTU 1420), so QUIC
+to foreign sites failed and clients fell back to TCP. See [20261121-0730-ss-udp-relay-fragmentation](task/20261121-0730-ss-udp-relay-fragmentation.md).
+
 ## 2026-11-21 07:10 [completed]
 
 The Shadowsocks TCP relay ends a connection whose remaining direction stays
