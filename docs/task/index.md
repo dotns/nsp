@@ -124,3 +124,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261030-1014-ol-vip-case Recognize VIP line types regardless of ASCII case**](20261030-1014-ol-vip-case.md) `P1`
 - [x] [**20261110-0255-http-idle-connection-timeout Close idle connections on the plain HTTP listeners**](20261110-0255-http-idle-connection-timeout.md) `P0`
 - [x] [**20261111-0420-newv-renewal-address-leased Converge IPAM before refusing a requested address**](20261111-0420-newv-renewal-address-leased.md) `P1`
+- [x] [**20261121-0530-outline-metric-status-label Label outline traffic counters status="OK"**](20261121-0530-outline-metric-status-label.md) `P1`

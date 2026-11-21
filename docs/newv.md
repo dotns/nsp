@@ -233,6 +233,12 @@ is the selected public interface's transmit rate. Online count is distinct
 handshakes; UDP arrivals are recorded before authentication. Activity is
 retained for at most 300 s.
 
+With `shadowsocks.outline_compat`, `shadowsocks.metrics_listen` serves
+`shadowsocks_data_bytes{access_key, dir, status="OK"}` (`dir` is `c<p` or
+`c>p`) for the central outline Prometheus; the line system's active-key and
+online-ratio queries select `status="OK"`. TCP and UDP are counted together,
+so there is no `proto` label.
+
 Traffic reports contain per-user increments: `transmit` is download
 (to client), `receive` is upload. The first report establishes a baseline;
 reset counters count from zero. Only non-zero increments are reported.

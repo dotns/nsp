@@ -42,8 +42,12 @@ async fn outline_scrape_exports_only_client_directions_and_user_ids() {
     let (status, body) = scrape(app, "10.1.2.3:40000").await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("# TYPE shadowsocks_data_bytes counter\n"));
-    assert!(body.contains("shadowsocks_data_bytes{access_key=\"user-123\",dir=\"c>p\"} 20\n"));
-    assert!(body.contains("shadowsocks_data_bytes{access_key=\"user-123\",dir=\"c<p\"} 30\n"));
+    assert!(body.contains(
+        "shadowsocks_data_bytes{access_key=\"user-123\",dir=\"c>p\",status=\"OK\"} 20\n"
+    ));
+    assert!(body.contains(
+        "shadowsocks_data_bytes{access_key=\"user-123\",dir=\"c<p\",status=\"OK\"} 30\n"
+    ));
     assert_eq!(
         body.lines()
             .filter(|line| line.starts_with("shadowsocks_data_bytes{"))

@@ -42,7 +42,9 @@ pub const METRIC_SS_TX_BYTES: &str = "nsp_ss_tx_bytes_total";
 /// `port`.
 pub const METRIC_SS_ACTIVE_USERS: &str = "nsp_ss_active_users";
 
-/// Outline client-side byte counter, labelled by access key (the user name, which newv OL sets to the backend key id) and direction.
+/// Outline client-side byte counter, labelled by access key (the user name, which newv OL sets to the backend key id),
+/// direction and `status="OK"`: consumers of the outline metrics (newv's line system) select `status="OK"`,
+/// and only authenticated user traffic is counted.
 pub const METRIC_OUTLINE_DATA_BYTES: &str = "shadowsocks_data_bytes";
 
 /// Dedicated recorder, separate from the admin metrics registry.
@@ -69,7 +71,8 @@ impl OutlineMetrics {
                 metrics::counter!(
                     METRIC_OUTLINE_DATA_BYTES,
                     "access_key" => access_key.to_owned(),
-                    "dir" => dir
+                    "dir" => dir,
+                    "status" => "OK"
                 )
                 .increment(bytes);
             }

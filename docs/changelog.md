@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-11-21 05:40 [completed]
+
+The outline-compatible traffic counter is now
+`shadowsocks_data_bytes{access_key, dir, status="OK"}`, as the old outline
+containers export it. The newv line system's active-key and online-ratio
+queries select `status="OK"`, so users of nsp OL nodes did not count there.
+See [20261121-0530-outline-metric-status-label](task/20261121-0530-outline-metric-status-label.md).
+
 ## 2026-11-11 04:30 [completed]
 
 A WireGuard user peer added on a requested address no longer fails with
