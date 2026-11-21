@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-11-21 09:10 [completed]
+
+A Shadowsocks TCP connection now stays active while it carries data, not
+only at its handshake. With `shadowsocks.tc_active_only` a connection that
+downloaded for over two minutes without a new handshake lost its tc class
+and ran unshaped (83 Mbit/s on a 2 Mbit/s OL key), and such clients were
+missing from the OL online count. See [20261121-0900-ss-tc-activity-on-traffic](task/20261121-0900-ss-tc-activity-on-traffic.md).
+
 ## 2026-11-21 07:40 [completed]
 
 The Shadowsocks UDP relay lets the kernel fragment a datagram larger than
