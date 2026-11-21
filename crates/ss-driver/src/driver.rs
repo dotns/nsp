@@ -37,6 +37,7 @@ fn default_route_interface_override() -> &'static StdMutex<Option<Option<String>
     OVERRIDE.get_or_init(|| StdMutex::new(None))
 }
 
+use crate::half_close::{HalfCloseIdle, HALF_CLOSED_IDLE_TIMEOUT};
 use crate::shaper::RatedStream;
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
@@ -3388,8 +3389,11 @@ impl MarkedTcpServerClient {
             "ss tcp tunnel established"
         );
 
-        match copy_encrypted_bidirectional(self.method, &mut self.stream, &mut remote_stream).await
-        {
+        // A side that never closes after the other did would hold the
+        // relay and both sockets forever.
+        let mut client = HalfCloseIdle::new(&mut self.stream, HALF_CLOSED_IDLE_TIMEOUT);
+        let mut remote = HalfCloseIdle::new(&mut remote_stream, HALF_CLOSED_IDLE_TIMEOUT);
+        match copy_encrypted_bidirectional(self.method, &mut client, &mut remote).await {
             Ok((rn, wn)) => {
                 tracing::trace!(
                     target: "nsp::ss",
