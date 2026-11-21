@@ -14,10 +14,12 @@ use std::{
     fmt, io,
     net::{IpAddr, SocketAddr},
     os::fd::AsFd,
+    pin::Pin,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc,
     },
+    task::{Context as TaskContext, Poll},
     time::{Duration, Instant},
 };
 
@@ -76,6 +78,7 @@ use shadowsocks_service::{
 };
 use tokio::net::TcpStream as TokioTcpStream;
 use tokio::{
+    io::{AsyncRead, AsyncWrite, ReadBuf},
     net::TcpSocket,
     sync::{mpsc, oneshot, Mutex, Notify, RwLock},
     task::JoinHandle,
@@ -360,6 +363,9 @@ struct Listen {
 
 type ActivityEntries = HashMap<(String, u16, IpAddr), Instant>;
 
+/// The lazy tc refresh period: a connection carrying data stays active.
+const TCP_ACTIVITY_REFRESH: Duration = Duration::from_secs(15);
+
 #[derive(Clone, Default)]
 struct ClientActivity(Arc<std::sync::Mutex<ActivityEntries>>);
 
@@ -382,9 +388,86 @@ impl ClientActivity {
     }
 }
 
+/// A relayed TCP client stream that records its user's activity while data
+/// passes in either direction, at most once per `every`. The handshake
+/// records only the start of a connection, which then may carry traffic for
+/// hours. Without a user it only relays.
+struct ActiveStream<S> {
+    inner: S,
+    activity: ClientActivity,
+    /// The user and when its activity was last recorded.
+    user: Option<(String, Instant)>,
+    port: u16,
+    ip: IpAddr,
+    every: Duration,
+}
+
+impl<S> ActiveStream<S> {
+    fn new(inner: S, runtime: &SlotRuntime, ip: IpAddr, user: Option<(String, Instant)>) -> Self {
+        Self {
+            inner,
+            activity: runtime.activity.clone(),
+            user,
+            port: runtime.port,
+            ip,
+            every: runtime.activity_refresh,
+        }
+    }
+
+    fn touch(&mut self) {
+        let Some((user, last)) = &mut self.user else {
+            return;
+        };
+        let now = Instant::now();
+        if now.saturating_duration_since(*last) >= self.every {
+            *last = now;
+            self.activity.record(user, self.port, self.ip, now);
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for ActiveStream<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let filled = buf.filled().len();
+        let result = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) && buf.filled().len() > filled {
+            self.touch();
+        }
+        result
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for ActiveStream<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let result = Pin::new(&mut self.inner).poll_write(cx, buf);
+        if matches!(result, Poll::Ready(Ok(n)) if n > 0) {
+            self.touch();
+        }
+        result
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 #[derive(Clone)]
 struct SlotRuntime {
     activity: ClientActivity,
+    /// How often data relayed on a TCP connection refreshes its activity.
+    activity_refresh: Duration,
     user_id: Option<String>,
     port: u16,
     limit_upload: bool,
@@ -395,6 +478,7 @@ impl Default for SlotRuntime {
     fn default() -> Self {
         Self {
             activity: ClientActivity::default(),
+            activity_refresh: TCP_ACTIVITY_REFRESH,
             user_id: None,
             port: 0,
             limit_upload: true,
@@ -2589,6 +2673,7 @@ async fn spawn_slot(
         inner.legacy_context.clone(),
         SlotRuntime {
             activity: inner.activity.clone(),
+            activity_refresh: TCP_ACTIVITY_REFRESH,
             user_id: (users.len() == 1).then(|| users[0].user_id.clone()),
             port: desired.port,
             limit_upload: inner.limit_upload,
@@ -3314,15 +3399,14 @@ impl MarkedTcpServerClient {
         };
 
         if !self.managed_sessions.managed_authentication {
-            if let Some(user) = &self.runtime.user_id {
-                self.runtime.activity.record(
-                    user,
-                    self.runtime.port,
-                    self.peer_addr.ip(),
-                    Instant::now(),
-                );
-            }
-            return self.relay(target_addr).await;
+            let user = self.runtime.user_id.clone().map(|user| {
+                let now = Instant::now();
+                self.runtime
+                    .activity
+                    .record(&user, self.runtime.port, self.peer_addr.ip(), now);
+                (user, now)
+            });
+            return self.relay(target_addr, user).await;
         }
         let key = self
             .stream
@@ -3337,22 +3421,29 @@ impl MarkedTcpServerClient {
             let registration = sessions.tasks.token();
             (sessions, registration)
         };
+        let now = Instant::now();
         self.runtime.activity.record(
             sessions.user.name(),
             self.runtime.port,
             self.peer_addr.ip(),
-            Instant::now(),
+            now,
         );
+        let user = Some((sessions.user.name().to_owned(), now));
         let result = tokio::select! {
             biased;
             _ = sessions.cancel.cancelled() => Ok(()),
-            result = self.relay(target_addr) => result,
+            result = self.relay(target_addr, user) => result,
         };
         drop(registration);
         result
     }
 
-    async fn relay(mut self, target_addr: Address) -> io::Result<()> {
+    /// `user` is the client's user and when the handshake recorded it.
+    async fn relay(
+        mut self,
+        target_addr: Address,
+        user: Option<(String, Instant)>,
+    ) -> io::Result<()> {
         if self.context.check_outbound_blocked(&target_addr).await {
             tracing::warn!(
                 target: "nsp::ss",
@@ -3389,9 +3480,10 @@ impl MarkedTcpServerClient {
             "ss tcp tunnel established"
         );
 
+        let client = ActiveStream::new(&mut self.stream, &self.runtime, self.peer_addr.ip(), user);
         // A side that never closes after the other did would hold the
         // relay and both sockets forever.
-        let mut client = HalfCloseIdle::new(&mut self.stream, HALF_CLOSED_IDLE_TIMEOUT);
+        let mut client = HalfCloseIdle::new(client, HALF_CLOSED_IDLE_TIMEOUT);
         let mut remote = HalfCloseIdle::new(&mut remote_stream, HALF_CLOSED_IDLE_TIMEOUT);
         match copy_encrypted_bidirectional(self.method, &mut client, &mut remote).await {
             Ok((rn, wn)) => {
@@ -4141,6 +4233,91 @@ mod tests {
         assert_eq!(
             (&active[0].0, active[0].1, active[0].2),
             (&"alice".to_owned(), 14519, "127.0.0.1".parse().unwrap())
+        );
+        target_task.await.unwrap();
+        server_task.abort();
+        let _ = server_task.await;
+        sessions.cancel.cancel();
+        sessions.tasks.close();
+        sessions.tasks.wait().await;
+    }
+
+    #[tokio::test]
+    async fn tcp_data_after_the_handshake_keeps_the_client_active() {
+        use shadowsocks_service::shadowsocks::relay::tcprelay::ProxyClientStream;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let activity = ClientActivity::default();
+        let method = "chacha20-ietf-poly1305".parse().unwrap();
+        let cfg = build_service_config(
+            "127.0.0.1".parse().unwrap(),
+            0,
+            method,
+            &SlotAuth::Legacy {
+                method,
+                user_id: "alice".into(),
+                password: "test-password".into(),
+            },
+        )
+        .unwrap();
+        let (_flow, server) = build_single_server_with_marker(
+            cfg,
+            Arc::new(NoopMarker),
+            None,
+            Context::new_shared(ServerType::Server),
+            SlotRuntime {
+                activity: activity.clone(),
+                activity_refresh: Duration::ZERO,
+                user_id: Some("alice".into()),
+                port: 14519,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let addr = server.tcp.as_ref().unwrap().listener.local_addr().unwrap();
+        let sessions = server.managed_sessions.clone();
+        let server_task = tokio::spawn(server.run());
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = target.local_addr().unwrap();
+        let (more_tx, more_rx) = tokio::sync::oneshot::channel::<()>();
+        let target_task = tokio::spawn(async move {
+            let (mut stream, _) = target.accept().await.unwrap();
+            let mut request = [0; 16];
+            stream.read_exact(&mut request).await.unwrap();
+            stream.write_all(&[9; 128]).await.unwrap();
+            more_rx.await.unwrap();
+            stream.write_all(&[9; 128]).await.unwrap();
+        });
+        let config = ServerConfig::new(addr, "test-password", method).unwrap();
+        let mut client = ProxyClientStream::connect(
+            Context::new_shared(ServerType::Local),
+            &config,
+            target_addr,
+        )
+        .await
+        .unwrap();
+        client.write_all(&[7; 16]).await.unwrap();
+        let mut download = [0; 128];
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut download))
+            .await
+            .unwrap()
+            .unwrap();
+
+        // The handshake's activity has aged out; the connection keeps
+        // downloading without a new handshake.
+        activity.0.lock().unwrap().clear();
+        more_tx.send(()).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), client.read_exact(&mut download))
+            .await
+            .unwrap()
+            .unwrap();
+        let active = activity.snapshot(Duration::from_secs(120));
+        assert_eq!(
+            active
+                .iter()
+                .map(|(user, port, ip, _)| (user.as_str(), *port, *ip))
+                .collect::<Vec<_>>(),
+            vec![("alice", 14519, "127.0.0.1".parse().unwrap())]
         );
         target_task.await.unwrap();
         server_task.abort();

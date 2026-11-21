@@ -229,9 +229,11 @@ All requests carry `APIKEY`. Line status uses SS health (bit 1), DNS
 (bit 2), configured upstream tunnel state (bit 4), and network probes
 (bit 8). Load is the 15-minute average divided by CPU count; bandwidth
 is the selected public interface's transmit rate. Online count is distinct
-(user, client IP) activity within 120 s. TCP activity records authenticated
-handshakes; UDP arrivals are recorded before authentication. Activity is
-retained for at most 300 s.
+(user, client IP) activity within 120 s. TCP activity records the
+authenticated handshake and then, every 15 s, data relayed in either
+direction; UDP arrivals are recorded before authentication. Activity is
+retained for at most 300 s. The same activity selects the ports that
+`shadowsocks.tc_active_only` shapes.
 
 With `shadowsocks.outline_compat`, `shadowsocks.metrics_listen` serves
 `shadowsocks_data_bytes{access_key, dir, status="OK"}` (`dir` is `c<p` or
