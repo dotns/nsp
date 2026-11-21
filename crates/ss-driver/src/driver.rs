@@ -5046,8 +5046,9 @@ mod tests {
             assert_eq!(values.len(), 4, "unchanged watermarks must not emit twice");
             for (key, _) in values.iter() {
                 assert_eq!(key.name, crate::METRIC_OUTLINE_DATA_BYTES);
-                assert_eq!(key.labels.len(), 2);
+                assert_eq!(key.labels.len(), 3);
                 assert!(key.has_label("access_key", "alice"));
+                assert!(key.has_label("status", "OK"));
             }
             for (dir, expected) in [("c>p", 20), ("c<p", 30)] {
                 assert_eq!(
