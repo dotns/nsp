@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-11-21 07:10 [completed]
+
+The Shadowsocks TCP relay ends a connection whose remaining direction stays
+silent for 60 s after the other side closed. Before, a target that never
+closed after the client left kept the relay and both sockets for good: an
+OL node held 12k sockets after three weeks. Relays with both halves open are
+not timed out. See [20261121-0700-ss-relay-half-close-timeout](task/20261121-0700-ss-relay-half-close-timeout.md).
+
 ## 2026-11-21 05:40 [completed]
 
 The outline-compatible traffic counter is now

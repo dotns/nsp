@@ -12,6 +12,7 @@
 pub mod counting;
 pub mod driver;
 pub mod error;
+mod half_close;
 pub mod shaper;
 pub mod url;
 
