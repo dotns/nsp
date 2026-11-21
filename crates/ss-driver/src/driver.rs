@@ -64,7 +64,7 @@ use shadowsocks_service::{
         },
         context::{Context, SharedContext},
         crypto::CipherKind,
-        net::{AcceptOpts, ConnectOpts, UdpSocket as SsUdpSocket},
+        net::{AcceptOpts, ConnectOpts, UdpSocket as SsUdpSocket, UdpSocketOpts},
         relay::{
             socks5::Address,
             tcprelay::{
@@ -3570,6 +3570,13 @@ async fn build_single_server_with_marker(
         let connect_opts = ConnectOpts {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             fwmark: udp_relay_mark,
+            // The relay cannot pass "packet too big" back to the client, so
+            // a datagram over the egress path MTU is fragmented by the
+            // kernel instead of failing with EMSGSIZE.
+            udp: UdpSocketOpts {
+                allow_fragmentation: true,
+                ..UdpSocketOpts::default()
+            },
             ..ConnectOpts::default()
         };
         builder.set_connect_opts(connect_opts.clone());
@@ -6804,6 +6811,55 @@ mod tests {
         assert_eq!(
             server.udp.as_ref().unwrap().connect_opts.fwmark,
             Some(0x102)
+        );
+    }
+
+    #[tokio::test]
+    async fn udp_relay_lets_the_kernel_fragment_outbound_datagrams() {
+        struct RelayMarker;
+
+        impl SplitMarker for RelayMarker {
+            fn udp_relay_mark(&self) -> Option<u32> {
+                Some(0x102)
+            }
+
+            fn mark_for(&self, _dst: IpAddr) -> Option<u32> {
+                None
+            }
+        }
+
+        let method: CipherKind = "2022-blake3-aes-128-gcm".parse().unwrap();
+        let cfg = build_service_config(
+            std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+            method,
+            &SlotAuth::Eih {
+                server_psk: [1u8; PSK_LEN],
+                users: Vec::new(),
+            },
+        )
+        .unwrap();
+
+        let (_flow, server) = build_single_server_with_marker(
+            cfg,
+            Arc::new(RelayMarker),
+            None,
+            Context::new_shared(ServerType::Server),
+            SlotRuntime::default(),
+        )
+        .await
+        .unwrap();
+
+        // A datagram larger than the egress path (a QUIC initial over a
+        // WireGuard upstream) is fragmented instead of failing with EMSGSIZE.
+        assert!(
+            server
+                .udp
+                .as_ref()
+                .unwrap()
+                .connect_opts
+                .udp
+                .allow_fragmentation
         );
     }
 
