@@ -1,5 +1,12 @@
 # Changelog
 
+## 2026-11-24 15:40 [completed]
+
+newv pushes are answered without reading every peer. On nodes with
+thousands of users each push took about a second; newv sends a hundred at
+once and gave up on most of them after 5-10 s, so those users got no peer.
+A push now reads only the user's peers and the address's holder. See [20261124-1520-newv-push-latency](task/20261124-1520-newv-push-latency.md).
+
 ## 2026-11-24 15:30 [completed]
 
 A request cancelled while it starts a database transaction (newv closing a

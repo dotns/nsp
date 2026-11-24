@@ -471,3 +471,117 @@ async fn renewals_racing_the_expiry_sweep_keep_their_users_and_peers() {
         );
     }
 }
+
+/// Push latency with production-sized data (3000 users with a peer and
+/// traffic totals, as on hk-4) while the runtime is busy, as the
+/// userspace WireGuard workers keep it. Run with
+/// `cargo test -p nsp --bin nsp push_latency -- --ignored --nocapture`.
+#[ignore = "measurement"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn push_latency_with_thousands_of_peers_on_a_busy_runtime() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let f = fixture(Vec::new()).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    for i in 0..3000u32 {
+        let id = format!("newv-seed-{i}");
+        let peer = format!("seed-peer-{i}");
+        let mut key = [0u8; 32];
+        key[..4].copy_from_slice(&i.to_be_bytes());
+        key[31] = 0xee;
+        let ip = format!("22.1.{}.{}", i / 250, i % 250 + 1);
+        sqlx::query("INSERT INTO users(id, name, created_at, wg_enabled, source, expires_at) VALUES (?, ?, 0, 1, 'newv', ?)")
+            .bind(&id).bind(&id).bind(future()).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO wg_peers(id, user_id, name, public_key, allowed_ip, created_at, updated_at) VALUES (?, ?, ?, ?, ?, 0, 0)")
+            .bind(&peer).bind(&id).bind(&id).bind(&key[..]).bind(&ip).execute(&mut *tx).await.unwrap();
+        sqlx::query("INSERT INTO wg_peer_traffic(peer_id, total_rx_bytes, total_tx_bytes, updated_at) VALUES (?, 1, 1, 0)")
+            .bind(&peer).execute(&mut *tx).await.unwrap();
+    }
+    tx.commit().await.unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let busy: Vec<_> = (0..4)
+        .map(|_| {
+            let stop = stop.clone();
+            tokio::spawn(async move {
+                while !stop.load(Ordering::Relaxed) {
+                    let t = Instant::now();
+                    while t.elapsed() < Duration::from_micros(200) {
+                        std::hint::spin_loop();
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+        })
+        .collect();
+
+    let mut took = Vec::new();
+    for i in 0..20u8 {
+        let mut key = [0x55u8; 32];
+        key[0] = i;
+        let t = Instant::now();
+        let answer = add(&f, key, &format!("22.200.0.{}/32", 10 + i), future()).await;
+        took.push(t.elapsed());
+        assert_eq!(code(&answer), OK, "{answer}");
+    }
+    stop.store(true, Ordering::Relaxed);
+    for task in busy {
+        task.await.unwrap();
+    }
+    let avg = took.iter().sum::<Duration>() / took.len() as u32;
+    let max = took.iter().max().unwrap();
+    println!("PUSH LATENCY avg={avg:?} max={max:?}");
+}
+
+#[tokio::test]
+async fn an_address_held_by_a_peer_without_a_user_is_refused() {
+    let f = fixture(Vec::new()).await;
+    sqlx::query(
+        "INSERT INTO wg_peers(id, user_id, public_key, allowed_ip, created_at, updated_at)
+         VALUES ('ownerless', NULL, ?, '22.0.0.30', 0, 0)",
+    )
+    .bind(&[9u8; 32][..])
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let answer = add(&f, [3; 32], "22.0.0.30/32", future()).await;
+
+    assert_eq!(code(&answer), BAD_DATA, "{answer}");
+    assert!(
+        answer["msg"].as_str().unwrap().contains("does not own"),
+        "{answer}"
+    );
+    let holder = WgRepo::new(&f.pool).get("ownerless").await.unwrap();
+    assert_eq!(holder.unwrap().allowed_ip, "22.0.0.30");
+}
+
+#[tokio::test]
+async fn an_address_held_by_another_modules_user_is_refused() {
+    let f = fixture(Vec::new()).await;
+    let ip = Ipv4Addr::new(22, 0, 0, 31);
+    UsersRepo::new(&f.pool)
+        .create("local-u", "local", None, None)
+        .await
+        .unwrap();
+    let (local, _) =
+        f.wg.add_user_peer(
+            "local-u",
+            UserPeerCreate {
+                allowed_ip: Some(ip),
+                ..UserPeerCreate::default()
+            },
+        )
+        .await
+        .unwrap();
+
+    let answer = add(&f, [4; 32], "22.0.0.31/32", future()).await;
+
+    assert_eq!(code(&answer), BAD_DATA, "{answer}");
+    assert!(
+        answer["msg"].as_str().unwrap().contains("does not own"),
+        "{answer}"
+    );
+    assert_eq!(f.wg.get_peer(&local.id).await.unwrap().allowed_ip, ip);
+}
