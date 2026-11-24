@@ -1,5 +1,14 @@
 # Changelog
 
+## 2026-11-24 15:30 [completed]
+
+A request cancelled while it starts a database transaction (newv closing a
+slow push) no longer leaves its connection inside the transaction. That
+connection held the write lock and failed every later transaction for
+minutes with "non-zero transaction depth": on hk-4 newv `add_peer` failed,
+the WireGuard reconcile failed and traffic samples were lost. sqlx is now
+0.9, which starts transactions atomically. See [20261124-1500-sqlx-cancelled-begin](task/20261124-1500-sqlx-cancelled-begin.md).
+
 ## 2026-11-24 14:20 [completed]
 
 A newv renewal pushed while the expired user is being swept keeps its user

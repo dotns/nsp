@@ -2438,7 +2438,7 @@ mod tests {
 
     async fn fail_settings_save_for_interface(db: &nsp_db::Pool, interface_cn: &str) {
         let interface_cn = interface_cn.replace('\'', "''");
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r"
             CREATE TRIGGER fail_split_settings_save
             BEFORE INSERT ON split_tunnel_settings
@@ -2447,11 +2447,11 @@ mod tests {
                 SELECT RAISE(FAIL, 'mock settings failure');
             END
             ",
-        ))
+        )))
         .execute(db)
         .await
         .unwrap();
-        sqlx::query(&format!(
+        sqlx::query(sqlx::AssertSqlSafe(format!(
             r"
             CREATE TRIGGER fail_split_settings_update
             BEFORE UPDATE ON split_tunnel_settings
@@ -2460,7 +2460,7 @@ mod tests {
                 SELECT RAISE(FAIL, 'mock settings failure');
             END
             ",
-        ))
+        )))
         .execute(db)
         .await
         .unwrap();
