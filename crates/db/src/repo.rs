@@ -1343,6 +1343,19 @@ impl<'a> UsersRepo<'a> {
             .await?;
         Ok(result.rows_affected() > 0)
     }
+
+    /// Delete a user only while its `expires_at` has elapsed at `now`, so
+    /// a renewal written after the caller found it expired keeps it.
+    pub async fn delete_expired(&self, id: &str, now: i64) -> crate::Result<bool> {
+        let result = sqlx::query(
+            "DELETE FROM users WHERE id = ? AND expires_at IS NOT NULL AND expires_at <= ?",
+        )
+        .bind(id)
+        .bind(now)
+        .execute(self.pool)
+        .await?;
+        Ok(result.rows_affected() > 0)
+    }
 }
 
 impl<'a> AuditRepo<'a> {
