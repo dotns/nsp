@@ -200,8 +200,13 @@ async fn apply_add(
 ) -> Result<(), String> {
     let id = user_id(&key);
     let users = UsersRepo::new(&state.pool);
-    let existing = users.get(&id).await.map_err(|err| err.to_string())?;
-    let created = existing.is_none();
+    // Renew before reading the user's peers. An expiry job that runs after
+    // this keeps the user and its peer; one that ran before deleted the user
+    // (then it is created here) or its peer (then the peer is added again).
+    let created = !users
+        .update_expires_at(&id, Some(expire_time))
+        .await
+        .map_err(|err| err.to_string())?;
 
     let mut current = Vec::new();
     for peer in state.wg.list_peers().await.map_err(|err| err.to_string())? {
@@ -221,10 +226,6 @@ async fn apply_add(
     }
     if let [peer] = current.as_slice() {
         if peer.public_key.as_bytes() == &key && peer.allowed_ip == address {
-            users
-                .update_expires_at(&id, Some(expire_time))
-                .await
-                .map_err(|err| err.to_string())?;
             return apply_rate(state, &peer.id).await;
         }
     }
@@ -233,11 +234,6 @@ async fn apply_add(
         let name = base64::engine::general_purpose::STANDARD.encode(key);
         users
             .create(&id, &name, Some("newv"), Some(expire_time))
-            .await
-            .map_err(|err| err.to_string())?;
-    } else {
-        users
-            .update_expires_at(&id, Some(expire_time))
             .await
             .map_err(|err| err.to_string())?;
     }
@@ -379,7 +375,10 @@ pub(crate) async fn sweep_expired(pool: &Pool, now: i64) -> nsp_db::Result<usize
     let mut deleted = 0;
     for user in users.list(None).await? {
         let expired = user.expires_at.is_some_and(|at| at <= now);
-        if expired && user.id.starts_with(USER_PREFIX) && users.delete(&user.id).await? {
+        if expired
+            && user.id.starts_with(USER_PREFIX)
+            && users.delete_expired(&user.id, now).await?
+        {
             deleted += 1;
         }
     }

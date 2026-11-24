@@ -422,3 +422,52 @@ async fn a_new_key_takes_an_expired_address_before_any_reconcile() {
     assert_eq!(live_ip(&f, new).await, Some(Ipv4Addr::new(22, 0, 0, 10)));
     assert_eq!(live_ip(&f, old).await, None);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn renewals_racing_the_expiry_sweep_keep_their_users_and_peers() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let f = fixture(Vec::new()).await;
+    let keys: Vec<[u8; 32]> = (1..=60u8).map(|i| [i; 32]).collect();
+    for (i, key) in keys.iter().enumerate() {
+        let ip = format!("22.0.1.{}/32", 10 + i);
+        assert_eq!(code(&add(&f, *key, &ip, future()).await), OK);
+        expire_now(&f.pool, *key).await;
+    }
+
+    // newv pushes the renewals right at the expiry, while both expiry jobs
+    // run.
+    let stop = Arc::new(AtomicBool::new(false));
+    let sweeper = tokio::spawn({
+        let (pool, stop) = (f.pool.clone(), stop.clone());
+        async move {
+            while !stop.load(Ordering::Relaxed) {
+                sweep_expired(&pool, chrono::Utc::now().timestamp())
+                    .await
+                    .unwrap();
+                crate::expiry::run_once(&pool, None).await.unwrap();
+            }
+        }
+    });
+    let mut answers = Vec::new();
+    for (i, key) in keys.iter().enumerate() {
+        let ip = format!("22.0.1.{}/32", 10 + i);
+        answers.push(add(&f, *key, &ip, future()).await);
+    }
+    stop.store(true, Ordering::Relaxed);
+    sweeper.await.unwrap();
+
+    for (i, (key, answer)) in keys.iter().zip(&answers).enumerate() {
+        assert_eq!(code(answer), OK, "renewal {i}: {answer}");
+        let id = user_id(key);
+        assert!(
+            UsersRepo::new(&f.pool).get(&id).await.unwrap().is_some(),
+            "renewal {i}: the sweep deleted the renewed user"
+        );
+        assert_eq!(
+            f.wg.list_user_peers(&id).await.unwrap().len(),
+            1,
+            "renewal {i}: no peer"
+        );
+    }
+}

@@ -1,5 +1,13 @@
 # Changelog
 
+## 2026-11-24 14:20 [completed]
+
+A newv renewal pushed while the expired user is being swept keeps its user
+and peer. Before, the module's sweep could delete the user between the
+push's read and write, failing the push with `peer not found: newv-<id>`,
+or delete a user that had just been renewed; newv does not retry, so these
+users lost their peer (13 on hk-4 in four days). See [20261124-1400-newv-renewal-expiry-race](task/20261124-1400-newv-renewal-expiry-race.md).
+
 ## 2026-11-21 09:10 [completed]
 
 A Shadowsocks TCP connection now stays active while it carries data, not

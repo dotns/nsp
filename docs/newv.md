@@ -122,7 +122,10 @@ the metrics listener.
 
 The key travels in clear, as in newv: restrict `allow_from` to the backend's
 addresses. Every 10 minutes the module deletes its users whose expiry has
-passed; the expiry sweep has already removed their peers.
+passed; the expiry sweep has already removed their peers. A renewal pushed
+while either runs keeps or recreates the user and its peer: `add_peer`
+writes the new expiry first, and the module deletes a user only if it is
+still expired.
 
 ## Exporter compatible metrics
 
