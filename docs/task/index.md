@@ -129,3 +129,4 @@ Each task is a single line linking to its detail file. All detailed information 
 - [x] [**20261121-0730-ss-udp-relay-fragmentation Let the SS UDP relay fragment oversized datagrams**](20261121-0730-ss-udp-relay-fragmentation.md) `P2`
 - [x] [**20261121-0900-ss-tc-activity-on-traffic Keep long-lived SS TCP connections active for lazy tc shaping**](20261121-0900-ss-tc-activity-on-traffic.md) `P2`
 - [x] [**20261124-1400-newv-renewal-expiry-race Keep renewals pushed at the expiry from losing their peer**](20261124-1400-newv-renewal-expiry-race.md) `P1`
+- [x] [**20261124-1500-sqlx-cancelled-begin Stop cancelled transaction starts from leaving pooled connections inside a transaction**](20261124-1500-sqlx-cancelled-begin.md) `P1`

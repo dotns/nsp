@@ -71,7 +71,7 @@ pub async fn vacuum_into(pool: &Pool, out: &Path) -> Result<()> {
     // per SQLite literal rules.
     let escaped = path_str.replace('\'', "''");
     let sql = format!("VACUUM INTO '{escaped}'");
-    pool.execute(sqlx::query(&sql))
+    pool.execute(sqlx::query(sqlx::AssertSqlSafe(sql)))
         .await
         .with_context(|| format!("vacuum into {}", out.display()))?;
     Ok(())

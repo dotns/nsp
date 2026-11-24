@@ -243,7 +243,7 @@ mod tests {
     }
 
     async fn run_dns_migration(pool: &Pool, sql: &str) {
-        sqlx::raw_sql(sql)
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
             .execute(pool)
             .await
             .expect("run dns migration");

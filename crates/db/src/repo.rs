@@ -874,10 +874,12 @@ impl<'a> UsersRepo<'a> {
                 .bind(user_id).bind(user.name()).bind(user.note()).bind(expiry.map(|expiry| expiry as i64))
                 .bind(ss_on).bind(proxy_on).bind(count>0).bind(now).execute(&mut *tx).await.map_err(managed_constraint)?;
             for table in ["ss_credentials", "proxy_credentials", "wg_peers"] {
-                sqlx::query(&format!("DELETE FROM {table} WHERE user_id=?"))
-                    .bind(user_id)
-                    .execute(&mut *tx)
-                    .await?;
+                sqlx::query(sqlx::AssertSqlSafe(format!(
+                    "DELETE FROM {table} WHERE user_id=?"
+                )))
+                .bind(user_id)
+                .execute(&mut *tx)
+                .await?;
             }
             if ss_on {
                 let ss = user.ss().as_ref().ok_or_else(invalid)?;
@@ -1265,7 +1267,9 @@ impl<'a> UsersRepo<'a> {
                     AND u.expires_at IS NOT NULL
                     AND u.expires_at <= ?"
             );
-            let mut q = sqlx::query_as::<_, (String, i64, i64, i64, i64, i64)>(&pre_sql);
+            let mut q = sqlx::query_as::<_, (String, i64, i64, i64, i64, i64)>(
+                sqlx::AssertSqlSafe(pre_sql),
+            );
             for id in chunk {
                 q = q.bind(id);
             }
@@ -1279,7 +1283,7 @@ impl<'a> UsersRepo<'a> {
                     AND expires_at IS NOT NULL
                     AND expires_at <= ?"
             );
-            let mut q = sqlx::query(&update_sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(update_sql));
             for id in chunk {
                 q = q.bind(id);
             }
@@ -1295,7 +1299,7 @@ impl<'a> UsersRepo<'a> {
                          AND expires_at <= ?
                     )"
             );
-            let mut q = sqlx::query(&del_wg_sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(del_wg_sql));
             for id in chunk {
                 q = q.bind(id);
             }
@@ -1311,7 +1315,7 @@ impl<'a> UsersRepo<'a> {
                          AND expires_at <= ?
                     )"
             );
-            let mut q = sqlx::query(&del_proxy_sql);
+            let mut q = sqlx::query(sqlx::AssertSqlSafe(del_proxy_sql));
             for id in chunk {
                 q = q.bind(id);
             }
@@ -2738,7 +2742,10 @@ mod tests {
     }
 
     async fn run_raw_sql(pool: &crate::Pool, sql: &str) {
-        sqlx::raw_sql(sql).execute(pool).await.expect("run sql");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(pool)
+            .await
+            .expect("run sql");
     }
 
     fn wg_peer(id: &str, key_byte: u8, allowed_ip: &str) -> WgPeerInsert {
