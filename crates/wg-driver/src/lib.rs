@@ -1680,8 +1680,8 @@ impl WgDriver {
         }
 
         let stats = self.peer_stats_map().await;
-        let totals = self.traffic_totals_map().await;
-        let view = row_into_view(row, &stats, &totals)?;
+        // The peer id was just minted: it has no persisted traffic.
+        let view = row_into_view(row, &stats, &Default::default())?;
         Ok((
             view,
             PeerSecrets {
@@ -1776,7 +1776,7 @@ impl WgDriver {
         if !*self.inner.wg_tc_available.read().await || self.inner.tc_manager.is_none() {
             return Ok(());
         }
-        let rows = WgRepo::new(&self.inner.db).list().await?;
+        let rows = WgRepo::new(&self.inner.db).list_rated().await?;
         let rated = self.rated_active_peers(&rows).await?;
         if self.inner.shaped.lock().await.as_ref() == Some(&rated) {
             return Ok(());
@@ -1834,7 +1834,7 @@ impl WgDriver {
             return Ok(());
         };
 
-        let rows = WgRepo::new(&self.inner.db).list().await?;
+        let rows = WgRepo::new(&self.inner.db).list_rated().await?;
         let rated = self.rated_active_peers(&rows).await?;
         let desired = self.build_wg_tc_desired_set_locked(&rated).await?;
         match tc_manager.apply(TcOwner::WgDriver, desired).await {

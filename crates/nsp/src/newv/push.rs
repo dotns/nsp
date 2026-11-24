@@ -208,12 +208,22 @@ async fn apply_add(
         .await
         .map_err(|err| err.to_string())?;
 
-    let mut current = Vec::new();
-    for peer in state.wg.list_peers().await.map_err(|err| err.to_string())? {
-        let owner = peer.user_id.clone().unwrap_or_default();
-        if owner == id {
-            current.push(peer);
-        } else if peer.allowed_ip == address {
+    // Read only this user's peers and the address's holder: newv pushes in
+    // bursts, and reading every peer per push made pushes queue past newv's
+    // timeout on nodes with thousands of users.
+    let peers = WgRepo::new(&state.pool);
+    let current = peers
+        .list_by_user(&id)
+        .await
+        .map_err(|err| err.to_string())?;
+    let holder = peers
+        .get_by_allowed_ip(&address.to_string())
+        .await
+        .map_err(|err| err.to_string())?;
+    if let Some(holder) = holder {
+        // A peer without a user belongs to no module: treat it as foreign.
+        let owner = holder.user_id.unwrap_or_default();
+        if owner != id {
             // WireGuard gives an address to the last peer configured with
             // it; newv relied on that when the backend reassigned one.
             if !owner.starts_with(USER_PREFIX) {
@@ -225,7 +235,7 @@ async fn apply_add(
         }
     }
     if let [peer] = current.as_slice() {
-        if peer.public_key.as_bytes() == &key && peer.allowed_ip == address {
+        if peer.public_key == key && peer.allowed_ip == address.to_string() {
             return apply_rate(state, &peer.id).await;
         }
     }
@@ -318,9 +328,8 @@ async fn del_peer(
 
 /// Remove a module user's peers from the data plane, then the user.
 async fn remove_user(state: &PushState, id: &str) -> Result<(), String> {
-    let peers = state
-        .wg
-        .list_user_peers(id)
+    let peers = WgRepo::new(&state.pool)
+        .list_by_user(id)
         .await
         .map_err(|err| err.to_string())?;
     for peer in peers {

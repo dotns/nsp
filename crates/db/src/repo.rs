@@ -2030,6 +2030,38 @@ impl<'a> WgRepo<'a> {
         row.map(row_into_peer).transpose()
     }
 
+    /// Fetch the peer holding `allowed_ip`, if any.
+    pub async fn get_by_allowed_ip(&self, allowed_ip: &str) -> crate::Result<Option<WgPeerRow>> {
+        let row = sqlx::query_as::<_, WgPeerTuple>(
+            "SELECT id, user_id, name, label, public_key,
+                    preshared_key_enc, allowed_ip, endpoint, keepalive,
+                    created_at, updated_at, rate_kbps
+               FROM wg_peers
+              WHERE allowed_ip = ?",
+        )
+        .bind(allowed_ip)
+        .fetch_optional(self.pool)
+        .await?;
+
+        row.map(row_into_peer).transpose()
+    }
+
+    /// List the peers with a rate limit.
+    pub async fn list_rated(&self) -> crate::Result<Vec<WgPeerRow>> {
+        let rows = sqlx::query_as::<_, WgPeerTuple>(
+            "SELECT id, user_id, name, label, public_key,
+                    preshared_key_enc, allowed_ip, endpoint, keepalive,
+                    created_at, updated_at, rate_kbps
+               FROM wg_peers
+              WHERE rate_kbps > 0
+              ORDER BY created_at ASC, id ASC",
+        )
+        .fetch_all(self.pool)
+        .await?;
+
+        rows.into_iter().map(row_into_peer).collect()
+    }
+
     /// List every peer attached to `user_id` in creation order.
     pub async fn list_by_user(&self, user_id: &str) -> crate::Result<Vec<WgPeerRow>> {
         let rows = sqlx::query_as::<_, WgPeerTuple>(
