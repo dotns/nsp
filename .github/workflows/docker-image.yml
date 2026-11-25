@@ -40,7 +40,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          current="$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/main" --jq '.object.sha')"
+          current="$(curl --fail --silent --show-error --max-time 20 --config - \
+            "$GITHUB_API_URL/repos/$GITHUB_REPOSITORY/branches/main" \
+            < <(printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN") \
+            | jq -er '.commit.sha // .commit.id')"
           test "$GITHUB_SHA" = "$current"
 
       - name: Login to GHCR
